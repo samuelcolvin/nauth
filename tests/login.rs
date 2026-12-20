@@ -181,7 +181,7 @@ async fn sign_in(n: &Nauth, idp: &Idp, method: &str, person: Person, next: &str)
     let q = query(&loc);
     assert_eq!(q["code_challenge_method"], "S256");
     assert_eq!(q["redirect_uri"], n.url(&format!("/.nauth/login/{method}/callback")));
-    let code = format!("code-{}", nauth::keys::new_id().unwrap());
+    let code = format!("code-{}", nauth::keys::random_id().unwrap());
     idp.state
         .lock()
         .unwrap()
@@ -442,7 +442,7 @@ fn seal_signin(st: &Value) -> String {
 /// Finishes a sign-in at `method`'s callback with the given state cookie and `state` parameter. The provider
 /// accepts the code, so only nauth's own checks can refuse it.
 async fn finish(n: &Nauth, idp: &Idp, method: &str, st: &Value, state_param: &str) -> reqwest::Response {
-    let code = format!("code-{}", nauth::keys::new_id().unwrap());
+    let code = format!("code-{}", nauth::keys::random_id().unwrap());
     let nonce = st["nonce"].as_str().unwrap().to_string();
     let challenge = s256(st["verifier"].as_str().unwrap());
     idp.state.lock().unwrap().codes.insert(code.clone(), (ada(), nonce, challenge));

@@ -113,9 +113,14 @@ async fn bad_credentials_refused_everywhere() {
     let last = if flipped.ends_with('A') { "Q" } else { "A" };
     flipped.replace_range(flipped.len() - 1.., last);
     let wrong_secret = format!("nauth_token_{id}.{}", "B".repeat(42) + "A");
-    let unknown = nauth::keys::Key::generate(Kind::Token).unwrap().reveal().to_string();
+    // issued by this secret but never stored, and one this secret did not issue
+    let unknown = nauth::keys::Key::generate(Kind::Token, &n.ops().secrets).unwrap().reveal().to_string();
+    let forged = nauth::keys::Key::generate(Kind::Token, &nauth::crypto::Secrets::new(&"x".repeat(40)).unwrap())
+        .unwrap()
+        .reveal()
+        .to_string();
     let as_session = format!("nauth_session_{id}.{secret}");
-    for bad in ["garbage", "nauth_token_x.y", &wrong_secret, &unknown, &as_session, &format!("{good}x")] {
+    for bad in ["garbage", "nauth_token_x.y", &wrong_secret, &unknown, &forged, &as_session, &format!("{good}x")] {
         for path in ["/private", "/public/x"] {
             let r = get(&n, path, Some(bad)).await;
             assert_eq!(r.status(), 401, "{bad} on {path}");
@@ -250,7 +255,7 @@ async fn links_bound_to_path_and_method() {
 async fn stale_session_cookie_is_cleared_not_fatal() {
     let up = upstream().await;
     let n = nauth_private(up, "").await;
-    let unknown = nauth::keys::Key::generate(Kind::Session).unwrap().reveal().to_string();
+    let unknown = nauth::keys::Key::generate(Kind::Session, &n.ops().secrets).unwrap().reveal().to_string();
     let r = client().get(n.url("/public/x")).header("cookie", format!("__Host-nauth={unknown}")).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert!(r.headers()["set-cookie"].to_str().unwrap().starts_with("__Host-nauth=; Max-Age=0"));

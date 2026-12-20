@@ -266,10 +266,6 @@ struct LimitsFile {
     concurrency: usize,
     #[serde(default = "d_clients")]
     registered_clients: usize,
-    #[serde(default = "d_token_rate")]
-    token_requests_per_minute: u32,
-    #[serde(default = "d_register_rate")]
-    registrations_per_minute: u32,
 }
 
 fn d_header_bytes() -> usize {
@@ -290,12 +286,6 @@ fn d_concurrency() -> usize {
 fn d_clients() -> usize {
     10_000
 }
-fn d_token_rate() -> u32 {
-    600
-}
-fn d_register_rate() -> u32 {
-    60
-}
 
 impl Default for LimitsFile {
     fn default() -> Self {
@@ -306,8 +296,6 @@ impl Default for LimitsFile {
             upstream_timeout: d_upstream_timeout(),
             concurrency: d_concurrency(),
             registered_clients: d_clients(),
-            token_requests_per_minute: d_token_rate(),
-            registrations_per_minute: d_register_rate(),
         }
     }
 }
@@ -404,8 +392,6 @@ pub struct Limits {
     pub upstream_timeout: Duration,
     pub concurrency: usize,
     pub registered_clients: usize,
-    pub token_requests_per_minute: u32,
-    pub registrations_per_minute: u32,
 }
 
 /// The configuration, resolved and checked. `Debug` leaves out every secret.
@@ -672,8 +658,6 @@ impl Config {
             upstream_timeout: lf.upstream_timeout.0,
             concurrency: lf.concurrency,
             registered_clients: lf.registered_clients,
-            token_requests_per_minute: lf.token_requests_per_minute.max(1),
-            registrations_per_minute: lf.registrations_per_minute.max(1),
         };
 
         let secret = env.get("NAUTH_SECRET").map(|s| zeroize::Zeroizing::new(s.to_string()));

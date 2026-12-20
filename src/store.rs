@@ -99,6 +99,8 @@ pub struct Store {
     found: Cache<Bytes>,
     missing: Cache<()>,
     cache: bool,
+    /// requests that read the object store (GET and LIST), for tests and diagnostics
+    reads: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for Store {
@@ -149,6 +151,7 @@ impl Store {
             found: Cache::new(cache_ttl, CACHE_ENTRIES),
             missing: Cache::new(MISSING_TTL, CACHE_ENTRIES),
             cache,
+            reads: Arc::default(),
         }
     }
 
@@ -157,7 +160,17 @@ impl Store {
         self.missing.remove(path);
     }
 
+    /// How many requests have read the object store (GET and LIST) through this store and its clones.
+    pub fn reads(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn count_read(&self) {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     async fn fetch(&self, path: &str) -> Result<Option<(Bytes, Version)>, StoreError> {
+        self.count_read();
         match self.inner.get(&Path::from(path)).await {
             Ok(r) => {
                 let version = Version(UpdateVersion { e_tag: r.meta.e_tag.clone(), version: r.meta.version.clone() });
@@ -250,6 +263,7 @@ impl Store {
 
     /// Every path under `prefix`, relative to the store.
     pub async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        self.count_read();
         let p = Path::from(prefix);
         let items: Vec<_> = self.inner.list(Some(&p)).try_collect().await.map_err(map)?;
         let mut paths: Vec<String> = items.into_iter().map(|m| m.location.to_string()).collect();
@@ -304,7 +318,7 @@ impl Store {
     /// Checks that the store enforces conditional writes, which single use and unique emails depend on.
     /// GCS through its S3 API, for one, accepts the headers and ignores them.
     pub async fn probe(&self) -> Result<(), StoreError> {
-        let id = crate::keys::new_id().map_err(|e| StoreError::Config(e.to_string()))?;
+        let id = crate::keys::random_id().map_err(|e| StoreError::Config(e.to_string()))?;
         let path = format!("probe/{id}");
         let unsafe_store = |what: &str| {
             StoreError::Unsafe(format!(

@@ -115,9 +115,12 @@ mod tests {
             last_token_expires: last,
             metadata: std::collections::BTreeMap::default(),
         };
-        let ids = ["AAAAAAAAAAAAAAAAAAAAAA", "BBBBBBBBBBBBBBBBBBBBBA", "CCCCCCCCCCCCCCCCCCCCCA"];
-        let never = mk(ids[0], None);
-        let used = mk(ids[1], Some(t + 3600));
+        let ids = [
+            ops.secrets.new_id(crate::model::CLIENT_KIND).unwrap(),
+            ops.secrets.new_id(crate::model::CLIENT_KIND).unwrap(),
+        ];
+        let never = mk(&ids[0], None);
+        let used = mk(&ids[1], Some(t + 3600));
         ops.store.create(&Client::path(&never.client_id), &never).await.unwrap();
         ops.store.create(&Client::path(&used.client_id), &used).await.unwrap();
         let admin = ops.create_client(ClientKind::Admin, "ops", vec![]).await.unwrap();

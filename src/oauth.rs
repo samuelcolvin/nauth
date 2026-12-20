@@ -24,43 +24,31 @@ const CONSENT_TTL: i64 = 600;
 /// The context the consent request is sealed under; public for the tests.
 pub const CONSENT_CONTEXT: &str = "nauth consent";
 
-/// A token bucket: up to `per_minute` at once, refilled at `per_minute` a minute.
-pub struct Limiter {
-    per_minute: f64,
-    state: std::sync::Mutex<(f64, std::time::Instant)>,
+/// How old the count of registered clients may be when registration checks it against the cap.
+const CLIENT_COUNT_TTL: Duration = Duration::from_secs(60);
+
+/// The number of registered clients, listed at most once a minute per instance rather than on every
+/// registration. Between listings it counts this instance's own registrations, so the cap is exceeded only by
+/// what other instances register within that minute.
+#[derive(Default)]
+pub struct Registrations {
+    count: tokio::sync::Mutex<Option<(std::time::Instant, usize)>>,
 }
 
-impl Limiter {
-    fn new(per_minute: u32) -> Self {
-        let per_minute = f64::from(per_minute.max(1));
-        Self { per_minute, state: std::sync::Mutex::new((per_minute, std::time::Instant::now())) }
-    }
-
-    fn allow(&self) -> bool {
-        self.allow_at(std::time::Instant::now())
-    }
-
-    fn allow_at(&self, now: std::time::Instant) -> bool {
-        let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let refilled = s.0 + now.saturating_duration_since(s.1).as_secs_f64() * self.per_minute / 60.0;
-        *s = (refilled.min(self.per_minute), now);
-        if s.0 >= 1.0 {
-            s.0 -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-pub struct Limits {
-    token: Limiter,
-    register: Limiter,
-}
-
-impl Limits {
-    pub fn new(token_per_minute: u32, register_per_minute: u32) -> Self {
-        Self { token: Limiter::new(token_per_minute), register: Limiter::new(register_per_minute) }
+impl Registrations {
+    /// Reserves a place under `cap`: `Ok(false)` if the cap is reached. A failed registration is not given back,
+    /// which only makes the count high until the next listing.
+    async fn reserve(&self, store: &crate::store::Store, cap: usize) -> Result<bool, crate::store::StoreError> {
+        // held across the listing, so concurrent registrations wait for one LIST instead of each making one
+        let mut count = self.count.lock().await;
+        let now = std::time::Instant::now();
+        let (at, n) = match *count {
+            Some((at, n)) if now.duration_since(at) < CLIENT_COUNT_TTL => (at, n),
+            _ => (now, store.list("clients").await?.len()),
+        };
+        let ok = n < cap;
+        *count = Some((at, n + usize::from(ok)));
+        Ok(ok)
     }
 }
 
@@ -73,13 +61,6 @@ fn json_response(status: StatusCode, v: &Value) -> Response<Body> {
 
 fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response<Body> {
     json_response(status, &json!({"error": error, "error_description": description}))
-}
-
-fn too_many() -> Response<Body> {
-    let mut r =
-        oauth_error(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable", "too many requests; try again shortly");
-    r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
-    r
 }
 
 // ---- discovery ----
@@ -158,9 +139,6 @@ pub fn redirect_uri_ok(u: &str) -> bool {
 }
 
 pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
-    if !s.oauth.register.allow() {
-        return too_many();
-    }
     let Ok(Value::Object(mut req)) = serde_json::from_slice::<Value>(&body) else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", "the body must be a JSON object");
     };
@@ -194,8 +172,8 @@ pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
         .map(|n| n.chars().filter(|c| !c.is_control()).take(100).collect())
         .filter(|n: &String| !n.trim().is_empty())
         .unwrap_or_else(|| "An unnamed application".into());
-    match s.auth.ops.store.list("clients").await {
-        Ok(l) if l.len() >= s.config.limits.registered_clients => {
+    match s.registrations.reserve(&s.auth.ops.store, s.config.limits.registered_clients).await {
+        Ok(false) => {
             tracing::warn!("the registered client limit was reached");
             return oauth_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -203,13 +181,13 @@ pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
                 "too many clients are registered",
             );
         }
-        Ok(_) => {}
+        Ok(true) => {}
         Err(e) => {
             tracing::error!(error = %e, "listing clients failed");
             return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
         }
     }
-    let Ok(id) = crate::keys::new_id() else {
+    let Ok(id) = s.auth.ops.secrets.new_id(crate::model::CLIENT_KIND) else {
         return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
     };
     let client_id = format!("{}{id}", crate::model::CLIENT_PREFIX);
@@ -452,7 +430,7 @@ pub async fn decide(
     if !matches!(s.auth.ops.client(&req.client_id).await, Ok(Some(_))) {
         return s.pages.error(StatusCode::BAD_REQUEST, "Cannot continue", "The application is no longer registered.");
     }
-    let Ok(family) = crate::keys::new_id() else {
+    let Ok(family) = crate::keys::random_id() else {
         return s.pages.error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong", "Please try again.");
     };
     let cred = Cred {
@@ -538,7 +516,7 @@ async fn caller(s: &Shared, headers: &HeaderMap, form: &BTreeMap<String, String>
 
 /// A presented key of `kind` whose record exists, matches and has not expired.
 async fn load(s: &Shared, kind: Kind, presented: &str) -> Option<(Key, Cred)> {
-    let key = Key::parse(presented).filter(|k| k.kind == kind)?;
+    let key = Key::parse(presented).filter(|k| k.kind == kind && s.auth.ops.secrets.id_issued(kind.as_str(), &k.id))?;
     let (cred, _) = s.auth.ops.store.get_fresh::<Cred>(&key.path()).await.ok()??;
     if cred.kind != kind.as_str() || !s.auth.ops.secrets.verify_secret(kind.as_str(), &key.id, &key.secret, &cred.hash)
     {
@@ -640,9 +618,6 @@ fn parse_form(body: &[u8]) -> Result<BTreeMap<String, String>, Response<Body>> {
 }
 
 pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
-    if !s.oauth.token.allow() {
-        return too_many();
-    }
     let form = match parse_form(&body) {
         Ok(f) => f,
         Err(r) => return r,
@@ -817,23 +792,6 @@ mod tests {
         ] {
             assert!(!resource_ok(o, bad), "{bad}");
         }
-    }
-
-    #[test]
-    fn limiter_refills_at_its_rate() {
-        let l = Limiter::new(2);
-        let t = std::time::Instant::now();
-        assert!(l.allow_at(t) && l.allow_at(t), "a burst of the full rate");
-        assert!(!l.allow_at(t));
-        assert!(!l.allow_at(t + Duration::from_secs(29)), "one more after half a minute, not before");
-        assert!(l.allow_at(t + Duration::from_secs(31)));
-        assert!(!l.allow_at(t + Duration::from_secs(31)));
-        // an idle limiter fills only to its burst
-        let later = t + Duration::from_secs(3600);
-        assert!(l.allow_at(later) && l.allow_at(later) && !l.allow_at(later));
-        // 0 is taken as 1 a minute, as before
-        let z = Limiter::new(0);
-        assert!(z.allow_at(t) && !z.allow_at(t));
     }
 
     #[test]

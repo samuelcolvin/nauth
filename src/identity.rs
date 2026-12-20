@@ -113,7 +113,7 @@ fn generate(secrets: &Secrets) -> Result<SigningKey, IdentityError> {
     let pair = RsaKeyPair::generate(KeySize::Rsa2048).map_err(|e| IdentityError::Key("new".into(), e.to_string()))?;
     let der = pair.as_der().map_err(|e| IdentityError::Key("new".into(), e.to_string()))?;
     let public: PublicKeyComponents<Vec<u8>> = pair.public_key().into();
-    let kid = crate::keys::new_id()?;
+    let kid = crate::keys::random_id()?;
     Ok(SigningKey {
         private_sealed: secrets.encrypt(Purpose::SigningKey, &kid, der.as_ref())?,
         kid,
@@ -215,7 +215,7 @@ impl Signer {
             sub: id.sub(),
             iat,
             exp: iat + crate::model::secs(self.lifetime),
-            jti: crate::keys::new_id()?,
+            jti: crate::keys::random_id()?,
             client_id: &id.client_id,
             email: user.map(|u| u.email.as_str()),
             email_verified: user.map(|_| true),

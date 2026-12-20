@@ -23,7 +23,13 @@ pub struct Secrets {
     email: hmac::Key,
     signing_key: aead::LessSafeKey,
     state: aead::LessSafeKey,
+    id_tag: hmac::Key,
 }
+
+/// An id nauth issues for something it later looks up from a request: 16 random bytes, then 8 bytes of tag.
+const ID_RANDOM: usize = 16;
+const ID_TAG: usize = 8;
+pub const ID_BYTES: usize = ID_RANDOM + ID_TAG;
 
 impl std::fmt::Debug for Secrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -67,11 +73,13 @@ impl Secrets {
         let email = derive(&prk, b"nauth email index")?;
         let signing_key = derive(&prk, b"nauth signing key encryption")?;
         let state = derive(&prk, b"nauth sign-in state")?;
+        let id_tag = derive(&prk, b"nauth id tag")?;
         Ok(Self {
             hash: hmac::Key::new(hmac::HMAC_SHA256, hash.as_ref()),
             email: hmac::Key::new(hmac::HMAC_SHA256, email.as_ref()),
             signing_key: aead_key(&signing_key)?,
             state: aead_key(&state)?,
+            id_tag: hmac::Key::new(hmac::HMAC_SHA256, id_tag.as_ref()),
         })
     }
 
@@ -89,6 +97,37 @@ impl Secrets {
             return false;
         };
         hmac::verify(&self.hash, format!("{kind}:{id}:{secret}").as_bytes(), &stored).is_ok()
+    }
+
+    fn tag(&self, kind: &str, random: &[u8]) -> [u8; ID_TAG] {
+        let mut msg = Vec::with_capacity(kind.len() + 1 + random.len());
+        msg.extend_from_slice(kind.as_bytes());
+        msg.push(0);
+        msg.extend_from_slice(random);
+        let full = hmac::sign(&self.id_tag, &msg);
+        let mut tag = [0u8; ID_TAG];
+        tag.copy_from_slice(&full.as_ref()[..ID_TAG]);
+        tag
+    }
+
+    /// A new id for a `kind` of record: random bytes and a tag only this secret can make, base64url.
+    pub fn new_id(&self, kind: &str) -> Result<String, CryptoError> {
+        let random = random_bytes::<ID_RANDOM>()?;
+        let mut id = random.to_vec();
+        id.extend_from_slice(&self.tag(kind, &random));
+        Ok(B64.encode(id))
+    }
+
+    /// Whether this secret issued `id` for `kind`. Checked before the store is read, so an id nauth did not
+    /// issue costs no request to the store.
+    pub fn id_issued(&self, kind: &str, id: &str) -> bool {
+        let Ok(raw) = B64.decode(id) else { return false };
+        if raw.len() != ID_BYTES || B64.encode(&raw) != id {
+            return false;
+        }
+        let (random, tag) = raw.split_at(ID_RANDOM);
+        // constant time, like every other comparison against a secret
+        self.tag(kind, random).iter().zip(tag).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
     }
 
     /// The email index key: an HMAC, so the store does not list email addresses in object names.

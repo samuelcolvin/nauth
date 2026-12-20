@@ -519,10 +519,7 @@ pub async fn run_server(
         config: config.clone(),
         pages,
         login,
-        oauth: Arc::new(crate::oauth::Limits::new(
-            config.limits.token_requests_per_minute,
-            config.limits.registrations_per_minute,
-        )),
+        registrations: Arc::default(),
     });
     let app = Arc::new(App::new((*config).clone(), proxy, router, auth));
     tracing::info!(addr = %local, site = %app.config.site.origin, "nauth is listening");

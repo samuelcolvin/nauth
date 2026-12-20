@@ -6,10 +6,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use zeroize::Zeroizing;
 
-use crate::crypto::{CryptoError, random_bytes};
+use crate::crypto::{CryptoError, ID_BYTES, Secrets, random_bytes};
 
-/// base64url of 16 bytes
-pub const ID_LEN: usize = 22;
+/// base64url of 24 bytes: 16 random and an 8-byte tag (`Secrets::new_id`)
+pub const ID_LEN: usize = 32;
 /// base64url of 32 bytes
 pub const SECRET_LEN: usize = 43;
 
@@ -73,15 +73,17 @@ fn canonical(s: &str, n: usize) -> bool {
     B64.decode(s).is_ok_and(|b| b.len() == n)
 }
 
-/// A new random id: 16 bytes, base64url.
-pub fn new_id() -> Result<String, CryptoError> {
+/// A random id for something never looked up from a request (a JWT id, a key id, a refresh chain): 16
+/// bytes, base64url.
+pub fn random_id() -> Result<String, CryptoError> {
     Ok(B64.encode(random_bytes::<16>()?))
 }
 
 impl Key {
     /// A new key with a random id and secret from the operating system's random source. Nothing else makes keys.
-    pub fn generate(kind: Kind) -> Result<Self, CryptoError> {
-        Ok(Self { kind, id: new_id()?, secret: Zeroizing::new(B64.encode(random_bytes::<32>()?)) })
+    pub fn generate(kind: Kind, secrets: &Secrets) -> Result<Self, CryptoError> {
+        let id = secrets.new_id(kind.as_str())?;
+        Ok(Self { kind, id, secret: Zeroizing::new(B64.encode(random_bytes::<32>()?)) })
     }
 
     /// Parses a presented key. Anything not exactly in nauth's format is `None`.
@@ -90,7 +92,7 @@ impl Key {
         let (kind, rest) = rest.split_once('_')?;
         let kind = Kind::parse(kind)?;
         let (id, secret) = rest.split_once('.')?;
-        (canonical(id, 16) && canonical(secret, 32)).then(|| Self {
+        (canonical(id, ID_BYTES) && canonical(secret, 32)).then(|| Self {
             kind,
             id: id.to_string(),
             secret: Zeroizing::new(secret.to_string()),
@@ -114,26 +116,50 @@ pub fn record_path(kind: Kind, id: &str) -> String {
 
 /// Whether a string is a valid key id (so it can safely name an object).
 pub fn valid_id(id: &str) -> bool {
-    canonical(id, 16)
+    canonical(id, ID_BYTES)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn secrets() -> Secrets {
+        Secrets::new(crate::cli::TEST_SECRET).unwrap()
+    }
+
     #[test]
     fn ids() {
-        let id = new_id().unwrap();
+        let s = secrets();
+        let id = s.new_id("token").unwrap();
+        assert_eq!(id.len(), ID_LEN);
         assert!(valid_id(&id));
-        assert_ne!(id, new_id().unwrap());
+        assert_ne!(id, s.new_id("token").unwrap());
         for bad in ["", "abc", &id[1..], &format!("{id}A"), &id.replace(|_| true, "/"), "../../../../etc/passwd.."] {
             assert!(!valid_id(bad), "{bad}");
         }
+        assert_eq!(random_id().unwrap().len(), 22);
+    }
+
+    #[test]
+    fn only_issued_ids_pass() {
+        let s = secrets();
+        let id = s.new_id("token").unwrap();
+        assert!(s.id_issued("token", &id));
+        assert!(!s.id_issued("link", &id), "the kind is part of the tag");
+        assert!(!Secrets::new("another secret that is long enough to use").unwrap().id_issued("token", &id));
+        // any change to the id, in its random part or its tag
+        for i in [0, 10, ID_LEN - 1] {
+            let mut b = id.clone().into_bytes();
+            b[i] = if b[i] == b'A' { b'B' } else { b'A' };
+            assert!(!s.id_issued("token", std::str::from_utf8(&b).unwrap()), "changed at {i}");
+        }
+        assert!(!s.id_issued("token", &random_id().unwrap()), "an untagged id");
+        assert!(!s.id_issued("token", "not base64!"));
     }
 
     #[test]
     fn debug_redacts_secret() {
-        let k = Key::generate(Kind::Token).unwrap();
+        let k = Key::generate(Kind::Token, &secrets()).unwrap();
         let d = format!("{k:?}");
         assert!(d.contains(&k.id));
         assert!(!d.contains(k.secret.as_str()));
@@ -142,19 +168,21 @@ mod tests {
 
     #[test]
     fn round_trip() {
+        let s = secrets();
         for kind in Kind::ALL {
-            let k = Key::generate(kind).unwrap();
-            let s = k.reveal();
-            assert!(s.starts_with(&format!("nauth_{kind}_")));
-            let p = Key::parse(&s).unwrap();
+            let k = Key::generate(kind, &s).unwrap();
+            let shown = k.reveal();
+            assert!(shown.starts_with(&format!("nauth_{kind}_")));
+            let p = Key::parse(&shown).unwrap();
             assert_eq!(p, k);
+            assert!(s.id_issued(kind.as_str(), &p.id));
             assert_eq!(p.path(), format!("cred/{kind}/{}.json", k.id));
         }
     }
 
     #[test]
     fn refused() {
-        let good = Key::generate(Kind::Token).unwrap().reveal().to_string();
+        let good = Key::generate(Kind::Token, &secrets()).unwrap().reveal().to_string();
         assert!(Key::parse(&good).is_some());
         let bad = [
             String::new(),
@@ -174,20 +202,20 @@ mod tests {
 
     #[test]
     fn non_canonical_refused() {
-        let k = Key::generate(Kind::Token).unwrap();
-        // the last char of a 16-byte base64url id carries 2 unused bits; flip them
-        let mut id = k.id.clone().into_bytes();
-        let last = id[ID_LEN - 1];
+        let k = Key::generate(Kind::Token, &secrets()).unwrap();
+        // the last char of a 32-byte base64url secret carries 2 unused bits; flip them
+        let mut secret = k.secret.as_bytes().to_vec();
+        let last = secret[SECRET_LEN - 1];
         let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let pos = alphabet.iter().position(|&c| c == last).unwrap();
-        id[ID_LEN - 1] = alphabet[(pos & !3) | ((pos + 1) & 3)];
-        let s = format!("nauth_token_{}.{}", String::from_utf8(id).unwrap(), k.secret.as_str());
+        secret[SECRET_LEN - 1] = alphabet[(pos & !3) | ((pos + 1) & 3)];
+        let s = format!("nauth_token_{}.{}", k.id, String::from_utf8(secret).unwrap());
         assert!(Key::parse(&s).is_none());
     }
 
     #[test]
     fn debug_redacts() {
-        let k = Key::generate(Kind::Session).unwrap();
+        let k = Key::generate(Kind::Session, &secrets()).unwrap();
         assert!(!format!("{k:?}").contains(k.secret.as_str()));
     }
 }

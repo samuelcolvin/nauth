@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::crypto::{CryptoError, Secrets};
 use crate::keys::{Key, Kind};
-use crate::model::{Client, ClientKind, Cred, EmailIndex, User, index_path, index_prefix, now, secs};
+use crate::model::{CLIENT_KIND, Client, ClientKind, Cred, EmailIndex, User, index_path, index_prefix, now, secs};
 use crate::store::{Store, StoreError};
 
 #[derive(Debug, thiserror::Error)]
@@ -238,7 +238,7 @@ impl Ops {
 
     /// Creates a key for `owner` (a user id or a client id) and its index marker.
     pub async fn issue(&self, kind: Kind, mut cred: Cred, ttl: Option<Duration>) -> Result<Key, OpError> {
-        let key = Key::generate(kind)?;
+        let key = Key::generate(kind, &self.secrets)?;
         cred.kind = kind.as_str().to_string();
         cred.hash = self.secrets.hash_secret(kind.as_str(), &key.id, key.secret.as_str());
         cred.created = now();
@@ -254,7 +254,7 @@ impl Ops {
     }
 
     pub async fn revoke(&self, kind: Kind, id: &str) -> Result<bool, OpError> {
-        if !crate::keys::valid_id(id) {
+        if !self.secrets.id_issued(kind.as_str(), id) {
             return Ok(false);
         }
         let path = crate::keys::record_path(kind, id);
@@ -408,7 +408,7 @@ impl Ops {
     // ---- clients ----
 
     pub async fn client(&self, client_id: &str) -> Result<Option<Client>, OpError> {
-        if Client::id_part(client_id).is_none() {
+        if !Client::id_part(client_id).is_some_and(|id| self.secrets.id_issued(CLIENT_KIND, id)) {
             return Ok(None);
         }
         Ok(self.store.get(&Client::path(client_id)).await?)
@@ -434,9 +434,9 @@ impl Ops {
         {
             return Err(OpError::Conflict(format!("an admin named {name} already exists")));
         }
-        let id = crate::keys::new_id()?;
+        let id = self.secrets.new_id(CLIENT_KIND)?;
         let client_id = format!("{}{id}", crate::model::CLIENT_PREFIX);
-        let secret = Key::generate(Kind::Secret)?;
+        let secret = Key::generate(Kind::Secret, &self.secrets)?;
         let client = Client {
             secret_hash: Some(self.secrets.hash_secret(Kind::Secret.as_str(), &client_id, &secret.reveal())),
             client_id: client_id.clone(),

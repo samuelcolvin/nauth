@@ -18,7 +18,7 @@ pub struct Shared {
     pub config: Arc<crate::config::Config>,
     pub pages: Arc<crate::pages::Pages>,
     pub login: Arc<crate::login::Login>,
-    pub oauth: Arc<crate::oauth::Limits>,
+    pub registrations: Arc<crate::oauth::Registrations>,
 }
 
 async fn jwks(State(s): State<Shared>) -> Response {

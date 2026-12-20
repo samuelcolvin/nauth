@@ -81,6 +81,9 @@ The upstream cannot set a cookie named `__Host-nauth*`.
 Every key has the form `nauth_<kind>_<id>.<secret>`.
 The store holds the record at `cred/<kind>/<id>.json` with an HMAC of the secret, keyed from `NAUTH_SECRET`.
 Someone who can read the store gets no usable key, and someone who can write it cannot make one.
+The id ends in a tag, an HMAC of the kind and the id's random part, also keyed from `NAUTH_SECRET`.
+nauth checks the tag before reading the store, so an id it did not issue costs no store request.
+OAuth client ids carry the same tag.
 Each place accepts only its own kinds: a link does not work as a bearer token, and a token does not work in a URL.
 
 A credential that is present but invalid gets 401, on public paths too.
@@ -88,6 +91,10 @@ The one exception is a stale session cookie, which is cleared and treated as abs
 With no credential, a private path gets a 302 to the sign-in page for a browser page load
 (`Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`).
 Anything else gets a 401 with `WWW-Authenticate: Bearer resource_metadata=...`, which starts an MCP client's OAuth flow.
+
+nauth has no rate limits: put them in the load balancer or CDN, which sees the client's address.
+The number of clients that dynamic registration may create is capped at 10,000 (`registered_clients` under
+`[limits]`), and a registered client that gets no token within a day is deleted.
 
 WebSockets and streaming responses (server-sent events) pass through unbuffered.
 nauth rechecks the credential once a minute on connections that stay open, and closes them once it is revoked.

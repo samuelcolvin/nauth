@@ -55,7 +55,7 @@ async fn keys_never_logged() {
         .unwrap()
         .reveal()
         .to_string();
-    let bad = Key::generate(Kind::Token).unwrap().reveal().to_string();
+    let bad = Key::generate(Kind::Token, &ops.secrets).unwrap().reveal().to_string();
 
     client().get(n.url("/x")).bearer_auth(&token).send().await.unwrap();
     client().get(n.url(&format!("/doc?auth={link}"))).send().await.unwrap();

@@ -838,7 +838,7 @@ async fn authorize_only_for_registered_clients_and_real_challenges() {
     let cookie = format!("__Host-nauth={s}");
     let (_, challenge) = pkce();
     // a service client is never authorized through a browser, even with a redirect URI on its record
-    let id = format!("{}{}", nauth::model::CLIENT_PREFIX, "AAAAAAAAAAAAAAAAAAAAAA");
+    let id = format!("{}{}", nauth::model::CLIENT_PREFIX, n.ops().secrets.new_id(nauth::model::CLIENT_KIND).unwrap());
     let service = nauth::model::Client {
         client_id: id.clone(),
         kind: nauth::model::ClientKind::Service,
@@ -870,7 +870,7 @@ async fn authorize_only_for_registered_clients_and_real_challenges() {
 #[tokio::test]
 async fn registration_limits() {
     let up = upstream().await;
-    let n = nauth_private(up, "[limits]\nregistrations_per_minute = 1\n").await;
+    let n = nauth_private(up, "[limits]\nregistered_clients = 1\n").await;
     let long = format!("https://a.com/{}", "x".repeat(500));
     let r = client()
         .post(n.url("/.nauth/oauth/register"))
@@ -890,9 +890,12 @@ async fn registration_limits() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 429);
-    assert_eq!(r.headers()["retry-after"], "10");
+    assert_eq!(r.status(), 503, "the cap counts the registration this instance just made");
     assert_eq!(r.json::<Value>().await.unwrap()["error"], "temporarily_unavailable");
+    // the count was listed once, for the first registration, and not again
+    let reads = n.ops().store.reads();
+    client().post(n.url("/.nauth/oauth/register")).json(&json!({"redirect_uris": [REDIRECT]})).send().await.unwrap();
+    assert_eq!(n.ops().store.reads(), reads);
     n.shutdown().await;
 }
 

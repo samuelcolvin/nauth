@@ -64,7 +64,8 @@ impl Auth {
     /// reason, so a caller learns nothing about which part failed.
     pub async fn check(&self, presented: &str, source: Source, path: &str, method: &Method) -> Option<Identity> {
         let key = Key::parse(presented)?;
-        if !source.accepts(key.kind) {
+        // an id nauth did not issue is refused before the store is read
+        if !source.accepts(key.kind) || !self.ops.secrets.id_issued(key.kind.as_str(), &key.id) {
             return None;
         }
         let cred: Cred = match self.ops.store.get(&key.path()).await {
@@ -261,7 +262,49 @@ pub fn unauthorized(app: &App, path: &str, error: Option<&str>) -> Response<Body
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+
+    #[tokio::test]
+    async fn ids_nauth_did_not_issue_cost_no_store_read() {
+        let store = crate::store::Store::memory();
+        let secrets = Arc::new(crate::crypto::Secrets::new(crate::cli::TEST_SECRET).unwrap());
+        let signer = Signer::load(
+            store.clone(),
+            secrets.clone(),
+            "https://a.example".into(),
+            Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let auth = Auth { ops: Ops::new(store.clone(), secrets.clone()), signer: Arc::new(signer) };
+        let other = crate::crypto::Secrets::new("another secret that is long enough to use").unwrap();
+        let get = Method::GET;
+
+        let before = store.reads();
+        for kind in [Kind::Token, Kind::Session, Kind::Link] {
+            let forged = Key::generate(kind, &other).unwrap();
+            let source = match kind {
+                Kind::Token => Source::Bearer,
+                Kind::Session => Source::Cookie,
+                _ => Source::Query,
+            };
+            assert!(auth.check(&forged.reveal(), source, "/", &get).await.is_none());
+            assert!(!auth.ops.revoke(kind, &forged.id).await.unwrap());
+        }
+        let forged_client =
+            format!("{}{}", crate::model::CLIENT_PREFIX, other.new_id(crate::model::CLIENT_KIND).unwrap());
+        assert!(auth.ops.client(&forged_client).await.unwrap().is_none());
+        assert_eq!(store.reads(), before, "nothing read for ids another secret made");
+
+        // an id this secret made but that has no record is read once, then remembered as missing
+        let unknown = Key::generate(Kind::Token, &secrets).unwrap().reveal();
+        assert!(auth.check(&unknown, Source::Bearer, "/", &get).await.is_none());
+        assert!(auth.check(&unknown, Source::Bearer, "/", &get).await.is_none());
+        assert_eq!(store.reads(), before + 1);
+    }
 
     #[test]
     fn link_paths() {

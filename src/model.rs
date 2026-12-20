@@ -90,6 +90,8 @@ pub struct Client {
 }
 
 pub const CLIENT_PREFIX: &str = "nauth_client_";
+/// The kind a client id's tag is made for (`Secrets::new_id`).
+pub const CLIENT_KIND: &str = "client";
 
 impl Client {
     pub fn path(client_id: &str) -> String {
