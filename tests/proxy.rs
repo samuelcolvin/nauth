@@ -216,22 +216,25 @@ fn child_command() -> String {
     format!("command = [\"python3\", \"{}/tests/fixtures/child.py\"]", env!("CARGO_MANIFEST_DIR"))
 }
 
-async fn get_json(url: &str) -> Option<Value> {
-    let r = client().get(url).send().await.ok()?;
+async fn get_json(url: &str) -> Result<Value, String> {
+    let r = client().get(url).send().await.map_err(|e| e.to_string())?;
     if r.status() != 200 {
-        return None;
+        return Err(format!("status {}", r.status()));
     }
-    r.json().await.ok()
+    r.json().await.map_err(|e| e.to_string())
 }
 
+/// Waits up to 30s: a cold `python3` start on a busy CI runner can take several seconds.
 async fn wait_json(url: &str) -> Value {
-    for _ in 0..200 {
-        if let Some(v) = get_json(url).await {
-            return v;
+    let mut last = String::new();
+    for _ in 0..600 {
+        match get_json(url).await {
+            Ok(v) => return v,
+            Err(e) => last = e,
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("{url} never answered");
+    panic!("{url} never answered; last: {last}");
 }
 
 #[tokio::test]
@@ -250,7 +253,7 @@ async fn subprocesses_run_round_robin_and_restart() {
     // both children answer, in turn
     let mut pids = std::collections::BTreeSet::new();
     for _ in 0..20 {
-        if let Some(v) = get_json(&n.url("/public/x")).await {
+        if let Ok(v) = get_json(&n.url("/public/x")).await {
             pids.insert(v["pid"].as_u64().unwrap());
         }
         if pids.len() == 2 {
@@ -264,7 +267,7 @@ async fn subprocesses_run_round_robin_and_restart() {
     let _ = client().get(n.url("/public/exit")).send().await;
     let mut new_pids = std::collections::BTreeSet::new();
     for _ in 0..200 {
-        if let Some(v) = get_json(&n.url("/public/x")).await {
+        if let Ok(v) = get_json(&n.url("/public/x")).await {
             let pid = v["pid"].as_u64().unwrap();
             if !pids.contains(&pid) {
                 new_pids.insert(pid);
