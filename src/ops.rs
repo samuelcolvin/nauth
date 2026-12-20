@@ -655,5 +655,10 @@ mod tests {
         let o = ops();
         let c = o.create_client(ClientKind::Admin, "ops", vec![]).await.unwrap();
         assert_eq!(o.find_admin(&c.record.client_id).await.unwrap().name, "ops");
+        // a service client of the same name is not an admin
+        o.delete_client(&c.record.client_id).await.unwrap();
+        o.create_client(ClientKind::Service, "ops", vec![]).await.unwrap();
+        o.create_client(ClientKind::Admin, "other", vec![]).await.unwrap();
+        assert!(o.find_admin("ops").await.is_err());
     }
 }

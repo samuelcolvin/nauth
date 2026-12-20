@@ -614,6 +614,8 @@ mod tests {
             "/.nauth/login",
             "/.nauth/oauth/authorize/x",
             "/x\n",
+            "/a?b\\c",
+            "/a?b\tc",
             "",
             "javascript:alert(1)",
         ] {
