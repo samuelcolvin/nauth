@@ -895,3 +895,82 @@ async fn registration_limits() {
     assert_eq!(r.json::<Value>().await.unwrap()["error"], "temporarily_unavailable");
     n.shutdown().await;
 }
+
+#[tokio::test]
+async fn code_bound_to_its_client_and_redirect() {
+    let up = upstream().await;
+    let n = nauth_private(up, NO_CACHE).await;
+    let a = register(&n).await;
+    let b = register(&n).await;
+    let s = session(&n, "ada@example.com").await;
+    let attempts = [(b.as_str(), REDIRECT), (a.as_str(), "http://127.0.0.1:33418/other")];
+    for (client_id, redirect) in attempts {
+        let (verifier, challenge) = pkce();
+        let code = code_for(&n, &a, &challenge, &s).await;
+        let (status, v) = token(
+            &n,
+            &[
+                ("grant_type", "authorization_code"),
+                ("client_id", client_id),
+                ("code", &code),
+                ("redirect_uri", redirect),
+                ("code_verifier", &verifier),
+            ],
+        )
+        .await;
+        assert_eq!((status, v["error"].as_str()), (400, Some("invalid_grant")), "{client_id} {redirect}");
+    }
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn tokens_record_resource_and_client_last_use() {
+    let up = upstream().await;
+    let n = nauth_private(up, NO_CACHE).await;
+    let ops = n.ops();
+    let public = register(&n).await;
+    let path = nauth::model::Client::path(&public);
+    let set_last = |last: i64| {
+        let ops = n.ops();
+        let path = path.clone();
+        async move {
+            let (mut c, v) = ops.store.get_fresh::<nauth::model::Client>(&path).await.unwrap().unwrap();
+            c.last_token_expires = Some(last);
+            ops.store.update(&path, &c, v).await.unwrap();
+        }
+    };
+    let last = || async { ops.client(&public).await.unwrap().unwrap().last_token_expires.unwrap() };
+    let thirty_days = 30 * 24 * 3600;
+
+    // a later expiry already recorded is kept; an earlier one is moved on
+    let far = nauth::model::now() + 100 * 24 * 3600;
+    set_last(far).await;
+    let refresh = refresh_token_for(&n, &public).await;
+    assert_eq!(last().await, far);
+    set_last(1).await;
+    let (status, v) =
+        token(&n, &[("grant_type", "refresh_token"), ("client_id", &public), ("refresh_token", &refresh)]).await;
+    assert_eq!(status, 200);
+    let now = nauth::model::now();
+    assert!((now + thirty_days - 5..=now + thirty_days).contains(&last().await));
+
+    // both tokens carry the resource the client asked for
+    for k in [&v["access_token"], &v["refresh_token"]] {
+        let key = nauth::keys::Key::parse(k.as_str().unwrap()).unwrap();
+        let cred = ops.store.get::<Cred>(&key.path()).await.unwrap().unwrap();
+        assert_eq!(cred.resource.as_deref(), Some(n.url("/mcp").as_str()));
+    }
+
+    // a client credentials token counts too, for its own lifetime
+    let svc = ops.create_client(nauth::model::ClientKind::Service, "svc", vec![]).await.unwrap();
+    let (status, _) = token(
+        &n,
+        &[("grant_type", "client_credentials"), ("client_id", &svc.record.client_id), ("client_secret", &svc.key)],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let svc_last = ops.client(&svc.record.client_id).await.unwrap().unwrap().last_token_expires.unwrap();
+    let now = nauth::model::now();
+    assert!((now + 3600 - 5..=now + 3600).contains(&svc_last), "{svc_last}");
+    n.shutdown().await;
+}

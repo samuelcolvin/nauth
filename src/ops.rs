@@ -591,4 +591,34 @@ mod tests {
         o.delete_client(&c.record.client_id).await.unwrap();
         assert!(o.find_admin("ops").await.is_err());
     }
+
+    #[test]
+    fn email_characters() {
+        for bad in ["a<b@c.com", "a>b@c.com", "a\"b@c.com", "a\u{1}b@c.com", "a b@c.com"] {
+            assert!(normalise_email(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn user_changes_and_their_keys() {
+        let o = ops();
+        let u = o.create_user(new("a@b.com")).await.unwrap();
+        let t = o.create_token("a@b.com", " laptop ", None).await.unwrap();
+        assert_eq!(t.record.name.as_deref(), Some("laptop"));
+        assert_eq!(o.list_tokens(Some("a@b.com")).await.unwrap()[0].name.as_deref(), Some("laptop"));
+        // an edit that leaves the user active revokes nothing
+        o.update_user(&u.id, |u| {
+            u.name = Some("A".into());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(o.list_tokens(Some("a@b.com")).await.unwrap().len(), 1);
+        let cred = Cred { user_id: Some(u.id.clone()), ..Cred::default() };
+        o.issue(Kind::Session, cred, None).await.unwrap();
+        assert_eq!(o.revoke_all(&u.id).await.unwrap(), 2);
+        // deleting the user frees the email address
+        o.delete_user(&u.id).await.unwrap();
+        o.create_user(new("a@b.com")).await.unwrap();
+    }
 }
