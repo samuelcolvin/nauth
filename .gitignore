@@ -1,3 +1,4 @@
 /target
 /.spike-secrets
 /spikes/*/target
+/mutants.out*
