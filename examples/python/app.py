@@ -13,6 +13,7 @@ nauth sets PORT, NAUTH_ISSUER and NAUTH_JWKS_URL for the process it runs.
 
 import json
 import os
+import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import jwt
@@ -44,4 +45,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
+# HTTPServer.server_bind looks up the host's name (socket.getfqdn), which can block for tens of seconds
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+Server(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()

@@ -3,9 +3,7 @@
 import http.server
 import json
 import os
-import sys
-
-print(f'child {os.getpid()}: {sys.executable} {sys.version.split()[0]}', file=sys.stderr, flush=True)
+import socketserver
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -24,6 +22,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-server = http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler)
-print(f'child {os.getpid()}: listening on {server.server_address}', file=sys.stderr, flush=True)
-server.serve_forever()
+# HTTPServer.server_bind looks up the host's name (socket.getfqdn), which can block for tens of seconds
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+Server(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
