@@ -197,6 +197,14 @@ impl Auth {
         source: Source,
         id: Identity,
     ) -> Response<Body> {
+        // SameSite=Lax still sends the cookie from a sibling subdomain, and a WebSocket is not subject to CORS, so a
+        // page there could otherwise talk to the application as the signed-in user
+        if source == Source::Cookie
+            && headers::is_websocket_upgrade(req.method(), req.headers())
+            && !crate::login::same_origin(req.headers(), &app.config.site.origin)
+        {
+            return plain(StatusCode::FORBIDDEN, "forbidden: a WebSocket from another origin");
+        }
         let span = tracing::Span::current();
         span.record("enduser.id", id.sub());
         span.record("nauth.via", id.via.as_str());

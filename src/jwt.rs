@@ -55,10 +55,10 @@ pub fn verify(token: &str, n: &str, e: &str, expect: &Expect<'_>, now: i64) -> R
         .map_err(|_| "the signature does not verify")?;
     let claims: Value = json(p, "payload")?;
     let exp = claims["exp"].as_i64().ok_or("no exp")?;
-    if exp + expect.leeway <= now {
+    if exp.saturating_add(expect.leeway) <= now {
         return Err("expired".into());
     }
-    if claims.get("nbf").is_some_and(|nbf| nbf.as_i64().is_none_or(|nbf| nbf - expect.leeway > now)) {
+    if claims.get("nbf").is_some_and(|nbf| nbf.as_i64().is_none_or(|nbf| nbf.saturating_sub(expect.leeway) > now)) {
         return Err("not valid yet".into());
     }
     if !claims["iss"].as_str().is_some_and(|i| expect.issuers.contains(&i)) {

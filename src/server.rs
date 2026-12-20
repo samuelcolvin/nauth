@@ -66,7 +66,9 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> 
     if let Some(refused) = check_framing(&req, app.config.limits.header_bytes) {
         return refused;
     }
-    let mut req = req.map(Body::new);
+    let idle = app.config.limits.idle_timeout;
+    let mut req =
+        req.map(|b| Body::new(Idle { inner: Body::new(b), limit: idle, timer: Box::pin(tokio::time::sleep(idle)) }));
     req.extensions_mut().insert(Peer(peer));
 
     let span = tracing::info_span!(
@@ -161,6 +163,37 @@ impl http_body::Body for Held {
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         Pin::new(&mut self.inner).poll_frame(cx)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// A request body that fails once the client has sent nothing for `limit` (`limits.idle_timeout`). Without it a
+/// client could hold every concurrency permit by sending request bodies a byte a minute.
+struct Idle {
+    inner: Body,
+    limit: Duration,
+    timer: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl http_body::Body for Idle {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if let Poll::Ready(frame) = Pin::new(&mut self.inner).poll_frame(cx) {
+            let deadline = tokio::time::Instant::now() + self.limit;
+            self.timer.as_mut().reset(deadline);
+            return Poll::Ready(frame);
+        }
+        match self.timer.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Some(Err(axum::Error::new("the client stopped sending the request body")))),
+            Poll::Pending => Poll::Pending,
+        }
     }
     fn is_end_stream(&self) -> bool {
         self.inner.is_end_stream()

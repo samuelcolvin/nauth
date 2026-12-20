@@ -119,7 +119,7 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
         return Err(Refused::NotInvited(email));
     }
     let new = NewUser {
-        email,
+        email: email.clone(),
         name: v.name.clone(),
         given_name: v.given_name.clone(),
         family_name: v.family_name.clone(),
@@ -130,7 +130,7 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
     match ops.create_user(new).await {
         Ok(u) => Ok(u),
         // two first sign-ins at once: the other one created the user
-        Err(OpError::Conflict(_)) => ops.user_by_email(&v.email).await?.ok_or(Refused::Inactive),
+        Err(OpError::Conflict(_)) => ops.user_by_email(&email).await?.ok_or(Refused::Inactive),
         Err(e) => Err(e.into()),
     }
 }

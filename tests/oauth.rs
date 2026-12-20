@@ -25,6 +25,30 @@ async fn session(n: &Nauth, email: &str) -> String {
     ops.issue(Kind::Session, cred, Some(std::time::Duration::from_secs(3600))).await.unwrap().reveal().to_string()
 }
 
+/// A WebSocket signed in by cookie must come from the site itself: SameSite=Lax still sends the cookie from a
+/// sibling subdomain, and WebSockets are not covered by CORS.
+#[tokio::test]
+async fn cookie_websocket_needs_same_origin() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let s = session(&n, "ada@example.com").await;
+    let connect = |origin: &'static str| {
+        let mut req = format!("ws://127.0.0.1:{}/ws", n.addr.port()).into_client_request().unwrap();
+        req.headers_mut().insert("cookie", format!("__Host-nauth={s}").parse().unwrap());
+        req.headers_mut().insert("origin", origin.parse().unwrap());
+        tokio_tungstenite::connect_async(req)
+    };
+    match connect("http://evil.127.0.0.1.nip.io").await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 403),
+        other => panic!("a cross-origin WebSocket was not refused: {:?}", other.map(|(_, r)| r.status())),
+    }
+    let own: &'static str = Box::leak(n.origin.clone().into_boxed_str());
+    let (_, resp) = connect(own).await.unwrap();
+    assert_eq!(resp.status(), 101);
+    n.shutdown().await;
+}
+
 async fn register(n: &Nauth) -> String {
     let r = client()
         .post(n.url("/.nauth/oauth/register"))
@@ -281,24 +305,27 @@ async fn authorize_refusals() {
         let r = client().get(url).header("cookie", &cookie).send().await.unwrap();
         assert_eq!(r.status(), 400);
     }
-    // with a good client and redirect: errors go back to the client
-    for (extra, error) in
-        [("&resource=https%3A%2F%2Fevil.com", "invalid_target"), ("&scope=nauth%3Aadmin", "invalid_scope")]
-    {
-        let r = client()
-            .get(authorize_url(&n, &client_id, &challenge, extra))
-            .header("cookie", &cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 302, "{extra}");
-        assert_eq!(query(r.headers()["location"].to_str().unwrap())["error"], error);
-    }
-    let r = client().get(authorize_url(&n, &client_id, "short", "")).header("cookie", &cookie).send().await.unwrap();
-    assert_eq!(query(r.headers()["location"].to_str().unwrap())["error"], "invalid_request");
+    // with a good client and redirect, a malformed request is still a page, never a redirect: anyone can register
+    // a client, and redirecting before the Allow page would make nauth an open redirector
     let plain = authorize_url(&n, &client_id, &challenge, "").replace("S256", "plain");
-    let r = client().get(plain).header("cookie", &cookie).send().await.unwrap();
-    assert_eq!(query(r.headers()["location"].to_str().unwrap())["error"], "invalid_request");
+    let no_code = authorize_url(&n, &client_id, &challenge, "").replace("response_type=code", "response_type=token");
+    for url in [
+        authorize_url(&n, &client_id, &challenge, "&resource=https%3A%2F%2Fevil.com"),
+        authorize_url(&n, &client_id, &challenge, "&scope=nauth%3Aadmin"),
+        authorize_url(&n, &client_id, "short", ""),
+        plain,
+        no_code,
+    ] {
+        for c in [Some(&cookie), None] {
+            let mut req = client().get(&url);
+            if let Some(c) = c {
+                req = req.header("cookie", c);
+            }
+            let r = req.send().await.unwrap();
+            assert_eq!(r.status(), 400, "{url}");
+            assert!(r.headers().get("location").is_none(), "{url}");
+        }
+    }
 
     // the consent form: from another site, from another session, or denied
     let html = client()
@@ -426,6 +453,13 @@ async fn client_credentials_rules() {
             ("client_secret", &c.key),
             ("scope", "nauth:admin"),
         ],
+    )
+    .await;
+    assert_eq!((st, v["error"].as_str()), (400, Some("invalid_scope")));
+    // an empty scope would be an unscoped token, which the proxy forwards as a service identity
+    let (st, v) = token(
+        &n,
+        &[("grant_type", "client_credentials"), ("client_id", &id), ("client_secret", &c.key), ("scope", "")],
     )
     .await;
     assert_eq!((st, v["error"].as_str()), (400, Some("invalid_scope")));
@@ -863,7 +897,8 @@ async fn authorize_only_for_registered_clients_and_real_challenges() {
         .send()
         .await
         .unwrap();
-    assert_eq!(query(r.headers()["location"].to_str().unwrap())["error"], "invalid_request");
+    assert_eq!(r.status(), 400);
+    assert!(r.headers().get("location").is_none());
     n.shutdown().await;
 }
 

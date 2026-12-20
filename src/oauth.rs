@@ -133,6 +133,12 @@ pub fn redirect_uri_ok(u: &str) -> bool {
                 || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
         }
         "javascript" | "data" | "file" | "blob" | "about" | "vbscript" | "ftp" | "ws" | "wss" => false,
+        // schemes that open something on the person's computer rather than an application's callback
+        s if s.starts_with("ms-")
+            || matches!(s, "search" | "search-ms" | "view-source" | "shell" | "intent" | "jar") =>
+        {
+            false
+        }
         // private-use schemes are reverse domain names: com.example.app:/callback
         s => s.contains('.') || s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
     }
@@ -320,23 +326,24 @@ pub async fn authorize(
     let Some(redirect_uri) = q.redirect_uri.as_deref().filter(|r| client.redirect_uris.iter().any(|u| u == r)) else {
         return page_error("The application asked to be sent somewhere it did not register.");
     };
-    let state = q.state.as_deref();
+    // A malformed request is answered here, not by redirecting: anyone can register a client, so redirecting
+    // before the person has seen the Allow page would make nauth an open redirector (RFC 9700 section 4.11.2).
     if q.response_type.as_deref() != Some("code") {
-        return redirect_error(&s, redirect_uri, state, "unsupported_response_type");
+        return page_error("The application asked for a response type nauth does not support.");
     }
     let challenge_ok = q
         .code_challenge
         .as_deref()
         .is_some_and(|c| c.len() == 43 && base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(c).is_ok());
     if q.code_challenge_method.as_deref() != Some("S256") || !challenge_ok {
-        return redirect_error(&s, redirect_uri, state, "invalid_request");
+        return page_error("The application did not send a valid PKCE S256 code challenge.");
     }
     if q.resource.as_deref().is_some_and(|r| !resource_ok(&s.config.site.origin, r)) {
-        return redirect_error(&s, redirect_uri, state, "invalid_target");
+        return page_error("The application asked for access to a resource that is not on this site.");
     }
     // a registered client never holds one of nauth's scopes; other scope names mean nothing here
     if q.scope.as_deref().is_some_and(|sc| sc.split(' ').any(|x| x.starts_with("nauth:"))) {
-        return redirect_error(&s, redirect_uri, state, "invalid_scope");
+        return page_error("The application asked for a scope it cannot hold.");
     }
     let Some((id, session_id)) = signed_in(&s, &headers).await else {
         let next = uri.path_and_query().map_or("/.nauth/oauth/authorize", |p| p.as_str());
@@ -707,7 +714,11 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
             let scopes: Vec<String> = match form.get("scope") {
                 Some(sc) => {
                     let asked: Vec<String> = sc.split(' ').filter(|x| !x.is_empty()).map(str::to_string).collect();
-                    if asked.iter().any(|a| !caller.client.scopes.contains(a)) {
+                    // an empty scope would be a token with none, which the proxy accepts as a service identity: a
+                    // client that holds scopes only ever gets tokens limited to them
+                    if asked.iter().any(|a| !caller.client.scopes.contains(a))
+                        || (asked.is_empty() && !caller.client.scopes.is_empty())
+                    {
                         return oauth_error(
                             StatusCode::BAD_REQUEST,
                             "invalid_scope",
@@ -826,6 +837,10 @@ mod tests {
             "my+app:/cb",
             "not a url",
             "Foo_Bar:/x",
+            "ms-msdt:/id",
+            "ms-officecmd:x",
+            "search-ms:query=x",
+            "view-source:https://a.com/",
         ] {
             assert!(!redirect_uri_ok(bad), "{bad}");
         }

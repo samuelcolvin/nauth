@@ -48,7 +48,7 @@ fn forwarding() -> Forwarding<'static> {
         peer: SocketAddr::from(([127, 0, 0, 1], 1)),
         jwt: None,
         traceparent: None,
-        upgrade: None,
+        websocket: false,
     }
 }
 

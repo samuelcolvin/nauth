@@ -7,6 +7,23 @@ use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 pub const JWT_HEADER: &str = "nauth-jwt-assertion";
 pub const COOKIE_NAME: &str = "__Host-nauth";
 
+/// Headers that only a proxy in front should set, which some frameworks read in place of the request's own method,
+/// path or client: IIS and Symfony (`X-Original-URL`, `X-Rewrite-URL`), nginx auth_request setups
+/// (`X-Original-URI`, `X-Original-Method`), method overrides (Express, Rails, Laravel and others), and the client
+/// address headers some servers trust. A link is limited to its methods, so a GET link must not become a POST.
+const OVERRIDES: [&str; 10] = [
+    "x-original-url",
+    "x-rewrite-url",
+    "x-original-uri",
+    "x-original-method",
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+    "x-real-ip",
+    "x-client-ip",
+    "true-client-ip",
+];
+
 /// Hop-by-hop headers (RFC 9110 section 7.6.1), plus the proxy ones that have no business at an origin.
 const HOP_BY_HOP: [&str; 8] = [
     "connection",
@@ -36,15 +53,29 @@ fn remove_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
-/// The value of a WebSocket (or other) upgrade request's `Upgrade` header, if this request asks for one.
-pub fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
+/// Whether this is a WebSocket handshake: a GET with no body asking to upgrade to `websocket`.
+///
+/// Nothing else is upgraded. Any other `Upgrade` (`h2c` above all) is removed as a hop-by-hop header, because
+/// after a 101 nauth only copies bytes: an upstream that switched to HTTP/2 would take any number of further
+/// requests, for any path, that nauth never sees.
+pub fn is_websocket_upgrade(method: &http::Method, headers: &HeaderMap) -> bool {
     let wants = headers
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
-    if wants { headers.get(header::UPGRADE).cloned() } else { None }
+    let websocket = headers.get_all(header::UPGRADE).iter().count() == 1
+        && headers.get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    let no_body = !headers.contains_key(header::TRANSFER_ENCODING)
+        && headers.get(header::CONTENT_LENGTH).is_none_or(|v| v.as_bytes() == b"0");
+    *method == http::Method::GET && wants && websocket && no_body
+}
+
+/// Whether a header name is one of nauth's cookies; cookie names are case-sensitive, but this errs towards
+/// treating a name as nauth's.
+fn is_nauth_cookie(name: &str) -> bool {
+    name.trim().trim_matches('"').to_ascii_lowercase().starts_with(&COOKIE_NAME.to_ascii_lowercase())
 }
 
 /// Removes nauth's cookies from `Cookie`, keeping every other pair as it was.
@@ -60,9 +91,7 @@ pub fn strip_session_cookie(headers: &mut HeaderMap) {
         for pair in s.split(';') {
             // the session and the sign-in state: every cookie nauth sets starts with this. Parsers that follow
             // RFC 2109 (Java's legacy one) also split on ',', so a pair is dropped if any part of it is nauth's.
-            let nauths = pair
-                .split(',')
-                .any(|p| p.split('=').next().unwrap_or("").trim().trim_matches('"').starts_with(COOKIE_NAME));
+            let nauths = pair.split(',').any(|p| is_nauth_cookie(p.split('=').next().unwrap_or("")));
             if !nauths && !pair.trim().is_empty() {
                 kept.push(pair.trim().to_string());
             }
@@ -100,8 +129,8 @@ pub struct Forwarding<'a> {
     pub peer: SocketAddr,
     pub jwt: Option<&'a str>,
     pub traceparent: Option<&'a str>,
-    /// keep `Connection: upgrade` and `Upgrade` for a WebSocket handshake
-    pub upgrade: Option<HeaderValue>,
+    /// keep `Connection: upgrade` and `Upgrade: websocket` for a WebSocket handshake
+    pub websocket: bool,
 }
 
 /// Rewrites a client's request headers for the upstream.
@@ -120,7 +149,15 @@ pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
         headers.remove(k);
     }
     headers.remove(header::FORWARDED);
-    headers.remove("x-real-ip");
+    for h in OVERRIDES {
+        headers.remove(h);
+    }
+    // CGI, WSGI, PHP and others turn `-` into `_`, so `X_Forwarded_For` or `Nauth_Jwt_Assertion` would reach the
+    // application as the header nauth removed. nginx drops these names by default too.
+    let underscored: Vec<HeaderName> = headers.keys().filter(|k| k.as_str().contains('_')).cloned().collect();
+    for k in underscored {
+        headers.remove(k);
+    }
     strip_session_cookie(headers);
 
     if let Ok(v) = HeaderValue::from_str(f.proto) {
@@ -142,27 +179,26 @@ pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     {
         headers.insert("traceparent", v);
     }
-    if let Some(proto) = &f.upgrade {
+    if f.websocket {
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-        headers.insert(header::UPGRADE, proto.clone());
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     }
 }
 
 /// Rewrites the upstream's response headers for the client.
-pub fn to_client(headers: &mut HeaderMap, upgraded: bool) {
-    let upgrade = if upgraded { headers.get(header::UPGRADE).cloned() } else { None };
+pub fn to_client(headers: &mut HeaderMap, websocket: bool) {
     remove_hop_by_hop(headers);
-    if let Some(u) = upgrade {
+    if websocket {
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
-        headers.insert(header::UPGRADE, u);
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     }
     // the upstream may not set nauth's cookie (that would let it fix a session)
     let cookies: Vec<HeaderValue> = headers.get_all(header::SET_COOKIE).iter().cloned().collect();
     if !cookies.is_empty() {
         headers.remove(header::SET_COOKIE);
         for c in cookies {
-            let name = c.to_str().ok().and_then(|s| s.split('=').next()).map(str::trim);
-            if !name.is_some_and(|n| n.starts_with(COOKIE_NAME)) {
+            let name = c.to_str().ok().and_then(|s| s.split('=').next());
+            if !name.is_some_and(is_nauth_cookie) {
                 headers.append(header::SET_COOKIE, c);
             }
         }
@@ -219,7 +255,7 @@ mod tests {
             peer: "10.0.0.1:5555".parse().unwrap(),
             jwt: Some("jwt.value.here"),
             traceparent: Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
-            upgrade: None,
+            websocket: false,
         }
     }
 
@@ -240,8 +276,17 @@ mod tests {
             ("traceparent", "00-11111111111111111111111111111111-2222222222222222-01"),
             ("cookie", "a=1; __Host-nauth=nauth_session_x; b=2"),
             ("accept", "text/html"),
+            ("x_forwarded_for", "6.6.6.6"),
+            ("nauth_jwt_assertion", "forged"),
+            ("x-original-url", "/admin"),
+            ("x-http-method-override", "DELETE"),
+            ("x-real-ip", "6.6.6.6"),
         ]);
         to_upstream(&mut m, &fwd());
+        for gone in ["x_forwarded_for", "nauth_jwt_assertion", "x-original-url", "x-http-method-override", "x-real-ip"]
+        {
+            assert!(m.get(gone).is_none(), "{gone}");
+        }
         assert!(m.get("authorization").is_none());
         assert_eq!(m.get("nauth-jwt-assertion").unwrap(), "jwt.value.here");
         assert_eq!(m.get("x-forwarded-for").unwrap(), "10.0.0.1");
@@ -293,15 +338,38 @@ mod tests {
 
     #[test]
     fn websocket_kept() {
-        let mut m = h(&[("connection", "Upgrade"), ("upgrade", "websocket")]);
-        let up = upgrade_protocol(&m);
-        assert_eq!(up.as_ref().unwrap(), "websocket");
+        let get = http::Method::GET;
+        let mut m = h(&[("connection", "Upgrade"), ("upgrade", "WebSocket")]);
+        assert!(is_websocket_upgrade(&get, &m));
         let mut f = fwd();
-        f.upgrade = up;
+        f.websocket = true;
         to_upstream(&mut m, &f);
         assert_eq!(m.get("connection").unwrap(), "upgrade");
         assert_eq!(m.get("upgrade").unwrap(), "websocket");
-        assert!(upgrade_protocol(&h(&[("upgrade", "websocket")])).is_none());
+        assert!(!is_websocket_upgrade(&get, &h(&[("upgrade", "websocket")])), "no Connection: upgrade");
+    }
+
+    #[test]
+    fn only_websocket_upgrades() {
+        let get = http::Method::GET;
+        let up = |extra: &[(&str, &str)]| {
+            let mut pairs = vec![("connection", "upgrade")];
+            pairs.extend_from_slice(extra);
+            h(&pairs)
+        };
+        assert!(!is_websocket_upgrade(&get, &up(&[("upgrade", "h2c")])));
+        assert!(!is_websocket_upgrade(&get, &up(&[("upgrade", "websocket, h2c")])));
+        assert!(!is_websocket_upgrade(&get, &up(&[("upgrade", "websocket"), ("upgrade", "h2c")])));
+        assert!(!is_websocket_upgrade(&http::Method::POST, &up(&[("upgrade", "websocket")])));
+        assert!(!is_websocket_upgrade(&get, &up(&[("upgrade", "websocket"), ("content-length", "5")])));
+        assert!(!is_websocket_upgrade(&get, &up(&[("upgrade", "websocket"), ("transfer-encoding", "chunked")])));
+        assert!(is_websocket_upgrade(&get, &up(&[("upgrade", "websocket"), ("content-length", "0")])));
+        // anything else is a plain request: Connection and Upgrade go as hop-by-hop headers
+        let mut m = up(&[("upgrade", "h2c"), ("http2-settings", "AAMAAABkAAQAAP__")]);
+        m.insert(header::CONNECTION, HeaderValue::from_static("Upgrade, HTTP2-Settings"));
+        to_upstream(&mut m, &fwd());
+        assert!(m.get("upgrade").is_none());
+        assert!(m.get("http2-settings").is_none());
     }
 
     #[test]
@@ -309,6 +377,7 @@ mod tests {
         let mut m = h(&[
             ("set-cookie", "__Host-nauth=fixated; Path=/"),
             ("set-cookie", "__Host-nauth-signin=x; Path=/"),
+            ("set-cookie", "__host-NAUTH=x; Path=/"),
             ("set-cookie", "app=1"),
             ("connection", "close"),
             ("transfer-encoding", "chunked"),

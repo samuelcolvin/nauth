@@ -86,7 +86,8 @@ impl CredInfo {
 }
 
 pub fn normalise_email(email: &str) -> Result<String, OpError> {
-    let e = email.trim().to_lowercase();
+    // ASCII only: Unicode lowercasing maps distinct addresses together (the Kelvin sign K to k, for one)
+    let e = email.trim().to_ascii_lowercase();
     let valid = e.len() <= 254
         && e.split_once('@')
             .is_some_and(|(l, d)| !l.is_empty() && d.contains('.') && !d.starts_with('.') && !d.ends_with('.'))

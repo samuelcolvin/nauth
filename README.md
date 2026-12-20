@@ -65,6 +65,11 @@ this in about twenty lines each.
 
 Before forwarding, nauth removes `Authorization`, any client-sent `Nauth-Jwt-Assertion`, the `auth` query
 parameter, its own cookies, hop-by-hop headers and every `X-Forwarded-*` and `Forwarded` header.
+It also removes every header whose name has an `_` (CGI-style servers read `X_Forwarded_For` as
+`X-Forwarded-For`), the client address headers `X-Real-IP`, `X-Client-IP` and `True-Client-IP`, and the headers some
+frameworks take in place of the request's own path or method: `X-Original-URL`, `X-Rewrite-URL`, `X-Original-URI`,
+`X-Original-Method`, `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override`.
+A `_method` parameter in a query or form is the application's to refuse.
 It then sets `X-Forwarded-Proto` and `X-Forwarded-Host` from `site.url`, `X-Forwarded-For` to the connection's
 address, and `traceparent`.
 The upstream cannot set a cookie named `__Host-nauth*`.
@@ -80,7 +85,11 @@ The upstream cannot set a cookie named `__Host-nauth*`.
 
 Every key has the form `nauth_<kind>_<id>.<secret>`.
 The store holds the record at `cred/<kind>/<id>.json` with an HMAC of the secret, keyed from `NAUTH_SECRET`.
-Someone who can read the store gets no usable key, and someone who can write it cannot make one.
+Someone who can read the store gets no usable key.
+Someone who can write it cannot make a key, nor publish a signing key (the JWKS is made from the private keys, which
+are encrypted under `NAUTH_SECRET`), but can change who has access: records are not signed, so they could change a
+user's email, a token's owner or a client's scopes.
+Give write access to the store only to what you would let administer nauth.
 The id ends in a tag, an HMAC of the kind and the id's random part, also keyed from `NAUTH_SECRET`.
 nauth checks the tag before reading the store, so an id it did not issue costs no store request.
 OAuth client ids carry the same tag.
@@ -97,6 +106,10 @@ The number of clients that dynamic registration may create is capped at 10,000 (
 `[limits]`), and a registered client that gets no token within a day is deleted.
 
 WebSockets and streaming responses (server-sent events) pass through unbuffered.
+Only a WebSocket upgrade (a `GET` with no body) is passed on; any other `Upgrade`, such as `h2c`, is removed, since
+after the upstream switches protocol nauth sees nothing more of what is sent.
+A WebSocket signed in by the session cookie must come from the site's own origin.
+A request body that stops arriving for `limits.idle_timeout` (60 s) is ended.
 nauth rechecks the credential once a minute on connections that stay open, and closes them once it is revoked.
 
 ## Signing in
@@ -108,6 +121,8 @@ nauth rechecks the credential once a minute on connections that stay open, and c
 - `open`: any verified email creates a user.
 
 Both methods sign in the user with that email, and only verified emails count.
+The user is matched by email alone, not by Google or GitHub account, so whoever controls a verified address at either
+provider signs in as that user. With only one provider configured, only that provider's accounts count.
 Sessions last 30 days by default and end at `POST /.nauth/logout`.
 
 Register a Google OAuth client with the redirect URI `https://<site>/.nauth/login/google/callback` and a GitHub
@@ -120,6 +135,9 @@ MCP clients (tested with Claude Code, Codex, claude.ai and ChatGPT) find it from
 (RFC 7591).
 A registered client is always public and can never hold a scope.
 Every authorization shows an Allow page naming the client and the host it will redirect to, and nothing is remembered.
+A malformed authorization request gets an error page, never a redirect, so nauth cannot be used as an open
+redirector by a client anyone can register.
+A client with scopes always gets a token limited to them.
 
 - Authorization code with PKCE `S256` (required), refresh tokens that rotate on every use, and client credentials.
 - Reusing a code or an old refresh token revokes every token in its chain.
@@ -232,6 +250,8 @@ Traces also go to any OpenTelemetry collector set in `[otel]` or `OTEL_EXPORTER_
 At start, `nauth serve` and `nauth check` test that the store enforces conditional writes, and refuse to run if it
 does not.
 GCS through its S3-compatible API ignores them, so use a `gs://` URL for GCS.
+A `file://` store is for one instance: a local directory cannot update a record only if it is unchanged, so updates
+there are last write wins (single-use codes and refresh tokens are still used once).
 
 nauth verifies outbound TLS with the operating system's certificates.
 In a minimal container image, install `ca-certificates`.

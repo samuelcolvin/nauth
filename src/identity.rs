@@ -92,7 +92,15 @@ struct Claims<'a> {
 
 struct Loaded {
     record: SigningKey,
-    pair: Option<Arc<RsaKeyPair>>,
+    /// the private key, decrypted: the JWKS is made from it, never from the record's `n` and `e`, so writing to
+    /// the store cannot publish a key nauth does not hold
+    pair: Arc<RsaKeyPair>,
+}
+
+impl Loaded {
+    fn active(&self) -> bool {
+        self.record.retire_after.is_none()
+    }
 }
 
 struct KeySet {
@@ -167,8 +175,13 @@ impl Signer {
         records.sort_by_key(|k| std::cmp::Reverse(k.created));
         let mut out = Vec::new();
         for record in records {
-            let pair = if record.retire_after.is_none() { Some(Arc::new(open(secrets, &record)?)) } else { None };
-            out.push(Loaded { record, pair });
+            match open(secrets, &record) {
+                Ok(pair) => out.push(Loaded { record, pair: Arc::new(pair) }),
+                Err(e) if record.retire_after.is_some() => {
+                    tracing::warn!(error = %e, "a retired signing key cannot be opened; it is not published");
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(out)
     }
@@ -184,7 +197,7 @@ impl Signer {
         let mut set = self.set.write().await;
         if set.loaded_at.elapsed() >= self.refresh {
             match Self::read(&self.store, &self.secrets, false).await {
-                Ok(keys) if keys.iter().any(|k| k.pair.is_some()) => {
+                Ok(keys) if keys.iter().any(Loaded::active) => {
                     *set = KeySet { keys, loaded_at: std::time::Instant::now() }
                 }
                 Ok(_) => set.loaded_at = std::time::Instant::now(),
@@ -203,8 +216,7 @@ impl Signer {
     /// Signs the identity JWT for one request.
     pub async fn sign(&self, id: &Identity) -> Result<String, IdentityError> {
         let set = self.current().await;
-        let Some((kid, pair)) = set.keys.iter().find_map(|k| k.pair.as_ref().map(|p| (&k.record.kid, p.clone())))
-        else {
+        let Some((kid, pair)) = set.keys.iter().find(|k| k.active()).map(|k| (&k.record.kid, k.pair.clone())) else {
             return Err(IdentityError::Key("none".into(), "no active signing key".into()));
         };
         let iat = now();
@@ -245,7 +257,10 @@ impl Signer {
             .keys
             .iter()
             .filter(|k| k.record.retire_after.is_none_or(|t| t > now()))
-            .map(|k| serde_json::json!({"kty": "RSA", "use": "sig", "alg": "RS256", "kid": k.record.kid, "n": k.record.n, "e": k.record.e}))
+            .map(|k| {
+                let public: PublicKeyComponents<Vec<u8>> = k.pair.public_key().into();
+                serde_json::json!({"kty": "RSA", "use": "sig", "alg": "RS256", "kid": k.record.kid, "n": B64.encode(&public.n), "e": B64.encode(&public.e)})
+            })
             .collect();
         serde_json::json!({ "keys": keys })
     }
@@ -374,6 +389,38 @@ mod tests {
         let c = verify(&s.jwks().await, &s.sign(&id).await.unwrap(), "https://a.example");
         assert_eq!(c["sub"], "nauth_client_x");
         assert!(c.get("email").is_none());
+    }
+
+    /// Someone who can write the store cannot get a key of their own into the JWKS.
+    #[tokio::test]
+    async fn jwks_comes_from_the_private_keys() {
+        let store = Store::memory();
+        let secrets = Arc::new(Secrets::new(crate::cli::TEST_SECRET).unwrap());
+        let iss = "https://a.example";
+        let s = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60), Duration::ZERO)
+            .await
+            .unwrap();
+        let real = s.jwks().await["keys"][0].clone();
+        // a planted key: retired (so it is never used to sign), its own n and e, a sealed key that is not nauth's
+        let theirs = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        let p: PublicKeyComponents<Vec<u8>> = theirs.public_key().into();
+        let planted = SigningKey {
+            kid: "planted".into(),
+            created: now(),
+            n: B64.encode(&p.n),
+            e: B64.encode(&p.e),
+            private_sealed: "garbage".into(),
+            retire_after: Some(now() + 3600),
+        };
+        store.create(&SigningKey::path(&planted.kid), &planted).await.unwrap();
+        // and the active key's n changed to theirs
+        let path = store.list("keys").await.unwrap().into_iter().find(|p| !p.contains("planted")).unwrap();
+        let (mut active, v) = store.get_fresh::<SigningKey>(&path).await.unwrap().unwrap();
+        active.n = B64.encode(&p.n);
+        store.update(&path, &active, v).await.unwrap();
+        s.reload().await.unwrap();
+        let keys = s.jwks().await["keys"].as_array().unwrap().clone();
+        assert_eq!(keys, vec![real]);
     }
 
     #[tokio::test]

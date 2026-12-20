@@ -141,6 +141,27 @@ async fn websocket_proxied() {
     n.shutdown().await;
 }
 
+/// Only WebSocket is upgraded: after a 101 nauth only copies bytes, so an `h2c` upgrade on a public path would let
+/// any number of requests through to the upstream unseen. Other upgrades go as plain requests.
+#[tokio::test]
+async fn only_websocket_upgrades() {
+    let up = upstream().await;
+    let n = nauth_for(up).await;
+    let host = format!("127.0.0.1:{}", n.addr.port());
+    for (upgrade, connection) in [("h2c", "Upgrade, HTTP2-Settings"), ("websocket, h2c", "Upgrade"), ("foo", "Upgrade")]
+    {
+        let c = format!(
+            "GET /echo HTTP/1.1\r\nHost: {host}\r\nConnection: {connection}\r\nUpgrade: {upgrade}\r\n\
+             HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n\r\n"
+        );
+        let r = raw(n.addr, c.as_bytes()).await;
+        assert!(status_line(&r).contains("200"), "{upgrade}: {r}");
+        let lower = r.to_ascii_lowercase();
+        assert!(!lower.contains("\"upgrade\""), "{upgrade} reached the upstream: {r}");
+    }
+    n.shutdown().await;
+}
+
 #[tokio::test]
 async fn request_smuggling_refused() {
     let up = upstream().await;
@@ -189,6 +210,21 @@ async fn slow_client_times_out() {
     let mut buf = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut buf)).await;
     assert!(start.elapsed() < Duration::from_secs(4), "connection held open");
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn slow_request_body_times_out() {
+    let up = upstream().await;
+    let n = nauth(&format!("url = \"http://{up}\""), "[limits]\nidle_timeout = \"1s\"\n").await;
+    let start = Instant::now();
+    let mut s = tokio::net::TcpStream::connect(n.addr).await.unwrap();
+    let head = format!("POST /echo HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 100\r\n\r\nab", n.addr.port());
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut buf)).await;
+    assert!(start.elapsed() < Duration::from_secs(5), "a stalled body held the request open");
+    assert!(!String::from_utf8_lossy(&buf).contains("200 OK"), "{}", String::from_utf8_lossy(&buf));
     n.shutdown().await;
 }
 

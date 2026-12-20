@@ -66,8 +66,8 @@ impl Proxy {
         let Some(authority) = self.upstreams.pick() else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "no upstream is available\n");
         };
-        let upgrade = headers::upgrade_protocol(req.headers());
-        let client_upgrade = upgrade.is_some().then(|| hyper::upgrade::on(&mut req));
+        let websocket = headers::is_websocket_upgrade(req.method(), req.headers());
+        let client_upgrade = websocket.then(|| hyper::upgrade::on(&mut req));
 
         let uri: Uri = match format!("http://{authority}{}", out.path_and_query).parse() {
             Ok(u) => u,
@@ -82,7 +82,7 @@ impl Proxy {
             peer: out.peer,
             jwt: out.jwt.as_deref(),
             traceparent: out.traceparent.as_deref(),
-            upgrade: upgrade.clone(),
+            websocket,
         };
         headers::to_upstream(req.headers_mut(), &f);
         if let Ok(v) = HeaderValue::from_str(out.host) {
@@ -104,6 +104,11 @@ impl Proxy {
             let Some(client_upgrade) = client_upgrade else {
                 return error(StatusCode::BAD_GATEWAY, "the upstream switched protocols unasked\n");
             };
+            let to_websocket =
+                resp.headers().get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+            if !to_websocket {
+                return error(StatusCode::BAD_GATEWAY, "the upstream switched to something other than WebSocket\n");
+            }
             return splice(resp, client_upgrade, out.recheck);
         }
 
