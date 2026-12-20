@@ -229,8 +229,8 @@ link_max = "7d"
 
 [pages]
 name = "Example"
-accent = "#4f46e5"
-# logo = "https://example.com/logo.svg"
+accent = "#4f46e5"                      # the focus ring and notices; the pages are otherwise grey
+# logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, the name's first letter
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 ```
 

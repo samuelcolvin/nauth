@@ -9,13 +9,11 @@
 <link rel="stylesheet" href="/.nauth/static/theme.css">
 </head>
 <body>
-<main class="card">
-  <header>
-    {% if logo %}<img class="logo" src="{{ logo }}" alt="">{% endif %}
-    <p class="site">{{ site_name }}</p>
-  </header>
+<main>
+  {% if logo %}<img class="logo" src="{{ logo }}" alt="{{ site_name }}">
+  {% else %}<div class="mark" aria-hidden="true">{{ site_name|first|default("")|upper }}</div>{% endif %}
   {% block content %}{% endblock %}
+  <footer><a href="https://github.com/samuelcolvin/nauth">Secured by nauth</a></footer>
 </main>
-<footer><a href="https://github.com/samuelcolvin/nauth">Secured by nauth</a></footer>
 </body>
 </html>
