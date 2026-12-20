@@ -621,4 +621,39 @@ mod tests {
         o.delete_user(&u.id).await.unwrap();
         o.create_user(new("a@b.com")).await.unwrap();
     }
+
+    #[tokio::test]
+    async fn link_rules() {
+        let o = ops();
+        o.create_user(new("a@b.com")).await.unwrap();
+        let day = Duration::from_hours(24);
+        let link = |methods: Vec<&str>, ttl: Duration, data: Option<serde_json::Value>| {
+            let o = o.clone();
+            let methods = methods.into_iter().map(String::from).collect();
+            async move { o.create_link("a@b.com", "/doc", true, methods, ttl, day, data).await }
+        };
+        // a lifetime of exactly the maximum, and 4 KiB of data, are allowed
+        let data = serde_json::Value::String("x".repeat(4094));
+        let made = link(vec!["get", "Post"], day, Some(data.clone())).await.unwrap();
+        let key = Key::parse(&made.key).unwrap();
+        let rec = o.store.get::<Cred>(&key.path()).await.unwrap().unwrap();
+        assert!(rec.prefix);
+        assert_eq!(rec.methods, ["GET", "POST"]);
+        assert_eq!(rec.data, Some(data));
+        assert!(link(vec![], day + Duration::from_secs(1), None).await.is_err());
+        for bad in [vec![""], vec!["G3T"]] {
+            assert!(link(bad.clone(), day, None).await.is_err(), "{bad:?}");
+        }
+        let too_big = serde_json::Value::String("x".repeat(4095));
+        assert!(link(vec![], day, Some(too_big)).await.is_err());
+        assert_eq!(o.list_links(None).await.unwrap().len(), 1);
+        assert_eq!(o.list_links(Some("a@b.com")).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn admin_found_by_name_or_id() {
+        let o = ops();
+        let c = o.create_client(ClientKind::Admin, "ops", vec![]).await.unwrap();
+        assert_eq!(o.find_admin(&c.record.client_id).await.unwrap().name, "ops");
+    }
 }
