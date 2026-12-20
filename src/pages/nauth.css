@@ -21,7 +21,7 @@ body {
 }
 /* The background without nauth.js: a still grid of faint dots. With it, the script draws moving ones on .dots. */
 body::before {
-  content: ""; position: fixed; inset: 0; pointer-events: none; background-size: 20px 20px; background-position: center;
+  content: ""; position: fixed; inset: 0; pointer-events: none; background-size: 16px 16px; background-position: center;
   background-image: radial-gradient(circle, rgb(var(--dot) / 9%) 1px, transparent 1.5px);
 }
 .js body::before { display: none; }
@@ -30,7 +30,7 @@ main { position: relative; z-index: 1; width: 100%; max-width: 340px; text-align
 @keyframes in { from { opacity: 0; transform: translateY(6px); } }
 /* keeps the dots from running through the text */
 main::before {
-  content: ""; position: absolute; inset: -56px -90px; z-index: -1; pointer-events: none;
+  content: ""; position: absolute; inset: -36px -48px; z-index: -1; pointer-events: none;
   background: radial-gradient(closest-side, var(--bg) 50%, transparent);
 }
 .logo { display: block; height: 36px; max-width: 220px; margin: 0 auto 16px; object-fit: contain; }

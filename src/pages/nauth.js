@@ -20,34 +20,59 @@
     return (hash(i, j) * (1 - f) + hash(i + 1, j) * f) * (1 - g) + (hash(i, j + 1) * (1 - f) + hash(i + 1, j + 1) * f) * g;
   };
 
+  // The land of a world map: 120 by 50 cells of 3 degrees, from 180W 84N, one bit a cell, from Natural Earth's
+  // 1:110m land (public domain).
+  const MAP_COLS = 120, MAP_ROWS = 50;
+  const MAP = Uint8Array.from(atob(
+    'AAAAgB/wDwAAAAAAAAAAAAAA8Of/PwAPAAAYAAAAAAAwpOH/HwAAAADAAQAAAAAYVQH+HwAAQID/LwAAwAPg2x/8DwAwAOz///8B4f///3H8AQD++e//////wP///zw4YAD3////////4P//HwwwAMD7//////8+gMH/H1wAAEDz/////wcCAAD/f/wAAAT5/////wEDAAD+//0BAMr//////wcBAAD8/38AAPz//////wcAAAD4/38AAPi//////wMAAAD4/x8AALoe7v///wkAAAD4/w8AAA7u3///fwAAAAD4/wcAAA7o3///TwQAAADw/wMAAHwA////DwMAAADg/wEAAP6Z////HwAAAACADwEAAP9/7///HwAAAAAADwAAgP//X///DwAAAAAABgAAgP///vj/AwAAAAAAThAAgP//fPB4AQAAAAAAeAAAwP//PXDwEAAAAAAAwAAAwP//D2DgAAAAAAAAADgAgP//H2CAAAAAAAAAAPwAAP//HwAAIAAAAAAAAPwHAML/DwAQBAAAAAAAAPwHAID/BwBgBgAAAAAAAP4fAID/AwBABgEAAAAAAP5/AAD/AQBAAA4AAAAAAP7/AAD/AQAAAhwAAAAAAPz/AAD/AQAAAAAAAAAAAPh/AAD/AwAAgAkAAAAAAPB/AAD/GQAA4BsAAAAAAOB/AAD/CAAA8B8AAAAAAOA/AAD+DAAA/D8AAAAAAPAPAAB+AAAA/H8AAAAAAPAPAAB+AAAA/H8AAAAAAPAHAAA8AAAA+H8AAAAAAPADAAAEAAAACDwAAAAAAPgBAAAAAAAAADhAAAAAAHgAAAAAAAAAAABAAAAAADgAAAAAAAAAAAAgAAAAADgAAAAAAAAAAAAQAAAAABgAAAAAAAAAAAAAAAAAABgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+  ), c => c.charCodeAt(0));
+  const isLand = (c, r) => c >= 0 && c < MAP_COLS && r >= 0 && r < MAP_ROWS && (MAP[(r * MAP_COLS + c) >> 3] >> ((r * MAP_COLS + c) & 7)) & 1;
+
   addEventListener('DOMContentLoaded', () => {
-    // a grid of faint dots; slow patches of brighter ones move across it, and those near the pointer brighten
+    // a grid of dots that makes a rough map of the world: land is brighter than sea. Slow patches of brighter dots
+    // move across it, and dots near the pointer brighten
     const canvas = document.createElement('canvas');
     canvas.className = 'dots';
     canvas.setAttribute('aria-hidden', 'true');
     document.body.prepend(canvas);
-    const ctx = canvas.getContext('2d'), STEP = 20, pointer = { x: -9999, y: -9999 };
-    let W = 0, H = 0, dot = '255 255 255', queued = false;
+    const ctx = canvas.getContext('2d'), STEP = 16, pointer = { x: -9999, y: -9999 };
+    let W = 0, H = 0, dot = '255 255 255', queued = false, cols = 0, land = new Float32Array(0);
     const fit = () => {
       const d = Math.min(devicePixelRatio || 1, 2);
       W = canvas.clientWidth; H = canvas.clientHeight;
       canvas.width = W * d; canvas.height = H * d;
       ctx.setTransform(d, 0, 0, d, 0, 0);
+      // the map fills the width, or most of the height on a tall screen, and is centred; each dot takes the share
+      // of land in the part of the map it covers
+      const cell = Math.max(W / MAP_COLS, (H * .8) / MAP_ROWS), ox = (W - cell * MAP_COLS) / 2, oy = (H - cell * MAP_ROWS) / 2;
+      cols = Math.ceil(W / STEP);
+      const rows = Math.ceil(H / STEP);
+      land = new Float32Array(cols * rows);
+      for (let j = 0; j < rows; j++) {
+        for (let i = 0; i < cols; i++) {
+          const c0 = Math.floor((i * STEP - ox) / cell), c1 = Math.max(c0, Math.ceil(((i + 1) * STEP - ox) / cell) - 1);
+          const r0 = Math.floor((j * STEP - oy) / cell), r1 = Math.max(r0, Math.ceil(((j + 1) * STEP - oy) / cell) - 1);
+          let on = 0;
+          for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) on += isLand(c, r);
+          land[j * cols + i] = on / ((r1 - r0 + 1) * (c1 - c0 + 1));
+        }
+      }
     };
     const colours = () => { dot = getComputedStyle(root).getPropertyValue('--dot').trim() || dot; };
     const draw = now => {
       queued = false;
       const t = now / 1000;
       ctx.clearRect(0, 0, W, H);
-      for (let y = STEP / 2; y < H; y += STEP) {
-        for (let x = STEP / 2; x < W; x += STEP) {
+      for (let j = 0, y = STEP / 2; y < H; y += STEP, j++) {
+        for (let i = 0, x = STEP / 2; x < W; x += STEP, i++) {
+          const l = land[j * cols + i];
           let n = noise(x * .0045 + t * .035, y * .0045 - t * .02) * .65 + noise(x * .011 - t * .03, y * .011 + 7) * .35;
           n = Math.min(1, Math.max(0, (n - .42) / .3));
           n = n * n * (3 - 2 * n);
           const near = Math.exp(-((x - pointer.x) ** 2 + (y - pointer.y) ** 2) / 30000) * .25;
-          ctx.fillStyle = `rgb(${dot} / ${.06 + n * .3 + near})`;
+          ctx.fillStyle = `rgb(${dot} / ${.045 + l * .2 + n * (.05 + l * .26) + near})`;
           ctx.beginPath();
-          ctx.arc(x, y, .9 + n * .7, 0, 6.2832);
+          ctx.arc(x, y, .8 + l * .45 + n * .45, 0, 6.2832);
           ctx.fill();
         }
       }
