@@ -407,7 +407,16 @@ async fn login_page() {
     let html_decoded = html.replace("&#x2f;", "/");
     assert!(html_decoded.contains("href=\"/.nauth/login/google?next=%2Fdocs\""), "{html}");
     assert!(html_decoded.contains("href=\"/.nauth/login/github?next=%2Fdocs\""));
-    assert!(!html.contains("<script"));
+    // the one script is nauth's own file; nothing inline
+    assert_eq!(html.matches("<script").count(), 1);
+    assert!(
+        html.contains("<script src=\"/.nauth/static/nauth.js\"></script>")
+            || html_decoded.contains("<script src=\"/.nauth/static/nauth.js\"></script>")
+    );
+    assert!(csp.contains("script-src 'self'") && !csp.contains("unsafe-inline"));
+    let js = client().get(n.url("/.nauth/static/nauth.js")).send().await.unwrap();
+    assert_eq!(js.headers()["content-type"], "text/javascript; charset=utf-8");
+    assert_eq!(js.headers()["x-content-type-options"], "nosniff");
     assert!(html.contains("Continue with Google") && html.contains("Continue with GitHub"), "{html}");
     let css = client().get(n.url("/.nauth/static/theme.css")).send().await.unwrap().text().await.unwrap();
     assert!(css.contains("#ff0000"));

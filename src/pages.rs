@@ -17,11 +17,14 @@ const BUILT_IN: [(&str, &str); 5] = [
     ("error.html", include_str!("pages/error.html")),
 ];
 const CSS: &str = include_str!("pages/nauth.css");
+const SCRIPT: &str = include_str!("pages/nauth.js");
 
-/// No script, nothing from other origins except images (a logo may be elsewhere). `form-action` is left
-/// out on purpose: browsers apply it to the redirect after the consent form, which goes to the client.
-const CSP: &str =
-    "default-src 'none'; style-src 'self'; img-src 'self' https: data:; base-uri 'none'; frame-ancestors 'none'";
+/// Script and styles only from this site's own files (nauth's are `/.nauth/static/nauth.js` and the two
+/// stylesheets), never inline; nothing from other origins except images (a logo may be elsewhere).
+/// `form-action` is left out on purpose: browsers apply it to the redirect after the consent form, which goes
+/// to the client.
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; \
+    base-uri 'none'; frame-ancestors 'none'";
 
 #[derive(Debug, thiserror::Error)]
 #[error("pages: {0}")]
@@ -111,15 +114,17 @@ impl Pages {
         self.page(status, "error.html", minijinja::context! { title, message })
     }
 
+    /// A file under `/.nauth/static/`: the two stylesheets and the script.
     pub fn stylesheet(&self, name: &str) -> Option<Response<Body>> {
-        let body = match name {
-            "nauth.css" => self.css.clone(),
-            "theme.css" => self.theme.clone(),
+        let (body, kind) = match name {
+            "nauth.css" => (self.css.clone(), "text/css; charset=utf-8"),
+            "theme.css" => (self.theme.clone(), "text/css; charset=utf-8"),
+            "nauth.js" => (SCRIPT.to_string(), "text/javascript; charset=utf-8"),
             _ => return None,
         };
         let mut r = Response::new(Body::from(body));
         let h = r.headers_mut();
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/css; charset=utf-8"));
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
         h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         Some(r)
@@ -184,7 +189,9 @@ mod tests {
         assert_eq!(r.status(), 403);
         let csp = r.headers()["content-security-policy"].to_str().unwrap();
         assert!(csp.contains("default-src 'none'"));
-        assert!(!csp.contains("script-src"));
+        // script from this site's files only: never inline, never another origin
+        assert!(csp.contains("script-src 'self';"));
+        assert!(!csp.contains("unsafe"));
         assert!(!csp.contains("form-action"));
         assert_eq!(r.headers()["x-frame-options"], "DENY");
     }

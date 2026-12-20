@@ -427,7 +427,8 @@ The pages a person sees: sign-in, approve a client, signed out, error.
   Templates get a small, documented set of variables, escaped by default.
 - **Built from HTML and CSS.** Forms post, links navigate. No framework, no build step. JavaScript only where
   there is no other way, and none is planned.
-- **Strict Content-Security-Policy** on the built-in pages: no inline script, nothing from other origins.
+- **Strict Content-Security-Policy** on the built-in pages: no inline script or style, and script only from the
+  site's own files (nauth's one script is `/.nauth/static/nauth.js`); nothing from other origins.
 - Accessible: labelled controls, keyboard order, visible focus, contrast.
 
 ## 13. Specs followed
