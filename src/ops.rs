@@ -243,7 +243,9 @@ impl Ops {
         cred.hash = self.secrets.hash_secret(kind.as_str(), &key.id, key.secret.as_str());
         cred.created = now();
         cred.expires = ttl.map(|t| cred.created + secs(t));
-        let owners: Vec<String> = cred.user_id.iter().chain(cred.client_id.iter()).cloned().collect();
+        // indexed under the user, the client and the refresh chain, so any of them can revoke it
+        let owners: Vec<String> =
+            cred.user_id.iter().chain(cred.client_id.iter()).chain(cred.family.iter()).cloned().collect();
         for o in &owners {
             self.store.create_marker(&index_path(o, kind, &key.id)).await?;
         }
@@ -259,7 +261,7 @@ impl Ops {
         let Some((cred, _)) = self.store.get_fresh::<Cred>(&path).await? else { return Ok(false) };
         self.store.delete(&path).await?;
         let _ = self.store.delete(&format!("{path}.used")).await;
-        for o in cred.user_id.iter().chain(cred.client_id.iter()) {
+        for o in cred.user_id.iter().chain(cred.client_id.iter()).chain(cred.family.iter()) {
             self.store.delete(&index_path(o, kind, id)).await?;
         }
         Ok(true)
@@ -325,19 +327,82 @@ impl Ops {
                 let user = self.find_user(u).await?;
                 self.creds_of(&user.id, Some(Kind::Token)).await
             }
-            None => {
-                let mut out = Vec::new();
-                for p in self.store.list("cred/token").await? {
-                    if let Some(id) = p.rsplit('/').next().and_then(|f| f.strip_suffix(".json"))
-                        && let Some(c) = self.store.get::<Cred>(&p).await?
-                    {
-                        out.push(CredInfo::new(id, &c));
-                    }
-                }
-                out.sort_by_key(|c| c.created);
-                Ok(out)
+            None => self.list_kind(Kind::Token).await,
+        }
+    }
+
+    // ---- sessions and grants ----
+
+    /// A user's sessions and OAuth grants (access and refresh tokens).
+    pub async fn sessions(&self, user: &str) -> Result<Vec<CredInfo>, OpError> {
+        let user = self.find_user(user).await?;
+        let mut out = Vec::new();
+        for k in [Kind::Session, Kind::Access, Kind::Refresh] {
+            out.extend(self.creds_of(&user.id, Some(k)).await?);
+        }
+        out.sort_by_key(|c| c.created);
+        Ok(out)
+    }
+
+    // ---- temporary links ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_link(
+        &self,
+        user: &str,
+        path: &str,
+        prefix: bool,
+        methods: Vec<String>,
+        ttl: Duration,
+        max: Duration,
+        data: Option<serde_json::Value>,
+    ) -> Result<Created<CredInfo>, OpError> {
+        let user = self.find_user(user).await?;
+        if !user.active {
+            return Err(OpError::Invalid(format!("{} is not active", user.email)));
+        }
+        crate::path::check(path).map_err(|e| OpError::Invalid(format!("path {path:?}: {e}")))?;
+        if crate::path::is_reserved(path) {
+            return Err(OpError::Invalid(format!("{path} is nauth's own")));
+        }
+        if ttl.is_zero() || ttl > max {
+            return Err(OpError::Invalid(format!("a link must expire within {}s", max.as_secs())));
+        }
+        let methods: Vec<String> = methods.into_iter().map(|m| m.to_ascii_uppercase()).collect();
+        if methods.iter().any(|m| m.is_empty() || !m.bytes().all(|b| b.is_ascii_uppercase())) {
+            return Err(OpError::Invalid("methods must be HTTP method names".into()));
+        }
+        if data.as_ref().is_some_and(|d| d.to_string().len() > 4096) {
+            return Err(OpError::Invalid("a link's data must be at most 4 KiB of JSON".into()));
+        }
+        let cred =
+            Cred { user_id: Some(user.id), path: Some(path.to_string()), prefix, methods, data, ..Cred::default() };
+        let key = self.issue(Kind::Link, cred.clone(), Some(ttl)).await?;
+        let rec = self.store.get::<Cred>(&key.path()).await?.unwrap_or(cred);
+        Ok(Created { key: key.reveal().to_string(), record: CredInfo::new(&key.id, &rec) })
+    }
+
+    pub async fn list_links(&self, user: Option<&str>) -> Result<Vec<CredInfo>, OpError> {
+        match user {
+            Some(u) => {
+                let user = self.find_user(u).await?;
+                self.creds_of(&user.id, Some(Kind::Link)).await
+            }
+            None => self.list_kind(Kind::Link).await,
+        }
+    }
+
+    async fn list_kind(&self, kind: Kind) -> Result<Vec<CredInfo>, OpError> {
+        let mut out = Vec::new();
+        for p in self.store.list(&format!("cred/{}", kind.as_str())).await? {
+            if let Some(id) = p.rsplit('/').next().and_then(|f| f.strip_suffix(".json"))
+                && let Some(c) = self.store.get::<Cred>(&p).await?
+            {
+                out.push(CredInfo::new(id, &c));
             }
         }
+        out.sort_by_key(|c| c.created);
+        Ok(out)
     }
 
     // ---- clients ----

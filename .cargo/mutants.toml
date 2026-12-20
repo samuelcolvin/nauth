@@ -4,4 +4,4 @@ test_tool = "nextest"
 timeout_multiplier = 3.0
 exclude_globs = ["src/main.rs", "src/cli.rs", "src/telemetry.rs", "spikes/**"]
 # logging only: changing a log call changes nothing a test can see
-exclude_re = ["tracing::", "impl Debug", "impl Display"]
+exclude_re = ["tracing::", "impl (std::)?(fmt::)?Debug", "impl (std::)?(fmt::)?Display"]

@@ -168,6 +168,43 @@ async fn revocation_and_deactivation() {
 }
 
 #[tokio::test]
+async fn user_made_inactive_elsewhere_refused() {
+    // as when another instance or a SCIM push changed the record: the check reads `active` itself
+    let up = upstream().await;
+    let n = nauth_private(up, NO_CACHE).await;
+    let u = user(&n, "ada@example.com").await;
+    let t = token(&n, "ada@example.com").await;
+    assert_eq!(get(&n, "/private", Some(&t)).await.status(), 200);
+    let ops = n.ops();
+    ops.store.put(&nauth::model::User::path(&u.id), &nauth::model::User { active: false, ..u.clone() }).await.unwrap();
+    assert_eq!(get(&n, "/private", Some(&t)).await.status(), 401);
+    ops.store.delete(&nauth::model::User::path(&u.id)).await.unwrap();
+    assert_eq!(get(&n, "/private", Some(&t)).await.status(), 401);
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_document_navigations_redirect() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let nav = |mode: &'static str, dest: &'static str| {
+        client().get(n.url("/private")).header("sec-fetch-mode", mode).header("sec-fetch-dest", dest).send()
+    };
+    assert_eq!(nav("navigate", "document").await.unwrap().status(), 302);
+    assert_eq!(nav("navigate", "iframe").await.unwrap().status(), 401);
+    assert_eq!(nav("no-cors", "document").await.unwrap().status(), 401);
+    let r = client()
+        .post(n.url("/private"))
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "a form post is not sent to sign in");
+    n.shutdown().await;
+}
+
+#[tokio::test]
 async fn expired_token_refused() {
     let up = upstream().await;
     let n = nauth_private(up, NO_CACHE).await;

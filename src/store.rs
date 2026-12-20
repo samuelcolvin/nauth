@@ -354,6 +354,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_url() {
+        let s = Store::open("memory://", &[], Duration::from_secs(1)).unwrap();
+        s.probe().await.unwrap();
+        assert!(!s.local);
+    }
+
+    #[tokio::test]
+    async fn cache_serves_until_ttl() {
+        // two handles on one directory: like two instances, or the CLI and a server
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        let cached = Store::open(&url, &[], Duration::from_millis(300)).unwrap();
+        let other = Store::open(&url, &[], Duration::ZERO).unwrap();
+        other.put("a.json", &Cred { kind: "one".into(), ..Cred::default() }).await.unwrap();
+        assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "one");
+        other.put("a.json", &Cred { kind: "two".into(), ..Cred::default() }).await.unwrap();
+        assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "one", "served from the cache");
+        assert_eq!(other.get::<Cred>("a.json").await.unwrap().unwrap().kind, "two", "no cache at 0s");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "two");
+    }
+
+    #[tokio::test]
     async fn stale_update_refused() {
         let s = Store::memory();
         s.put("u.json", &Cred::default()).await.unwrap();

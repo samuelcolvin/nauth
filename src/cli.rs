@@ -47,9 +47,73 @@ pub enum Command {
     /// Admins: OAuth clients with the nauth:admin scope
     #[command(subcommand)]
     Admins(AdminsCmd),
+    /// OAuth clients for services, optionally with the nauth:links scope
+    #[command(subcommand)]
+    Clients(ClientsCmd),
+    /// A user's sessions and OAuth grants
+    #[command(subcommand)]
+    Sessions(SessionsCmd),
+    /// Temporary links: a URL that acts as a user on one path
+    #[command(subcommand)]
+    Links(LinksCmd),
     /// The keys that sign the identity JWT
     #[command(subcommand)]
     Keys(KeysCmd),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClientsCmd {
+    /// Create a service client; its id and secret are printed once
+    Add {
+        name: String,
+        /// may create temporary links (for the application itself)
+        #[arg(long)]
+        links: bool,
+    },
+    List,
+    /// Delete a client and revoke its tokens
+    Remove {
+        client_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionsCmd {
+    List {
+        user: String,
+    },
+    /// End every session and OAuth grant the user holds
+    Revoke {
+        user: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LinksCmd {
+    /// Create a link; its URL is printed once
+    Create {
+        user: String,
+        path: String,
+        /// how long it works, like 1h; at most lifetimes.link_max
+        #[arg(long)]
+        expires: String,
+        /// also under the path, not only the path itself
+        #[arg(long)]
+        prefix: bool,
+        /// methods beyond GET and HEAD, e.g. --method POST
+        #[arg(long = "method")]
+        methods: Vec<String>,
+        /// JSON given to the upstream as nauth_link
+        #[arg(long)]
+        data: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        user: Option<String>,
+    },
+    Revoke {
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -181,6 +245,9 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Tokens(c) => tokens(&ops(&config)?, c).await,
         Command::Admins(c) => admins(&ops(&config)?, c).await,
         Command::Keys(c) => keys(&config, c).await,
+        Command::Clients(c) => clients(&ops(&config)?, c).await,
+        Command::Sessions(c) => sessions(&ops(&config)?, c).await,
+        Command::Links(c) => links(&config, c).await,
     }
 }
 
@@ -286,6 +353,76 @@ async fn admins(o: &Ops, c: AdminsCmd) -> Result<(), CliError> {
     Ok(())
 }
 
+async fn clients(o: &Ops, c: ClientsCmd) -> Result<(), CliError> {
+    match c {
+        ClientsCmd::Add { name, links } => {
+            let scopes = if links { vec![crate::model::SCOPE_LINKS.to_string()] } else { vec![] };
+            let c = o.create_client(ClientKind::Service, &name, scopes).await.map_err(other)?;
+            json(
+                &serde_json::json!({"name": c.record.name, "client_id": c.record.client_id, "client_secret": c.key, "scopes": c.record.scopes}),
+            );
+        }
+        ClientsCmd::List => {
+            let list: Vec<_> = o
+                .list_clients()
+                .await
+                .map_err(other)?
+                .into_iter()
+                .filter(|c| c.kind != ClientKind::Admin)
+                .map(|c| serde_json::json!({"client_id": c.client_id, "kind": c.kind, "name": c.name, "scopes": c.scopes, "redirect_uris": c.redirect_uris, "created": c.created}))
+                .collect();
+            json(&list);
+        }
+        ClientsCmd::Remove { client_id } => {
+            o.delete_client(&client_id).await.map_err(other)?;
+            out(&format!("removed {client_id}"));
+        }
+    }
+    Ok(())
+}
+
+async fn sessions(o: &Ops, c: SessionsCmd) -> Result<(), CliError> {
+    match c {
+        SessionsCmd::List { user } => json(&o.sessions(&user).await.map_err(other)?),
+        SessionsCmd::Revoke { user } => {
+            let mut n = 0;
+            for s in o.sessions(&user).await.map_err(other)? {
+                if let Some(k) = crate::keys::Kind::parse(&s.kind)
+                    && o.revoke(k, &s.id).await.map_err(other)?
+                {
+                    n += 1;
+                }
+            }
+            out(&format!("revoked {n}"));
+        }
+    }
+    Ok(())
+}
+
+async fn links(config: &Config, c: LinksCmd) -> Result<(), CliError> {
+    let o = ops(config)?;
+    match c {
+        LinksCmd::Create { user, path, expires, prefix, methods, data } => {
+            let ttl = crate::config::Span::parse(&expires).map_err(CliError::Other)?.0;
+            let data = data.map(|d| serde_json::from_str(&d)).transpose().map_err(|e| other(format!("--data: {e}")))?;
+            let c = o
+                .create_link(&user, &path, prefix, methods, ttl, config.lifetimes.link_max, data)
+                .await
+                .map_err(other)?;
+            json(&serde_json::json!({"url": format!("{}?auth={}", config.site.url(&path), c.key), "link": c.record}));
+        }
+        LinksCmd::List { user } => json(&o.list_links(user.as_deref()).await.map_err(other)?),
+        LinksCmd::Revoke { id } => {
+            let id = crate::keys::Key::parse(&id).map_or(id, |k| k.id);
+            if !o.revoke(crate::keys::Kind::Link, &id).await.map_err(other)? {
+                return Err(CliError::Other(format!("no link {id}")));
+            }
+            out(&format!("revoked {id}"));
+        }
+    }
+    Ok(())
+}
+
 async fn keys(config: &Config, c: KeysCmd) -> Result<(), CliError> {
     let o = ops(config)?;
     match c {
@@ -370,8 +507,16 @@ pub async fn run_server(
     let config = Arc::new(config);
     let pages = crate::pages::Pages::load(&config.pages).map_err(other)?;
     let login = crate::login::shared_login(crate::tls::http_client().map_err(other)?);
-    let router =
-        crate::endpoints::router(crate::endpoints::Shared { auth: auth.clone(), config: config.clone(), pages, login });
+    let router = crate::endpoints::router(crate::endpoints::Shared {
+        auth: auth.clone(),
+        config: config.clone(),
+        pages,
+        login,
+        oauth: Arc::new(crate::oauth::Limits::new(
+            config.limits.token_requests_per_minute,
+            config.limits.registrations_per_minute,
+        )),
+    });
     let app = Arc::new(App::new((*config).clone(), proxy, router, auth));
     tracing::info!(addr = %local, site = %app.config.site.origin, "nauth is listening");
     crate::server::serve(app, listener, stop).await;

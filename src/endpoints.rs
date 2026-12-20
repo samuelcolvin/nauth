@@ -5,11 +5,12 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 
 use crate::auth::Auth;
 use crate::login::Method;
+use crate::{admin, oauth, scim};
 
 #[derive(Clone)]
 pub struct Shared {
@@ -17,6 +18,7 @@ pub struct Shared {
     pub config: Arc<crate::config::Config>,
     pub pages: Arc<crate::pages::Pages>,
     pub login: Arc<crate::login::Login>,
+    pub oauth: Arc<crate::oauth::Limits>,
 }
 
 async fn jwks(State(s): State<Shared>) -> Response {
@@ -73,6 +75,37 @@ pub fn router(shared: Shared) -> Router {
         .route("/.nauth/login/{method}", get(login_start))
         .route("/.nauth/login/{method}/callback", get(login_callback))
         .route("/.nauth/logout", post(crate::login::logout))
+        // OAuth (plan section 8)
+        .route("/.well-known/oauth-authorization-server", get(oauth::authorization_server))
+        .route("/.well-known/oauth-authorization-server/{*rest}", get(oauth::authorization_server))
+        .route("/.well-known/oauth-protected-resource", get(oauth::protected_resource))
+        .route("/.well-known/oauth-protected-resource/{*rest}", get(oauth::protected_resource))
+        .route("/.nauth/oauth/authorize", get(oauth::authorize).post(oauth::decide))
+        .route("/.nauth/oauth/token", post(oauth::token))
+        .route("/.nauth/oauth/register", post(oauth::register))
+        .route("/.nauth/oauth/revoke", post(oauth::revoke))
+        // the admin API (plan section 9)
+        .route("/.nauth/admin/tokens", get(admin::list_tokens).post(admin::create_token))
+        .route("/.nauth/admin/tokens/{id}", delete(admin::revoke_token))
+        .route("/.nauth/admin/admins", get(admin::list_admins).post(admin::create_admin))
+        .route("/.nauth/admin/admins/{name}", delete(admin::remove_admin))
+        .route("/.nauth/admin/clients", get(admin::list_clients).post(admin::create_client))
+        .route("/.nauth/admin/clients/{id}", delete(admin::delete_client))
+        .route("/.nauth/admin/sessions", get(admin::list_sessions).delete(admin::revoke_sessions))
+        .route("/.nauth/admin/sessions/{kind}/{id}", delete(admin::revoke_session))
+        .route("/.nauth/admin/links", get(admin::list_links).post(admin::create_link))
+        .route("/.nauth/admin/links/{id}", delete(admin::revoke_link))
+        .route("/.nauth/admin/keys", get(admin::list_keys))
+        .route("/.nauth/admin/keys/rotate", post(admin::rotate_keys))
+        // SCIM
+        .route("/.nauth/scim/v2/Users", get(scim::list).post(scim::create))
+        .route(
+            "/.nauth/scim/v2/Users/{id}",
+            get(scim::get_user).put(scim::replace).patch(scim::patch).delete(scim::delete),
+        )
+        .route("/.nauth/scim/v2/ServiceProviderConfig", get(scim::service_provider_config))
+        .route("/.nauth/scim/v2/ResourceTypes", get(scim::resource_types))
+        .route("/.nauth/scim/v2/Schemas", get(scim::schemas))
         .fallback(not_found)
         .with_state(shared)
 }

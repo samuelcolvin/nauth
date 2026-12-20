@@ -144,7 +144,8 @@ pub fn safe_next(next: Option<&str>) -> String {
         && !n.starts_with("/\\")
         && !n.chars().any(|c| c.is_control() || c == '\\')
         && crate::path::check(path).is_ok()
-        && !path.starts_with("/.nauth/");
+        // nauth's own pages are not somewhere to come back to, except the OAuth consent step
+        && (!path.starts_with("/.nauth/") || path == "/.nauth/oauth/authorize");
     if ok { n.to_string() } else { "/".into() }
 }
 
@@ -611,6 +612,7 @@ mod tests {
             "/../x",
             "/a//b",
             "/.nauth/login",
+            "/.nauth/oauth/authorize/x",
             "/x\n",
             "",
             "javascript:alert(1)",

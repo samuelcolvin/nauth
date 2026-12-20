@@ -1,5 +1,6 @@
 //! nauth: an identity-aware reverse proxy. See `plan.md`.
 
+pub mod admin;
 pub mod auth;
 pub mod cli;
 pub mod config;
@@ -10,10 +11,12 @@ pub mod identity;
 pub mod keys;
 pub mod login;
 pub mod model;
+pub mod oauth;
 pub mod ops;
 pub mod pages;
 pub mod path;
 pub mod proxy;
+pub mod scim;
 pub mod server;
 pub mod store;
 pub mod telemetry;

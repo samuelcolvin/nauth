@@ -1,0 +1,327 @@
+//! The admin API under `/.nauth/admin/` (plan section 9). Plain JSON; every endpoint calls into `ops`.
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::response::IntoResponse;
+use http::{HeaderMap, Response, StatusCode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::auth::Source;
+use crate::endpoints::Shared;
+use crate::identity::{Identity, Via};
+use crate::keys::Kind;
+use crate::model::{ClientKind, SCOPE_ADMIN, SCOPE_LINKS};
+use crate::ops::OpError;
+
+type R = Response<Body>;
+
+pub fn error(status: StatusCode, msg: &str) -> R {
+    (status, axum::Json(json!({"error": msg}))).into_response()
+}
+
+pub fn op_error(e: &OpError) -> R {
+    match e {
+        OpError::NotFound(_) => error(StatusCode::NOT_FOUND, &e.to_string()),
+        OpError::Conflict(_) => error(StatusCode::CONFLICT, &e.to_string()),
+        OpError::Invalid(_) => error(StatusCode::BAD_REQUEST, &e.to_string()),
+        OpError::Store(_) | OpError::Crypto(_) => {
+            tracing::error!(error = %e, "an admin operation failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
+fn ok(v: impl serde::Serialize) -> R {
+    let mut r = axum::Json(v).into_response();
+    r.headers_mut().insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+    r
+}
+
+fn created(v: impl serde::Serialize) -> R {
+    let mut r = ok(v);
+    *r.status_mut() = StatusCode::CREATED;
+    r
+}
+
+/// The caller, who must hold an access token from the client credentials grant with one of `scopes`.
+pub async fn caller(s: &Shared, headers: &HeaderMap, scopes: &[&str]) -> Result<Identity, R> {
+    let unauthorized = || {
+        let mut r = error(StatusCode::UNAUTHORIZED, "an access token with the nauth:admin scope is required");
+        r.headers_mut()
+            .insert(http::header::WWW_AUTHENTICATE, http::HeaderValue::from_static("Bearer error=\"invalid_token\""));
+        r
+    };
+    let Some(token) = crate::auth::bearer(headers) else { return Err(unauthorized()) };
+    let Some(id) = s.auth.check(token, Source::Bearer, "/.nauth/admin", &http::Method::GET).await else {
+        return Err(unauthorized());
+    };
+    if id.via != Via::Oauth || id.user.is_some() {
+        return Err(unauthorized());
+    }
+    if !id.scopes.iter().any(|h| scopes.contains(&h.as_str())) {
+        return Err(error(StatusCode::FORBIDDEN, "the token does not have the scope this needs"));
+    }
+    Ok(id)
+}
+
+macro_rules! admin {
+    ($s:expr, $h:expr) => {
+        match caller(&$s, &$h, &[SCOPE_ADMIN]).await {
+            Ok(id) => id,
+            Err(r) => return r,
+        }
+    };
+}
+
+fn ttl(s: Option<&str>) -> Result<Option<std::time::Duration>, R> {
+    s.map(|e| crate::config::Span::parse(e).map(|s| s.0)).transpose().map_err(|e| error(StatusCode::BAD_REQUEST, &e))
+}
+
+// ---- tokens ----
+
+#[derive(Deserialize)]
+pub struct UserFilter {
+    user: Option<String>,
+}
+
+pub async fn list_tokens(State(s): State<Shared>, h: HeaderMap, Query(q): Query<UserFilter>) -> R {
+    admin!(s, h);
+    s.auth.ops.list_tokens(q.user.as_deref()).await.map_or_else(|e| op_error(&e), ok)
+}
+
+#[derive(Deserialize)]
+pub struct NewToken {
+    user: String,
+    name: String,
+    expires: Option<String>,
+}
+
+pub async fn create_token(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewToken>) -> R {
+    admin!(s, h);
+    let ttl = match ttl(b.expires.as_deref()) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    s.auth.ops.create_token(&b.user, &b.name, ttl).await.map_or_else(|e| op_error(&e), created)
+}
+
+async fn revoke_kind(s: &Shared, kind: Kind, id: &str) -> R {
+    match s.auth.ops.revoke(kind, id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, "no such key"),
+        Err(e) => op_error(&e),
+    }
+}
+
+pub async fn revoke_token(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> R {
+    admin!(s, h);
+    revoke_kind(&s, Kind::Token, &id).await
+}
+
+// ---- admins and clients ----
+
+fn client_json(c: &crate::model::Client) -> Value {
+    json!({
+        "client_id": c.client_id, "kind": c.kind, "name": c.name, "scopes": c.scopes,
+        "redirect_uris": c.redirect_uris, "created": c.created, "last_token_expires": c.last_token_expires,
+    })
+}
+
+pub async fn list_admins(State(s): State<Shared>, h: HeaderMap) -> R {
+    admin!(s, h);
+    match s.auth.ops.list_clients().await {
+        Ok(c) => ok(c.iter().filter(|c| c.kind == ClientKind::Admin).map(client_json).collect::<Vec<_>>()),
+        Err(e) => op_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct NewAdmin {
+    name: String,
+}
+
+pub async fn create_admin(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewAdmin>) -> R {
+    admin!(s, h);
+    match s.auth.ops.create_client(ClientKind::Admin, &b.name, vec![SCOPE_ADMIN.into()]).await {
+        Ok(c) => created(json!({"name": c.record.name, "client_id": c.record.client_id, "client_secret": c.key})),
+        Err(e) => op_error(&e),
+    }
+}
+
+pub async fn remove_admin(State(s): State<Shared>, h: HeaderMap, Path(name): Path<String>) -> R {
+    let me = admin!(s, h);
+    let a = match s.auth.ops.find_admin(&name).await {
+        Ok(a) => a,
+        Err(e) => return op_error(&e),
+    };
+    if a.client_id == me.client_id {
+        // the CLI can still do it; over HTTP it would lock the caller out mid-request
+        return error(StatusCode::CONFLICT, "an admin cannot remove itself over HTTP");
+    }
+    match s.auth.ops.delete_client(&a.client_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => op_error(&e),
+    }
+}
+
+pub async fn list_clients(State(s): State<Shared>, h: HeaderMap) -> R {
+    admin!(s, h);
+    match s.auth.ops.list_clients().await {
+        Ok(c) => ok(c.iter().filter(|c| c.kind != ClientKind::Admin).map(client_json).collect::<Vec<_>>()),
+        Err(e) => op_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct NewClient {
+    name: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+pub async fn create_client(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewClient>) -> R {
+    admin!(s, h);
+    // nauth:admin is given only through `admins`
+    if b.scopes.iter().any(|x| x != SCOPE_LINKS) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "a service client may hold only nauth:links; create an admin for nauth:admin",
+        );
+    }
+    match s.auth.ops.create_client(ClientKind::Service, &b.name, b.scopes).await {
+        Ok(c) => created(
+            json!({"name": c.record.name, "client_id": c.record.client_id, "client_secret": c.key, "scopes": c.record.scopes}),
+        ),
+        Err(e) => op_error(&e),
+    }
+}
+
+pub async fn delete_client(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> R {
+    admin!(s, h);
+    match s.auth.ops.client(&id).await {
+        Ok(Some(c)) if c.kind == ClientKind::Admin => {
+            return error(StatusCode::BAD_REQUEST, "remove admins through /.nauth/admin/admins");
+        }
+        Ok(Some(_)) => {}
+        Ok(None) => return error(StatusCode::NOT_FOUND, "no such client"),
+        Err(e) => return op_error(&e),
+    }
+    match s.auth.ops.delete_client(&id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => op_error(&e),
+    }
+}
+
+// ---- sessions ----
+
+#[derive(Deserialize)]
+pub struct NeedUser {
+    user: String,
+}
+
+pub async fn list_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Query<NeedUser>) -> R {
+    admin!(s, h);
+    s.auth.ops.sessions(&q.user).await.map_or_else(|e| op_error(&e), ok)
+}
+
+pub async fn revoke_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Query<NeedUser>) -> R {
+    admin!(s, h);
+    let user = match s.auth.ops.find_user(&q.user).await {
+        Ok(u) => u,
+        Err(e) => return op_error(&e),
+    };
+    let mut n = 0;
+    for c in s.auth.ops.sessions(&user.id).await.unwrap_or_default() {
+        if let Some(k) = Kind::parse(&c.kind)
+            && s.auth.ops.revoke(k, &c.id).await.unwrap_or(false)
+        {
+            n += 1;
+        }
+    }
+    ok(json!({"revoked": n}))
+}
+
+pub async fn revoke_session(State(s): State<Shared>, h: HeaderMap, Path((kind, id)): Path<(String, String)>) -> R {
+    admin!(s, h);
+    match Kind::parse(&kind) {
+        Some(k @ (Kind::Session | Kind::Access | Kind::Refresh)) => revoke_kind(&s, k, &id).await,
+        _ => error(StatusCode::NOT_FOUND, "no such kind"),
+    }
+}
+
+// ---- links ----
+
+#[derive(Deserialize)]
+pub struct NewLink {
+    user: String,
+    path: String,
+    #[serde(default)]
+    prefix: bool,
+    #[serde(default)]
+    methods: Vec<String>,
+    expires: String,
+    data: Option<Value>,
+}
+
+/// Creating a link is the one thing a `nauth:links` token may do: it is how the application makes them.
+pub async fn create_link(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewLink>) -> R {
+    if let Err(r) = caller(&s, &h, &[SCOPE_ADMIN, SCOPE_LINKS]).await {
+        return r;
+    }
+    let ttl = match ttl(Some(&b.expires)) {
+        Ok(Some(t)) => t,
+        Ok(None) => return error(StatusCode::BAD_REQUEST, "expires is required"),
+        Err(r) => return r,
+    };
+    match s.auth.ops.create_link(&b.user, &b.path, b.prefix, b.methods, ttl, s.config.lifetimes.link_max, b.data).await
+    {
+        Ok(c) => {
+            let url = format!("{}?auth={}", s.config.site.url(&b.path), c.key);
+            created(json!({"url": url, "key": c.key, "link": c.record}))
+        }
+        Err(e) => op_error(&e),
+    }
+}
+
+pub async fn list_links(State(s): State<Shared>, h: HeaderMap, Query(q): Query<UserFilter>) -> R {
+    admin!(s, h);
+    s.auth.ops.list_links(q.user.as_deref()).await.map_or_else(|e| op_error(&e), ok)
+}
+
+pub async fn revoke_link(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> R {
+    admin!(s, h);
+    revoke_kind(&s, Kind::Link, &id).await
+}
+
+// ---- signing keys ----
+
+pub async fn list_keys(State(s): State<Shared>, h: HeaderMap) -> R {
+    admin!(s, h);
+    let keys: Vec<_> = s
+        .auth
+        .signer
+        .records()
+        .await
+        .into_iter()
+        .map(|k| json!({"kid": k.kid, "created": k.created, "retire_after": k.retire_after}))
+        .collect();
+    ok(keys)
+}
+
+pub async fn rotate_keys(State(s): State<Shared>, h: HeaderMap) -> R {
+    admin!(s, h);
+    let l = &s.config.lifetimes;
+    match crate::identity::rotate(&s.auth.ops.store, &s.auth.ops.secrets, l.identity_jwt, l.cache).await {
+        Ok(kid) => {
+            if let Err(e) = s.auth.signer.reload().await {
+                tracing::error!(error = %e, "reloading signing keys failed");
+            }
+            ok(json!({"kid": kid}))
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "rotating signing keys failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
