@@ -295,7 +295,7 @@ pub async fn remove_retired(store: &Store) -> Result<usize, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+    use crate::jwt::decode_header;
 
     fn user() -> User {
         User {
@@ -313,13 +313,11 @@ mod tests {
     }
 
     fn verify(jwks: &serde_json::Value, token: &str, iss: &str) -> serde_json::Value {
-        let kid = decode_header(token).unwrap().kid.unwrap();
+        let kid = crate::jwt::decode_header(token).unwrap().kid.unwrap();
         let k = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == kid.as_str()).unwrap();
-        let key = DecodingKey::from_rsa_components(k["n"].as_str().unwrap(), k["e"].as_str().unwrap()).unwrap();
-        let mut v = Validation::new(Algorithm::RS256);
-        v.set_issuer(&[iss]);
-        v.set_audience(&[iss]);
-        decode::<serde_json::Value>(token, &key, &v).unwrap().claims
+        let expect = crate::jwt::Expect { issuers: &[iss], audience: iss, leeway: 0 };
+        crate::jwt::verify(token, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, crate::model::now())
+            .unwrap()
     }
 
     #[tokio::test]

@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod endpoints;
 pub mod headers;
 pub mod identity;
+pub mod jwt;
 pub mod keys;
 pub mod login;
 pub mod model;

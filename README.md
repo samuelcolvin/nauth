@@ -205,7 +205,11 @@ accent = "#4f46e5"
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 ```
 
-Secrets come from `NAUTH_*` environment variables, or from `--env-file`, which may hold only `NAUTH_*` keys:
+Secrets come from `NAUTH_*` environment variables, or from `--env-file`, which may hold only `NAUTH_*` keys.
+The env file has `KEY=value` lines and `#` comments.
+A value may be in single quotes, taken as written, or double quotes, with `\n`, `\"` and `\\` escapes.
+Nothing is expanded, so a `$` in a secret is read as written.
+The variables:
 
 | Variable                     | For                                                         |
 | ---------------------------- | ----------------------------------------------------------- |

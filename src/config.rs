@@ -476,9 +476,8 @@ impl Env {
     pub fn load(env_file: Option<&Path>) -> Result<Self, ConfigError> {
         let mut vars = BTreeMap::new();
         if let Some(path) = env_file {
-            let iter = dotenvy::from_path_iter(path).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
-            for item in iter {
-                let (k, v) = item.map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+            let text = std::fs::read_to_string(path).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+            for (k, v) in parse_env_file(&text).map_err(|e| invalid(format!("{}: {e}", path.display())))? {
                 if !k.starts_with("NAUTH_") {
                     return Err(invalid(format!(
                         "{}: {k} does not start with NAUTH_; the env file holds only nauth's variables",
@@ -723,6 +722,60 @@ pub fn public_match(prefix: &str, path: &str) -> bool {
     }
 }
 
+/// `KEY=value` lines, with optional `export `, blank lines and `#` comments. A value may be in single quotes
+/// (taken as it is) or double quotes (with `\n`, `\"` and `\\`); an unquoted one ends at ` #`. Nothing is
+/// expanded, so a secret holding `$` is read as written.
+pub fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+        let Some((k, v)) = line.split_once('=') else { return Err(format!("line {n}: expected KEY=value")) };
+        let k = k.trim();
+        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(format!("line {n}: {k:?} is not a variable name"));
+        }
+        let v = v.trim_start();
+        let value = if let Some(rest) = v.strip_prefix('\'') {
+            let (inner, after) = rest.split_once('\'').ok_or(format!("line {n}: no closing '"))?;
+            trailing(after, n)?;
+            inner.to_string()
+        } else if let Some(rest) = v.strip_prefix('"') {
+            let mut value = String::new();
+            let mut chars = rest.chars();
+            loop {
+                match chars.next() {
+                    None => return Err(format!("line {n}: no closing \"")),
+                    Some('"') => break,
+                    Some('\\') => match chars.next() {
+                        Some('n') => value.push('\n'),
+                        Some(c @ ('"' | '\\')) => value.push(c),
+                        _ => return Err(format!("line {n}: only \\n, \\\" and \\\\ are escapes")),
+                    },
+                    Some(c) => value.push(c),
+                }
+            }
+            trailing(chars.as_str(), n)?;
+            value
+        } else {
+            let end = v.find(" #").or_else(|| v.find("\t#")).unwrap_or(v.len());
+            v[..end].trim_end().to_string()
+        };
+        out.push((k.to_string(), value));
+    }
+    Ok(out)
+}
+
+/// After a closing quote: nothing, or a comment.
+fn trailing(after: &str, n: usize) -> Result<(), String> {
+    let after = after.trim_start();
+    if after.is_empty() || after.starts_with('#') { Ok(()) } else { Err(format!("line {n}: text after the quote")) }
+}
+
 fn is_css_colour(s: &str) -> bool {
     let Some(hex) = s.strip_prefix('#') else {
         return false;
@@ -803,6 +856,24 @@ url = "memory://"
     fn upstream_both_refused() {
         let text = MIN.replace("url = \"http://127.0.0.1:9000\"", "url = \"http://127.0.0.1:9000\"\ncommand = [\"x\"]");
         assert!(parse(&text).is_err());
+    }
+
+    #[test]
+    fn env_file() {
+        let text = "# nauth\n\nNAUTH_A=plain value # a comment\nexport NAUTH_B='$not ${expanded} # kept'\n\
+                    NAUTH_C=\"line\\none \\\"q\\\" \\\\\" # c\nNAUTH_D=\nNAUTH_E=a#b\n";
+        let got = parse_env_file(text).unwrap();
+        let want = [
+            ("NAUTH_A", "plain value"),
+            ("NAUTH_B", "$not ${expanded} # kept"),
+            ("NAUTH_C", "line\none \"q\" \\"),
+            ("NAUTH_D", ""),
+            ("NAUTH_E", "a#b"),
+        ];
+        assert_eq!(got, want.map(|(k, v)| (k.to_string(), v.to_string())));
+        for bad in ["NAUTH_A", "=x", "NAUTH A=x", "NAUTH_A='x", "NAUTH_A=\"x", "NAUTH_A='x' y", "NAUTH_A=\"\\t\""] {
+            assert!(parse_env_file(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

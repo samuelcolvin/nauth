@@ -1,7 +1,6 @@
 //! The OAuth 2.1 authorization server for the one site (plan section 8).
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU32;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -25,7 +24,34 @@ const CONSENT_TTL: i64 = 600;
 /// The context the consent request is sealed under; public for the tests.
 pub const CONSENT_CONTEXT: &str = "nauth consent";
 
-type Limiter = governor::DefaultDirectRateLimiter;
+/// A token bucket: up to `per_minute` at once, refilled at `per_minute` a minute.
+pub struct Limiter {
+    per_minute: f64,
+    state: std::sync::Mutex<(f64, std::time::Instant)>,
+}
+
+impl Limiter {
+    fn new(per_minute: u32) -> Self {
+        let per_minute = f64::from(per_minute.max(1));
+        Self { per_minute, state: std::sync::Mutex::new((per_minute, std::time::Instant::now())) }
+    }
+
+    fn allow(&self) -> bool {
+        self.allow_at(std::time::Instant::now())
+    }
+
+    fn allow_at(&self, now: std::time::Instant) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let refilled = s.0 + now.saturating_duration_since(s.1).as_secs_f64() * self.per_minute / 60.0;
+        *s = (refilled.min(self.per_minute), now);
+        if s.0 >= 1.0 {
+            s.0 -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 pub struct Limits {
     token: Limiter,
@@ -34,11 +60,7 @@ pub struct Limits {
 
 impl Limits {
     pub fn new(token_per_minute: u32, register_per_minute: u32) -> Self {
-        let q = |n: u32| governor::Quota::per_minute(NonZeroU32::new(n.max(1)).unwrap_or(NonZeroU32::MIN));
-        Self {
-            token: governor::RateLimiter::direct(q(token_per_minute)),
-            register: governor::RateLimiter::direct(q(register_per_minute)),
-        }
+        Self { token: Limiter::new(token_per_minute), register: Limiter::new(register_per_minute) }
     }
 }
 
@@ -136,7 +158,7 @@ pub fn redirect_uri_ok(u: &str) -> bool {
 }
 
 pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
-    if s.oauth.register.check().is_err() {
+    if !s.oauth.register.allow() {
         return too_many();
     }
     let Ok(Value::Object(mut req)) = serde_json::from_slice::<Value>(&body) else {
@@ -618,7 +640,7 @@ fn parse_form(body: &[u8]) -> Result<BTreeMap<String, String>, Response<Body>> {
 }
 
 pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
-    if s.oauth.token.check().is_err() {
+    if !s.oauth.token.allow() {
         return too_many();
     }
     let form = match parse_form(&body) {
@@ -795,6 +817,23 @@ mod tests {
         ] {
             assert!(!resource_ok(o, bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn limiter_refills_at_its_rate() {
+        let l = Limiter::new(2);
+        let t = std::time::Instant::now();
+        assert!(l.allow_at(t) && l.allow_at(t), "a burst of the full rate");
+        assert!(!l.allow_at(t));
+        assert!(!l.allow_at(t + Duration::from_secs(29)), "one more after half a minute, not before");
+        assert!(l.allow_at(t + Duration::from_secs(31)));
+        assert!(!l.allow_at(t + Duration::from_secs(31)));
+        // an idle limiter fills only to its burst
+        let later = t + Duration::from_secs(3600);
+        assert!(l.allow_at(later) && l.allow_at(later) && !l.allow_at(later));
+        // 0 is taken as 1 a minute, as before
+        let z = Limiter::new(0);
+        assert!(z.allow_at(t) && !z.allow_at(t));
     }
 
     #[test]

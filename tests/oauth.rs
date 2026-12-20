@@ -648,7 +648,7 @@ async fn admin_api() {
     assert_eq!(before["keys"].as_array().unwrap().len() + 1, after["keys"].as_array().unwrap().len());
     let echo: Value = client().get(n.url("/x")).bearer_auth(&user_token).send().await.unwrap().json().await.unwrap();
     let jwt = echo["headers"]["nauth-jwt-assertion"][0].as_str().unwrap();
-    assert_eq!(jsonwebtoken::decode_header(jwt).unwrap().kid.unwrap(), r["kid"].as_str().unwrap());
+    assert_eq!(nauth::jwt::decode_header(jwt).unwrap().kid.unwrap(), r["kid"].as_str().unwrap());
     n.shutdown().await;
 }
 

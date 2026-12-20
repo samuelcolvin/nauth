@@ -37,6 +37,56 @@ fn map(e: object_store::Error) -> StoreError {
 /// How long an unknown path is remembered as missing.
 const MISSING_TTL: Duration = Duration::from_secs(5);
 
+/// How many records each cache holds.
+const CACHE_ENTRIES: usize = 100_000;
+
+/// Values kept for a fixed time. When full it drops what has expired, and everything if that is not enough:
+/// that costs only reads from the store.
+#[derive(Clone)]
+struct Cache<V> {
+    ttl: Duration,
+    cap: usize,
+    map: Arc<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, V)>>>,
+}
+
+impl<V: Clone> Cache<V> {
+    fn new(ttl: Duration, cap: usize) -> Self {
+        Self { ttl, cap, map: Arc::default() }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, (std::time::Instant, V)>> {
+        self.map.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn get(&self, key: &str) -> Option<V> {
+        let mut m = self.lock();
+        match m.get(key) {
+            Some((until, v)) if *until > std::time::Instant::now() => Some(v.clone()),
+            Some(_) => {
+                m.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn insert(&self, key: &str, value: V) {
+        let now = std::time::Instant::now();
+        let mut m = self.lock();
+        if m.len() >= self.cap && !m.contains_key(key) {
+            m.retain(|_, (until, _)| *until > now);
+            if m.len() >= self.cap {
+                m.clear();
+            }
+        }
+        m.insert(key.to_string(), (now + self.ttl, value));
+    }
+
+    fn remove(&self, key: &str) {
+        self.lock().remove(key);
+    }
+}
+
 /// A version to update against.
 #[derive(Debug, Clone)]
 pub struct Version(UpdateVersion);
@@ -46,8 +96,8 @@ pub struct Store {
     inner: Arc<dyn ObjectStore>,
     /// the local directory store has no update-if-unchanged
     local: bool,
-    found: moka::future::Cache<String, Bytes>,
-    missing: moka::future::Cache<String, ()>,
+    found: Cache<Bytes>,
+    missing: Cache<()>,
     cache: bool,
 }
 
@@ -96,18 +146,15 @@ impl Store {
         Self {
             inner,
             local,
-            found: moka::future::Cache::builder()
-                .max_capacity(100_000)
-                .time_to_live(cache_ttl.max(Duration::from_millis(1)))
-                .build(),
-            missing: moka::future::Cache::builder().max_capacity(100_000).time_to_live(MISSING_TTL).build(),
+            found: Cache::new(cache_ttl, CACHE_ENTRIES),
+            missing: Cache::new(MISSING_TTL, CACHE_ENTRIES),
             cache,
         }
     }
 
-    async fn forget(&self, path: &str) {
-        self.found.invalidate(path).await;
-        self.missing.invalidate(path).await;
+    fn forget(&self, path: &str) {
+        self.found.remove(path);
+        self.missing.remove(path);
     }
 
     async fn fetch(&self, path: &str) -> Result<Option<(Bytes, Version)>, StoreError> {
@@ -128,23 +175,23 @@ impl Store {
     /// Reads a record, through the cache.
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>, StoreError> {
         if self.cache {
-            if let Some(b) = self.found.get(path).await {
+            if let Some(b) = self.found.get(path) {
                 return Self::decode(path, &b).map(Some);
             }
-            if self.missing.get(path).await.is_some() {
+            if self.missing.get(path).is_some() {
                 return Ok(None);
             }
         }
         match self.fetch(path).await? {
             Some((b, _)) => {
                 if self.cache {
-                    self.found.insert(path.to_string(), b.clone()).await;
+                    self.found.insert(path, b.clone());
                 }
                 Self::decode(path, &b).map(Some)
             }
             None => {
                 if self.cache {
-                    self.missing.insert(path.to_string(), ()).await;
+                    self.missing.insert(path, ());
                 }
                 Ok(None)
             }
@@ -166,7 +213,7 @@ impl Store {
 
     async fn put_mode(&self, path: &str, payload: PutPayload, mode: PutMode) -> Result<(), StoreError> {
         let r = self.inner.put_opts(&Path::from(path), payload, PutOptions::from(mode)).await;
-        self.forget(path).await;
+        self.forget(path);
         r.map(|_| ()).map_err(map)
     }
 
@@ -194,7 +241,7 @@ impl Store {
 
     pub async fn delete(&self, path: &str) -> Result<(), StoreError> {
         let r = self.inner.delete(&Path::from(path)).await;
-        self.forget(path).await;
+        self.forget(path);
         match r {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(map(e)),
@@ -358,6 +405,26 @@ mod tests {
         let s = Store::open("memory://", &[], Duration::from_secs(1)).unwrap();
         s.probe().await.unwrap();
         assert!(!s.local);
+    }
+
+    #[tokio::test]
+    async fn cache_expires_and_stays_bounded() {
+        let c = Cache::new(Duration::from_millis(50), 3);
+        c.insert("a", 1);
+        assert_eq!(c.get("a"), Some(1));
+        c.remove("a");
+        assert_eq!(c.get("a"), None);
+        c.insert("a", 1);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(c.get("a"), None, "expired");
+        for k in ["a", "b", "c"] {
+            c.insert(k, 1);
+        }
+        c.insert("c", 2);
+        assert_eq!(c.lock().len(), 3, "replacing a key does not evict");
+        c.insert("d", 1);
+        assert!(c.lock().len() <= 3);
+        assert_eq!(c.get("d"), Some(1));
     }
 
     #[tokio::test]

@@ -483,22 +483,18 @@ async fn google(
 ) -> Result<Verified, String> {
     let t = exchange(s, p, code, redirect_uri, &st.verifier).await?;
     let id_token = t.id_token.ok_or("no id_token")?;
-    let header = jsonwebtoken::decode_header(&id_token).map_err(|e| e.to_string())?;
-    if header.alg != jsonwebtoken::Algorithm::RS256 {
+    let header = crate::jwt::decode_header(&id_token)?;
+    if header.alg != "RS256" {
         return Err(format!("unexpected algorithm {:?}", header.alg));
     }
     let kid = header.kid.ok_or("no kid")?;
     let jwk = s.login.google_keys.find(&s.login.http, &p.keys_url, &kid).await?;
     let (Some(n), Some(e)) = (jwk["n"].as_str(), jwk["e"].as_str()) else { return Err("bad key".into()) };
-    let key = jsonwebtoken::DecodingKey::from_rsa_components(n, e).map_err(|e| e.to_string())?;
-    let mut v = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
-    v.set_audience(&[&p.client_id]);
     // Google uses both spellings of its issuer
-    let bare = p.issuer.trim_start_matches("https://").to_string();
-    v.set_issuer(&[p.issuer.as_str(), bare.as_str()]);
-    v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-    v.leeway = 60;
-    let c = jsonwebtoken::decode::<GoogleClaims>(&id_token, &key, &v).map_err(|e| e.to_string())?.claims;
+    let bare = p.issuer.trim_start_matches("https://");
+    let expect = crate::jwt::Expect { issuers: &[p.issuer.as_str(), bare], audience: &p.client_id, leeway: 60 };
+    let claims = crate::jwt::verify(&id_token, n, e, &expect, now())?;
+    let c: GoogleClaims = serde_json::from_value(claims).map_err(|e| format!("the ID token's claims: {e}"))?;
     if !c.nonce.as_deref().is_some_and(|n| crate::crypto::eq(n, &st.nonce)) {
         return Err("nonce mismatch".into());
     }

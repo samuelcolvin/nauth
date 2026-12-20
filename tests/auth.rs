@@ -3,7 +3,6 @@
 mod common;
 
 use common::*;
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use nauth::keys::Kind;
 use nauth::model::Cred;
 use nauth::ops::NewUser;
@@ -32,13 +31,10 @@ async fn get(n: &Nauth, path: &str, bearer: Option<&str>) -> reqwest::Response {
 
 async fn verify(n: &Nauth, jwt: &str) -> Value {
     let jwks: Value = client().get(n.url("/.nauth/jwks.json")).send().await.unwrap().json().await.unwrap();
-    let kid = decode_header(jwt).unwrap().kid.unwrap();
+    let kid = nauth::jwt::decode_header(jwt).unwrap().kid.unwrap();
     let k = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == kid.as_str()).unwrap();
-    let key = DecodingKey::from_rsa_components(k["n"].as_str().unwrap(), k["e"].as_str().unwrap()).unwrap();
-    let mut v = Validation::new(Algorithm::RS256);
-    v.set_issuer(&[&n.origin]);
-    v.set_audience(&[&n.origin]);
-    decode::<Value>(jwt, &key, &v).unwrap().claims
+    let expect = nauth::jwt::Expect { issuers: &[&n.origin], audience: &n.origin, leeway: 0 };
+    nauth::jwt::verify(jwt, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, nauth::model::now()).unwrap()
 }
 
 fn jwt_of(echo: &Value) -> Option<String> {

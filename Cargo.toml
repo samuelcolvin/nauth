@@ -17,18 +17,14 @@ axum = { version = "0.8", default-features = false, features = ["http1", "http2"
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
-dotenvy = "0.15"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-governor = "0.10"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1.13", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "server-graceful", "client-legacy", "http1", "http2"] }
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 logfire = { version = "0.15", default-features = false, features = ["export-http-protobuf", "tls-aws-lc"] }
 minijinja = { version = "3.1", default-features = false, features = ["builtins", "serde", "debug", "multi_template"] }
-moka = { version = "0.12", features = ["future"] }
 object_store = { version = "0.14.3", features = ["aws", "gcp", "azure"] }
 opentelemetry = "0.33"
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime"] }
@@ -40,7 +36,7 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1.54", features = ["full"] }
 tokio-util = "0.7"
-toml = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.34"
