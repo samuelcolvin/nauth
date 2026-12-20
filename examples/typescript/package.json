@@ -1,0 +1,7 @@
+{
+  "name": "nauth-example",
+  "private": true,
+  "type": "module",
+  "dependencies": { "jose": "^6" },
+  "devDependencies": { "tsx": "^4" }
+}

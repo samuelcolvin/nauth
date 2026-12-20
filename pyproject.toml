@@ -1,0 +1,35 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "nauth"
+description = "An identity-aware reverse proxy: sign-in, OAuth 2.1 and MCP authorization in front of one web application"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+authors = [{ name = "Samuel Colvin" }]
+keywords = ["proxy", "oauth", "authentication", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Rust",
+    "Topic :: Internet :: Proxy Servers",
+    "Topic :: Security",
+]
+dynamic = ["version"]
+
+[project.urls]
+Source = "https://github.com/samuelcolvin/nauth"
+
+[tool.maturin]
+# the wheel carries the nauth binary and nothing else: `uv tool install nauth`, `uvx nauth serve`
+bindings = "bin"
+strip = true
+include = [{ path = "LICENSE", format = "sdist" }]
+exclude = ["spikes/**", "tests/**"]

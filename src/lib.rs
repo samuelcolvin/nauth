@@ -19,6 +19,7 @@ pub mod proxy;
 pub mod scim;
 pub mod server;
 pub mod store;
+pub mod sweep;
 pub mod telemetry;
 pub mod tls;
 pub mod upstream;

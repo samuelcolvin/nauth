@@ -1,0 +1,18 @@
+# An example configuration; see the README for every setting.
+[site]
+url = "http://localhost:8080"
+listen = "127.0.0.1:8080"
+public_paths = ["/public/"]
+
+[upstream]
+command = ["uv", "run", "examples/python/app.py"]
+processes = 2
+
+[store]
+url = "file:///tmp/nauth-example"
+
+[signup]
+mode = "invite"
+
+[pages]
+name = "Example"

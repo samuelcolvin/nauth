@@ -146,7 +146,11 @@ pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
             a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()
         }
         _ => {
-            return oauth_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri", "redirect_uris must list 1 to 10 URIs");
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_redirect_uri",
+                "redirect_uris must list 1 to 10 URIs",
+            );
         }
     };
     if uris.len() != req["redirect_uris"].as_array().map_or(0, Vec::len) || !uris.iter().all(|u| redirect_uri_ok(u)) {

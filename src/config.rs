@@ -358,7 +358,7 @@ pub enum Upstream {
     Command { argv: Vec<String>, processes: usize },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Provider {
     pub client_id: String,
     pub client_secret: String,
@@ -408,8 +408,8 @@ pub struct Limits {
     pub registrations_per_minute: u32,
 }
 
-/// The configuration, resolved and checked.
-#[derive(Debug, Clone)]
+/// The configuration, resolved and checked. `Debug` leaves out every secret.
+#[derive(Clone)]
 pub struct Config {
     pub site: Site,
     pub listen: SocketAddr,
@@ -431,10 +431,44 @@ pub struct Config {
     pub secret: Option<zeroize::Zeroizing<String>>,
 }
 
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provider")
+            .field("client_id", &self.client_id)
+            .field("authorize_url", &self.authorize_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("site", &self.site)
+            .field("listen", &self.listen)
+            .field("public_paths", &self.public_paths)
+            .field("upstream", &self.upstream)
+            .field("store_url", &self.store_url)
+            .field("store_options", &self.store_options.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .field("signup_mode", &self.signup_mode)
+            .field("google", &self.google)
+            .field("github", &self.github)
+            .field("lifetimes", &self.lifetimes)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The `NAUTH_*` variables: the real environment, then a `.env` file underneath it.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct Env {
     vars: BTreeMap<String, String>,
+}
+
+/// Names only: the values are credentials.
+impl std::fmt::Debug for Env {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.vars.keys()).finish()
+    }
 }
 
 impl Env {
@@ -769,6 +803,23 @@ url = "memory://"
     fn upstream_both_refused() {
         let text = MIN.replace("url = \"http://127.0.0.1:9000\"", "url = \"http://127.0.0.1:9000\"\ncommand = [\"x\"]");
         assert!(parse(&text).is_err());
+    }
+
+    #[test]
+    fn debug_has_no_secrets() {
+        let env = Env::from_map(BTreeMap::from([
+            ("NAUTH_SECRET".to_string(), "a-root-secret-that-is-long-enough-for-nauth".to_string()),
+            ("NAUTH_GOOGLE_CLIENT_SECRET".to_string(), "google-client-secret".to_string()),
+            ("NAUTH_STORE_SECRET_ACCESS_KEY".to_string(), "store-secret-key".to_string()),
+            ("NAUTH_LOGFIRE_TOKEN".to_string(), "logfire-write-token".to_string()),
+        ]));
+        let text = format!("{MIN}\n[login.google]\nclient_id = \"abc\"\n");
+        let c = Config::parse(&text, Path::new("nauth.toml"), &env).unwrap();
+        let d = format!("{c:?} {env:?}");
+        for secret in ["a-root-secret", "google-client-secret", "store-secret-key", "logfire-write-token"] {
+            assert!(!d.contains(secret), "{secret} in {d}");
+        }
+        assert!(d.contains("abc"));
     }
 
     #[test]

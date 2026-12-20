@@ -1,0 +1,248 @@
+# nauth
+
+nauth is a reverse proxy that signs people in before they reach your application.
+It protects one site: browsers sign in with Google or GitHub, and API and MCP clients use bearer tokens or OAuth 2.1.
+Each request reaches the application with a signed JWT that says who sent it.
+
+```
+browser / MCP client / curl  ->  nauth  ->  your application
+                                   |
+                                   +-> object store (S3, GCS, Azure or a directory)
+```
+
+nauth only authenticates.
+Which user may do what is left to the application, which reads the user from the JWT.
+
+## Install
+
+```bash
+cargo install nauth
+uv tool install nauth          # the same binary, from PyPI
+docker pull ghcr.io/samuelcolvin/nauth
+```
+
+## Quick start
+
+```bash
+export NAUTH_SECRET=$(nauth secret)          # keep this; it is the root of every key
+nauth -c examples/nauth.toml check
+nauth -c examples/nauth.toml users add ada@example.com
+nauth -c examples/nauth.toml tokens create ada@example.com --name laptop
+nauth -c examples/nauth.toml serve
+curl -H "Authorization: Bearer nauth_token_..." http://localhost:8080/
+```
+
+`examples/nauth.toml` runs `examples/python/app.py` as the upstream, which prints the identity it was given.
+
+## What the application receives
+
+Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 JWT (RFC 9068, `typ: at+jwt`):
+
+```json
+{
+  "iss": "https://app.example.com",
+  "aud": "https://app.example.com",
+  "sub": "0197c3a2-7d1e-7c53-b1a4-6f0e2d9b8a11",
+  "exp": 1798000060,
+  "client_id": "nauth-session",
+  "email": "ada@example.com",
+  "email_verified": true,
+  "name": "Ada Lovelace",
+  "nauth_via": "session"
+}
+```
+
+- `sub` is the user's id, which stays the same when their email changes.
+  For a client-credentials token `sub` is the client id and there are no person claims.
+- `nauth_via` is `session`, `token`, `oauth` or `link`. `nauth_link` holds a temporary link's JSON.
+- The JWT lasts 60 seconds. On a public path with no credential the header is absent.
+
+The application must verify the JWT: RS256 only, the key from `https://<site>/.nauth/jwks.json` matching the
+header's `kid`, `iss` and `aud` equal to the site URL, and `exp` in the future.
+When nauth runs the application, it sets `NAUTH_JWKS_URL` (on loopback) and `NAUTH_ISSUER`.
+[`examples/python/app.py`](examples/python/app.py) and [`examples/typescript/app.ts`](examples/typescript/app.ts) do
+this in about twenty lines each.
+
+Before forwarding, nauth removes `Authorization`, any client-sent `Nauth-Jwt-Assertion`, the `auth` query
+parameter, its own cookies, hop-by-hop headers and every `X-Forwarded-*` and `Forwarded` header.
+It then sets `X-Forwarded-Proto` and `X-Forwarded-Host` from `site.url`, `X-Forwarded-For` to the connection's
+address, and `traceparent`.
+The upstream cannot set a cookie named `__Host-nauth*`.
+
+## Credentials
+
+| How it is sent                  | Kind                    | Created by                              |
+| ------------------------------- | ----------------------- | --------------------------------------- |
+| `__Host-nauth` cookie           | session                 | signing in with Google or GitHub        |
+| `Authorization: Bearer`         | static token            | `nauth tokens create`, or the admin API |
+| `Authorization: Bearer`         | OAuth access token      | the OAuth flow (MCP clients)            |
+| `?auth=` query parameter        | temporary link          | `nauth links create`, or the admin API  |
+
+Every key has the form `nauth_<kind>_<id>.<secret>`.
+The store holds the record at `cred/<kind>/<id>.json` with an HMAC of the secret, keyed from `NAUTH_SECRET`.
+Someone who can read the store gets no usable key, and someone who can write it cannot make one.
+Each place accepts only its own kinds: a link does not work as a bearer token, and a token does not work in a URL.
+
+A credential that is present but invalid gets 401, on public paths too.
+The one exception is a stale session cookie, which is cleared and treated as absent.
+With no credential, a private path gets a 302 to the sign-in page for a browser page load
+(`Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`).
+Anything else gets a 401 with `WWW-Authenticate: Bearer resource_metadata=...`, which starts an MCP client's OAuth flow.
+
+WebSockets and streaming responses (server-sent events) pass through unbuffered.
+nauth rechecks the credential once a minute on connections that stay open, and closes them once it is revoked.
+
+## Signing in
+
+`[signup] mode` sets who may sign in:
+
+- `invite`: only users that already exist (`nauth users add`, or SCIM).
+- `domains`: as `invite`, and a Google sign-in whose Workspace domain (`hd`) is in `signup.domains` creates the user.
+- `open`: any verified email creates a user.
+
+Both methods sign in the user with that email, and only verified emails count.
+Sessions last 30 days by default and end at `POST /.nauth/logout`.
+
+Register a Google OAuth client with the redirect URI `https://<site>/.nauth/login/google/callback` and a GitHub
+OAuth app with `https://<site>/.nauth/login/github/callback`.
+
+## OAuth and MCP
+
+nauth is the authorization server for its own site.
+MCP clients (tested with Claude Code, Codex, claude.ai and ChatGPT) find it from the 401 and register themselves
+(RFC 7591).
+A registered client is always public and can never hold a scope.
+Every authorization shows an Allow page naming the client and the host it will redirect to, and nothing is remembered.
+
+- Authorization code with PKCE `S256` (required), refresh tokens that rotate on every use, and client credentials.
+- Reusing a code or an old refresh token revokes every token in its chain.
+- `resource` (RFC 8707) must be the site URL or a URL under it.
+- Revocation is at `/.nauth/oauth/revoke` (RFC 7009).
+
+## Administration
+
+The CLI writes the store directly, with the same `NAUTH_*` variables as the server.
+The HTTP API under `/.nauth/` makes the same changes through the same code.
+
+```bash
+nauth users add|list|show|deactivate|activate|remove
+nauth tokens create|list|revoke
+nauth admins add|list|remove        # OAuth clients with the nauth:admin scope
+nauth clients add|list|remove       # service clients, optionally with nauth:links
+nauth sessions list|revoke
+nauth links create|list|revoke
+nauth keys list|rotate
+nauth sweep
+```
+
+Over HTTP, an admin exchanges its client id and secret at `/.nauth/oauth/token` (`grant_type=client_credentials`)
+for a one-hour token, then calls:
+
+| Endpoint                          | Methods                                     |
+| --------------------------------- | ------------------------------------------- |
+| `/.nauth/admin/tokens`            | `GET`, `POST`; `DELETE /{id}`               |
+| `/.nauth/admin/admins`            | `GET`, `POST`; `DELETE /{name}`             |
+| `/.nauth/admin/clients`           | `GET`, `POST`; `DELETE /{client_id}`        |
+| `/.nauth/admin/sessions?user=`    | `GET`, `DELETE`; `DELETE /{kind}/{id}`      |
+| `/.nauth/admin/links`             | `GET`, `POST` (also `nauth:links`); `DELETE /{id}` |
+| `/.nauth/admin/keys`              | `GET`; `POST /rotate`                       |
+| `/.nauth/scim/v2/Users`           | SCIM 2.0: create, read, replace, `PATCH` of `active`, delete, `userName eq` |
+
+Deactivating or deleting a user revokes everything they hold.
+No endpoint or command accepts a secret chosen by the caller: nauth generates every secret and shows it once.
+
+### Temporary links
+
+```bash
+nauth links create ada@example.com /reports/q3.pdf --expires 1h --data '{"mode": "view"}'
+```
+
+This prints `https://app.example.com/reports/q3.pdf?auth=nauth_link_...`.
+The link works only on that path, or under it with `--prefix`, and only for `GET` and `HEAD` unless `--method` adds
+others.
+Every link must expire, within `lifetimes.link_max` (7 days by default).
+nauth removes the parameter before forwarding, and its responses carry `Referrer-Policy: no-referrer`.
+
+## Configuration
+
+Settings go in `nauth.toml`, which holds no secret and can be committed:
+
+```toml
+[site]
+url = "https://app.example.com"        # scheme and host come only from here
+listen = "0.0.0.0:8080"
+public_paths = ["/public/", "/healthz"] # "/x/" matches under it; "/x" matches /x and /x/...
+
+[upstream]
+command = ["uv", "run", "server.py"]   # or: url = "http://127.0.0.1:9000"
+processes = 2
+
+[store]
+url = "s3://my-bucket/nauth"           # gs://..., az://..., file:///var/lib/nauth
+
+[signup]
+mode = "domains"
+domains = ["example.com"]
+
+[login.google]
+client_id = "..."
+
+[login.github]
+client_id = "..."
+
+[lifetimes]                             # the defaults
+session = "30d"
+access_token = "1h"
+refresh_token = "30d"
+identity_jwt = "60s"
+cache = "30s"                           # how long a change takes to reach other instances
+link_max = "7d"
+
+[pages]
+name = "Example"
+accent = "#4f46e5"
+# logo = "https://example.com/logo.svg"
+# dir = "./pages"                       # templates here replace the built-in ones of the same name
+```
+
+Secrets come from `NAUTH_*` environment variables, or from `--env-file`, which may hold only `NAUTH_*` keys:
+
+| Variable                     | For                                                         |
+| ---------------------------- | ----------------------------------------------------------- |
+| `NAUTH_SECRET`               | key hashing, signing-key encryption, sign-in state (32+ chars) |
+| `NAUTH_STORE_*`              | the store's credentials, e.g. `NAUTH_STORE_ACCESS_KEY_ID`   |
+| `NAUTH_GOOGLE_CLIENT_SECRET` | Google sign-in                                              |
+| `NAUTH_GITHUB_CLIENT_SECRET` | GitHub sign-in                                              |
+| `NAUTH_LOGFIRE_TOKEN`        | sending nauth's traces to Logfire                           |
+
+No `NAUTH_*` variable reaches a process nauth runs.
+Traces also go to any OpenTelemetry collector set in `[otel]` or `OTEL_EXPORTER_OTLP_ENDPOINT`.
+
+At start, `nauth serve` and `nauth check` test that the store enforces conditional writes, and refuse to run if it
+does not.
+GCS through its S3-compatible API ignores them, so use a `gs://` URL for GCS.
+
+nauth verifies outbound TLS with the operating system's certificates.
+In a minimal container image, install `ca-certificates`.
+
+## Running the application
+
+With `command`, nauth starts `processes` copies, each with `PORT` set to a free loopback port, and sends requests to
+them in turn.
+A copy that exits is restarted, with a longer delay each time it keeps failing.
+On `SIGTERM` nauth stops accepting, waits up to 30 seconds for requests in flight, sends `SIGTERM` to the copies and
+kills any still running after 10 seconds.
+
+## Development
+
+```bash
+make            # fmt, pedantic clippy, nextest, cargo deny
+make cov        # coverage with cargo llvm-cov
+make mutants    # cargo-mutants over the crate
+```
+
+`plan.md` is the design; `spikes/` holds the phase 0 experiments and what the OAuth clients actually sent.
+
+## Licence
+
+MIT

@@ -59,6 +59,8 @@ pub enum Command {
     /// The keys that sign the identity JWT
     #[command(subcommand)]
     Keys(KeysCmd),
+    /// Remove expired keys, stale client registrations and retired signing keys (serve does this itself)
+    Sweep,
 }
 
 #[derive(Debug, Subcommand)]
@@ -248,6 +250,10 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Clients(c) => clients(&ops(&config)?, c).await,
         Command::Sessions(c) => sessions(&ops(&config)?, c).await,
         Command::Links(c) => links(&config, c).await,
+        Command::Sweep => {
+            json(&crate::sweep::sweep(&ops(&config)?, crate::model::now()).await.map_err(other)?);
+            Ok(())
+        }
     }
 }
 
@@ -488,6 +494,7 @@ pub async fn run_server(
         .map_err(other)?,
     );
     let auth = Arc::new(Auth { ops: Ops::new(store, secrets), signer });
+    tokio::spawn(crate::sweep::run(auth.ops.clone(), stop.clone()));
     let stop_children = CancellationToken::new();
     let (upstreams, children) = match &config.upstream {
         Upstream::Url(u) => {
