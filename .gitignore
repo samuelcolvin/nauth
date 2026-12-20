@@ -2,3 +2,4 @@
 /.spike-secrets
 /spikes/*/target
 /mutants.out*
+/.logfire
