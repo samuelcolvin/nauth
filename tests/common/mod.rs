@@ -114,7 +114,16 @@ pub async fn nauth_private(upstream_addr: SocketAddr, extra: &str) -> Nauth {
     nauth_with(&format!("url = \"http://{upstream_addr}\""), &["/public/", "/healthz"], extra, BTreeMap::new()).await
 }
 
+/// Sends nauth's log to the test's captured output, which nextest prints when the test fails.
+fn log_to_test_output() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "nauth=info".into()))
+        .with_test_writer()
+        .try_init();
+}
+
 pub async fn nauth_with(upstream: &str, public: &[&str], extra: &str, mut env: BTreeMap<String, String>) -> Nauth {
+    log_to_test_output();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
