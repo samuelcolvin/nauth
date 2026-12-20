@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in</title>
+<style>
+:root { color-scheme: light dark; --accent: #6d5efc; --bg: #fff; --fg: #0a0a0a; --muted: #737373; --line: #e5e5e5;
+  --btn: #fff; --btn-hover: #f5f5f5; --dot: 10 10 10;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+@media (prefers-color-scheme: dark) { :root { --bg: #0a0a0a; --fg: #fafafa; --muted: #a1a1a1; --line: #262626;
+  --btn: #0f0f0f; --btn-hover: #1a1a1a; --dot: 255 255 255; } }
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; display: grid; place-items: center; padding: 24px; background: var(--bg); color: var(--fg);
+  overflow: hidden; -webkit-font-smoothing: antialiased; }
+#bg { position: fixed; inset: 0; width: 100%; height: 100%; }
+main { position: relative; z-index: 1; width: 100%; max-width: 340px; text-align: center; animation: in .5s ease-out both; }
+@keyframes in { from { opacity: 0; transform: translateY(6px); } }
+main::before { content: ""; position: absolute; inset: -56px -90px; z-index: -1; pointer-events: none;
+  background: radial-gradient(closest-side, var(--bg) 50%, transparent); }
+.mark { display: inline-grid; place-items: center; width: 36px; height: 36px; margin-bottom: 16px; border-radius: 9px;
+  font-size: 15px; font-weight: 600; background: var(--btn); border: 1px solid var(--line); }
+h1 { margin: 0 0 6px; font-size: 22px; line-height: 1.2; letter-spacing: -.02em; font-weight: 600; }
+.sub { margin: 0 0 26px; font-size: 14px; color: var(--muted); }
+ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.idp { display: flex; align-items: center; justify-content: center; gap: 10px; height: 40px; border-radius: 8px;
+  font-size: 14px; font-weight: 500; color: inherit; text-decoration: none; background: var(--btn);
+  border: 1px solid var(--line); transition: background .15s, border-color .15s, opacity .2s; }
+.idp:hover { background: var(--btn-hover); border-color: color-mix(in srgb, var(--fg) 28%, var(--line)); }
+.idp:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+.idp svg { width: 16px; height: 16px; }
+.idp .spin { display: none; width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--line);
+  border-top-color: var(--fg); animation: spin .7s linear infinite; }
+@keyframes spin { to { transform: rotate(1turn); } }
+.going .idp:not(.chosen) { opacity: .4; pointer-events: none; }
+.going .chosen svg { display: none; } .going .chosen .spin { display: block; }
+footer { margin-top: 26px; font-size: 12px; color: var(--muted); }
+footer a { color: inherit; text-underline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) { main { animation: none; } }
+.settled main { animation: none; }
+
+main::before { display: none; }
+.haze { position: fixed; inset: -20%; pointer-events: none; }
+.haze i { position: absolute; border-radius: 50%; filter: blur(90px); }
+.haze i:nth-child(1) { left: 28%; top: 8%; width: 44%; height: 46%;
+  background: color-mix(in srgb, var(--accent) 11%, transparent); animation: drift1 26s ease-in-out infinite alternate; }
+.haze i:nth-child(2) { left: 46%; top: 44%; width: 36%; height: 40%; background: rgb(var(--dot) / 5%);
+  animation: drift2 34s ease-in-out infinite alternate; }
+@keyframes drift1 { to { transform: translate(9%, 7%) scale(1.12); } }
+@keyframes drift2 { to { transform: translate(-12%, -9%) scale(.9); } }
+.grain { position: fixed; inset: 0; pointer-events: none; opacity: .16;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .5 0 0 0 0 .5 0 0 0 0 .5 0 0 0 .55 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"); }
+@media (prefers-reduced-motion: reduce) { .haze i { animation: none; } }
+</style>
+</head>
+<body>
+<div class="haze"><i></i><i></i></div><div class="grain"></div>
+<main>
+  <div class="mark" data-initial>E</div>
+  <h1>Sign in to <span data-site>Example</span></h1>
+  <p class="sub">to continue to <span data-host>app.example.com</span></p>
+  <ul>
+    <li><a class="idp" href="#" data-name="Google"><svg viewBox="0 0 48 48" width="18" height="18" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg><span class="spin"></span>Continue with Google</a></li>
+    <li><a class="idp" href="#" data-name="GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg><span class="spin"></span>Continue with GitHub</a></li>
+  </ul>
+  <footer>Secured by <a href="#">nauth</a></footer>
+</main>
+<script>
+const root = document.documentElement, qs = new URLSearchParams(location.search);
+const site = qs.get('name') || 'Example', host = qs.get('host') || 'app.example.com';
+if (qs.get('accent')) root.style.setProperty('--accent', qs.get('accent'));
+if (qs.has('settled')) root.classList.add('settled');
+document.querySelectorAll('[data-site]').forEach(e => e.textContent = site);
+document.querySelectorAll('[data-host]').forEach(e => e.textContent = host);
+document.querySelectorAll('[data-initial]').forEach(e => e.textContent = site.trim()[0].toUpperCase());
+document.title = 'Sign in - ' + site;
+const css = n => getComputedStyle(root).getPropertyValue(n).trim();
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const P = { x: -9999, y: -9999 };
+addEventListener('pointermove', e => { P.x = e.clientX; P.y = e.clientY; });
+document.addEventListener('pointerleave', () => { P.x = P.y = -9999; });
+for (const a of document.querySelectorAll('.idp')) a.addEventListener('click', e => {
+  e.preventDefault();                 // the mockup stays on the page; nauth would navigate here
+  a.classList.add('chosen'); document.body.classList.add('going');
+  setTimeout(() => { a.classList.remove('chosen'); document.body.classList.remove('going'); }, 1800);
+});
+function canvas2d(draw) {
+  const c = document.getElementById('bg'), x = c.getContext('2d'); let W = 0, H = 0;
+  const fit = () => { const d = Math.min(devicePixelRatio, 2); W = c.clientWidth; H = c.clientHeight;
+    c.width = W * d; c.height = H * d; x.setTransform(d, 0, 0, d, 0, 0); };
+  fit(); addEventListener('resize', fit);
+  const frame = now => { x.clearRect(0, 0, W, H); draw(x, W, H, now / 1000); if (!still) requestAnimationFrame(frame); };
+  requestAnimationFrame(frame);
+}
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const vnoise = (x, y) => { const i = Math.floor(x), j = Math.floor(y); let f = x - i, g = y - j;
+  f = f * f * (3 - 2 * f); g = g * g * (3 - 2 * g);
+  return (hash(i, j) * (1 - f) + hash(i + 1, j) * f) * (1 - g) + (hash(i, j + 1) * (1 - f) + hash(i + 1, j + 1) * f) * g; };
+</script>
+</body>
+</html>

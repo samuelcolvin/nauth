@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>nauth sign-in: quiet options</title>
+<style>
+body { margin: 0; padding: 28px 32px 60px; font-family: system-ui, sans-serif; background: #111114; color: #eee; }
+h1 { margin: 0 0 6px; font-size: 22px; } .lead { margin: 0 0 18px; color: #9a9aa6; max-width: 70ch; line-height: 1.5; }
+.bar { position: sticky; top: 0; z-index: 9; display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 12px 0;
+  margin-bottom: 18px; background: #111114; border-bottom: 1px solid #26262c; font-size: 14px; }
+.bar input[type=text] { background: #1b1b20; border: 1px solid #2c2c33; color: #eee; padding: 7px 10px; border-radius: 8px; width: 150px; }
+.bar button { background: #1b1b20; border: 1px solid #2c2c33; color: #eee; padding: 7px 12px; border-radius: 8px; cursor: pointer; }
+.bar button.on { border-color: #888; }
+.sw { width: 22px; height: 22px; border-radius: 50%; border: 2px solid #111114; outline: 1px solid #444; cursor: pointer; padding: 0; }
+section { margin-bottom: 44px; } h2 { margin: 0 0 4px; font-size: 18px; } section p { margin: 0 0 12px; color: #9a9aa6; max-width: 80ch; line-height: 1.5; }
+iframe { display: block; width: 100%; height: 680px; border: 0; border-radius: 14px; background: #000; margin-bottom: 8px; }
+a { color: #9db4ff; font-size: 14px; }
+</style></head><body>
+<h1>nauth sign-in: quiet options</h1>
+<p class="lead">One plain form, in the style of the Vercel and Logfire sign-in pages, over four subtle backgrounds. Move the pointer over each one. The accent colour is only used in small traces.</p>
+<div class="bar">
+  <label>Site name <input type="text" id="name" value="Example"></label>
+  <span>Accent</span>
+  <span id="sws"></span>
+  <button id="dark" class="on">Dark</button><button id="light">Light</button>
+</div>
+<section><h2>Dots</h2><p>A still grid of faint dots. Dots near the pointer brighten, and a soft band of light crosses the page every few seconds.</p><iframe data-src="dots.html" title="Dots"></iframe><a data-href="dots.html" target="_blank">Open on its own</a></section>
+<section><h2>Waves</h2><p>The same grid, with slow patches of brighter dots moving across it, like cloud shadows.</p><iframe data-src="waves.html" title="Waves"></iframe><a data-href="waves.html" target="_blank">Open on its own</a></section>
+<section><h2>Grid</h2><p>Hairlines that fade out towards the edges. Now and then a short light runs along one of them.</p><iframe data-src="grid.html" title="Grid"></iframe><a data-href="grid.html" target="_blank">Open on its own</a></section>
+<section><h2>Haze</h2><p>No script at all: film grain over two very faint patches of light that drift slowly. One of them carries a trace of the accent colour.</p><iframe data-src="haze.html" title="Haze"></iframe><a data-href="haze.html" target="_blank">Open on its own</a></section>
+<script>
+const accents = ['#6d5efc', '#e5484d', '#12a594', '#f76b15', '#e93d82', '#3e63dd'];
+let accent = accents[0], scheme = 'dark';
+const sws = document.getElementById('sws');
+for (const a of accents) { const b = document.createElement('button'); b.className = 'sw'; b.style.background = a;
+  b.style.marginRight = '6px'; b.title = a; b.onclick = () => { accent = a; load(); }; sws.append(b); }
+const name = document.getElementById('name');
+function load() {
+  const q = '?name=' + encodeURIComponent(name.value || 'Example') + '&accent=' + encodeURIComponent(accent)
+    + '&host=' + encodeURIComponent((name.value || 'example').toLowerCase().replace(/[^a-z0-9]+/g, '') + '.com');
+  for (const f of document.querySelectorAll('iframe')) { f.style.colorScheme = scheme; f.src = f.dataset.src + q; }
+  for (const a of document.querySelectorAll('a[data-href]')) a.href = a.dataset.href + q;
+  document.getElementById('dark').classList.toggle('on', scheme === 'dark');
+  document.getElementById('light').classList.toggle('on', scheme === 'light');
+}
+let t; name.oninput = () => { clearTimeout(t); t = setTimeout(load, 400); };
+document.getElementById('dark').onclick = () => { scheme = 'dark'; load(); };
+document.getElementById('light').onclick = () => { scheme = 'light'; load(); };
+load();
+</script></body></html>

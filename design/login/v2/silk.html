@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in</title>
+<style>
+:root { color-scheme: light dark; --accent: #6d5efc; --bg: #f7f7fa; --fg: #0c0c12; --muted: #63636f;
+  --line: rgb(12 12 18 / 10%); --glass: rgb(255 255 255 / 62%); --hi: rgb(255 255 255 / 90%);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+@media (prefers-color-scheme: dark) { :root { --bg: #07070a; --fg: #f5f5f7; --muted: #8e8e9c;
+  --line: rgb(255 255 255 / 9%); --glass: rgb(22 22 28 / 55%); --hi: rgb(255 255 255 / 10%); } }
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; display: grid; place-items: center; padding: 24px; background: var(--bg); color: var(--fg);
+  overflow: hidden; -webkit-font-smoothing: antialiased; }
+#bg { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0; }
+.grain { position: fixed; inset: 0; z-index: 1; pointer-events: none; opacity: .22; mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"); }
+main { position: relative; z-index: 2; width: 100%; max-width: 380px; text-align: center; }
+main > * { animation: rise .7s cubic-bezier(.2, .7, .2, 1) both; }
+main > :nth-child(1) { animation-delay: .05s; } main > :nth-child(2) { animation-delay: .12s; }
+main > :nth-child(3) { animation-delay: .18s; } main > :nth-child(4) { animation-delay: .26s; }
+main > :nth-child(5) { animation-delay: .34s; } main > :nth-child(6) { animation-delay: .42s; }
+@keyframes rise { from { opacity: 0; transform: translateY(14px); filter: blur(6px); } }
+.mark { position: relative; display: inline-grid; place-items: center; width: 60px; height: 60px; margin-bottom: 22px;
+  border-radius: 18px; font-size: 26px; font-weight: 700; color: #fff; overflow: hidden;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 80%, #fff), var(--accent) 45%,
+    color-mix(in srgb, var(--accent) 65%, #000));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 45%), inset 0 -8px 16px rgb(0 0 0 / 18%),
+    0 12px 36px -10px var(--accent), 0 0 0 1px rgb(0 0 0 / 12%); }
+.mark::after { content: ""; position: absolute; inset: -40% -80%; transform: translateX(-70%) rotate(20deg);
+  background: linear-gradient(90deg, transparent 40%, rgb(255 255 255 / 55%) 50%, transparent 60%);
+  animation: sheen 5.5s ease-in-out 1.2s infinite; }
+@keyframes sheen { 0%, 60% { transform: translateX(-70%) rotate(20deg); } 100% { transform: translateX(70%) rotate(20deg); } }
+h1 { margin: 0 0 10px; font-size: 30px; line-height: 1.12; letter-spacing: -.035em; font-weight: 680; text-wrap: balance; }
+.host { display: inline-flex; align-items: center; gap: 7px; margin: 0 0 30px; padding: 5px 11px 5px 9px;
+  border-radius: 999px; font-size: 13px; color: var(--muted); background: var(--glass);
+  box-shadow: 0 0 0 1px var(--line); backdrop-filter: blur(14px); }
+.host i { width: 7px; height: 7px; border-radius: 50%; background: #34d399; box-shadow: 0 0 0 3px rgb(52 211 153 / 22%); }
+ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.idp { --x: 50%; --y: 50%; position: relative; display: flex; align-items: center; gap: 12px; height: 54px;
+  padding: 0 14px 0 18px; border-radius: 15px; color: inherit; text-decoration: none; font-size: 15px; font-weight: 560;
+  background: var(--glass); backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: inset 0 1px 0 var(--hi), 0 0 0 1px var(--line), 0 10px 30px -18px rgb(0 0 0 / 50%);
+  transition: transform .18s cubic-bezier(.2, .7, .2, 1), opacity .3s, filter .3s; }
+.idp::before { content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1.5px; opacity: 0;
+  background: radial-gradient(150px circle at var(--x) var(--y), var(--accent), transparent 72%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;
+  mask-composite: exclude; transition: opacity .25s; pointer-events: none; }
+.idp::after { content: ""; position: absolute; inset: 0; border-radius: inherit; opacity: 0; pointer-events: none;
+  background: radial-gradient(220px circle at var(--x) var(--y), color-mix(in srgb, var(--accent) 16%, transparent),
+    transparent 70%); transition: opacity .25s; }
+.idp:hover, .idp:focus-visible { transform: translateY(-1px); outline: none; }
+.idp:hover::before, .idp:hover::after, .idp:focus-visible::before, .idp:focus-visible::after { opacity: 1; }
+.idp:active { transform: scale(.985); }
+.idp .label { flex: 1; text-align: left; }
+.idp .last { font-size: 11px; font-weight: 600; letter-spacing: .02em; padding: 3px 7px; border-radius: 999px;
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.idp kbd { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; font: 600 11px ui-monospace,
+  "SF Mono", Menlo, monospace; color: var(--muted); box-shadow: 0 0 0 1px var(--line), 0 1px 0 var(--line); }
+.idp .spin { display: none; width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--line);
+  border-top-color: var(--accent); animation: spin .7s linear infinite; margin: 3px; }
+@keyframes spin { to { transform: rotate(1turn); } }
+.going .idp:not(.chosen) { opacity: .28; filter: blur(1px); pointer-events: none; }
+.going .chosen kbd, .going .chosen .last { display: none; } .going .chosen .spin { display: block; }
+.going .chosen::before { opacity: 1; }
+.status { height: 20px; margin: 18px 0 0; font-size: 13px; color: var(--muted); opacity: 0; transition: opacity .3s; }
+.going .status { opacity: 1; }
+footer { margin-top: 26px; font-size: 12px; color: var(--muted); }
+footer a { color: inherit; text-underline-offset: 3px; }
+@media (hover: none) { .idp kbd { display: none; } }
+.settled main > * { animation: none; }
+@media (prefers-reduced-motion: reduce) { main > *, .mark::after { animation: none; } }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas><div class="grain"></div>
+<main>
+  <div class="mark" data-initial>E</div>
+  <h1>Sign in to <span data-site>Example</span></h1>
+  <p class="host"><i></i><span data-host>app.example.com</span></p>
+  <ul>
+    <li><a class="idp" href="#" data-key="g" data-name="Google"><svg viewBox="0 0 48 48" width="18" height="18" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg><span class="label">Continue with Google</span><kbd>G</kbd><span class="spin"></span></a></li>
+    <li><a class="idp" href="#" data-key="h" data-name="GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg><span class="label">Continue with GitHub</span><kbd>H</kbd><span class="spin"></span></a></li>
+  </ul>
+  <p class="status" aria-live="polite"></p>
+  <footer>Secured by <a href="#">nauth</a></footer>
+</main>
+<script>
+const root = document.documentElement, qs = new URLSearchParams(location.search);
+const site = qs.get('name') || 'Example', host = qs.get('host') || 'app.example.com';
+if (qs.get('accent')) root.style.setProperty('--accent', qs.get('accent'));
+const accentHex = getComputedStyle(root).getPropertyValue('--accent').trim();
+document.querySelectorAll('[data-site]').forEach(e => e.textContent = site);
+document.querySelectorAll('[data-host]').forEach(e => e.textContent = host);
+document.querySelectorAll('[data-initial]').forEach(e => e.textContent = site.trim()[0].toUpperCase());
+document.title = 'Sign in - ' + site;
+if (qs.has('settled')) root.classList.add('settled');
+const rgb = h => { h = h.replace('#', ''); if (h.length === 3) h = [...h].map(c => c + c).join('');
+  return [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16) / 255); };
+const accent = rgb(accentHex);
+let seed = 0; for (const c of site) seed = (seed * 31 + c.charCodeAt(0)) % 9973;
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const darkMq = matchMedia('(prefers-color-scheme: dark)');
+const S = { mx: .5, my: .5, px: innerWidth / 2, py: innerHeight / 2, boost: 0, hover: null, burst: null };
+addEventListener('pointermove', e => { S.px = e.clientX; S.py = e.clientY; S.mx = e.clientX / innerWidth; S.my = e.clientY / innerHeight; });
+const idps = [...document.querySelectorAll('.idp')];
+for (const a of idps) {
+  a.addEventListener('pointermove', e => { const r = a.getBoundingClientRect();
+    a.style.setProperty('--x', e.clientX - r.left + 'px'); a.style.setProperty('--y', e.clientY - r.top + 'px'); });
+  a.addEventListener('pointerenter', () => S.hover = a.dataset.name);
+  a.addEventListener('pointerleave', () => S.hover = null);
+  a.addEventListener('focus', () => S.hover = a.dataset.name);
+  a.addEventListener('blur', () => S.hover = null);
+  a.addEventListener('click', e => {
+    e.preventDefault();               // the mockup stays on the page; nauth would navigate here
+    if (document.body.classList.contains('going')) return;
+    const r = a.getBoundingClientRect();
+    S.burst = { x: r.left + r.width / 2, y: r.top + r.height / 2, t: performance.now() };
+    S.boost = 1; a.classList.add('chosen'); document.body.classList.add('going');
+    document.querySelector('.status').textContent = 'Taking you to ' + a.dataset.name + '…';
+    try { localStorage.setItem('nauth-last', a.dataset.name); } catch {}
+    window.onGo && window.onGo(a);
+    setTimeout(() => { document.body.classList.remove('going'); a.classList.remove('chosen'); S.boost = 0;
+      window.onBack && window.onBack(); }, 2600);
+  });
+}
+try { const last = localStorage.getItem('nauth-last'); const a = idps.find(a => a.dataset.name === last);
+  if (a) { const b = document.createElement('span'); b.className = 'last'; b.textContent = 'Last used';
+    a.insertBefore(b, a.querySelector('kbd')); } } catch {}
+addEventListener('keydown', e => { if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const a = idps.find(a => a.dataset.key === e.key.toLowerCase()); if (a) a.click(); });
+function gl2(canvas, frag, scale) {
+  const gl = canvas.getContext('webgl2', { premultipliedAlpha: true, antialias: false }); if (!gl) return null;
+  const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o);
+    if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o; };
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, '#version 300 es\nin vec2 a;void main(){gl_Position=vec4(a,0,1);}'));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, frag)); gl.bindAttribLocation(p, 0, 'a'); gl.linkProgram(p); gl.useProgram(p);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  const u = n => gl.getUniformLocation(p, n);
+  const fit = () => { const w = Math.round(canvas.clientWidth * scale), h = Math.round(canvas.clientHeight * scale);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; gl.viewport(0, 0, w, h); } };
+  return { gl, u, fit, draw: () => gl.drawArrays(gl.TRIANGLES, 0, 3) };
+}
+const NOISE = `
+float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float a=.5,s=0.;for(int i=0;i<5;i++){s+=a*noise(p);p=p*2.03+vec2(17.,9.);a*=.5;}return s;}`;
+
+const c = document.getElementById('bg');
+const g = gl2(c, `#version 300 es
+precision highp float;
+uniform vec2 R; uniform float T, D, S; uniform vec2 M; uniform vec3 A; out vec4 o;` + NOISE + `
+float sn(vec2 p){return .65*noise(p)+.35*noise(p*1.9+11.);}
+float height(vec2 p){
+  float t=T*.045;
+  p=mat2(.82,-.57,.57,.82)*p; vec2 q=p*vec2(1.,.5);
+  vec2 w=vec2(sn(q*.7+S+t),sn(q*.7+S+9.3-t));
+  float h=sn(q*.8+1.9*w+vec2(0.,t*.4));
+  return .5+.5*sin(h*11.+q.x*2.4);
+}
+void main(){
+  vec2 p=(gl_FragCoord.xy-.5*R)/R.y;
+  float e=.004, h=height(p), hx=height(p+vec2(e,0)), hy=height(p+vec2(0,e));
+  vec3 n=normalize(vec3((h-hx)/e*.16,(h-hy)/e*.16,1.));
+  vec3 l=normalize(vec3((M.x-.5)*1.8+.35,(.5-M.y)*1.8+.45,.75));
+  float diff=clamp(dot(n,l),0.,1.);
+  float spec=pow(clamp(dot(reflect(-l,n),vec3(0,0,1)),0.,1.),22.);
+  vec3 dark=mix(vec3(.02),A*.75,.25+.45*h)*(.08+1.3*diff*diff)+spec*.55*mix(vec3(1),A,.35);
+  vec3 lite=mix(vec3(.985),mix(vec3(1),A,.38),.6*h)*(.8+.28*diff)+spec*.12;
+  vec3 col=mix(lite,dark,D);
+  float calm=smoothstep(.12,.7,length(p*vec2(.85,1.15)));   // keep the middle quiet for the text
+  col=mix(mix(vec3(.97),vec3(.025),D),col,.42+.58*calm);
+  o=vec4(col,1.);
+}`, Math.min(devicePixelRatio, 1.5) * .6);
+if (g) {
+  let time = seed, last = performance.now(), sp = 1, mx = .5, my = .5;
+  const frame = now => {
+    const dt = Math.min(.05, (now - last) / 1000); last = now;
+    sp += ((1 + S.boost * 9) - sp) * .06; time += dt * sp;
+    mx += (S.mx - mx) * .05; my += (S.my - my) * .05;
+    g.fit(); const gl = g.gl;
+    gl.uniform2f(g.u('R'), c.width, c.height); gl.uniform1f(g.u('T'), time); gl.uniform1f(g.u('S'), seed * .37);
+    gl.uniform1f(g.u('D'), darkMq.matches ? 1 : 0); gl.uniform2f(g.u('M'), mx, my); gl.uniform3fv(g.u('A'), accent);
+    g.draw(); if (!still) requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>

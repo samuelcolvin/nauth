@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>nauth sign-in concepts</title>
+<style>
+body { margin: 0; padding: 28px 32px 60px; font-family: system-ui, sans-serif; background: #111114; color: #eee; }
+h1 { margin: 0 0 6px; font-size: 22px; } .lead { margin: 0 0 18px; color: #9a9aa6; max-width: 70ch; line-height: 1.5; }
+.bar { position: sticky; top: 0; z-index: 9; display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 12px 0;
+  margin-bottom: 18px; background: #111114; border-bottom: 1px solid #26262c; font-size: 14px; }
+.bar input[type=text] { background: #1b1b20; border: 1px solid #2c2c33; color: #eee; padding: 7px 10px; border-radius: 8px; width: 150px; }
+.bar button { background: #1b1b20; border: 1px solid #2c2c33; color: #eee; padding: 7px 12px; border-radius: 8px; cursor: pointer; }
+.bar button.on { border-color: #888; }
+.sw { width: 22px; height: 22px; border-radius: 50%; border: 2px solid #111114; outline: 1px solid #444; cursor: pointer; padding: 0; }
+section { margin-bottom: 44px; } h2 { margin: 0 0 4px; font-size: 18px; } section p { margin: 0 0 12px; color: #9a9aa6; max-width: 80ch; line-height: 1.5; }
+iframe { display: block; width: 100%; height: 680px; border: 0; border-radius: 14px; background: #000; margin-bottom: 8px; }
+a { color: #9db4ff; font-size: 14px; }
+</style></head><body>
+<h1>nauth sign-in concepts</h1>
+<p class="lead">Three animated concepts. Move the pointer over each, hover the buttons, click one, or press G or H.
+Change the site name and accent colour to see how each site gets its own look.</p>
+<div class="bar">
+  <label>Site name <input type="text" id="name" value="Example"></label>
+  <span>Accent</span>
+  <span id="sws"></span>
+  <button id="dark" class="on">Dark</button><button id="light">Light</button>
+</div>
+<section><h2>Silk</h2><p>Slow folds of cloth in the accent colour, drawn by a shader and lit from wherever the pointer is. The folds differ for every site name. Choosing a provider makes the cloth run fast.</p><iframe data-src="silk.html" title="Silk"></iframe><a data-href="silk.html" target="_blank">Open on its own</a></section>
+<section><h2>Halftone</h2><p>The site's own name as a field of dots behind the form. Waves run through it, dots swell under the pointer, and choosing a provider sends a ripple out from the button.</p><iframe data-src="halftone.html" title="Halftone"></iframe><a data-href="halftone.html" target="_blank">Open on its own</a></section>
+<section><h2>Orb</h2><p>A glass sphere in the accent colours stands for the site. It turns to follow the pointer, takes on the colours of the provider you point at, and opens to fill the screen when you choose one.</p><iframe data-src="orb.html" title="Orb"></iframe><a data-href="orb.html" target="_blank">Open on its own</a></section>
+<script>
+const accents = ['#6d5efc', '#e5484d', '#12a594', '#f76b15', '#e93d82', '#3e63dd'];
+let accent = accents[0], scheme = 'dark';
+const sws = document.getElementById('sws');
+for (const a of accents) { const b = document.createElement('button'); b.className = 'sw'; b.style.background = a;
+  b.style.marginRight = '6px'; b.title = a; b.onclick = () => { accent = a; load(); }; sws.append(b); }
+const name = document.getElementById('name');
+function load() {
+  const q = '?name=' + encodeURIComponent(name.value || 'Example') + '&accent=' + encodeURIComponent(accent)
+    + '&host=' + encodeURIComponent((name.value || 'example').toLowerCase().replace(/[^a-z0-9]+/g, '') + '.com');
+  for (const f of document.querySelectorAll('iframe')) { f.style.colorScheme = scheme; f.src = f.dataset.src + q; }
+  for (const a of document.querySelectorAll('a[data-href]')) a.href = a.dataset.href + q;
+  document.getElementById('dark').classList.toggle('on', scheme === 'dark');
+  document.getElementById('light').classList.toggle('on', scheme === 'light');
+}
+let t; name.oninput = () => { clearTimeout(t); t = setTimeout(load, 400); };
+document.getElementById('dark').onclick = () => { scheme = 'dark'; load(); };
+document.getElementById('light').onclick = () => { scheme = 'light'; load(); };
+load();
+</script></body></html>
