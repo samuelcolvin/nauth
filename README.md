@@ -62,6 +62,10 @@ header's `kid`, `iss` and `aud` equal to the site URL, and `exp` in the future.
 When nauth runs the application, it sets `NAUTH_JWKS_URL` (on loopback) and `NAUTH_ISSUER`.
 [`examples/python/app.py`](examples/python/app.py) and [`examples/typescript/app.ts`](examples/typescript/app.ts) do
 this in about twenty lines each.
+The application should listen on loopback only (the examples bind `127.0.0.1`), and treat a request with no JWT as
+anonymous: anything that reaches it some other way carries no identity.
+A response to a request with a credential gets `Cache-Control: private` unless the application set `Cache-Control`
+itself, so a shared cache in front does not keep one person's page for others.
 
 Before forwarding, nauth removes `Authorization`, any client-sent `Nauth-Jwt-Assertion`, the `auth` query
 parameter, its own cookies, hop-by-hop headers and every `X-Forwarded-*` and `Forwarded` header.

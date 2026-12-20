@@ -70,7 +70,9 @@ pub fn check(path: &str) -> Result<(), PathError> {
             return Err(PathError::EmptySegment);
         }
         // Tomcat, Jetty and Spring drop `;params` before resolving dot segments, so `..;x` is `..` to them
+        // and some decode before they do, so `..%3B` counts the same
         let bare = seg.split(';').next().unwrap_or("");
+        let bare = bare.split("%3B").next().unwrap_or("").split("%3b").next().unwrap_or("");
         if bare == "." || bare == ".." {
             return Err(PathError::DotSegment);
         }
@@ -114,6 +116,8 @@ mod tests {
             ("/a/..", PathError::DotSegment),
             ("/public/..;/admin", PathError::DotSegment),
             ("/a/.;x/b", PathError::DotSegment),
+            ("/public/..%3B/admin", PathError::DotSegment),
+            ("/public/..%3bx/admin", PathError::DotSegment),
             ("/a%2fb", PathError::EncodedSeparator),
             ("/a%2Fb", PathError::EncodedSeparator),
             ("/%2e%2e/x", PathError::EncodedSeparator),

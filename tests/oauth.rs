@@ -49,6 +49,21 @@ async fn cookie_websocket_needs_same_origin() {
     n.shutdown().await;
 }
 
+/// A response for a signed-in person is marked private unless the application says otherwise, so a shared cache
+/// in front of nauth does not serve it to others.
+#[tokio::test]
+async fn authenticated_responses_are_private() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let s = session(&n, "ada@example.com").await;
+    let r = client().get(n.url("/echo")).header("cookie", format!("__Host-nauth={s}")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["cache-control"], "private");
+    let r = client().get(n.url("/public/x")).send().await.unwrap();
+    assert!(r.headers().get("cache-control").is_none(), "public responses are the application's to mark");
+    n.shutdown().await;
+}
+
 async fn register(n: &Nauth) -> String {
     let r = client()
         .post(n.url("/.nauth/oauth/register"))

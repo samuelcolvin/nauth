@@ -223,6 +223,11 @@ impl Auth {
         });
         let via = id.via;
         let mut resp = crate::server::forward(app, req, peer, path_and_query, Some(jwt), Some(recheck)).await;
+        // a response for one person must not be kept by a shared cache in front of nauth and served to others,
+        // unless the application says otherwise
+        if !resp.headers().contains_key(header::CACHE_CONTROL) {
+            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+        }
         if via == Via::Link {
             // the key is in the URL: do not let it leak to other sites through Referer
             resp.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));

@@ -162,6 +162,29 @@ async fn only_websocket_upgrades() {
     n.shutdown().await;
 }
 
+/// Request targets that are not a plain path are refused, so nauth and the upstream cannot read a different path.
+#[tokio::test]
+async fn odd_request_targets_refused() {
+    let up = upstream().await;
+    let n = nauth_for(up).await;
+    let host = format!("127.0.0.1:{}", n.addr.port());
+    for target in ["http:http://x/admin", "*", "x/y", "http://evil.com/x", "//x"] {
+        let c = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let r = raw(n.addr, c.as_bytes()).await;
+        assert!(!status_line(&r).contains("200"), "{target}: {r}");
+    }
+    // a fragment is dropped by the parser; what is forwarded is the path nauth checked, never the raw target
+    let c = format!("GET /public/x#/../admin HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let r = raw(n.addr, c.as_bytes()).await;
+    assert!(r.contains("\"/public/x\"") && !r.contains("admin"), "{r}");
+    let c = format!("CONNECT {host} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    assert!(!status_line(&raw(n.addr, c.as_bytes()).await).contains("200"));
+    // absolute form naming the site is the same request as the plain path
+    let c = format!("GET http://{host}/echo HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    assert!(status_line(&raw(n.addr, c.as_bytes()).await).contains("200"));
+    n.shutdown().await;
+}
+
 #[tokio::test]
 async fn request_smuggling_refused() {
     let up = upstream().await;
