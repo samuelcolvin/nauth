@@ -85,7 +85,9 @@ impl Secrets {
 
     /// Constant-time check of a presented secret against a stored hash.
     pub fn verify_secret(&self, kind: &str, id: &str, secret: &str, stored: &str) -> bool {
-        let Ok(stored) = B64.decode(stored) else { return false };
+        let Ok(stored) = B64.decode(stored) else {
+            return false;
+        };
         hmac::verify(&self.hash, format!("{kind}:{id}:{secret}").as_bytes(), &stored).is_ok()
     }
 

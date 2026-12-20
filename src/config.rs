@@ -29,9 +29,7 @@ pub struct Span(pub Duration);
 impl Span {
     pub fn parse(s: &str) -> Result<Self, String> {
         let s = s.trim();
-        let split = s
-            .find(|c: char| !c.is_ascii_digit())
-            .ok_or_else(|| format!("{s:?} needs a unit: s, m, h or d"))?;
+        let split = s.find(|c: char| !c.is_ascii_digit()).ok_or_else(|| format!("{s:?} needs a unit: s, m, h or d"))?;
         let (n, unit) = s.split_at(split);
         let n: u64 = n.parse().map_err(|_| format!("{s:?} is not a duration"))?;
         let mult = match unit {
@@ -316,7 +314,9 @@ impl Site {
         let https = match u.scheme() {
             "https" => true,
             "http" => false,
-            s => return Err(invalid(format!("site.url: scheme must be https or http, not {s}"))),
+            s => {
+                return Err(invalid(format!("site.url: scheme must be https or http, not {s}")));
+            }
         };
         if u.path() != "/" || u.query().is_some() || u.fragment().is_some() {
             return Err(invalid("site.url must be an origin, with no path, query or fragment"));
@@ -484,11 +484,8 @@ impl Config {
         let base = path.parent().unwrap_or(Path::new("."));
 
         let site = Site::parse(&file.site.url)?;
-        let listen: SocketAddr = file
-            .site
-            .listen
-            .parse()
-            .map_err(|e| invalid(format!("site.listen {:?}: {e}", file.site.listen)))?;
+        let listen: SocketAddr =
+            file.site.listen.parse().map_err(|e| invalid(format!("site.listen {:?}: {e}", file.site.listen)))?;
         for p in &file.site.public_paths {
             check_public_path(p)?;
         }
@@ -551,7 +548,9 @@ impl Config {
                 Some(Provider {
                     client_id: p.client_id,
                     client_secret: client_secret.to_string(),
-                    authorize_url: p.authorize_url.unwrap_or_else(|| "https://accounts.google.com/o/oauth2/v2/auth".into()),
+                    authorize_url: p
+                        .authorize_url
+                        .unwrap_or_else(|| "https://accounts.google.com/o/oauth2/v2/auth".into()),
                     token_url: p.token_url.unwrap_or_else(|| "https://oauth2.googleapis.com/token".into()),
                     keys_url: p.keys_url.unwrap_or_else(|| "https://www.googleapis.com/oauth2/v3/certs".into()),
                     api_url: String::new(),
@@ -677,7 +676,9 @@ pub fn public_match(prefix: &str, path: &str) -> bool {
 }
 
 fn is_css_colour(s: &str) -> bool {
-    let Some(hex) = s.strip_prefix('#') else { return false };
+    let Some(hex) = s.strip_prefix('#') else {
+        return false;
+    };
     matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

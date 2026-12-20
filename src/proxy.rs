@@ -1,0 +1,217 @@
+//! Forwarding to the upstream: bodies stream both ways, WebSockets are spliced (plan section 3).
+
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::body::Body;
+use bytes::Bytes;
+use http::{HeaderValue, Request, Response, StatusCode, Uri, header};
+use http_body::{Frame, SizeHint};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio_util::sync::CancellationToken;
+
+use crate::headers::{self, Forwarding};
+use crate::upstream::Upstreams;
+
+/// Something that says, every so often, whether a long-lived request may go on (plan section 3: open
+/// connections are rechecked once a minute and closed when the credential is no longer valid).
+pub type Recheck = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+pub const RECHECK_EVERY: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+pub struct Proxy {
+    client: Client<HttpConnector, Body>,
+    upstreams: Arc<Upstreams>,
+    timeout: Duration,
+}
+
+pub struct Outgoing<'a> {
+    pub peer: SocketAddr,
+    pub proto: &'a str,
+    pub host: &'a str,
+    /// the path and query to send: normalised, `auth` removed
+    pub path_and_query: String,
+    pub jwt: Option<String>,
+    pub traceparent: Option<String>,
+    pub recheck: Option<Recheck>,
+}
+
+fn error(status: StatusCode, msg: &'static str) -> Response<Body> {
+    let mut r = Response::new(Body::from(msg));
+    *r.status_mut() = status;
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    r
+}
+
+impl Proxy {
+    pub fn new(upstreams: Arc<Upstreams>, timeout: Duration) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        connector.set_connect_timeout(Some(Duration::from_secs(10)));
+        let client = Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector);
+        Self { client, upstreams, timeout }
+    }
+
+    pub fn upstreams(&self) -> &Arc<Upstreams> {
+        &self.upstreams
+    }
+
+    pub async fn forward(&self, mut req: Request<Body>, out: Outgoing<'_>) -> Response<Body> {
+        let Some(authority) = self.upstreams.pick() else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "no upstream is available\n");
+        };
+        let upgrade = headers::upgrade_protocol(req.headers());
+        let client_upgrade = upgrade.is_some().then(|| hyper::upgrade::on(&mut req));
+
+        let uri: Uri = match format!("http://{authority}{}", out.path_and_query).parse() {
+            Ok(u) => u,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "bad request target\n"),
+        };
+        *req.uri_mut() = uri;
+        // the upstream sees HTTP/1.1 whatever the client spoke
+        *req.version_mut() = http::Version::HTTP_11;
+        let f = Forwarding {
+            proto: out.proto,
+            host: out.host,
+            peer: out.peer,
+            jwt: out.jwt.as_deref(),
+            traceparent: out.traceparent.as_deref(),
+            upgrade: upgrade.clone(),
+        };
+        headers::to_upstream(req.headers_mut(), &f);
+        if let Ok(v) = HeaderValue::from_str(out.host) {
+            req.headers_mut().insert(header::HOST, v);
+        }
+
+        let resp = match tokio::time::timeout(self.timeout, self.client.request(req)).await {
+            Err(_) => {
+                return error(StatusCode::GATEWAY_TIMEOUT, "the upstream did not answer in time\n");
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "the upstream request failed");
+                return error(StatusCode::BAD_GATEWAY, "the upstream request failed\n");
+            }
+            Ok(Ok(r)) => r,
+        };
+
+        if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let Some(client_upgrade) = client_upgrade else {
+                return error(StatusCode::BAD_GATEWAY, "the upstream switched protocols unasked\n");
+            };
+            return splice(resp, client_upgrade, out.recheck);
+        }
+
+        let (mut parts, body) = resp.into_parts();
+        headers::to_client(&mut parts.headers, false);
+        let body = Body::new(body);
+        let body = match out.recheck {
+            Some(recheck) => Body::new(Rechecked::new(body, recheck)),
+            None => body,
+        };
+        Response::from_parts(parts, body)
+    }
+}
+
+/// Hands the client the upstream's 101 and joins the two upgraded connections.
+fn splice(
+    mut resp: Response<hyper::body::Incoming>,
+    client_upgrade: hyper::upgrade::OnUpgrade,
+    recheck: Option<Recheck>,
+) -> Response<Body> {
+    let upstream_upgrade = hyper::upgrade::on(&mut resp);
+    let (mut parts, _body) = resp.into_parts();
+    headers::to_client(&mut parts.headers, true);
+    tokio::spawn(async move {
+        let (client, upstream) = match tokio::join!(client_upgrade, upstream_upgrade) {
+            (Ok(c), Ok(u)) => (c, u),
+            (c, u) => {
+                tracing::warn!(client = c.is_ok(), upstream = u.is_ok(), "an upgrade failed");
+                return;
+            }
+        };
+        let mut client = TokioIo::new(client);
+        let mut upstream = TokioIo::new(upstream);
+        let copy = tokio::io::copy_bidirectional(&mut client, &mut upstream);
+        match recheck {
+            None => {
+                let _ = copy.await;
+            }
+            Some(recheck) => {
+                tokio::pin!(copy);
+                let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + RECHECK_EVERY, RECHECK_EVERY);
+                loop {
+                    tokio::select! {
+                        _ = &mut copy => break,
+                        _ = tick.tick() => {
+                            if !recheck().await {
+                                tracing::info!("closing a WebSocket: its credential is no longer valid");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    // hyper takes over the connection once this 101 is sent; the body is unused
+    Response::from_parts(parts, Body::empty())
+}
+
+/// A response body that ends early once its credential stops being valid.
+struct Rechecked {
+    inner: Body,
+    cancelled: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+    _guard: tokio_util::sync::DropGuard,
+}
+
+impl Rechecked {
+    fn new(inner: Body, recheck: Recheck) -> Self {
+        let cancelled = CancellationToken::new();
+        let done = CancellationToken::new();
+        let c = cancelled.clone();
+        let d = done.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + RECHECK_EVERY, RECHECK_EVERY);
+            loop {
+                tokio::select! {
+                    () = d.cancelled() => return,
+                    _ = tick.tick() => {
+                        if !recheck().await {
+                            tracing::info!("ending a response: its credential is no longer valid");
+                            c.cancel();
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Self { inner, cancelled: Box::pin(cancelled.cancelled_owned()), _guard: done.drop_guard() }
+    }
+}
+
+impl http_body::Body for Rechecked {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        // polled first, so a cancellation wakes this body as well as data arriving does
+        if self.cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}

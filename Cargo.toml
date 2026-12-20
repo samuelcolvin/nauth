@@ -25,7 +25,7 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1.13", features = ["http1", "http2", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "client-legacy", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "server-graceful", "client-legacy", "http1", "http2"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 logfire = { version = "0.15", default-features = false, features = ["export-http-protobuf", "tls-aws-lc"] }
 minijinja = { version = "3.1", default-features = false, features = ["builtins", "serde", "debug"] }
@@ -53,7 +53,10 @@ zeroize = "1"
 rustls-native-certs = "0.8"
 
 [dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
+futures-util = { version = "0.3", features = ["sink"] }
 tempfile = "3"
+tokio-tungstenite = "0.29"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -72,6 +75,8 @@ module_name_repetitions = "allow"
 too_many_lines = "allow"
 # - config structs mirror TOML tables, where several booleans are natural
 struct_excessive_bools = "allow"
+# - doc comments are prose about the protocol (WebSockets, OAuth, NAUTH_SECRET); backticking every name hurts reading
+doc_markdown = "allow"
 unwrap_used = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"
