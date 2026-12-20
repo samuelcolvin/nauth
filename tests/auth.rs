@@ -240,6 +240,8 @@ async fn links_bound_to_path_and_method() {
     assert_eq!(claims["nauth_via"], "link");
     assert_eq!(claims["nauth_link"]["artifact"], "r1");
     assert_eq!(get(&n, &format!("/pages/other.md?auth={k}"), None).await.status(), 401);
+    // `;auth=` is an auth parameter to some upstreams: refused, never forwarded
+    assert_eq!(get(&n, &format!("/pages/report.md?a=1;auth={k}"), None).await.status(), 401);
     assert_eq!(get(&n, &format!("/pages/report.md/x?auth={k}"), None).await.status(), 401);
     let r = client().post(n.url(&format!("/pages/report.md?auth={k}"))).send().await.unwrap();
     assert_eq!(r.status(), 401);

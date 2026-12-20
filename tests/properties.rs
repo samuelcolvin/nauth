@@ -1,0 +1,172 @@
+//! Properties checked on generated input: wherever nauth and an upstream or a browser read the same bytes,
+//! they must not disagree in a way that lets a request past nauth or leaks a key.
+
+use std::net::SocketAddr;
+
+use http::{HeaderMap, HeaderValue, header};
+use nauth::config::public_match;
+use nauth::headers::{COOKIE_NAME, Forwarding, split_auth_param, to_client, to_upstream};
+use percent_encoding::percent_decode_str;
+use proptest::prelude::*;
+
+/// Strings built from pieces that matter to the parsers, so the generator reaches the interesting cases.
+fn pieces(set: &'static [&'static str], max: usize) -> impl Strategy<Value = String> {
+    prop::collection::vec(prop_oneof![9 => prop::sample::select(set).prop_map(String::from), 1 => "[ -~]{1,3}"], 0..max)
+        .prop_map(|v| v.concat())
+}
+
+const PATH: &[&str] = &[
+    "/", "/", ".", "..", "%2e", "%2f", "%5c", "%25", "%3b", ";", "\\", "public", "admin", "healthz", "a", "x=1", "%20",
+    "%c0%ae", "~", "+", "%00",
+];
+const COOKIE: &[&str] = &["__Host-nauth", "__Host-nauth-signin", "=", ";", ",", " ", "\"", "a", "b=1", "\t", "x"];
+const QUERY: &[&str] = &["auth", "=", "&", ";", "a", "b=1", "%61uth", "+", "%26", "%3d", "nauth_link_k", "%20", "AUTH"];
+const PUBLIC: [&str; 2] = ["/public/", "/healthz"];
+
+fn nauth_public(p: &str) -> bool {
+    PUBLIC.iter().any(|pre| public_match(pre, p))
+}
+
+/// The path an upstream routes on.
+fn upstream_views(raw: &str) -> Vec<(&'static str, String)> {
+    let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();
+    // Tomcat, Jetty and Spring: `;params` are removed from each segment, then dot segments resolved
+    let no_params: String = raw.split('/').map(|seg| seg.split(';').next().unwrap_or("")).collect::<Vec<_>>().join("/");
+    let resolve =
+        |p: &str| url::Url::parse("http://h").unwrap().join(p).map(|u| u.path().to_string()).unwrap_or_default();
+    vec![
+        ("decoded (Python, Node, Go)", decode(raw)),
+        ("WHATWG URL", decode(&resolve(raw))),
+        ("path parameters removed (Java)", decode(&resolve(&no_params))),
+    ]
+}
+
+fn forwarding() -> Forwarding<'static> {
+    Forwarding {
+        proto: "https",
+        host: "app.example.com",
+        peer: SocketAddr::from(([127, 0, 0, 1], 1)),
+        jwt: None,
+        traceparent: None,
+        upgrade: None,
+    }
+}
+
+proptest! {
+    // PROPTEST_CASES=500000 for a long run
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000),
+        ..ProptestConfig::default()
+    })]
+
+    /// A path nauth treats as public is public however the upstream reads it.
+    #[test]
+    fn public_paths_agree_with_the_upstream(segs in prop::collection::vec(pieces(PATH, 3), 1..6)) {
+        let raw = format!("/{}", segs.join("/"));
+        if nauth::path::check(&raw).is_ok() && nauth_public(&raw) {
+            for (how, seen) in upstream_views(&raw) {
+                prop_assert!(nauth_public(&seen), "{raw:?} is public to nauth, but {how} routes it to {seen:?}");
+            }
+        }
+    }
+
+    /// No cookie named like nauth's reaches the upstream, by any common way of splitting the header.
+    #[test]
+    fn nauth_cookies_never_reach_the_upstream(values in prop::collection::vec(pieces(COOKIE, 8), 1..3)) {
+        let mut h = HeaderMap::new();
+        for v in &values {
+            if let Ok(v) = HeaderValue::from_str(v) {
+                h.append(header::COOKIE, v);
+            }
+        }
+        to_upstream(&mut h, &forwarding());
+        for v in h.get_all(header::COOKIE) {
+            let s = v.to_str().unwrap();
+            for pair in s.split([';', ',']) {
+                let name = pair.split('=').next().unwrap_or("").trim().trim_matches('"');
+                prop_assert!(!name.starts_with(COOKIE_NAME), "{values:?} forwarded as {s:?}");
+            }
+        }
+    }
+
+    /// The upstream cannot set a cookie the browser would store under nauth's name.
+    #[test]
+    fn upstream_cannot_set_nauth_cookies(v in pieces(COOKIE, 8)) {
+        let Ok(hv) = HeaderValue::from_str(&v) else { return Ok(()) };
+        let mut h = HeaderMap::new();
+        h.append(header::SET_COOKIE, hv);
+        to_client(&mut h, false);
+        // RFC 6265bis 5.6: the name is what precedes the first '=' in the part before the first ';'
+        let pair = v.split(';').next().unwrap_or("");
+        if let Some((name, _)) = pair.split_once('=') {
+            let name = name.trim_matches([' ', '\t']);
+            if name.starts_with(COOKIE_NAME) {
+                prop_assert!(h.get(header::SET_COOKIE).is_none(), "{v:?} was passed to the browser");
+            }
+        }
+    }
+
+    /// No `auth` parameter reaches the upstream, by any common way of splitting the query.
+    #[test]
+    fn auth_parameter_never_reaches_the_upstream(q in pieces(QUERY, 10)) {
+        let (kept, _) = split_auth_param(Some(&q));
+        if let Some(kept) = kept {
+            for pair in kept.split(['&', ';']) {
+                let name = pair.split('=').next().unwrap_or("").replace('+', " ");
+                let name = percent_decode_str(&name).decode_utf8_lossy();
+                prop_assert!(name != "auth", "{q:?} forwarded as {kept:?}");
+            }
+        }
+    }
+
+    /// A `next` nauth accepts stays on the site when a browser resolves it.
+    #[test]
+    fn next_stays_on_the_site(n in pieces(&["/", "\\", ".", "..", "%2f", "%5c", "evil.com", ":", "@", "?", "#", "%09", "a"], 8)) {
+        let kept = nauth::login::safe_next(Some(&n));
+        let u = url::Url::parse("https://app.example.com/x/").unwrap().join(&kept).unwrap();
+        prop_assert_eq!(u.origin(), url::Url::parse("https://app.example.com").unwrap().origin(), "{:?}", n);
+    }
+
+    /// A redirect URI nauth accepts can never run script or read files in the browser.
+    #[test]
+    fn redirect_uris_are_inert(u in pieces(&["https", "http", "javascript", "data", "file", "JavaScript", ":", "//", "/", ".", "localhost", "127.0.0.1", "[::1]", "evil.com", "@", "#", "%", "\t", " ", "a"], 8)) {
+        if nauth::oauth::redirect_uri_ok(&u) {
+            let parsed = url::Url::parse(&u).unwrap();
+            prop_assert!(!["javascript", "data", "file", "blob", "about", "vbscript"].contains(&parsed.scheme()), "{u:?}");
+            prop_assert!(parsed.fragment().is_none());
+            if parsed.scheme() == "http" {
+                prop_assert!(matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")), "{u:?}");
+            }
+        }
+    }
+
+    /// A resource nauth accepts is on the site.
+    #[test]
+    fn resources_are_on_the_site(r in pieces(&["https://", "http://", "app.example.com", "APP.EXAMPLE.COM", "evil.com", ":443", ":8443", "/", "@", "#", ".", "%2e", "\\"], 6)) {
+        if nauth::oauth::resource_ok("https://app.example.com", &r) {
+            let u = url::Url::parse(&r).unwrap();
+            prop_assert_eq!(u.origin(), url::Url::parse("https://app.example.com").unwrap().origin(), "{:?}", r);
+        }
+    }
+
+    #[test]
+    fn keys_parse_only_their_own_format(s in "nauth_(token|session|access|refresh|link|secret|x)_[A-Za-z0-9_=.-]{20,50}") {
+        if let Some(k) = nauth::keys::Key::parse(&s) {
+            let shown = k.reveal();
+            prop_assert_eq!(shown.as_str(), s.as_str());
+        }
+    }
+
+    #[test]
+    fn decrypt_refuses_what_it_did_not_seal(s in "[A-Za-z0-9_-]{0,120}") {
+        let secrets = nauth::crypto::Secrets::new("a test secret that is long enough to be used").unwrap();
+        prop_assert!(secrets.decrypt(nauth::crypto::Purpose::SignInState, "ctx", &s).is_err());
+    }
+
+    #[test]
+    fn email_normalisation_is_stable(e in "[ a-zA-Z0-9.@İß<\"-]{1,20}") {
+        if let Ok(n) = nauth::ops::normalise_email(&e) {
+            prop_assert_eq!(nauth::ops::normalise_email(&n).unwrap(), n);
+        }
+    }
+}

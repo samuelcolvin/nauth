@@ -69,7 +69,9 @@ pub fn check(path: &str) -> Result<(), PathError> {
         if seg.is_empty() && !last {
             return Err(PathError::EmptySegment);
         }
-        if seg == "." || seg == ".." {
+        // Tomcat, Jetty and Spring drop `;params` before resolving dot segments, so `..;x` is `..` to them
+        let bare = seg.split(';').next().unwrap_or("");
+        if bare == "." || bare == ".." {
             return Err(PathError::DotSegment);
         }
     }
@@ -110,6 +112,8 @@ mod tests {
             ("/a/../b", PathError::DotSegment),
             ("/a/./b", PathError::DotSegment),
             ("/a/..", PathError::DotSegment),
+            ("/public/..;/admin", PathError::DotSegment),
+            ("/a/.;x/b", PathError::DotSegment),
             ("/a%2fb", PathError::EncodedSeparator),
             ("/a%2Fb", PathError::EncodedSeparator),
             ("/%2e%2e/x", PathError::EncodedSeparator),

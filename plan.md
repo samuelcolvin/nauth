@@ -66,7 +66,9 @@ Two rules shape every choice below:
 For every request, in this order:
 
 1. **Normalise the path.** Reject with 400 any path containing `..` or `.` segments, empty segments (`//`), an
-   encoded slash or dot (`%2f`, `%2e`), a backslash or a control character. The normalised path is what is
+   encoded slash or dot (`%2f`, `%2e`), a backslash or a control character.
+   A segment is a dot segment also when followed by `;params` (`..;x`), because Tomcat, Jetty and Spring remove
+   those before resolving dot segments. The normalised path is what is
    matched and what is forwarded, so nauth and the upstream cannot disagree about which path was asked for.
 2. **Is it nauth's own?** Paths under `/.nauth/`, and the two discovery documents under `/.well-known/` (section 6),
    are answered by nauth and never proxied. The upstream cannot serve these paths.

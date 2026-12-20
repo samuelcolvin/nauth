@@ -68,7 +68,15 @@ async fn bad_paths_refused() {
     let up = upstream().await;
     let n = nauth_for(up).await;
     let host = format!("127.0.0.1:{}", n.addr.port());
-    for p in ["/public/../x", "/public//x", "/public/%2e%2e/x", "/public/a%2fb", "/public/./x", "/public/a%5cb"] {
+    for p in [
+        "/public/../x",
+        "/public//x",
+        "/public/%2e%2e/x",
+        "/public/a%2fb",
+        "/public/./x",
+        "/public/a%5cb",
+        "/public/..;/x",
+    ] {
         let req = format!("GET {p} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
         let r = raw(n.addr, req.as_bytes()).await;
         assert!(status_line(&r).contains("400"), "{p}: {r}");

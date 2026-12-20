@@ -58,9 +58,12 @@ pub fn strip_session_cookie(headers: &mut HeaderMap) {
     for v in values {
         let Ok(s) = v.to_str() else { continue };
         for pair in s.split(';') {
-            let name = pair.split('=').next().unwrap_or("").trim();
-            // the session and the sign-in state: every cookie nauth sets starts with this
-            if !name.starts_with(COOKIE_NAME) && !pair.trim().is_empty() {
+            // the session and the sign-in state: every cookie nauth sets starts with this. Parsers that follow
+            // RFC 2109 (Java's legacy one) also split on ',', so a pair is dropped if any part of it is nauth's.
+            let nauths = pair
+                .split(',')
+                .any(|p| p.split('=').next().unwrap_or("").trim().trim_matches('"').starts_with(COOKIE_NAME));
+            if !nauths && !pair.trim().is_empty() {
                 kept.push(pair.trim().to_string());
             }
         }
@@ -180,6 +183,15 @@ pub fn split_auth_param(query: Option<&str>) -> (Option<String>, Vec<String>) {
             percent_encoding::percent_decode_str(&name.replace('+', " ")).decode_utf8_lossy().into_owned();
         if decoded_name == "auth" {
             found.push(percent_encoding::percent_decode_str(&value.replace('+', " ")).decode_utf8_lossy().into_owned());
+        } else if pair.contains(';')
+            && pair.split(';').any(|p| {
+                let n = p.split('=').next().unwrap_or("").replace('+', " ");
+                percent_encoding::percent_decode_str(&n).decode_utf8_lossy() == "auth"
+            })
+        {
+            // Rack and older Python split a query on ';' too, which would make this an `auth` parameter the
+            // upstream sees. It is dropped, and counts as a credential that is not valid.
+            found.push(String::new());
         } else if !pair.is_empty() {
             kept.push(pair);
         }
@@ -265,6 +277,10 @@ mod tests {
         let mut m = h(&[("cookie", "x=1"), ("cookie", "__Host-nauth=abc; __Host-nauth-signin=s")]);
         strip_session_cookie(&mut m);
         assert_eq!(m.get("cookie").unwrap(), "x=1");
+        // RFC 2109 parsers split on ',' as well
+        let mut m = h(&[("cookie", "x=1; a=b,__Host-nauth=abc; y=2")]);
+        strip_session_cookie(&mut m);
+        assert_eq!(m.get("cookie").unwrap(), "x=1; y=2");
     }
 
     #[test]
@@ -313,6 +329,9 @@ mod tests {
             (Some("a=1&b=%20x".to_string()), vec!["k".to_string()])
         );
         assert_eq!(split_auth_param(Some("au%74h=k")).1, vec!["k".to_string()], "encoded name still counts");
+        // an `auth` parameter to parsers that split on ';' is removed, and is not a usable credential
+        assert_eq!(split_auth_param(Some("a=1&x=1;auth=k")), (Some("a=1".into()), vec![String::new()]));
+        assert_eq!(split_auth_param(Some("a=1;b=2")), (Some("a=1;b=2".into()), vec![]));
         assert_eq!(split_auth_param(Some("auth=a&auth=b")).1.len(), 2);
         assert_eq!(split_auth_param(Some("authx=1&xauth=2")), (Some("authx=1&xauth=2".to_string()), vec![]));
     }
