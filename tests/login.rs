@@ -26,6 +26,8 @@ struct Person {
     forge: bool,
     /// put another nonce in the ID token
     wrong_nonce: bool,
+    /// sign the ID token with a key id the JWKS does not list
+    unknown_kid: bool,
 }
 
 #[derive(Default)]
@@ -33,6 +35,8 @@ struct IdpState {
     /// code -> (person, nonce, PKCE challenge)
     codes: HashMap<String, (Person, String, String)>,
     tokens: HashMap<String, Person>,
+    /// how many times nauth fetched Google's keys
+    certs_fetched: usize,
 }
 
 #[derive(Clone)]
@@ -75,7 +79,8 @@ async fn idp() -> Idp {
     });
     type S = (Arc<Mutex<IdpState>>, Arc<Keys>);
 
-    async fn certs(State((_, k)): State<S>) -> impl IntoResponse {
+    async fn certs(State((st, k)): State<S>) -> impl IntoResponse {
+        st.lock().unwrap().certs_fetched += 1;
         axum::Json(json!({"keys": [jwk(&k.good, "good")]}))
     }
     async fn token(State((st, k)): State<S>, Form(f): Form<BTreeMap<String, String>>) -> axum::response::Response {
@@ -105,7 +110,8 @@ async fn idp() -> Idp {
         if let Some(hd) = &person.hd {
             claims["hd"] = json!(hd);
         }
-        let id_token = if person.forge { sign(&k.bad, "good", &claims) } else { sign(&k.good, "good", &claims) };
+        let kid = if person.unknown_kid { "rotated" } else { "good" };
+        let id_token = if person.forge { sign(&k.bad, kid, &claims) } else { sign(&k.good, kid, &claims) };
         axum::Json(json!({"access_token": "ya29", "id_token": id_token})).into_response()
     }
     async fn emails(State((st, _)): State<S>, h: axum::http::HeaderMap) -> axum::response::Response {
@@ -402,6 +408,7 @@ async fn login_page() {
     assert!(html_decoded.contains("href=\"/.nauth/login/google?next=%2Fdocs\""), "{html}");
     assert!(html_decoded.contains("href=\"/.nauth/login/github?next=%2Fdocs\""));
     assert!(!html.contains("<script"));
+    assert!(html.contains("Continue with Google") && html.contains("Continue with GitHub"), "{html}");
     let css = client().get(n.url("/.nauth/static/theme.css")).send().await.unwrap().text().await.unwrap();
     assert!(css.contains("#ff0000"));
     assert_eq!(client().get(n.url("/.nauth/static/nauth.css")).send().await.unwrap().status(), 200);
@@ -421,5 +428,105 @@ async fn login_page() {
         .unwrap();
     assert_eq!(r.status(), 302);
     assert_eq!(r.headers()["location"], "/docs");
+    n.shutdown().await;
+}
+
+/// Seals a sign-in state as nauth does, so a test can choose every field.
+fn seal_signin(st: &Value) -> String {
+    let secrets = nauth::crypto::Secrets::new(SECRET).unwrap();
+    secrets
+        .encrypt(nauth::crypto::Purpose::SignInState, nauth::login::SIGNIN_COOKIE, st.to_string().as_bytes())
+        .unwrap()
+}
+
+/// Finishes a sign-in at `method`'s callback with the given state cookie and `state` parameter. The provider
+/// accepts the code, so only nauth's own checks can refuse it.
+async fn finish(n: &Nauth, idp: &Idp, method: &str, st: &Value, state_param: &str) -> reqwest::Response {
+    let code = format!("code-{}", nauth::keys::new_id().unwrap());
+    let nonce = st["nonce"].as_str().unwrap().to_string();
+    let challenge = s256(st["verifier"].as_str().unwrap());
+    idp.state.lock().unwrap().codes.insert(code.clone(), (ada(), nonce, challenge));
+    client()
+        .get(n.url(&format!("/.nauth/login/{method}/callback?code={code}&state={state_param}")))
+        .header("cookie", format!("__Host-nauth-signin={}", seal_signin(st)))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sign_in_state_checks() {
+    let idp = idp().await;
+    let n = site(&idp, "[signup]\nmode = \"open\"\n").await;
+    let now = nauth::model::now();
+    let st = |method: &str, exp: i64| json!({"method": method, "state": "the-state", "nonce": "n", "verifier": "v", "next": "/", "exp": exp});
+    // the state nauth sets lasts ten minutes
+    let start = client().get(n.url("/.nauth/login/google")).send().await.unwrap();
+    let sealed = set_cookie(&start, "__Host-nauth-signin").unwrap();
+    let secrets = nauth::crypto::Secrets::new(SECRET).unwrap();
+    let opened: Value = serde_json::from_slice(
+        &secrets.decrypt(nauth::crypto::Purpose::SignInState, nauth::login::SIGNIN_COOKIE, &sealed).unwrap(),
+    )
+    .unwrap();
+    let exp = opened["exp"].as_i64().unwrap();
+    assert!((now + 595..=now + 605).contains(&exp), "{exp}");
+
+    for method in ["google", "github"] {
+        let r = finish(&n, &idp, method, &st(method, now + 60), "the-state").await;
+        assert_eq!(r.status(), 302, "{method}: a state nauth would have made is accepted");
+    }
+    let refused = [
+        ("expired", "google", st("google", now - 1), "the-state"),
+        ("another state parameter", "google", st("google", now + 60), "other"),
+        ("started with Google", "github", st("google", now + 60), "the-state"),
+        ("started with GitHub", "google", st("github", now + 60), "the-state"),
+    ];
+    for (why, method, st, param) in refused {
+        let r = finish(&n, &idp, method, &st, param).await;
+        assert_eq!(r.status(), 400, "{why}");
+        assert!(set_cookie(&r, "__Host-nauth").is_none_or(|c| c.is_empty()), "{why}");
+    }
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn google_keys_refetched_at_most_once_a_minute() {
+    let idp = idp().await;
+    let n = site(&idp, "[signup]\nmode = \"open\"\n").await;
+    for _ in 0..2 {
+        let p = Person { unknown_kid: true, ..ada() };
+        assert_eq!(sign_in(&n, &idp, "google", p, "/").await.resp.status(), 400);
+    }
+    assert_eq!(idp.state.lock().unwrap().certs_fetched, 1);
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn sign_in_fills_in_only_what_is_missing() {
+    let idp = idp().await;
+    let n = site(&idp, "").await;
+    let new = |email: &str, name: Option<&str>, picture: Option<&str>| nauth::ops::NewUser {
+        email: email.into(),
+        name: name.map(Into::into),
+        picture: picture.map(Into::into),
+        active: true,
+        ..Default::default()
+    };
+    // a picture but no name: the name is filled in, the picture kept
+    let u = n.ops().create_user(new("ada@example.com", None, Some("https://a.example/mine.png"))).await.unwrap();
+    assert_eq!(sign_in(&n, &idp, "google", ada(), "/").await.resp.status(), 302);
+    let u = n.ops().user(&u.id).await.unwrap().unwrap();
+    assert_eq!(u.name.as_deref(), Some("Ada Lovelace"));
+    assert_eq!(u.picture.as_deref(), Some("https://a.example/mine.png"));
+    // a name set by an admin is kept
+    n.ops()
+        .update_user(&u.id, |u| {
+            u.name = Some("Countess".into());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(sign_in(&n, &idp, "google", ada(), "/").await.resp.status(), 302);
+    assert_eq!(n.ops().user(&u.id).await.unwrap().unwrap().name.as_deref(), Some("Countess"));
     n.shutdown().await;
 }

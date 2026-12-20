@@ -22,7 +22,8 @@ use crate::model::{Client, ClientKind, Cred, now, secs};
 const CODE_TTL: Duration = Duration::from_secs(60);
 /// How long the consent page's form stays valid.
 const CONSENT_TTL: i64 = 600;
-const CONSENT_CONTEXT: &str = "nauth consent";
+/// The context the consent request is sealed under; public for the tests.
+pub const CONSENT_CONTEXT: &str = "nauth consent";
 
 type Limiter = governor::DefaultDirectRateLimiter;
 
@@ -806,9 +807,14 @@ mod tests {
             "http://[::1]:5000/cb",
             "com.example.app:/oauth",
             "cursor://anysphere.cursor-retrieval/oauth/callback",
+            "my-app2:/cb",
         ] {
             assert!(redirect_uri_ok(ok), "{ok}");
         }
+        let long = |n: usize| format!("https://a.com/{}", "x".repeat(n - "https://a.com/".len()));
+        assert!(redirect_uri_ok(&long(2000)));
+        assert!(!redirect_uri_ok(&long(2001)));
+        assert!(!redirect_uri_ok(&long(3000)));
         for bad in [
             "http://example.com/cb",
             "http://localhost.evil.com/cb",
@@ -818,6 +824,9 @@ mod tests {
             "file:///etc/passwd",
             "https://example.com/cb#frag",
             "https://user:pw@example.com/cb",
+            "https://user@example.com/cb",
+            "https://:pw@example.com/cb",
+            "my+app:/cb",
             "not a url",
             "Foo_Bar:/x",
         ] {

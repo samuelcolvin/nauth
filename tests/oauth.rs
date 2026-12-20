@@ -740,3 +740,158 @@ async fn scim_users() {
     assert_eq!(scim(reqwest::Method::DELETE, &format!("/Users/{id}")).send().await.unwrap().status(), 404);
     n.shutdown().await;
 }
+
+/// A refresh token from a full authorization.
+async fn refresh_token_for(n: &Nauth, client_id: &str) -> String {
+    let s = session(n, "ada@example.com").await;
+    let (verifier, challenge) = pkce();
+    let code = code_for(n, client_id, &challenge, &s).await;
+    let (status, v) = exchange(n, client_id, &code, &verifier).await;
+    assert_eq!(status, 200, "{v}");
+    v["refresh_token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn token_endpoint_client_authentication() {
+    let up = upstream().await;
+    let n = nauth_private(up, NO_CACHE).await;
+    let public = register(&n).await;
+    let refresh = refresh_token_for(&n, &public).await;
+
+    // a refresh token with the right id and a wrong secret is not one
+    let (id, _) = refresh.rsplit_once('.').unwrap();
+    let wrong = format!("{id}.{}", B64.encode([7u8; 32]));
+    let (status, v) =
+        token(&n, &[("grant_type", "refresh_token"), ("client_id", &public), ("refresh_token", &wrong)]).await;
+    assert_eq!((status, v["error"].as_str()), (400, Some("invalid_grant")));
+
+    // a public client that sends a secret is refused; an empty one counts as none
+    let bogus = [("grant_type", "refresh_token"), ("client_id", public.as_str()), ("refresh_token", "x")];
+    let (status, v) = token(&n, &[bogus.as_slice(), &[("client_secret", "s")]].concat()).await;
+    assert_eq!((status, v["error"].as_str()), (401, Some("invalid_client")));
+    let (status, v) = token(&n, &[bogus.as_slice(), &[("client_secret", "")]].concat()).await;
+    assert_eq!((status, v["error"].as_str()), (400, Some("invalid_grant")));
+
+    // the refresh token itself still works: the failures above revoked nothing
+    let (status, _) =
+        token(&n, &[("grant_type", "refresh_token"), ("client_id", &public), ("refresh_token", &refresh)]).await;
+    assert_eq!(status, 200);
+
+    // Basic credentials and a different client_id in the body
+    let admin =
+        n.ops().create_client(nauth::model::ClientKind::Admin, "ops", vec!["nauth:admin".into()]).await.unwrap();
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", admin.record.client_id, admin.key));
+    for (body_id, want) in [(admin.record.client_id.as_str(), 200), (public.as_str(), 401)] {
+        let r = client()
+            .post(n.url("/.nauth/oauth/token"))
+            .header("authorization", format!("Basic {basic}"))
+            .form(&[("grant_type", "client_credentials"), ("client_id", body_id)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), want, "{body_id}");
+    }
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn consent_request_expires() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let client_id = register(&n).await;
+    let s = session(&n, "ada@example.com").await;
+    let (_, challenge) = pkce();
+    let cookie = format!("__Host-nauth={s}");
+    let secrets = nauth::crypto::Secrets::new(SECRET).unwrap();
+    let purpose = nauth::crypto::Purpose::SignInState;
+
+    // the request on the page lasts ten minutes
+    let r = client().get(authorize_url(&n, &client_id, &challenge, "")).header("cookie", &cookie).send().await.unwrap();
+    let sealed = hidden_request(&r.text().await.unwrap());
+    let mut req: Value =
+        serde_json::from_slice(&secrets.decrypt(purpose, nauth::oauth::CONSENT_CONTEXT, &sealed).unwrap()).unwrap();
+    let now = nauth::model::now();
+    let exp = req["exp"].as_i64().unwrap();
+    assert!((now + 595..=now + 605).contains(&exp), "{exp}");
+
+    // the same request, expired, is refused before anything else is looked at
+    req["exp"] = json!(now - 1);
+    let expired = secrets.encrypt(purpose, nauth::oauth::CONSENT_CONTEXT, req.to_string().as_bytes()).unwrap();
+    let r = client()
+        .post(n.url("/.nauth/oauth/authorize"))
+        .header("cookie", &cookie)
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("request", expired.as_str()), ("decision", "allow")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("took too long"));
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn authorize_only_for_registered_clients_and_real_challenges() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let s = session(&n, "ada@example.com").await;
+    let cookie = format!("__Host-nauth={s}");
+    let (_, challenge) = pkce();
+    // a service client is never authorized through a browser, even with a redirect URI on its record
+    let id = format!("{}{}", nauth::model::CLIENT_PREFIX, "AAAAAAAAAAAAAAAAAAAAAA");
+    let service = nauth::model::Client {
+        client_id: id.clone(),
+        kind: nauth::model::ClientKind::Service,
+        name: "svc".into(),
+        redirect_uris: vec![REDIRECT.into()],
+        scopes: vec![],
+        secret_hash: None,
+        created: nauth::model::now(),
+        last_token_expires: None,
+        metadata: std::collections::BTreeMap::default(),
+    };
+    n.ops().store.create(&nauth::model::Client::path(&id), &service).await.unwrap();
+    let r = client().get(authorize_url(&n, &id, &challenge, "")).header("cookie", &cookie).send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    assert!(r.headers().get("location").is_none());
+
+    // 43 characters that are not base64url are not a challenge
+    let client_id = register(&n).await;
+    let r = client()
+        .get(authorize_url(&n, &client_id, &"!".repeat(43), ""))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(query(r.headers()["location"].to_str().unwrap())["error"], "invalid_request");
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn registration_limits() {
+    let up = upstream().await;
+    let n = nauth_private(up, "[limits]\nregistrations_per_minute = 1\n").await;
+    let long = format!("https://a.com/{}", "x".repeat(500));
+    let r = client()
+        .post(n.url("/.nauth/oauth/register"))
+        .json(&json!({"redirect_uris": [REDIRECT], "client_uri": long, "logo_uri": "https://a.com/logo.png"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let id = r.json::<Value>().await.unwrap()["client_id"].as_str().unwrap().to_string();
+    let c = n.ops().client(&id).await.unwrap().unwrap();
+    assert!(!c.metadata.contains_key("client_uri"), "over 500 characters is dropped");
+    assert_eq!(c.metadata["logo_uri"], "https://a.com/logo.png");
+
+    let r = client()
+        .post(n.url("/.nauth/oauth/register"))
+        .json(&json!({"redirect_uris": [REDIRECT]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 429);
+    assert_eq!(r.headers()["retry-after"], "10");
+    assert_eq!(r.json::<Value>().await.unwrap()["error"], "temporarily_unavailable");
+    n.shutdown().await;
+}
