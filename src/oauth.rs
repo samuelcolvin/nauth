@@ -39,9 +39,17 @@ impl Registrations {
     /// Reserves a place under `cap`: `Ok(false)` if the cap is reached. A failed registration is not given back,
     /// which only makes the count high until the next listing.
     async fn reserve(&self, store: &crate::store::Store, cap: usize) -> Result<bool, crate::store::StoreError> {
+        self.reserve_at(store, cap, std::time::Instant::now()).await
+    }
+
+    async fn reserve_at(
+        &self,
+        store: &crate::store::Store,
+        cap: usize,
+        now: std::time::Instant,
+    ) -> Result<bool, crate::store::StoreError> {
         // held across the listing, so concurrent registrations wait for one LIST instead of each making one
         let mut count = self.count.lock().await;
-        let now = std::time::Instant::now();
         let (at, n) = match *count {
             Some((at, n)) if now.duration_since(at) < CLIENT_COUNT_TTL => (at, n),
             _ => (now, store.list("clients").await?.len()),
@@ -779,6 +787,25 @@ pub async fn revoke(State(s): State<Shared>, headers: HeaderMap, body: Bytes) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn client_count_is_listed_once_a_minute() {
+        let store = crate::store::Store::memory();
+        for name in ["a", "b"] {
+            store.create(&format!("clients/{name}.json"), &json!({})).await.unwrap();
+        }
+        let r = Registrations::default();
+        let t = std::time::Instant::now();
+        assert!(r.reserve_at(&store, 3, t).await.unwrap(), "2 listed, so a third fits");
+        for name in ["a", "b"] {
+            store.delete(&format!("clients/{name}.json")).await.unwrap();
+        }
+        let reads = store.reads();
+        assert!(!r.reserve_at(&store, 3, t + Duration::from_secs(59)).await.unwrap(), "still counted as 3");
+        assert_eq!(store.reads(), reads, "not listed again within the minute");
+        assert!(r.reserve_at(&store, 3, t + CLIENT_COUNT_TTL).await.unwrap(), "listed again: 0");
+        assert_eq!(store.reads(), reads + 1);
+    }
 
     #[test]
     fn resources() {

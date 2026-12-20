@@ -154,6 +154,11 @@ mod tests {
             assert!(!s.id_issued("token", std::str::from_utf8(&b).unwrap()), "changed at {i}");
         }
         assert!(!s.id_issued("token", &random_id().unwrap()), "an untagged id");
+        // two tag bytes changed by the same bits, which an XOR of the differences would miss
+        let mut raw = B64.decode(&id).unwrap();
+        raw[ID_BYTES - 1] ^= 1;
+        raw[ID_BYTES - 2] ^= 1;
+        assert!(!s.id_issued("token", &B64.encode(&raw)));
         assert!(!s.id_issued("token", "not base64!"));
     }
 
