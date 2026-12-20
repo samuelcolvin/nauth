@@ -1,0 +1,25 @@
+---
+id: GHSA-mcm9-p458-pjmc
+project: joserfc
+category: mcp-oauth-jwt
+published: 2026-11-03
+severity: low
+cvss: 3.1
+affected: joserfc >= 1.7.3, <= 1.7.5
+fixed: joserfc 1.7.6
+class: JWT claim validation bypass
+relevance: medium
+summary: "List-valued jti is accepted by exact-value JWT claim validation"
+---
+
+# GHSA-mcm9-p458-pjmc: List-valued jti is accepted by exact-value JWT claim validation
+
+## What happened
+The joserfc advisory "List-valued jti is accepted by exact-value JWT claim validation" was published on 2026-11-03. In joserfc 1.7.5, JWTClaimsRegistry does not enforce the RFC-defined string type for the registered JWT jti claim. As a result, a configured exact-value check such as: also accepts an array-valued claim containing the expected value: Affected: joserfc >= 1.7.3, <= 1.7.5. Fixed: joserfc 1.7.6.
+
+## Relevance to nauth
+src/login.rs google() relies on jsonwebtoken's Validation (audience, both Google issuer spellings, required exp/iss/aud/sub, leeway 60) and checks the nonce with crypto::eq. Cargo.lock pins jsonwebtoken 12.0.0; confirm it contains the relevant fixes and keep every validated claim in required_spec_claims so a wrongly typed claim cannot be read as absent.
+
+## References
+- https://github.com/advisories/GHSA-mcm9-p458-pjmc
+- https://github.com/authlib/joserfc/security/advisories/GHSA-mcm9-p458-pjmc

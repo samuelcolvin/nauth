@@ -1,0 +1,25 @@
+---
+id: GHSA-gx7w-56w6-g48x
+project: Caddy
+category: proxy-webserver
+published: 2026-05-13
+severity: medium
+cvss: 4.3
+affected: < 2.11.3
+fixed: 2.11.3
+class: authorization bypass (prefix matching)
+relevance: medium
+summary: "Caddy remote admin access checked paths with HasPrefix, so access to /pki/ca/prod also granted /pki/ca/prod-backup"
+---
+
+# GHSA-gx7w-56w6-g48x: Remote admin authorization bypass on PKI endpoints via prefix-based path matching
+
+## What happened
+admin.go authorised remote admin requests with `strings.HasPrefix(r.URL.Path, allowedPath)`, with no segment boundary, so a certificate scoped to `/pki/ca/prod` could reach sibling resources such as `/pki/ca/prod-backup`.
+
+## Relevance to nauth
+Same check as for CVE-2026-45692: nauth's prefix scoping in src/auth.rs and `public_match()` in src/config.rs only match at a `/` boundary (or a configured prefix ending in `/`), and `is_reserved()` in src/path.rs does the same for `/.nauth`. Not affected; the tests `reserved()` (`/.nauthx`) already cover the sibling case.
+
+## References
+- https://github.com/caddyserver/caddy/security/advisories/GHSA-gx7w-56w6-g48x
+- https://github.com/advisories/GHSA-gx7w-56w6-g48x
