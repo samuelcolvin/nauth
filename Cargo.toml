@@ -17,7 +17,6 @@ axum = { version = "0.8", default-features = false, features = ["http1", "http2"
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
-cookie = { version = "0.18", default-features = false, features = ["percent-encode"] }
 dotenvy = "0.15"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 governor = "0.10"
@@ -28,7 +27,7 @@ hyper = { version = "1.13", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "server-graceful", "client-legacy", "http1", "http2"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 logfire = { version = "0.15", default-features = false, features = ["export-http-protobuf", "tls-aws-lc"] }
-minijinja = { version = "3.1", default-features = false, features = ["builtins", "serde", "debug"] }
+minijinja = { version = "3.1", default-features = false, features = ["builtins", "serde", "debug", "multi_template"] }
 moka = { version = "0.12", features = ["future"] }
 object_store = { version = "0.14.3", features = ["aws", "gcp", "azure"] }
 opentelemetry = "0.33"
@@ -79,6 +78,8 @@ struct_excessive_bools = "allow"
 doc_markdown = "allow"
 # - a match with two arms often reads better than if-let-else, when both arms do real work
 single_match_else = "allow"
+# - short names (s for the shared state, p for a provider) in handlers that use them on every line
+many_single_char_names = "allow"
 unwrap_used = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"

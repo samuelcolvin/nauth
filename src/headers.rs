@@ -47,7 +47,7 @@ pub fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
     if wants { headers.get(header::UPGRADE).cloned() } else { None }
 }
 
-/// Removes nauth's session cookie from `Cookie`, keeping every other pair byte for byte.
+/// Removes nauth's cookies from `Cookie`, keeping every other pair as it was.
 pub fn strip_session_cookie(headers: &mut HeaderMap) {
     let values: Vec<HeaderValue> = headers.get_all(header::COOKIE).iter().cloned().collect();
     if values.is_empty() {
@@ -59,7 +59,8 @@ pub fn strip_session_cookie(headers: &mut HeaderMap) {
         let Ok(s) = v.to_str() else { continue };
         for pair in s.split(';') {
             let name = pair.split('=').next().unwrap_or("").trim();
-            if name != COOKIE_NAME && !pair.trim().is_empty() {
+            // the session and the sign-in state: every cookie nauth sets starts with this
+            if !name.starts_with(COOKIE_NAME) && !pair.trim().is_empty() {
                 kept.push(pair.trim().to_string());
             }
         }
@@ -158,7 +159,7 @@ pub fn to_client(headers: &mut HeaderMap, upgraded: bool) {
         headers.remove(header::SET_COOKIE);
         for c in cookies {
             let name = c.to_str().ok().and_then(|s| s.split('=').next()).map(str::trim);
-            if name != Some(COOKIE_NAME) {
+            if !name.is_some_and(|n| n.starts_with(COOKIE_NAME)) {
                 headers.append(header::SET_COOKIE, c);
             }
         }
@@ -261,7 +262,7 @@ mod tests {
         let mut m = h(&[("cookie", "__Host-nauth=abc")]);
         strip_session_cookie(&mut m);
         assert!(m.get("cookie").is_none());
-        let mut m = h(&[("cookie", "x=1"), ("cookie", "__Host-nauth=abc")]);
+        let mut m = h(&[("cookie", "x=1"), ("cookie", "__Host-nauth=abc; __Host-nauth-signin=s")]);
         strip_session_cookie(&mut m);
         assert_eq!(m.get("cookie").unwrap(), "x=1");
     }
@@ -291,6 +292,7 @@ mod tests {
     fn response_cookie_filtered() {
         let mut m = h(&[
             ("set-cookie", "__Host-nauth=fixated; Path=/"),
+            ("set-cookie", "__Host-nauth-signin=x; Path=/"),
             ("set-cookie", "app=1"),
             ("connection", "close"),
             ("transfer-encoding", "chunked"),

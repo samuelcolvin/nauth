@@ -1,0 +1,639 @@
+//! Signing in with Google or GitHub, sessions, and who may sign up (plan section 7).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Query, State};
+use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+use crate::config::{Config, Provider, SignupMode};
+use crate::crypto::{Purpose, pkce_challenge, random_token};
+use crate::endpoints::Shared;
+use crate::keys::{Key, Kind};
+use crate::model::{Cred, User, now, secs};
+use crate::ops::{NewUser, OpError, Ops};
+
+pub const SIGNIN_COOKIE: &str = "__Host-nauth-signin";
+const SIGNIN_TTL: i64 = 600;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Method {
+    Google,
+    Github,
+}
+
+impl Method {
+    fn name(self) -> &'static str {
+        match self {
+            Method::Google => "Google",
+            Method::Github => "GitHub",
+        }
+    }
+    fn slug(self) -> &'static str {
+        match self {
+            Method::Google => "google",
+            Method::Github => "github",
+        }
+    }
+}
+
+/// What a sign-in carries between the redirect out and the callback: in an encrypted cookie, so nothing is
+/// written to the store until a sign-in succeeds.
+#[derive(Debug, Serialize, Deserialize)]
+struct SignInState {
+    method: Method,
+    state: String,
+    nonce: String,
+    verifier: String,
+    next: String,
+    exp: i64,
+}
+
+/// What a provider says about the person.
+#[derive(Debug, Clone, Default)]
+pub struct Verified {
+    pub email: String,
+    pub email_verified: bool,
+    /// Google's Workspace domain claim
+    pub hd: Option<String>,
+    pub name: Option<String>,
+    pub given_name: Option<String>,
+    pub family_name: Option<String>,
+    pub picture: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Refused {
+    #[error("{0} is not allowed to sign in to this site. Ask its administrator to add you.")]
+    NotInvited(String),
+    #[error("This account has been deactivated.")]
+    Inactive,
+    #[error("Your email address is not verified with {0}.")]
+    Unverified(&'static str),
+    #[error(transparent)]
+    Op(#[from] OpError),
+}
+
+/// Decides whether a verified person may sign in, creating them when the sign-up mode allows (plan section 7).
+pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> Result<User, Refused> {
+    if !v.email_verified {
+        return Err(Refused::Unverified(method.name()));
+    }
+    let email = crate::ops::normalise_email(&v.email)?;
+    if let Some(user) = ops.user_by_email(&email).await? {
+        if !user.active {
+            return Err(Refused::Inactive);
+        }
+        // fill in what the user record lacks; never overwrite what an admin set
+        if (user.name.is_none() && v.name.is_some()) || (user.picture.is_none() && v.picture.is_some()) {
+            let v = v.clone();
+            return Ok(ops
+                .update_user(&user.id, move |u| {
+                    u.name = u.name.take().or(v.name);
+                    u.given_name = u.given_name.take().or(v.given_name);
+                    u.family_name = u.family_name.take().or(v.family_name);
+                    u.picture = u.picture.take().or(v.picture);
+                    Ok(())
+                })
+                .await
+                .unwrap_or(user));
+        }
+        return Ok(user);
+    }
+    let domain_ok = method == Method::Google
+        && v.hd.as_deref().is_some_and(|hd| {
+            // hd is Google's assertion of the Workspace; the email must also be in it
+            let hd = hd.to_ascii_lowercase();
+            config.signup_domains.iter().any(|d| d.eq_ignore_ascii_case(&hd)) && email.ends_with(&format!("@{hd}"))
+        });
+    let may_create = match config.signup_mode {
+        SignupMode::Invite => false,
+        SignupMode::Domains => domain_ok,
+        SignupMode::Open => true,
+    };
+    if !may_create {
+        return Err(Refused::NotInvited(email));
+    }
+    let new = NewUser {
+        email,
+        name: v.name.clone(),
+        given_name: v.given_name.clone(),
+        family_name: v.family_name.clone(),
+        picture: v.picture.clone(),
+        external_id: None,
+        active: true,
+    };
+    match ops.create_user(new).await {
+        Ok(u) => Ok(u),
+        // two first sign-ins at once: the other one created the user
+        Err(OpError::Conflict(_)) => ops.user_by_email(&v.email).await?.ok_or(Refused::Inactive),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Only a path on this site: no scheme, no host, no `//` or `/\` (which browsers read as another host).
+pub fn safe_next(next: Option<&str>) -> String {
+    let Some(n) = next else { return "/".into() };
+    let path = n.split(['?', '#']).next().unwrap_or("");
+    let ok = n.starts_with('/')
+        && !n.starts_with("//")
+        && !n.starts_with("/\\")
+        && !n.chars().any(|c| c.is_control() || c == '\\')
+        && crate::path::check(path).is_ok()
+        && !path.starts_with("/.nauth/");
+    if ok { n.to_string() } else { "/".into() }
+}
+
+/// A request from this site's own pages: `Sec-Fetch-Site`, or `Origin` where a browser sends no fetch metadata.
+pub fn same_origin(h: &HeaderMap, origin: &str) -> bool {
+    match h.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        Some(site) => site == "same-origin",
+        None => h.get(header::ORIGIN).and_then(|v| v.to_str().ok()).is_some_and(|o| o == origin),
+    }
+}
+
+pub fn cookie(name: &str, value: &str, max_age: i64) -> HeaderValue {
+    let v = format!("{name}={value}; Max-Age={max_age}; Path=/; Secure; HttpOnly; SameSite=Lax");
+    HeaderValue::from_str(&v)
+        .unwrap_or_else(|_| HeaderValue::from_static("__Host-nauth-invalid=; Max-Age=0; Path=/; Secure"))
+}
+
+fn read_cookie(h: &HeaderMap, name: &str) -> Option<String> {
+    h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        (k.trim() == name).then(|| v.trim().to_string())
+    })
+}
+
+fn redirect(to: &str) -> Response<Body> {
+    let mut r = Response::new(Body::empty());
+    *r.status_mut() = StatusCode::FOUND;
+    if let Ok(v) = HeaderValue::from_str(to) {
+        r.headers_mut().insert(header::LOCATION, v);
+    }
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+fn form_url(base: &str, params: &[(&str, &str)]) -> String {
+    let mut u = url::Url::parse(base).map_or_else(|_| base.to_string(), |u| u.to_string());
+    let q = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(params).finish();
+    u.push(if u.contains('?') { '&' } else { '?' });
+    u.push_str(&q);
+    u
+}
+
+/// Google's signing keys, fetched on first use and again when an unknown `kid` appears (at most once a minute).
+pub struct GoogleKeys {
+    keys: RwLock<(Vec<serde_json::Value>, Option<Instant>)>,
+}
+
+impl GoogleKeys {
+    pub fn new() -> Self {
+        Self { keys: RwLock::new((Vec::new(), None)) }
+    }
+
+    async fn find(&self, http: &reqwest::Client, url: &str, kid: &str) -> Result<serde_json::Value, String> {
+        let fresh = {
+            let k = self.keys.read().await;
+            if let Some(found) = k.0.iter().find(|j| j["kid"] == kid) {
+                return Ok(found.clone());
+            }
+            k.1.is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        };
+        if fresh {
+            return Err(format!("unknown key {kid}"));
+        }
+        let jwks: serde_json::Value = http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        let keys = jwks["keys"].as_array().cloned().unwrap_or_default();
+        let found = keys.iter().find(|j| j["kid"] == kid).cloned();
+        *self.keys.write().await = (keys, Some(Instant::now()));
+        found.ok_or_else(|| format!("unknown key {kid}"))
+    }
+}
+
+impl Default for GoogleKeys {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct Login {
+    pub http: reqwest::Client,
+    pub google_keys: GoogleKeys,
+}
+
+impl Login {
+    pub fn new(http: reqwest::Client) -> Self {
+        Self { http, google_keys: GoogleKeys::new() }
+    }
+}
+
+fn provider(config: &Config, m: Method) -> Option<&Provider> {
+    match m {
+        Method::Google => config.google.as_ref(),
+        Method::Github => config.github.as_ref(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct NextQuery {
+    next: Option<String>,
+}
+
+/// `GET /.nauth/login`: the sign-in page, or straight on when already signed in.
+pub async fn page(State(s): State<Shared>, Query(q): Query<NextQuery>, headers: HeaderMap) -> Response<Body> {
+    let next = safe_next(q.next.as_deref());
+    if let Some(k) = crate::headers::session_cookie(&headers)
+        && s.auth.check(&k, crate::auth::Source::Cookie, "/", &http::Method::GET).await.is_some()
+    {
+        return redirect(&next);
+    }
+    login_page(&s, &next, None, StatusCode::OK)
+}
+
+fn login_page(s: &Shared, next: &str, message: Option<&str>, status: StatusCode) -> Response<Body> {
+    let providers: Vec<_> = [Method::Google, Method::Github]
+        .into_iter()
+        .filter(|m| provider(&s.config, *m).is_some())
+        .map(|m| crate::pages::Provider {
+            name: m.name(),
+            url: form_url(&format!("/.nauth/login/{}", m.slug()), &[("next", next)]),
+        })
+        .collect();
+    s.pages.page(status, "login.html", minijinja::context! { providers => minijinja::Value::from(minijinja::value::Serde(providers)), message => message.unwrap_or("") })
+}
+
+/// `GET /.nauth/login/{google,github}`: off to the provider.
+pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
+    let Some(p) = provider(&s.config, method) else {
+        return s.pages.error(StatusCode::NOT_FOUND, "Not available", "That sign-in method is not configured.");
+    };
+    let (Ok(state), Ok(nonce), Ok(verifier)) = (random_token(), random_token(), random_token()) else {
+        return crate::server::plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let st = SignInState { method, state, nonce, verifier, next: safe_next(next), exp: now() + SIGNIN_TTL };
+    let Ok(sealed) =
+        s.auth.ops.secrets.encrypt(Purpose::SignInState, SIGNIN_COOKIE, &serde_json::to_vec(&st).unwrap_or_default())
+    else {
+        return crate::server::plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let redirect_uri = s.config.site.url(&format!("/.nauth/login/{}/callback", method.slug()));
+    let challenge = pkce_challenge(&st.verifier);
+    let url = match method {
+        Method::Google => form_url(
+            &p.authorize_url,
+            &[
+                ("client_id", &p.client_id),
+                ("redirect_uri", &redirect_uri),
+                ("response_type", "code"),
+                ("scope", "openid email profile"),
+                ("state", &st.state),
+                ("nonce", &st.nonce),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("prompt", "select_account"),
+            ],
+        ),
+        Method::Github => form_url(
+            &p.authorize_url,
+            &[
+                ("client_id", &p.client_id),
+                ("redirect_uri", &redirect_uri),
+                ("scope", "read:user user:email"),
+                ("state", &st.state),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+                ("allow_signup", "false"),
+            ],
+        ),
+    };
+    let mut r = redirect(&url);
+    r.headers_mut().append(header::SET_COOKIE, cookie(SIGNIN_COOKIE, &sealed, SIGNIN_TTL));
+    r
+}
+
+#[derive(Deserialize)]
+pub struct Callback {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+/// `GET /.nauth/login/{google,github}/callback`.
+pub async fn callback(s: &Shared, method: Method, q: Callback, headers: &HeaderMap) -> Response<Body> {
+    let mut resp = callback_inner(s, method, q, headers).await;
+    // the sign-in state is used once, whatever happened
+    resp.headers_mut().append(header::SET_COOKIE, cookie(SIGNIN_COOKIE, "", 0));
+    resp
+}
+
+async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &HeaderMap) -> Response<Body> {
+    let bad = |msg: &str| s.pages.error(StatusCode::BAD_REQUEST, "Sign-in failed", msg);
+    let Some(p) = provider(&s.config, method) else { return bad("That sign-in method is not configured.") };
+    let Some(sealed) = read_cookie(headers, SIGNIN_COOKIE) else {
+        return bad("The sign-in took too long or started in another browser. Please try again.");
+    };
+    let Some(st) = s
+        .auth
+        .ops
+        .secrets
+        .decrypt(Purpose::SignInState, SIGNIN_COOKIE, &sealed)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<SignInState>(&b).ok())
+    else {
+        return bad("The sign-in could not be read. Please try again.");
+    };
+    if st.method != method || st.exp < now() || !q.state.as_deref().is_some_and(|x| crate::crypto::eq(x, &st.state)) {
+        return bad("The sign-in took too long or started in another browser. Please try again.");
+    }
+    if let Some(e) = q.error {
+        tracing::info!(provider = method.slug(), error = %e, "the provider refused the sign-in");
+        return login_page(s, &st.next, Some("Sign-in was cancelled."), StatusCode::OK);
+    }
+    let Some(code) = q.code else { return bad("The provider sent no code.") };
+    let redirect_uri = s.config.site.url(&format!("/.nauth/login/{}/callback", method.slug()));
+    let verified = match method {
+        Method::Google => google(s, p, &code, &redirect_uri, &st).await,
+        Method::Github => github(s, p, &code, &redirect_uri, &st).await,
+    };
+    let v = match verified {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(provider = method.slug(), error = %e, "sign-in verification failed");
+            return bad("The provider's answer could not be verified. Please try again.");
+        }
+    };
+    let user = match admit(&s.auth.ops, &s.config, method, &v).await {
+        Ok(u) => u,
+        Err(Refused::Op(e)) => {
+            tracing::error!(error = %e, "sign-in failed");
+            return s.pages.error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Sign-in failed",
+                "Something went wrong. Please try again.",
+            );
+        }
+        Err(e) => {
+            tracing::info!(provider = method.slug(), reason = %e, "sign-in refused");
+            return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", &e.to_string());
+        }
+    };
+    let session = match s
+        .auth
+        .ops
+        .issue(
+            Kind::Session,
+            Cred { user_id: Some(user.id.clone()), ..Cred::default() },
+            Some(s.config.lifetimes.session),
+        )
+        .await
+    {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!(error = %e, "creating a session failed");
+            return s.pages.error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Sign-in failed",
+                "Something went wrong. Please try again.",
+            );
+        }
+    };
+    tracing::info!(user = %user.id, provider = method.slug(), "signed in");
+    let mut r = redirect(&st.next);
+    r.headers_mut().append(
+        header::SET_COOKIE,
+        cookie(crate::headers::COOKIE_NAME, &session.reveal(), secs(s.config.lifetimes.session)),
+    );
+    r
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: Option<String>,
+    id_token: Option<String>,
+    error: Option<String>,
+}
+
+async fn exchange(
+    s: &Shared,
+    p: &Provider,
+    code: &str,
+    redirect_uri: &str,
+    verifier: &str,
+) -> Result<TokenResponse, String> {
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("client_id", &p.client_id),
+        ("client_secret", &p.client_secret),
+        ("code_verifier", verifier),
+    ];
+    let r = s
+        .login
+        .http
+        .post(&p.token_url)
+        .header(header::ACCEPT, "application/json")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = r.status();
+    let t: TokenResponse = r.json().await.map_err(|e| format!("token response ({status}): {e}"))?;
+    if let Some(e) = &t.error {
+        return Err(format!("token endpoint: {e}"));
+    }
+    Ok(t)
+}
+
+#[derive(Deserialize)]
+struct GoogleClaims {
+    email: Option<String>,
+    #[serde(default)]
+    email_verified: bool,
+    hd: Option<String>,
+    nonce: Option<String>,
+    name: Option<String>,
+    given_name: Option<String>,
+    family_name: Option<String>,
+    picture: Option<String>,
+}
+
+async fn google(
+    s: &Shared,
+    p: &Provider,
+    code: &str,
+    redirect_uri: &str,
+    st: &SignInState,
+) -> Result<Verified, String> {
+    let t = exchange(s, p, code, redirect_uri, &st.verifier).await?;
+    let id_token = t.id_token.ok_or("no id_token")?;
+    let header = jsonwebtoken::decode_header(&id_token).map_err(|e| e.to_string())?;
+    if header.alg != jsonwebtoken::Algorithm::RS256 {
+        return Err(format!("unexpected algorithm {:?}", header.alg));
+    }
+    let kid = header.kid.ok_or("no kid")?;
+    let jwk = s.login.google_keys.find(&s.login.http, &p.keys_url, &kid).await?;
+    let (Some(n), Some(e)) = (jwk["n"].as_str(), jwk["e"].as_str()) else { return Err("bad key".into()) };
+    let key = jsonwebtoken::DecodingKey::from_rsa_components(n, e).map_err(|e| e.to_string())?;
+    let mut v = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    v.set_audience(&[&p.client_id]);
+    // Google uses both spellings of its issuer
+    let bare = p.issuer.trim_start_matches("https://").to_string();
+    v.set_issuer(&[p.issuer.as_str(), bare.as_str()]);
+    v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+    v.leeway = 60;
+    let c = jsonwebtoken::decode::<GoogleClaims>(&id_token, &key, &v).map_err(|e| e.to_string())?.claims;
+    if !c.nonce.as_deref().is_some_and(|n| crate::crypto::eq(n, &st.nonce)) {
+        return Err("nonce mismatch".into());
+    }
+    Ok(Verified {
+        email: c.email.ok_or("no email")?,
+        email_verified: c.email_verified,
+        hd: c.hd,
+        name: c.name,
+        given_name: c.given_name,
+        family_name: c.family_name,
+        picture: c.picture,
+    })
+}
+
+#[derive(Deserialize)]
+struct GithubEmail {
+    email: String,
+    primary: bool,
+    verified: bool,
+}
+
+#[derive(Deserialize)]
+struct GithubUser {
+    name: Option<String>,
+    login: Option<String>,
+    avatar_url: Option<String>,
+}
+
+async fn github(
+    s: &Shared,
+    p: &Provider,
+    code: &str,
+    redirect_uri: &str,
+    st: &SignInState,
+) -> Result<Verified, String> {
+    let t = exchange(s, p, code, redirect_uri, &st.verifier).await?;
+    let token = t.access_token.ok_or("no access_token")?;
+    let api = p.api_url.trim_end_matches('/');
+    let get = |path: &str| {
+        s.login
+            .http
+            .get(format!("{api}{path}"))
+            .bearer_auth(&token)
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28")
+            .send()
+    };
+    let emails: Vec<GithubEmail> = get("/user/emails")
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    // only the verified primary address counts
+    let primary = emails.into_iter().find(|e| e.primary).ok_or("no primary email")?;
+    let user: Option<GithubUser> = match get("/user").await {
+        Ok(r) if r.status().is_success() => r.json().await.ok(),
+        _ => None,
+    };
+    Ok(Verified {
+        email: primary.email,
+        email_verified: primary.verified,
+        hd: None,
+        name: user.as_ref().and_then(|u| u.name.clone().or_else(|| u.login.clone())),
+        given_name: None,
+        family_name: None,
+        picture: user.and_then(|u| u.avatar_url),
+    })
+}
+
+/// `POST /.nauth/logout`.
+pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Body> {
+    if !same_origin(&headers, &s.config.site.origin) {
+        return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", "Signing out must come from this site.");
+    }
+    if let Some(k) = crate::headers::session_cookie(&headers).and_then(|k| Key::parse(&k))
+        && k.kind == Kind::Session
+        && let Some(id) = s.auth.check(&k.reveal(), crate::auth::Source::Cookie, "/", &http::Method::GET).await
+    {
+        // only the holder of the session can end it: checked above
+        if let Err(e) = s.auth.ops.revoke(Kind::Session, &k.id).await {
+            tracing::error!(error = %e, "ending a session failed");
+        }
+        tracing::info!(user = %id.sub(), "signed out");
+    }
+    let mut r = s.pages.page(StatusCode::OK, "signed_out.html", minijinja::context! {});
+    r.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static(crate::auth::CLEAR_COOKIE));
+    r
+}
+
+pub fn shared_login(http: reqwest::Client) -> Arc<Login> {
+    Arc::new(Login::new(http))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_only_local_paths() {
+        assert_eq!(safe_next(Some("/a/b?c=1")), "/a/b?c=1");
+        assert_eq!(safe_next(Some("/")), "/");
+        for bad in [
+            "https://evil.com",
+            "//evil.com",
+            "/\\evil.com",
+            "/a\\b",
+            "evil.com",
+            "/../x",
+            "/a//b",
+            "/.nauth/login",
+            "/x\n",
+            "",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(safe_next(Some(bad)), "/", "{bad}");
+        }
+        assert_eq!(safe_next(None), "/");
+    }
+
+    #[test]
+    fn same_origin_rules() {
+        let mut h = HeaderMap::new();
+        assert!(!same_origin(&h, "https://a.com"));
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://a.com"));
+        assert!(same_origin(&h, "https://a.com"));
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.com"));
+        assert!(!same_origin(&h, "https://a.com"));
+        h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://a.com"));
+        assert!(!same_origin(&h, "https://a.com"), "fetch metadata wins over Origin");
+        h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(same_origin(&h, "https://a.com"));
+        h.insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        assert!(!same_origin(&h, "https://a.com"));
+    }
+}

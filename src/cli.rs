@@ -368,7 +368,10 @@ pub async fn run_server(
     };
     let proxy = Proxy::new(upstreams, config.limits.upstream_timeout);
     let config = Arc::new(config);
-    let router = crate::endpoints::router(crate::endpoints::Shared { auth: auth.clone(), config: config.clone() });
+    let pages = crate::pages::Pages::load(&config.pages).map_err(other)?;
+    let login = crate::login::shared_login(crate::tls::http_client().map_err(other)?);
+    let router =
+        crate::endpoints::router(crate::endpoints::Shared { auth: auth.clone(), config: config.clone(), pages, login });
     let app = Arc::new(App::new((*config).clone(), proxy, router, auth));
     tracing::info!(addr = %local, site = %app.config.site.origin, "nauth is listening");
     crate::server::serve(app, listener, stop).await;

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{% block title %}{{ site_name }}{% endblock %}</title>
+<link rel="stylesheet" href="/.nauth/static/nauth.css">
+<link rel="stylesheet" href="/.nauth/static/theme.css">
+</head>
+<body>
+<main class="card">
+  <header>
+    {% if logo %}<img class="logo" src="{{ logo }}" alt="">{% endif %}
+    <p class="site">{{ site_name }}</p>
+  </header>
+  {% block content %}{% endblock %}
+</main>
+<footer><a href="https://github.com/samuelcolvin/nauth">Secured by nauth</a></footer>
+</body>
+</html>
