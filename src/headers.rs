@@ -72,10 +72,11 @@ pub fn is_websocket_upgrade(method: &http::Method, headers: &HeaderMap) -> bool 
     *method == http::Method::GET && wants && websocket && no_body
 }
 
-/// Whether a header name is one of nauth's cookies; cookie names are case-sensitive, but this errs towards
-/// treating a name as nauth's.
+/// Whether a cookie name is one of nauth's. Cookie names are case-sensitive and never decoded by browsers, but some
+/// application frameworks lowercase or percent-decode them (`%5F_Host-nauth`), so this errs towards nauth's.
 fn is_nauth_cookie(name: &str) -> bool {
-    name.trim().trim_matches('"').to_ascii_lowercase().starts_with(&COOKIE_NAME.to_ascii_lowercase())
+    let decoded = percent_encoding::percent_decode_str(name.trim().trim_matches('"')).decode_utf8_lossy();
+    decoded.to_ascii_lowercase().starts_with(&COOKIE_NAME.to_ascii_lowercase())
 }
 
 /// Removes nauth's cookies from `Cookie`, keeping every other pair as it was.
@@ -324,6 +325,10 @@ mod tests {
         assert_eq!(m.get("cookie").unwrap(), "x=1");
         // RFC 2109 parsers split on ',' as well
         let mut m = h(&[("cookie", "x=1; a=b,__Host-nauth=abc; y=2")]);
+        strip_session_cookie(&mut m);
+        assert_eq!(m.get("cookie").unwrap(), "x=1; y=2");
+        // frameworks that lowercase or percent-decode cookie names would read these as nauth's
+        let mut m = h(&[("cookie", "x=1; %5F_Host-nauth=abc; __host-NAUTH=d; y=2")]);
         strip_session_cookie(&mut m);
         assert_eq!(m.get("cookie").unwrap(), "x=1; y=2");
     }
