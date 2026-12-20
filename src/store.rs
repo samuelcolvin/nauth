@@ -1,0 +1,373 @@
+//! The object store, cached (plan section 10).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::TryStreamExt;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("already exists")]
+    AlreadyExists,
+    #[error("changed since it was read")]
+    Precondition,
+    #[error("object store: {0}")]
+    Backend(#[from] object_store::Error),
+    #[error("bad record at {path}: {error}")]
+    Json { path: String, error: serde_json::Error },
+    #[error("store configuration: {0}")]
+    Config(String),
+    #[error("{0}")]
+    Unsafe(String),
+}
+
+fn map(e: object_store::Error) -> StoreError {
+    match e {
+        object_store::Error::AlreadyExists { .. } => StoreError::AlreadyExists,
+        object_store::Error::Precondition { .. } => StoreError::Precondition,
+        e => StoreError::Backend(e),
+    }
+}
+
+/// How long an unknown path is remembered as missing.
+const MISSING_TTL: Duration = Duration::from_secs(5);
+
+/// A version to update against.
+#[derive(Debug, Clone)]
+pub struct Version(UpdateVersion);
+
+#[derive(Clone)]
+pub struct Store {
+    inner: Arc<dyn ObjectStore>,
+    /// the local directory store has no update-if-unchanged
+    local: bool,
+    found: moka::future::Cache<String, Bytes>,
+    missing: moka::future::Cache<String, ()>,
+    cache: bool,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("inner", &self.inner.to_string())
+            .field("local", &self.local)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    /// Opens the store named by `url`: `file:///dir`, `memory://`, `s3://bucket/prefix`, `gs://...`, `az://...`.
+    /// `options` are the backend's settings (NAUTH_STORE_* with the prefix removed).
+    pub fn open(url: &str, options: &[(String, String)], cache_ttl: Duration) -> Result<Self, StoreError> {
+        let parsed = url::Url::parse(url).map_err(|e| StoreError::Config(format!("{url}: {e}")))?;
+        let (inner, local): (Arc<dyn ObjectStore>, bool) = match parsed.scheme() {
+            "memory" => (Arc::new(object_store::memory::InMemory::new()), false),
+            "file" => {
+                let dir = parsed.to_file_path().map_err(|()| StoreError::Config(format!("{url}: not a path")))?;
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| StoreError::Config(format!("cannot create {}: {e}", dir.display())))?;
+                let fs = object_store::local::LocalFileSystem::new_with_prefix(&dir).map_err(map)?;
+                (Arc::new(fs), true)
+            }
+            _ => {
+                let (store, prefix) = object_store::parse_url_opts(&parsed, options.iter().cloned()).map_err(map)?;
+                let store: Arc<dyn ObjectStore> = if prefix.as_ref().is_empty() {
+                    Arc::from(store)
+                } else {
+                    Arc::new(object_store::prefix::PrefixStore::new(store, prefix))
+                };
+                (store, false)
+            }
+        };
+        Ok(Self::from_parts(inner, local, cache_ttl))
+    }
+
+    pub fn memory() -> Self {
+        Self::from_parts(Arc::new(object_store::memory::InMemory::new()), false, Duration::from_secs(30))
+    }
+
+    fn from_parts(inner: Arc<dyn ObjectStore>, local: bool, cache_ttl: Duration) -> Self {
+        let cache = !cache_ttl.is_zero();
+        Self {
+            inner,
+            local,
+            found: moka::future::Cache::builder()
+                .max_capacity(100_000)
+                .time_to_live(cache_ttl.max(Duration::from_millis(1)))
+                .build(),
+            missing: moka::future::Cache::builder().max_capacity(100_000).time_to_live(MISSING_TTL).build(),
+            cache,
+        }
+    }
+
+    async fn forget(&self, path: &str) {
+        self.found.invalidate(path).await;
+        self.missing.invalidate(path).await;
+    }
+
+    async fn fetch(&self, path: &str) -> Result<Option<(Bytes, Version)>, StoreError> {
+        match self.inner.get(&Path::from(path)).await {
+            Ok(r) => {
+                let version = Version(UpdateVersion { e_tag: r.meta.e_tag.clone(), version: r.meta.version.clone() });
+                Ok(Some((r.bytes().await.map_err(map)?, version)))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(map(e)),
+        }
+    }
+
+    fn decode<T: DeserializeOwned>(path: &str, bytes: &[u8]) -> Result<T, StoreError> {
+        serde_json::from_slice(bytes).map_err(|error| StoreError::Json { path: path.to_string(), error })
+    }
+
+    /// Reads a record, through the cache.
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>, StoreError> {
+        if self.cache {
+            if let Some(b) = self.found.get(path).await {
+                return Self::decode(path, &b).map(Some);
+            }
+            if self.missing.get(path).await.is_some() {
+                return Ok(None);
+            }
+        }
+        match self.fetch(path).await? {
+            Some((b, _)) => {
+                if self.cache {
+                    self.found.insert(path.to_string(), b.clone()).await;
+                }
+                Self::decode(path, &b).map(Some)
+            }
+            None => {
+                if self.cache {
+                    self.missing.insert(path.to_string(), ()).await;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Reads a record from the store itself, with the version to update against.
+    pub async fn get_fresh<T: DeserializeOwned>(&self, path: &str) -> Result<Option<(T, Version)>, StoreError> {
+        match self.fetch(path).await? {
+            Some((b, v)) => Ok(Some((Self::decode(path, &b)?, v))),
+            None => Ok(None),
+        }
+    }
+
+    fn encode<T: Serialize>(value: &T) -> PutPayload {
+        // serialising these plain structs cannot fail
+        PutPayload::from(serde_json::to_vec(value).unwrap_or_default())
+    }
+
+    async fn put_mode(&self, path: &str, payload: PutPayload, mode: PutMode) -> Result<(), StoreError> {
+        let r = self.inner.put_opts(&Path::from(path), payload, PutOptions::from(mode)).await;
+        self.forget(path).await;
+        r.map(|_| ()).map_err(map)
+    }
+
+    /// Writes a record only if nothing is at `path`.
+    pub async fn create<T: Serialize>(&self, path: &str, value: &T) -> Result<(), StoreError> {
+        self.put_mode(path, Self::encode(value), PutMode::Create).await
+    }
+
+    /// An empty object, created only if absent.
+    pub async fn create_marker(&self, path: &str) -> Result<(), StoreError> {
+        self.put_mode(path, PutPayload::default(), PutMode::Create).await
+    }
+
+    /// Writes a record unconditionally.
+    pub async fn put<T: Serialize>(&self, path: &str, value: &T) -> Result<(), StoreError> {
+        self.put_mode(path, Self::encode(value), PutMode::Overwrite).await
+    }
+
+    /// Writes a record only if it has not changed since `version` was read. On a local directory, where the
+    /// store cannot check, this is last write wins.
+    pub async fn update<T: Serialize>(&self, path: &str, value: &T, version: Version) -> Result<(), StoreError> {
+        let mode = if self.local { PutMode::Overwrite } else { PutMode::Update(version.0) };
+        self.put_mode(path, Self::encode(value), mode).await
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<(), StoreError> {
+        let r = self.inner.delete(&Path::from(path)).await;
+        self.forget(path).await;
+        match r {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(map(e)),
+        }
+    }
+
+    /// Every path under `prefix`, relative to the store.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        let p = Path::from(prefix);
+        let items: Vec<_> = self.inner.list(Some(&p)).try_collect().await.map_err(map)?;
+        let mut paths: Vec<String> = items.into_iter().map(|m| m.location.to_string()).collect();
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// Every record under `prefix` ending in `.json`, read through the cache.
+    pub async fn list_records<T: DeserializeOwned>(&self, prefix: &str) -> Result<Vec<T>, StoreError> {
+        let mut out = Vec::new();
+        for p in self.list(prefix).await? {
+            // nauth names every record itself, always with this exact suffix
+            #[allow(clippy::case_sensitive_file_extension_comparisons)]
+            let is_record = p.ends_with(".json");
+            if is_record && let Some(v) = self.get(&p).await? {
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Claims a single-use record. Of any number of concurrent callers, exactly one gets `true`; once used,
+    /// every later call gets `false` too. `mark` records the use in the record.
+    pub async fn consume<T, F>(&self, path: &str, mark: F) -> Result<Option<T>, StoreError>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce(&mut T) -> bool,
+    {
+        let Some((mut value, version)) = self.get_fresh::<T>(path).await? else { return Ok(None) };
+        // `mark` says false when the record was already used
+        if !mark(&mut value) {
+            return Ok(None);
+        }
+        if self.local {
+            // no update-if-unchanged here: a marker created only if absent decides the race
+            match self.create_marker(&format!("{path}.used")).await {
+                Ok(()) => {}
+                Err(StoreError::AlreadyExists) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            self.put(path, &value).await?;
+        } else {
+            match self.put_mode(path, Self::encode(&value), PutMode::Update(version.0)).await {
+                Ok(()) => {}
+                Err(StoreError::Precondition | StoreError::AlreadyExists) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some(value))
+    }
+
+    /// Checks that the store enforces conditional writes, which single use and unique emails depend on.
+    /// GCS through its S3 API, for one, accepts the headers and ignores them.
+    pub async fn probe(&self) -> Result<(), StoreError> {
+        let id = crate::keys::new_id().map_err(|e| StoreError::Config(e.to_string()))?;
+        let path = format!("probe/{id}");
+        let unsafe_store = |what: &str| {
+            StoreError::Unsafe(format!(
+                "the object store does not enforce conditional writes ({what}), so nauth cannot keep codes and \
+                 refresh tokens single use; for GCS use a gs:// URL, not its S3-compatible API"
+            ))
+        };
+        self.create_marker(&path).await?;
+        let result = async {
+            match self.create_marker(&path).await {
+                Err(StoreError::AlreadyExists) => {}
+                Ok(()) => return Err(unsafe_store("create-if-absent succeeded twice")),
+                Err(e) => return Err(e),
+            }
+            if self.local {
+                return Ok(());
+            }
+            let Some((_, v1)) = self.fetch(&path).await? else { return Err(unsafe_store("the probe vanished")) };
+            self.put_mode(&path, PutPayload::from_static(b"1"), PutMode::Update(v1.0.clone())).await?;
+            match self.put_mode(&path, PutPayload::from_static(b"2"), PutMode::Update(v1.0)).await {
+                Err(StoreError::Precondition) => Ok(()),
+                Ok(()) => Err(unsafe_store("an update with a stale version succeeded")),
+                Err(e) => Err(e),
+            }
+        }
+        .await;
+        let _ = self.delete(&path).await;
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Cred;
+
+    async fn race(store: Store) {
+        store.put("cred/code/x.json", &Cred { kind: "code".into(), ..Cred::default() }).await.unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let s = store.clone();
+            tasks.push(tokio::spawn(async move {
+                s.consume::<Cred, _>("cred/code/x.json", |c| {
+                    if c.used.is_some() {
+                        return false;
+                    }
+                    c.used = Some(1);
+                    true
+                })
+                .await
+                .unwrap()
+                .is_some()
+            }));
+        }
+        let mut wins = 0;
+        for t in tasks {
+            wins += usize::from(t.await.unwrap());
+        }
+        assert_eq!(wins, 1);
+        let again = store.consume::<Cred, _>("cred/code/x.json", |c| c.used.is_none()).await.unwrap();
+        assert!(again.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn single_use_memory() {
+        race(Store::memory()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn single_use_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        race(Store::open(&url, &[], Duration::from_secs(30)).unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn probe_passes_on_real_stores() {
+        Store::memory().probe().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}/sub", dir.path().display());
+        Store::open(&url, &[], Duration::from_secs(30)).unwrap().probe().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cache_and_invalidation() {
+        let s = Store::memory();
+        assert!(s.get::<Cred>("a.json").await.unwrap().is_none());
+        s.create("a.json", &Cred { kind: "x".into(), ..Cred::default() }).await.unwrap();
+        assert_eq!(s.get::<Cred>("a.json").await.unwrap().unwrap().kind, "x", "own write clears the missing entry");
+        assert!(matches!(s.create("a.json", &Cred::default()).await, Err(StoreError::AlreadyExists)));
+        s.delete("a.json").await.unwrap();
+        assert!(s.get::<Cred>("a.json").await.unwrap().is_none());
+        s.delete("a.json").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_update_refused() {
+        let s = Store::memory();
+        s.put("u.json", &Cred::default()).await.unwrap();
+        let (_, v) = s.get_fresh::<Cred>("u.json").await.unwrap().unwrap();
+        s.update("u.json", &Cred { kind: "a".into(), ..Cred::default() }, v.clone()).await.unwrap();
+        assert!(matches!(s.update("u.json", &Cred::default(), v).await, Err(StoreError::Precondition)));
+    }
+
+    #[tokio::test]
+    async fn list() {
+        let s = Store::memory();
+        s.create_marker("index/u1/token/a").await.unwrap();
+        s.create_marker("index/u1/session/b").await.unwrap();
+        s.create_marker("index/u2/token/c").await.unwrap();
+        assert_eq!(s.list("index/u1").await.unwrap(), vec!["index/u1/session/b", "index/u1/token/a"]);
+    }
+}

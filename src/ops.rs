@@ -1,0 +1,529 @@
+//! The operations on nauth's state. The CLI and the HTTP admin API both call these, so neither can do anything
+//! the other cannot (plan section 9).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::crypto::{CryptoError, Secrets};
+use crate::keys::{Key, Kind};
+use crate::model::{Client, ClientKind, Cred, EmailIndex, User, index_path, index_prefix, now, secs};
+use crate::store::{Store, StoreError};
+
+#[derive(Debug, thiserror::Error)]
+pub enum OpError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
+    #[error("{0} not found")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// Everything an operation needs.
+#[derive(Clone)]
+pub struct Ops {
+    pub store: Store,
+    pub secrets: Arc<Secrets>,
+}
+
+/// A key just created: the secret is in `key`, shown once.
+#[derive(Debug, Serialize)]
+pub struct Created<T> {
+    pub key: String,
+    #[serde(flatten)]
+    pub record: T,
+}
+
+/// What listing a credential shows: never the hash.
+#[derive(Debug, Clone, Serialize)]
+pub struct CredInfo {
+    pub kind: String,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub created: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub prefix: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+impl CredInfo {
+    fn new(id: &str, c: &Cred) -> Self {
+        Self {
+            kind: c.kind.clone(),
+            id: id.to_string(),
+            user_id: c.user_id.clone(),
+            client_id: c.client_id.clone(),
+            name: c.name.clone(),
+            created: c.created,
+            expires: c.expires,
+            scopes: c.scopes.clone(),
+            path: c.path.clone(),
+            prefix: c.prefix,
+            methods: c.methods.clone(),
+            data: c.data.clone(),
+        }
+    }
+}
+
+pub fn normalise_email(email: &str) -> Result<String, OpError> {
+    let e = email.trim().to_lowercase();
+    let valid = e.len() <= 254
+        && e.split_once('@')
+            .is_some_and(|(l, d)| !l.is_empty() && d.contains('.') && !d.starts_with('.') && !d.ends_with('.'))
+        && !e.chars().any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>' || c == '"')
+        && e.matches('@').count() == 1;
+    if valid { Ok(e) } else { Err(OpError::Invalid(format!("not an email address: {email:?}"))) }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewUser {
+    pub email: String,
+    pub name: Option<String>,
+    pub given_name: Option<String>,
+    pub family_name: Option<String>,
+    pub picture: Option<String>,
+    pub external_id: Option<String>,
+    pub active: bool,
+}
+
+impl Ops {
+    pub fn new(store: Store, secrets: Arc<Secrets>) -> Self {
+        Self { store, secrets }
+    }
+
+    // ---- users ----
+
+    pub async fn user(&self, id: &str) -> Result<Option<User>, OpError> {
+        if uuid::Uuid::parse_str(id).is_err() {
+            return Ok(None);
+        }
+        Ok(self.store.get(&User::path(id)).await?)
+    }
+
+    pub async fn user_by_email(&self, email: &str) -> Result<Option<User>, OpError> {
+        let Ok(email) = normalise_email(email) else { return Ok(None) };
+        let Some(ix) = self.store.get::<EmailIndex>(&EmailIndex::path(&self.secrets.email_index(&email))).await? else {
+            return Ok(None);
+        };
+        Ok(self.user(&ix.user_id).await?.filter(|u| u.email == email))
+    }
+
+    /// A user by id or email.
+    pub async fn find_user(&self, who: &str) -> Result<User, OpError> {
+        let u = if who.contains('@') { self.user_by_email(who).await? } else { self.user(who).await? };
+        u.ok_or_else(|| OpError::NotFound(format!("user {who}")))
+    }
+
+    pub async fn create_user(&self, new: NewUser) -> Result<User, OpError> {
+        let email = normalise_email(&new.email)?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let ix_path = EmailIndex::path(&self.secrets.email_index(&email));
+        // the email index entry, created only if absent, is what makes an email unique
+        match self.store.create(&ix_path, &EmailIndex { user_id: id.clone() }).await {
+            Ok(()) => {}
+            Err(StoreError::AlreadyExists) => {
+                // an entry left by a user deleted half way is reclaimed
+                let existing = self.store.get_fresh::<EmailIndex>(&ix_path).await?;
+                let live = match &existing {
+                    Some((ix, _)) => self
+                        .store
+                        .get_fresh::<User>(&User::path(&ix.user_id))
+                        .await?
+                        .is_some_and(|(u, _)| u.email == email),
+                    None => false,
+                };
+                if live {
+                    return Err(OpError::Conflict(format!("a user with email {email} already exists")));
+                }
+                match existing {
+                    Some((_, v)) => self.store.update(&ix_path, &EmailIndex { user_id: id.clone() }, v).await?,
+                    None => self.store.create(&ix_path, &EmailIndex { user_id: id.clone() }).await?,
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let t = now();
+        let user = User {
+            id,
+            email,
+            name: new.name,
+            given_name: new.given_name,
+            family_name: new.family_name,
+            picture: new.picture,
+            active: new.active,
+            external_id: new.external_id,
+            created: t,
+            updated: t,
+        };
+        self.store.create(&User::path(&user.id), &user).await?;
+        Ok(user)
+    }
+
+    pub async fn list_users(&self) -> Result<Vec<User>, OpError> {
+        let mut users: Vec<User> = self.store.list_records("users").await?;
+        users.sort_by(|a, b| a.email.cmp(&b.email));
+        Ok(users)
+    }
+
+    /// Changes a user, refusing to overwrite a concurrent change. Moving to an email that is taken is a conflict.
+    pub async fn update_user<F>(&self, id: &str, change: F) -> Result<User, OpError>
+    where
+        F: FnOnce(&mut User) -> Result<(), OpError>,
+    {
+        let path = User::path(id);
+        let Some((mut user, version)) = self.store.get_fresh::<User>(&path).await? else {
+            return Err(OpError::NotFound(format!("user {id}")));
+        };
+        let before = user.clone();
+        change(&mut user)?;
+        user.id = before.id.clone();
+        user.email = normalise_email(&user.email)?;
+        user.updated = now();
+        if user.email != before.email {
+            let ix = EmailIndex::path(&self.secrets.email_index(&user.email));
+            match self.store.create(&ix, &EmailIndex { user_id: user.id.clone() }).await {
+                Ok(()) => {}
+                Err(StoreError::AlreadyExists) => {
+                    return Err(OpError::Conflict(format!("a user with email {} already exists", user.email)));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        match self.store.update(&path, &user, version).await {
+            Ok(()) => {}
+            Err(StoreError::Precondition) => return Err(OpError::Conflict("the user changed; try again".into())),
+            Err(e) => return Err(e.into()),
+        }
+        if user.email != before.email {
+            self.store.delete(&EmailIndex::path(&self.secrets.email_index(&before.email))).await?;
+        }
+        if before.active && !user.active {
+            self.revoke_all(&user.id).await?;
+        }
+        Ok(user)
+    }
+
+    pub async fn delete_user(&self, id: &str) -> Result<(), OpError> {
+        let Some(user) = self.user(id).await? else { return Err(OpError::NotFound(format!("user {id}"))) };
+        self.revoke_all(&user.id).await?;
+        self.store.delete(&User::path(&user.id)).await?;
+        let ix = EmailIndex::path(&self.secrets.email_index(&user.email));
+        if self.store.get_fresh::<EmailIndex>(&ix).await?.is_some_and(|(e, _)| e.user_id == user.id) {
+            self.store.delete(&ix).await?;
+        }
+        Ok(())
+    }
+
+    // ---- credentials ----
+
+    /// Creates a key for `owner` (a user id or a client id) and its index marker.
+    pub async fn issue(&self, kind: Kind, mut cred: Cred, ttl: Option<Duration>) -> Result<Key, OpError> {
+        let key = Key::generate(kind)?;
+        cred.kind = kind.as_str().to_string();
+        cred.hash = self.secrets.hash_secret(kind.as_str(), &key.id, key.secret.as_str());
+        cred.created = now();
+        cred.expires = ttl.map(|t| cred.created + secs(t));
+        let owners: Vec<String> = cred.user_id.iter().chain(cred.client_id.iter()).cloned().collect();
+        for o in &owners {
+            self.store.create_marker(&index_path(o, kind, &key.id)).await?;
+        }
+        self.store.create(&key.path(), &cred).await?;
+        Ok(key)
+    }
+
+    pub async fn revoke(&self, kind: Kind, id: &str) -> Result<bool, OpError> {
+        if !crate::keys::valid_id(id) {
+            return Ok(false);
+        }
+        let path = crate::keys::record_path(kind, id);
+        let Some((cred, _)) = self.store.get_fresh::<Cred>(&path).await? else { return Ok(false) };
+        self.store.delete(&path).await?;
+        let _ = self.store.delete(&format!("{path}.used")).await;
+        for o in cred.user_id.iter().chain(cred.client_id.iter()) {
+            self.store.delete(&index_path(o, kind, id)).await?;
+        }
+        Ok(true)
+    }
+
+    /// The keys held by a user or client, optionally of one kind.
+    pub async fn creds_of(&self, owner: &str, kind: Option<Kind>) -> Result<Vec<CredInfo>, OpError> {
+        let mut out = Vec::new();
+        for p in self.store.list(&index_prefix(owner)).await? {
+            let mut parts = p.rsplit('/');
+            let (Some(id), Some(k)) = (parts.next(), parts.next()) else { continue };
+            let Some(k) = Kind::parse(k) else { continue };
+            if kind.is_some_and(|want| want != k) {
+                continue;
+            }
+            match self.store.get::<Cred>(&crate::keys::record_path(k, id)).await? {
+                Some(c) => out.push(CredInfo::new(id, &c)),
+                // the key went (expired and swept, or revoked half way): tidy the marker
+                None => self.store.delete(&p).await?,
+            }
+        }
+        out.sort_by_key(|c| c.created);
+        Ok(out)
+    }
+
+    /// Revokes every key a user or client holds.
+    pub async fn revoke_all(&self, owner: &str) -> Result<usize, OpError> {
+        let mut n = 0;
+        for p in self.store.list(&index_prefix(owner)).await? {
+            let mut parts = p.rsplit('/');
+            if let (Some(id), Some(k)) = (parts.next(), parts.next())
+                && let Some(k) = Kind::parse(k)
+                && self.revoke(k, id).await?
+            {
+                n += 1;
+            }
+            self.store.delete(&p).await?;
+        }
+        Ok(n)
+    }
+
+    // ---- static bearer tokens ----
+
+    pub async fn create_token(
+        &self,
+        user: &str,
+        name: &str,
+        ttl: Option<Duration>,
+    ) -> Result<Created<CredInfo>, OpError> {
+        let user = self.find_user(user).await?;
+        if name.trim().is_empty() {
+            return Err(OpError::Invalid("a token needs a name".into()));
+        }
+        let cred = Cred { user_id: Some(user.id), name: Some(name.trim().to_string()), ..Cred::default() };
+        let key = self.issue(Kind::Token, cred.clone(), ttl).await?;
+        let rec = self.store.get::<Cred>(&key.path()).await?.unwrap_or(cred);
+        Ok(Created { key: key.reveal().to_string(), record: CredInfo::new(&key.id, &rec) })
+    }
+
+    pub async fn list_tokens(&self, user: Option<&str>) -> Result<Vec<CredInfo>, OpError> {
+        match user {
+            Some(u) => {
+                let user = self.find_user(u).await?;
+                self.creds_of(&user.id, Some(Kind::Token)).await
+            }
+            None => {
+                let mut out = Vec::new();
+                for p in self.store.list("cred/token").await? {
+                    if let Some(id) = p.rsplit('/').next().and_then(|f| f.strip_suffix(".json"))
+                        && let Some(c) = self.store.get::<Cred>(&p).await?
+                    {
+                        out.push(CredInfo::new(id, &c));
+                    }
+                }
+                out.sort_by_key(|c| c.created);
+                Ok(out)
+            }
+        }
+    }
+
+    // ---- clients ----
+
+    pub async fn client(&self, client_id: &str) -> Result<Option<Client>, OpError> {
+        if Client::id_part(client_id).is_none() {
+            return Ok(None);
+        }
+        Ok(self.store.get(&Client::path(client_id)).await?)
+    }
+
+    /// Creates a confidential client with a secret, shown once.
+    pub async fn create_client(
+        &self,
+        kind: ClientKind,
+        name: &str,
+        scopes: Vec<String>,
+    ) -> Result<Created<Client>, OpError> {
+        if name.trim().is_empty() {
+            return Err(OpError::Invalid("a client needs a name".into()));
+        }
+        for s in &scopes {
+            if !crate::model::SCOPES.contains(&s.as_str()) {
+                return Err(OpError::Invalid(format!("unknown scope {s}")));
+            }
+        }
+        if kind == ClientKind::Admin
+            && self.list_clients().await?.iter().any(|c| c.kind == ClientKind::Admin && c.name == name.trim())
+        {
+            return Err(OpError::Conflict(format!("an admin named {name} already exists")));
+        }
+        let id = crate::keys::new_id()?;
+        let client_id = format!("{}{id}", crate::model::CLIENT_PREFIX);
+        let secret = Key::generate(Kind::Secret)?;
+        let client = Client {
+            secret_hash: Some(self.secrets.hash_secret(Kind::Secret.as_str(), &client_id, &secret.reveal())),
+            client_id: client_id.clone(),
+            kind,
+            name: name.trim().to_string(),
+            redirect_uris: Vec::new(),
+            scopes,
+            created: now(),
+            last_token_expires: None,
+            metadata: std::collections::BTreeMap::new(),
+        };
+        self.store.create(&Client::path(&client_id), &client).await?;
+        Ok(Created { key: secret.reveal().to_string(), record: client })
+    }
+
+    pub fn client_secret_ok(&self, client: &Client, secret: &str) -> bool {
+        // only something in nauth's own format is checked at all
+        Key::parse(secret).is_some_and(|k| k.kind == Kind::Secret)
+            && client
+                .secret_hash
+                .as_deref()
+                .is_some_and(|h| self.secrets.verify_secret(Kind::Secret.as_str(), &client.client_id, secret, h))
+    }
+
+    pub async fn list_clients(&self) -> Result<Vec<Client>, OpError> {
+        let mut c: Vec<Client> = self.store.list_records("clients").await?;
+        c.sort_by_key(|c| c.created);
+        Ok(c)
+    }
+
+    pub async fn delete_client(&self, client_id: &str) -> Result<(), OpError> {
+        if self.client(client_id).await?.is_none() {
+            return Err(OpError::NotFound(format!("client {client_id}")));
+        }
+        self.revoke_all(client_id).await?;
+        self.store.delete(&Client::path(client_id)).await?;
+        Ok(())
+    }
+
+    pub async fn find_admin(&self, name: &str) -> Result<Client, OpError> {
+        self.list_clients()
+            .await?
+            .into_iter()
+            .find(|c| c.kind == ClientKind::Admin && (c.name == name || c.client_id == name))
+            .ok_or_else(|| OpError::NotFound(format!("admin {name}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ops() -> Ops {
+        Ops::new(Store::memory(), Arc::new(Secrets::new(crate::cli::TEST_SECRET).unwrap()))
+    }
+
+    fn new(email: &str) -> NewUser {
+        NewUser { email: email.into(), active: true, ..NewUser::default() }
+    }
+
+    #[tokio::test]
+    async fn email_unique_and_normalised() {
+        let o = ops();
+        let u = o.create_user(new(" Ada@Example.com ")).await.unwrap();
+        assert_eq!(u.email, "ada@example.com");
+        assert!(matches!(o.create_user(new("ada@example.com")).await, Err(OpError::Conflict(_))));
+        assert_eq!(o.find_user("ADA@example.com").await.unwrap().id, u.id);
+        assert_eq!(o.find_user(&u.id).await.unwrap().email, u.email);
+        for bad in ["", "ada", "@x.com", "a@b", "a b@c.com", "a@@b.com", "a@.com"] {
+            assert!(o.create_user(new(bad)).await.is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_creation_one_wins() {
+        let o = ops();
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let o = o.clone();
+                tokio::spawn(async move { o.create_user(new("race@example.com")).await.is_ok() })
+            })
+            .collect();
+        let mut wins = 0;
+        for t in tasks {
+            wins += usize::from(t.await.unwrap());
+        }
+        assert_eq!(wins, 1);
+    }
+
+    #[tokio::test]
+    async fn email_change_moves_index() {
+        let o = ops();
+        let a = o.create_user(new("a@example.com")).await.unwrap();
+        o.create_user(new("b@example.com")).await.unwrap();
+        assert!(matches!(
+            o.update_user(&a.id, |u| {
+                u.email = "b@example.com".into();
+                Ok(())
+            })
+            .await,
+            Err(OpError::Conflict(_))
+        ));
+        o.update_user(&a.id, |u| {
+            u.email = "c@example.com".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(o.user_by_email("a@example.com").await.unwrap().is_none());
+        assert_eq!(o.user_by_email("c@example.com").await.unwrap().unwrap().id, a.id);
+        // the old address is free again
+        o.create_user(new("a@example.com")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deactivating_revokes_tokens() {
+        let o = ops();
+        let u = o.create_user(new("a@example.com")).await.unwrap();
+        let t = o.create_token(&u.email, "ci", None).await.unwrap();
+        assert!(t.key.starts_with("nauth_token_"));
+        assert_eq!(o.list_tokens(Some(&u.id)).await.unwrap().len(), 1);
+        o.update_user(&u.id, |u| {
+            u.active = false;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(o.list_tokens(Some(&u.id)).await.unwrap().is_empty());
+        assert!(o.list_tokens(None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_frees_email() {
+        let o = ops();
+        let u = o.create_user(new("a@example.com")).await.unwrap();
+        o.create_token(&u.id, "x", None).await.unwrap();
+        o.delete_user(&u.id).await.unwrap();
+        assert!(o.list_tokens(None).await.unwrap().is_empty());
+        o.create_user(new("a@example.com")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clients() {
+        let o = ops();
+        let c = o.create_client(ClientKind::Admin, "ops", vec![crate::model::SCOPE_ADMIN.into()]).await.unwrap();
+        assert!(c.key.starts_with("nauth_secret_"));
+        assert!(o.client_secret_ok(&c.record, &c.key));
+        assert!(!o.client_secret_ok(&c.record, "nauth_secret_x.y"));
+        assert!(matches!(o.create_client(ClientKind::Admin, "ops", vec![]).await, Err(OpError::Conflict(_))));
+        assert!(o.create_client(ClientKind::Service, "x", vec!["openid".into()]).await.is_err());
+        assert_eq!(o.find_admin("ops").await.unwrap().client_id, c.record.client_id);
+        o.delete_client(&c.record.client_id).await.unwrap();
+        assert!(o.find_admin("ops").await.is_err());
+    }
+}

@@ -31,13 +31,14 @@ pub struct App {
     pub proxy: Proxy,
     /// nauth's own endpoints, under `/.nauth/` and the two discovery documents
     pub router: axum::Router,
+    pub auth: Arc<crate::auth::Auth>,
     limit: Arc<Semaphore>,
 }
 
 impl App {
-    pub fn new(config: Config, proxy: Proxy, router: axum::Router) -> Self {
+    pub fn new(config: Config, proxy: Proxy, router: axum::Router, auth: Arc<crate::auth::Auth>) -> Self {
         let limit = Arc::new(Semaphore::new(config.limits.concurrency));
-        Self { config, proxy, router, limit }
+        Self { config, proxy, router, auth, limit }
     }
 }
 
@@ -122,13 +123,7 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
             Err(e) => match e {},
         };
     }
-    // phase 1: no authentication yet, everything is public
-    let (query, _) = crate::headers::split_auth_param(req.uri().query());
-    let path_and_query = match query {
-        Some(q) => format!("{path}?{q}"),
-        None => path,
-    };
-    forward(app, req, peer, path_and_query, None, None).await
+    app.auth.clone().proxy(app, req, peer).await
 }
 
 /// Forwards a request that has passed the checks.

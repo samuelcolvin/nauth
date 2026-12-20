@@ -81,11 +81,19 @@ pub struct Nauth {
     pub stop: CancellationToken,
     pub done: tokio::task::JoinHandle<()>,
     pub dir: tempfile::TempDir,
+    pub env_secret: String,
 }
 
 impl Nauth {
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.origin)
+    }
+
+    /// The operations on this nauth's store, as the CLI does them (no cache).
+    pub fn ops(&self) -> nauth::ops::Ops {
+        let url = format!("file://{}", self.dir.path().join("store").display());
+        let store = nauth::store::Store::open(&url, &[], Duration::ZERO).unwrap();
+        nauth::ops::Ops::new(store, std::sync::Arc::new(nauth::crypto::Secrets::new(&self.env_secret).unwrap()))
     }
 
     pub async fn shutdown(self) {
@@ -96,17 +104,23 @@ impl Nauth {
 
 /// Starts nauth with `extra` TOML appended to a config whose site is its own loopback address.
 /// `upstream` is the `[upstream]` table's body.
+/// nauth with every path public, for tests of the proxy itself.
 pub async fn nauth(upstream: &str, extra: &str) -> Nauth {
-    nauth_env(upstream, extra, BTreeMap::new()).await
+    nauth_with(upstream, &["/"], extra, BTreeMap::new()).await
 }
 
-pub async fn nauth_env(upstream: &str, extra: &str, mut env: BTreeMap<String, String>) -> Nauth {
+/// nauth with `/public/` and `/healthz` public, the rest private.
+pub async fn nauth_private(upstream_addr: SocketAddr, extra: &str) -> Nauth {
+    nauth_with(&format!("url = \"http://{upstream_addr}\""), &["/public/", "/healthz"], extra, BTreeMap::new()).await
+}
+
+pub async fn nauth_with(upstream: &str, public: &[&str], extra: &str, mut env: BTreeMap<String, String>) -> Nauth {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let origin = format!("http://127.0.0.1:{}", addr.port());
     let text = format!(
-        "[site]\nurl = \"{origin}\"\nlisten = \"{addr}\"\npublic_paths = [\"/public/\", \"/healthz\"]\n\
+        "[site]\nurl = \"{origin}\"\nlisten = \"{addr}\"\npublic_paths = {public:?}\n\
          [upstream]\n{upstream}\n[store]\nurl = \"file://{}\"\n{extra}\n",
         dir.path().join("store").display()
     );
@@ -118,7 +132,14 @@ pub async fn nauth_env(upstream: &str, extra: &str, mut env: BTreeMap<String, St
     let done = tokio::spawn(async move {
         nauth::cli::run_server(config, listener, s).await.unwrap();
     });
-    Nauth { addr, origin, stop, done, dir }
+    // wait until it serves: the first start generates a signing key
+    for _ in 0..200 {
+        if client().get(format!("{origin}/.nauth/jwks.json")).send().await.is_ok_and(|r| r.status() == 200) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Nauth { addr, origin, stop, done, dir, env_secret: SECRET.into() }
 }
 
 pub async fn nauth_for(upstream_addr: SocketAddr) -> Nauth {

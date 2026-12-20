@@ -67,8 +67,10 @@ impl fmt::Debug for Key {
     }
 }
 
-fn is_b64url(s: &str) -> bool {
-    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+/// Unpadded base64url of exactly `n` bytes, in its one canonical spelling: the decoder refuses other characters,
+/// padding and stray bits in the last character.
+fn canonical(s: &str, n: usize) -> bool {
+    B64.decode(s).is_ok_and(|b| b.len() == n)
 }
 
 /// A new random id: 16 bytes, base64url.
@@ -88,17 +90,11 @@ impl Key {
         let (kind, rest) = rest.split_once('_')?;
         let kind = Kind::parse(kind)?;
         let (id, secret) = rest.split_once('.')?;
-        if id.len() != ID_LEN || secret.len() != SECRET_LEN || !is_b64url(id) || !is_b64url(secret) {
-            return None;
-        }
-        // reject non-canonical base64 (stray bits in the last character), so one key has one spelling
-        if B64.decode(id).ok()?.len() != 16 || B64.decode(secret).ok()?.len() != 32 {
-            return None;
-        }
-        if B64.encode(B64.decode(id).ok()?) != id || B64.encode(B64.decode(secret).ok()?) != secret {
-            return None;
-        }
-        Some(Self { kind, id: id.to_string(), secret: Zeroizing::new(secret.to_string()) })
+        (canonical(id, 16) && canonical(secret, 32)).then(|| Self {
+            kind,
+            id: id.to_string(),
+            secret: Zeroizing::new(secret.to_string()),
+        })
     }
 
     /// The full key, to be shown once.
@@ -118,12 +114,31 @@ pub fn record_path(kind: Kind, id: &str) -> String {
 
 /// Whether a string is a valid key id (so it can safely name an object).
 pub fn valid_id(id: &str) -> bool {
-    id.len() == ID_LEN && is_b64url(id)
+    canonical(id, 16)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids() {
+        let id = new_id().unwrap();
+        assert!(valid_id(&id));
+        assert_ne!(id, new_id().unwrap());
+        for bad in ["", "abc", &id[1..], &format!("{id}A"), &id.replace(|_| true, "/"), "../../../../etc/passwd.."] {
+            assert!(!valid_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn debug_redacts_secret() {
+        let k = Key::generate(Kind::Token).unwrap();
+        let d = format!("{k:?}");
+        assert!(d.contains(&k.id));
+        assert!(!d.contains(k.secret.as_str()));
+        assert!(d.contains("redacted"));
+    }
 
     #[test]
     fn round_trip() {

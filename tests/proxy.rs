@@ -53,15 +53,6 @@ async fn forwards_and_rewrites_headers() {
 }
 
 #[tokio::test]
-async fn auth_parameter_removed() {
-    let up = upstream().await;
-    let n = nauth_for(up).await;
-    let v = echo(&n, "/public/x?a=1&auth=something&b=2", &[]).await;
-    assert_eq!(v["uri"], "/public/x?a=1&b=2");
-    n.shutdown().await;
-}
-
-#[tokio::test]
 async fn wrong_host_refused() {
     let up = upstream().await;
     let n = nauth_for(up).await;

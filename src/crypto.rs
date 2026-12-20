@@ -123,10 +123,8 @@ impl Secrets {
 
     pub fn decrypt(&self, purpose: Purpose, context: &str, sealed: &str) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         let raw = B64.decode(sealed).map_err(|_| CryptoError::Decrypt)?;
-        if raw.len() < aead::NONCE_LEN + aead::AES_256_GCM.tag_len() {
-            return Err(CryptoError::Decrypt);
-        }
-        let (nonce, ct) = raw.split_at(aead::NONCE_LEN);
+        // anything too short fails here or in `open_in_place`, which checks the tag
+        let (nonce, ct) = raw.split_at_checked(aead::NONCE_LEN).ok_or(CryptoError::Decrypt)?;
         let nonce = aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| CryptoError::Decrypt)?;
         let mut buf = Zeroizing::new(ct.to_vec());
         let len = self
@@ -165,6 +163,49 @@ pub fn eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts() {
+        assert_eq!(format!("{:?}", s()), "Secrets(..)");
+    }
+
+    #[test]
+    fn email_index_stable_and_keyed() {
+        let a = s();
+        assert_eq!(a.email_index("Ada@Example.com "), a.email_index("ada@example.com"));
+        assert_ne!(a.email_index("ada@example.com"), a.email_index("bob@example.com"));
+        assert_eq!(a.email_index("ada@example.com").len(), 43);
+        let b = Secrets::new("a different secret, also long enough to use").unwrap();
+        assert_ne!(a.email_index("ada@example.com"), b.email_index("ada@example.com"));
+    }
+
+    #[test]
+    fn random() {
+        let a = random_bytes::<16>().unwrap();
+        assert_ne!(a, random_bytes::<16>().unwrap());
+        assert_ne!(a, [0; 16]);
+        let t = random_token().unwrap();
+        assert_eq!(t.len(), 43);
+        assert_ne!(t, random_token().unwrap());
+    }
+
+    #[test]
+    fn constant_time_eq() {
+        assert!(eq("abc", "abc"));
+        assert!(!eq("abc", "abd"));
+        assert!(!eq("abc", "ab"));
+        assert!(eq("", ""));
+    }
+
+    #[test]
+    fn truncated_ciphertext() {
+        let a = s();
+        let sealed = a.encrypt(Purpose::SignInState, "c", b"x").unwrap();
+        let raw = B64.decode(&sealed).unwrap();
+        for n in [0, 1, aead::NONCE_LEN - 1, aead::NONCE_LEN, aead::NONCE_LEN + 1, raw.len() - 1] {
+            assert!(a.decrypt(Purpose::SignInState, "c", &B64.encode(&raw[..n])).is_err(), "{n}");
+        }
+    }
 
     fn s() -> Secrets {
         Secrets::new("a test secret that is long enough to use").unwrap()

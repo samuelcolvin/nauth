@@ -168,7 +168,7 @@ struct LifetimesFile {
     #[serde(default = "d_jwt")]
     identity_jwt: Span,
     #[serde(default = "d_cache")]
-    cache: Span,
+    cache: CacheSpan,
     #[serde(default = "d_link_max")]
     link_max: Span,
 }
@@ -185,8 +185,22 @@ fn d_refresh() -> Span {
 fn d_jwt() -> Span {
     span("60s")
 }
-fn d_cache() -> Span {
-    span("30s")
+/// The cache window, where "0s" turns the cache off.
+#[derive(Debug, Clone, Copy)]
+struct CacheSpan(Duration);
+
+impl<'de> Deserialize<'de> for CacheSpan {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s.trim() == "0s" || s.trim() == "0" {
+            return Ok(CacheSpan(Duration::ZERO));
+        }
+        Span::parse(&s).map(|s| CacheSpan(s.0)).map_err(serde::de::Error::custom)
+    }
+}
+
+fn d_cache() -> CacheSpan {
+    CacheSpan(Duration::from_secs(30))
 }
 fn d_link_max() -> Span {
     span("7d")
