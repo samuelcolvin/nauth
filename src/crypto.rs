@@ -1,0 +1,216 @@
+//! Keys derived from `NAUTH_SECRET` and the operations that use them (plan section 5).
+//!
+//! Every primitive comes from `aws-lc-rs`; nothing cryptographic is written here.
+
+use aws_lc_rs::{aead, constant_time, hkdf, hmac, rand};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use zeroize::Zeroizing;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CryptoError {
+    #[error("decryption failed")]
+    Decrypt,
+    #[error("the operating system's random source failed")]
+    Random,
+    #[error("key derivation failed")]
+    Derive,
+}
+
+/// The keys nauth derives from `NAUTH_SECRET` with HKDF (RFC 5869), one per purpose.
+pub struct Secrets {
+    hash: hmac::Key,
+    email: hmac::Key,
+    signing_key: aead::LessSafeKey,
+    state: aead::LessSafeKey,
+}
+
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secrets(..)")
+    }
+}
+
+struct Len32;
+impl hkdf::KeyType for Len32 {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+fn derive(prk: &hkdf::Prk, label: &'static [u8]) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+    let info = [label];
+    let okm = prk.expand(&info, Len32).map_err(|_| CryptoError::Derive)?;
+    let mut out = Zeroizing::new([0u8; 32]);
+    okm.fill(out.as_mut()).map_err(|_| CryptoError::Derive)?;
+    Ok(out)
+}
+
+fn aead_key(bytes: &[u8; 32]) -> Result<aead::LessSafeKey, CryptoError> {
+    let k = aead::UnboundKey::new(&aead::AES_256_GCM, bytes).map_err(|_| CryptoError::Derive)?;
+    Ok(aead::LessSafeKey::new(k))
+}
+
+/// What an encryption is for; bound into it as associated data, so a ciphertext made for one purpose cannot be
+/// used for another.
+#[derive(Debug, Clone, Copy)]
+pub enum Purpose {
+    SigningKey,
+    SignInState,
+}
+
+impl Secrets {
+    pub fn new(root: &str) -> Result<Self, CryptoError> {
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"nauth v1");
+        let prk = salt.extract(root.as_bytes());
+        let hash = derive(&prk, b"nauth key hash")?;
+        let email = derive(&prk, b"nauth email index")?;
+        let signing_key = derive(&prk, b"nauth signing key encryption")?;
+        let state = derive(&prk, b"nauth sign-in state")?;
+        Ok(Self {
+            hash: hmac::Key::new(hmac::HMAC_SHA256, hash.as_ref()),
+            email: hmac::Key::new(hmac::HMAC_SHA256, email.as_ref()),
+            signing_key: aead_key(&signing_key)?,
+            state: aead_key(&state)?,
+        })
+    }
+
+    /// The stored form of a key's secret: `HMAC-SHA-256(hash_key, kind:id:secret)`, base64url.
+    ///
+    /// Binding the kind and id means a hash copied from one record to another is useless.
+    pub fn hash_secret(&self, kind: &str, id: &str, secret: &str) -> String {
+        let tag = hmac::sign(&self.hash, format!("{kind}:{id}:{secret}").as_bytes());
+        B64.encode(tag.as_ref())
+    }
+
+    /// Constant-time check of a presented secret against a stored hash.
+    pub fn verify_secret(&self, kind: &str, id: &str, secret: &str, stored: &str) -> bool {
+        let Ok(stored) = B64.decode(stored) else { return false };
+        hmac::verify(&self.hash, format!("{kind}:{id}:{secret}").as_bytes(), &stored).is_ok()
+    }
+
+    /// The email index key: an HMAC, so the store does not list email addresses in object names.
+    pub fn email_index(&self, email: &str) -> String {
+        let tag = hmac::sign(&self.email, email.trim().to_lowercase().as_bytes());
+        B64.encode(tag.as_ref())
+    }
+
+    fn key(&self, purpose: Purpose) -> &aead::LessSafeKey {
+        match purpose {
+            Purpose::SigningKey => &self.signing_key,
+            Purpose::SignInState => &self.state,
+        }
+    }
+
+    /// AES-256-GCM with a random nonce; output is base64url(nonce || ciphertext || tag).
+    pub fn encrypt(&self, purpose: Purpose, context: &str, plaintext: &[u8]) -> Result<String, CryptoError> {
+        let mut nonce = [0u8; aead::NONCE_LEN];
+        rand::fill(&mut nonce).map_err(|_| CryptoError::Random)?;
+        let mut buf = plaintext.to_vec();
+        self.key(purpose)
+            .seal_in_place_append_tag(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(context.as_bytes()),
+                &mut buf,
+            )
+            .map_err(|_| CryptoError::Decrypt)?;
+        let mut out = nonce.to_vec();
+        out.extend_from_slice(&buf);
+        Ok(B64.encode(out))
+    }
+
+    pub fn decrypt(&self, purpose: Purpose, context: &str, sealed: &str) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        let raw = B64.decode(sealed).map_err(|_| CryptoError::Decrypt)?;
+        if raw.len() < aead::NONCE_LEN + aead::AES_256_GCM.tag_len() {
+            return Err(CryptoError::Decrypt);
+        }
+        let (nonce, ct) = raw.split_at(aead::NONCE_LEN);
+        let nonce = aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| CryptoError::Decrypt)?;
+        let mut buf = Zeroizing::new(ct.to_vec());
+        let len = self
+            .key(purpose)
+            .open_in_place(nonce, aead::Aad::from(context.as_bytes()), buf.as_mut_slice())
+            .map_err(|_| CryptoError::Decrypt)?
+            .len();
+        buf.truncate(len);
+        Ok(buf)
+    }
+}
+
+/// `n` bytes from the operating system's random source.
+pub fn random_bytes<const N: usize>() -> Result<[u8; N], CryptoError> {
+    let mut b = [0u8; N];
+    rand::fill(&mut b).map_err(|_| CryptoError::Random)?;
+    Ok(b)
+}
+
+/// 32 random bytes, base64url: for `state`, `nonce` and PKCE verifiers.
+pub fn random_token() -> Result<String, CryptoError> {
+    Ok(B64.encode(random_bytes::<32>()?))
+}
+
+/// The PKCE `S256` challenge for a verifier (RFC 7636 section 4.2).
+pub fn pkce_challenge(verifier: &str) -> String {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, verifier.as_bytes());
+    B64.encode(d.as_ref())
+}
+
+/// Constant-time equality for two strings of public length.
+pub fn eq(a: &str, b: &str) -> bool {
+    constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s() -> Secrets {
+        Secrets::new("a test secret that is long enough to use").unwrap()
+    }
+
+    #[test]
+    fn hash_round_trip() {
+        let s = s();
+        let h = s.hash_secret("token", "abc", "sekrit");
+        assert!(s.verify_secret("token", "abc", "sekrit", &h));
+        assert!(!s.verify_secret("token", "abc", "sekriT", &h));
+        assert!(!s.verify_secret("token", "abd", "sekrit", &h), "bound to the id");
+        assert!(!s.verify_secret("session", "abc", "sekrit", &h), "bound to the kind");
+        assert!(!s.verify_secret("token", "abc", "sekrit", "not base64!"));
+    }
+
+    #[test]
+    fn different_roots_differ() {
+        let a = s().hash_secret("t", "i", "x");
+        let b = Secrets::new("another secret that is long enough to use").unwrap().hash_secret("t", "i", "x");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn encrypt_round_trip() {
+        let s = s();
+        let c = s.encrypt(Purpose::SignInState, "ctx", b"hello").unwrap();
+        assert_eq!(&*s.decrypt(Purpose::SignInState, "ctx", &c).unwrap(), b"hello");
+        assert!(s.decrypt(Purpose::SignInState, "other", &c).is_err(), "context is bound");
+        assert!(s.decrypt(Purpose::SigningKey, "ctx", &c).is_err(), "purpose is bound");
+        assert!(s.decrypt(Purpose::SignInState, "ctx", "AAAA").is_err());
+        let mut tampered = c.clone().into_bytes();
+        let last = tampered.len() - 2;
+        tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
+        assert!(s.decrypt(Purpose::SignInState, "ctx", std::str::from_utf8(&tampered).unwrap()).is_err());
+    }
+
+    #[test]
+    fn email_index_normalises() {
+        let s = s();
+        assert_eq!(s.email_index("Ada@Example.com "), s.email_index("ada@example.com"));
+    }
+
+    #[test]
+    fn pkce_rfc7636_example() {
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+}

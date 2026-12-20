@@ -1,0 +1,151 @@
+//! Path rules (plan section 3, step 1).
+//!
+//! nauth never rewrites a path: a path is either already normal, and then exactly that string is matched and
+//! forwarded, or it is refused with a 400. So nauth and the upstream cannot disagree about which path was asked
+//! for.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PathError {
+    #[error("the path must start with /")]
+    NotAbsolute,
+    #[error("the path has an empty segment")]
+    EmptySegment,
+    #[error("the path has a . or .. segment")]
+    DotSegment,
+    #[error("the path has an encoded slash, dot or backslash")]
+    EncodedSeparator,
+    #[error("the path has a backslash")]
+    Backslash,
+    #[error("the path has a control character")]
+    Control,
+    #[error("the path has a malformed percent escape")]
+    BadEscape,
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Checks a raw request path (no query). `Ok` means it is normal and may be used as it is.
+pub fn check(path: &str) -> Result<(), PathError> {
+    let bytes = path.as_bytes();
+    if bytes.first() != Some(&b'/') {
+        return Err(PathError::NotAbsolute);
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\\' => return Err(PathError::Backslash),
+            0..=0x1f | 0x7f => return Err(PathError::Control),
+            b'%' => {
+                let (Some(h), Some(l)) = (
+                    bytes.get(i + 1).copied().and_then(hex),
+                    bytes.get(i + 2).copied().and_then(hex),
+                ) else {
+                    return Err(PathError::BadEscape);
+                };
+                let decoded = h * 16 + l;
+                match decoded {
+                    b'/' | b'.' | b'\\' => return Err(PathError::EncodedSeparator),
+                    0..=0x1f | 0x7f => return Err(PathError::Control),
+                    _ => {}
+                }
+                i += 3;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // segments: everything between slashes, the last one may be empty (a trailing slash)
+    let mut segments = path[1..].split('/').peekable();
+    while let Some(seg) = segments.next() {
+        let last = segments.peek().is_none();
+        if seg.is_empty() && !last {
+            return Err(PathError::EmptySegment);
+        }
+        if seg == "." || seg == ".." {
+            return Err(PathError::DotSegment);
+        }
+    }
+    Ok(())
+}
+
+/// Paths nauth answers itself, which are never proxied (plan section 6).
+pub fn is_reserved(path: &str) -> bool {
+    path == "/.nauth"
+        || path.starts_with("/.nauth/")
+        || path == "/.well-known/oauth-authorization-server"
+        || path.starts_with("/.well-known/oauth-authorization-server/")
+        || path == "/.well-known/oauth-protected-resource"
+        || path.starts_with("/.well-known/oauth-protected-resource/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepted() {
+        for p in ["/", "/a", "/a/", "/a/b.c", "/a/..b", "/a/.b", "/%20x", "/a%2Bb", "/~user", "/a/b/c/"] {
+            assert_eq!(check(p), Ok(()), "{p}");
+        }
+    }
+
+    #[test]
+    fn refused() {
+        let cases = [
+            ("", PathError::NotAbsolute),
+            ("a", PathError::NotAbsolute),
+            ("//", PathError::EmptySegment),
+            ("/a//b", PathError::EmptySegment),
+            ("//a", PathError::EmptySegment),
+            ("/.", PathError::DotSegment),
+            ("/..", PathError::DotSegment),
+            ("/a/../b", PathError::DotSegment),
+            ("/a/./b", PathError::DotSegment),
+            ("/a/..", PathError::DotSegment),
+            ("/a%2fb", PathError::EncodedSeparator),
+            ("/a%2Fb", PathError::EncodedSeparator),
+            ("/%2e%2e/x", PathError::EncodedSeparator),
+            ("/a%5cb", PathError::EncodedSeparator),
+            ("/a\\b", PathError::Backslash),
+            ("/a\tb", PathError::Control),
+            ("/a%00b", PathError::Control),
+            ("/a%7f", PathError::Control),
+            ("/a%", PathError::BadEscape),
+            ("/a%2", PathError::BadEscape),
+            ("/a%zz", PathError::BadEscape),
+        ];
+        for (p, e) in cases {
+            assert_eq!(check(p), Err(e), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn reserved() {
+        assert!(is_reserved("/.nauth/login"));
+        assert!(is_reserved("/.nauth"));
+        assert!(!is_reserved("/.nauthx"));
+        assert!(is_reserved("/.well-known/oauth-protected-resource"));
+        assert!(is_reserved("/.well-known/oauth-protected-resource/mcp"));
+        assert!(is_reserved("/.well-known/oauth-authorization-server"));
+        assert!(!is_reserved("/.well-known/security.txt"));
+        assert!(!is_reserved("/.well-known/oauth-protected-resourcex"));
+    }
+
+    /// Every path `check` accepts is one the `url` crate leaves unchanged, so nauth and a standard parser agree.
+    #[test]
+    fn agrees_with_url_crate() {
+        for p in ["/", "/a/b/", "/a%20b", "/x.y", "/~a", "/a%2Bb"] {
+            let u = url::Url::parse(&format!("http://h{p}")).unwrap();
+            assert_eq!(u.path(), p);
+        }
+    }
+}

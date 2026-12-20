@@ -1,0 +1,784 @@
+//! Configuration: `nauth.toml` for settings, `NAUTH_*` variables for secrets (plan section 15).
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use url::Url;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("reading {path}: {source}")]
+    Read { path: PathBuf, source: std::io::Error },
+    #[error("{path}: {source}")]
+    Parse { path: PathBuf, source: Box<toml::de::Error> },
+    #[error("{0}")]
+    Invalid(String),
+}
+
+fn invalid(msg: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid(msg.into())
+}
+
+/// A duration written as a number and a unit: `60s`, `10m`, `1h`, `30d`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span(pub Duration);
+
+impl Span {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        let split = s
+            .find(|c: char| !c.is_ascii_digit())
+            .ok_or_else(|| format!("{s:?} needs a unit: s, m, h or d"))?;
+        let (n, unit) = s.split_at(split);
+        let n: u64 = n.parse().map_err(|_| format!("{s:?} is not a duration"))?;
+        let mult = match unit {
+            "s" => 1,
+            "m" => 60,
+            "h" => 3600,
+            "d" => 86_400,
+            _ => return Err(format!("{s:?}: unknown unit {unit:?}, use s, m, h or d")),
+        };
+        let secs = n.checked_mul(mult).ok_or_else(|| format!("{s:?} is too long"))?;
+        if secs == 0 {
+            return Err(format!("{s:?} must be more than zero"));
+        }
+        Ok(Self(Duration::from_secs(secs)))
+    }
+
+    pub fn secs(self) -> u64 {
+        self.0.as_secs()
+    }
+}
+
+impl<'de> Deserialize<'de> for Span {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Span::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+fn span(s: &str) -> Span {
+    // only called with the literals below
+    Span::parse(s).unwrap_or(Span(Duration::from_secs(60)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    site: SiteFile,
+    upstream: UpstreamFile,
+    store: StoreFile,
+    #[serde(default)]
+    signup: SignupFile,
+    #[serde(default)]
+    login: LoginFile,
+    logfire: Option<LogfireFile>,
+    #[serde(default)]
+    lifetimes: LifetimesFile,
+    #[serde(default)]
+    tracing: TracingFile,
+    otel: Option<OtelFile>,
+    #[serde(default)]
+    pages: PagesFile,
+    #[serde(default)]
+    limits: LimitsFile,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiteFile {
+    url: String,
+    #[serde(default = "default_listen")]
+    listen: String,
+    #[serde(default)]
+    public_paths: Vec<String>,
+}
+
+fn default_listen() -> String {
+    "0.0.0.0:8080".into()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpstreamFile {
+    url: Option<String>,
+    command: Option<Vec<String>>,
+    processes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreFile {
+    url: String,
+}
+
+#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SignupMode {
+    #[default]
+    Invite,
+    Domains,
+    Open,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SignupFile {
+    #[serde(default)]
+    mode: SignupMode,
+    #[serde(default)]
+    domains: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct LoginFile {
+    google: Option<ProviderFile>,
+    github: Option<ProviderFile>,
+}
+
+/// A sign-in provider. The endpoint fields exist so tests can point at a stub; they are not documented.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct ProviderFile {
+    client_id: String,
+    authorize_url: Option<String>,
+    token_url: Option<String>,
+    keys_url: Option<String>,
+    api_url: Option<String>,
+    issuer: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogfireFile {
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LifetimesFile {
+    #[serde(default = "d_session")]
+    session: Span,
+    #[serde(default = "d_access")]
+    access_token: Span,
+    #[serde(default = "d_refresh")]
+    refresh_token: Span,
+    #[serde(default = "d_jwt")]
+    identity_jwt: Span,
+    #[serde(default = "d_cache")]
+    cache: Span,
+    #[serde(default = "d_link_max")]
+    link_max: Span,
+}
+
+fn d_session() -> Span {
+    span("30d")
+}
+fn d_access() -> Span {
+    span("1h")
+}
+fn d_refresh() -> Span {
+    span("30d")
+}
+fn d_jwt() -> Span {
+    span("60s")
+}
+fn d_cache() -> Span {
+    span("30s")
+}
+fn d_link_max() -> Span {
+    span("7d")
+}
+
+impl Default for LifetimesFile {
+    fn default() -> Self {
+        Self {
+            session: d_session(),
+            access_token: d_access(),
+            refresh_token: d_refresh(),
+            identity_jwt: d_jwt(),
+            cache: d_cache(),
+            link_max: d_link_max(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IncomingTraceparent {
+    #[default]
+    Ignore,
+    Respect,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct TracingFile {
+    #[serde(default)]
+    incoming_traceparent: IncomingTraceparent,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OtelFile {
+    endpoint: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PagesFile {
+    name: Option<String>,
+    accent: Option<String>,
+    logo: Option<String>,
+    dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsFile {
+    #[serde(default = "d_header_bytes")]
+    header_bytes: usize,
+    #[serde(default = "d_header_timeout")]
+    header_timeout: Span,
+    #[serde(default = "d_idle")]
+    idle_timeout: Span,
+    #[serde(default = "d_upstream_timeout")]
+    upstream_timeout: Span,
+    #[serde(default = "d_concurrency")]
+    concurrency: usize,
+    #[serde(default = "d_clients")]
+    registered_clients: usize,
+    #[serde(default = "d_token_rate")]
+    token_requests_per_minute: u32,
+    #[serde(default = "d_register_rate")]
+    registrations_per_minute: u32,
+}
+
+fn d_header_bytes() -> usize {
+    32 * 1024
+}
+fn d_header_timeout() -> Span {
+    span("10s")
+}
+fn d_idle() -> Span {
+    span("60s")
+}
+fn d_upstream_timeout() -> Span {
+    span("60s")
+}
+fn d_concurrency() -> usize {
+    1000
+}
+fn d_clients() -> usize {
+    10_000
+}
+fn d_token_rate() -> u32 {
+    600
+}
+fn d_register_rate() -> u32 {
+    60
+}
+
+impl Default for LimitsFile {
+    fn default() -> Self {
+        Self {
+            header_bytes: d_header_bytes(),
+            header_timeout: d_header_timeout(),
+            idle_timeout: d_idle(),
+            upstream_timeout: d_upstream_timeout(),
+            concurrency: d_concurrency(),
+            registered_clients: d_clients(),
+            token_requests_per_minute: d_token_rate(),
+            registrations_per_minute: d_register_rate(),
+        }
+    }
+}
+
+/// The site nauth protects. Scheme and host come from here, never from a request header.
+#[derive(Debug, Clone)]
+pub struct Site {
+    /// e.g. `https://app.example.com`, no trailing slash, no path
+    pub origin: String,
+    /// the value a request's `Host` must have: host, with the port when it is not the default
+    pub host: String,
+    pub https: bool,
+}
+
+impl Site {
+    fn parse(url: &str) -> Result<Self, ConfigError> {
+        let u = Url::parse(url).map_err(|e| invalid(format!("site.url {url:?}: {e}")))?;
+        let https = match u.scheme() {
+            "https" => true,
+            "http" => false,
+            s => return Err(invalid(format!("site.url: scheme must be https or http, not {s}"))),
+        };
+        if u.path() != "/" || u.query().is_some() || u.fragment().is_some() {
+            return Err(invalid("site.url must be an origin, with no path, query or fragment"));
+        }
+        if !u.username().is_empty() || u.password().is_some() {
+            return Err(invalid("site.url must not contain credentials"));
+        }
+        let host_str = u.host_str().ok_or_else(|| invalid("site.url has no host"))?;
+        let host = match u.port() {
+            Some(p) => format!("{host_str}:{p}"),
+            None => host_str.to_string(),
+        };
+        let origin = format!("{}://{host}", u.scheme());
+        Ok(Self { origin, host, https })
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.origin)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Upstream {
+    Url(Url),
+    Command { argv: Vec<String>, processes: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct Provider {
+    pub client_id: String,
+    pub client_secret: String,
+    pub authorize_url: String,
+    pub token_url: String,
+    /// Google: the JWKS. GitHub: unused.
+    pub keys_url: String,
+    /// GitHub: the API base. Google: unused.
+    pub api_url: String,
+    /// Google: the ID token issuer.
+    pub issuer: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Lifetimes {
+    pub session: Duration,
+    pub access_token: Duration,
+    pub refresh_token: Duration,
+    pub identity_jwt: Duration,
+    pub cache: Duration,
+    pub link_max: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct Otel {
+    pub endpoint: String,
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Pages {
+    pub name: String,
+    pub accent: String,
+    pub logo: Option<String>,
+    pub dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub header_bytes: usize,
+    pub header_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub upstream_timeout: Duration,
+    pub concurrency: usize,
+    pub registered_clients: usize,
+    pub token_requests_per_minute: u32,
+    pub registrations_per_minute: u32,
+}
+
+/// The configuration, resolved and checked.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub site: Site,
+    pub listen: SocketAddr,
+    pub public_paths: Vec<String>,
+    pub upstream: Upstream,
+    pub store_url: String,
+    pub store_options: Vec<(String, String)>,
+    pub signup_mode: SignupMode,
+    pub signup_domains: Vec<String>,
+    pub google: Option<Provider>,
+    pub github: Option<Provider>,
+    pub logfire_token: Option<String>,
+    pub otel: Option<Otel>,
+    pub lifetimes: Lifetimes,
+    pub incoming_traceparent: IncomingTraceparent,
+    pub pages: Pages,
+    pub limits: Limits,
+    /// `NAUTH_SECRET`; checked when the config is loaded for anything that touches the store
+    pub secret: Option<zeroize::Zeroizing<String>>,
+}
+
+/// The `NAUTH_*` variables: the real environment, then a `.env` file underneath it.
+#[derive(Debug, Default, Clone)]
+pub struct Env {
+    vars: BTreeMap<String, String>,
+}
+
+impl Env {
+    /// Reads the process environment's `NAUTH_*` variables, with `env_file` beneath them.
+    pub fn load(env_file: Option<&Path>) -> Result<Self, ConfigError> {
+        let mut vars = BTreeMap::new();
+        if let Some(path) = env_file {
+            let iter = dotenvy::from_path_iter(path).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+            for item in iter {
+                let (k, v) = item.map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+                if !k.starts_with("NAUTH_") {
+                    return Err(invalid(format!(
+                        "{}: {k} does not start with NAUTH_; the env file holds only nauth's variables",
+                        path.display()
+                    )));
+                }
+                vars.insert(k, v);
+            }
+        }
+        for (k, v) in std::env::vars() {
+            if k.starts_with("NAUTH_") {
+                vars.insert(k, v);
+            }
+        }
+        Ok(Self { vars })
+    }
+
+    pub fn from_map(vars: BTreeMap<String, String>) -> Self {
+        Self { vars }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.vars.get(key).map(String::as_str).filter(|v| !v.is_empty())
+    }
+}
+
+/// Validates a path prefix from `site.public_paths`.
+fn check_public_path(p: &str) -> Result<(), ConfigError> {
+    if !p.starts_with('/') {
+        return Err(invalid(format!("public path {p:?} must start with /")));
+    }
+    if crate::path::check(p).is_err() {
+        return Err(invalid(format!("public path {p:?} is not a normalised path")));
+    }
+    // "/" is allowed: a site can be public with optional sign-in. nauth's own paths are answered first anyway.
+    if crate::path::is_reserved(p) {
+        return Err(invalid(format!("public path {p:?} overlaps nauth's own paths")));
+    }
+    Ok(())
+}
+
+impl Config {
+    pub fn load(path: &Path, env: &Env) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read { path: path.into(), source })?;
+        Self::parse(&text, path, env)
+    }
+
+    pub fn parse(text: &str, path: &Path, env: &Env) -> Result<Self, ConfigError> {
+        let file: FileConfig =
+            toml::from_str(text).map_err(|e| ConfigError::Parse { path: path.into(), source: Box::new(e) })?;
+        let base = path.parent().unwrap_or(Path::new("."));
+
+        let site = Site::parse(&file.site.url)?;
+        let listen: SocketAddr = file
+            .site
+            .listen
+            .parse()
+            .map_err(|e| invalid(format!("site.listen {:?}: {e}", file.site.listen)))?;
+        for p in &file.site.public_paths {
+            check_public_path(p)?;
+        }
+
+        let upstream = match (file.upstream.url, file.upstream.command) {
+            (Some(_), Some(_)) => return Err(invalid("upstream: set url or command, not both")),
+            (None, None) => return Err(invalid("upstream: set url or command")),
+            (Some(u), None) => {
+                if file.upstream.processes.is_some() {
+                    return Err(invalid("upstream.processes only applies to command"));
+                }
+                let url = Url::parse(&u).map_err(|e| invalid(format!("upstream.url {u:?}: {e}")))?;
+                if url.scheme() != "http" {
+                    return Err(invalid("upstream.url must be http://"));
+                }
+                if url.path() != "/" || url.query().is_some() {
+                    return Err(invalid("upstream.url must have no path or query"));
+                }
+                Upstream::Url(url)
+            }
+            (None, Some(argv)) => {
+                if argv.is_empty() || argv[0].is_empty() {
+                    return Err(invalid("upstream.command must not be empty"));
+                }
+                let processes = file.upstream.processes.unwrap_or(1);
+                if processes == 0 || processes > 256 {
+                    return Err(invalid("upstream.processes must be between 1 and 256"));
+                }
+                Upstream::Command { argv, processes }
+            }
+        };
+
+        let mut store_url = file.store.url;
+        if let Some(rest) = store_url.strip_prefix("file://")
+            && !rest.starts_with('/')
+        {
+            // a relative directory, relative to the config file
+            store_url = format!("file://{}", base.join(rest).display());
+        }
+        Url::parse(&store_url).map_err(|e| invalid(format!("store.url {store_url:?}: {e}")))?;
+        let store_options = env
+            .vars
+            .iter()
+            .filter_map(|(k, v)| k.strip_prefix("NAUTH_STORE_").map(|o| (o.to_ascii_lowercase(), v.clone())))
+            .collect();
+
+        let signup_domains: Vec<String> = file.signup.domains.iter().map(|d| d.to_ascii_lowercase()).collect();
+        if file.signup.mode == SignupMode::Domains && signup_domains.is_empty() {
+            return Err(invalid("signup.mode = \"domains\" needs signup.domains"));
+        }
+        if file.signup.mode != SignupMode::Domains && !signup_domains.is_empty() {
+            return Err(invalid("signup.domains only applies to signup.mode = \"domains\""));
+        }
+
+        let google = match file.login.google {
+            Some(p) => {
+                let client_secret = env
+                    .get("NAUTH_GOOGLE_CLIENT_SECRET")
+                    .ok_or_else(|| invalid("login.google needs NAUTH_GOOGLE_CLIENT_SECRET"))?;
+                Some(Provider {
+                    client_id: p.client_id,
+                    client_secret: client_secret.to_string(),
+                    authorize_url: p.authorize_url.unwrap_or_else(|| "https://accounts.google.com/o/oauth2/v2/auth".into()),
+                    token_url: p.token_url.unwrap_or_else(|| "https://oauth2.googleapis.com/token".into()),
+                    keys_url: p.keys_url.unwrap_or_else(|| "https://www.googleapis.com/oauth2/v3/certs".into()),
+                    api_url: String::new(),
+                    issuer: p.issuer.unwrap_or_else(|| "https://accounts.google.com".into()),
+                })
+            }
+            None => None,
+        };
+        let github = match file.login.github {
+            Some(p) => {
+                let client_secret = env
+                    .get("NAUTH_GITHUB_CLIENT_SECRET")
+                    .ok_or_else(|| invalid("login.github needs NAUTH_GITHUB_CLIENT_SECRET"))?;
+                Some(Provider {
+                    client_id: p.client_id,
+                    client_secret: client_secret.to_string(),
+                    authorize_url: p.authorize_url.unwrap_or_else(|| "https://github.com/login/oauth/authorize".into()),
+                    token_url: p.token_url.unwrap_or_else(|| "https://github.com/login/oauth/access_token".into()),
+                    keys_url: String::new(),
+                    api_url: p.api_url.unwrap_or_else(|| "https://api.github.com".into()),
+                    issuer: String::new(),
+                })
+            }
+            None => None,
+        };
+
+        let logfire_token = env
+            .get("NAUTH_LOGFIRE_TOKEN")
+            .map(str::to_string)
+            .or_else(|| file.logfire.and_then(|l| l.token))
+            .filter(|t| !t.is_empty());
+
+        let otel = file.otel.map(|o| Otel { endpoint: o.endpoint, headers: o.headers });
+
+        let l = file.lifetimes;
+        let lifetimes = Lifetimes {
+            session: l.session.0,
+            access_token: l.access_token.0,
+            refresh_token: l.refresh_token.0,
+            identity_jwt: l.identity_jwt.0,
+            cache: l.cache.0,
+            link_max: l.link_max.0,
+        };
+        if lifetimes.identity_jwt > Duration::from_secs(3600) {
+            return Err(invalid("lifetimes.identity_jwt must be at most 1h"));
+        }
+
+        let accent = file.pages.accent.unwrap_or_else(|| "#4f46e5".into());
+        if !is_css_colour(&accent) {
+            return Err(invalid(format!("pages.accent {accent:?} must be a hex colour like #4f46e5")));
+        }
+        if let Some(logo) = &file.pages.logo
+            && !(logo.starts_with("https://") || logo.starts_with('/'))
+        {
+            return Err(invalid("pages.logo must be an https:// URL or a path on the site"));
+        }
+        let pages = Pages {
+            name: file.pages.name.unwrap_or_else(|| site.host.clone()),
+            accent,
+            logo: file.pages.logo,
+            dir: file.pages.dir.map(|d| base.join(d)),
+        };
+
+        let lf = file.limits;
+        if lf.concurrency == 0 || lf.header_bytes < 1024 {
+            return Err(invalid("limits: concurrency must be at least 1 and header_bytes at least 1024"));
+        }
+        let limits = Limits {
+            header_bytes: lf.header_bytes,
+            header_timeout: lf.header_timeout.0,
+            idle_timeout: lf.idle_timeout.0,
+            upstream_timeout: lf.upstream_timeout.0,
+            concurrency: lf.concurrency,
+            registered_clients: lf.registered_clients,
+            token_requests_per_minute: lf.token_requests_per_minute.max(1),
+            registrations_per_minute: lf.registrations_per_minute.max(1),
+        };
+
+        let secret = env.get("NAUTH_SECRET").map(|s| zeroize::Zeroizing::new(s.to_string()));
+
+        Ok(Self {
+            site,
+            listen,
+            public_paths: file.site.public_paths,
+            upstream,
+            store_url,
+            store_options,
+            signup_mode: file.signup.mode,
+            signup_domains,
+            google,
+            github,
+            logfire_token,
+            otel,
+            lifetimes,
+            incoming_traceparent: file.tracing.incoming_traceparent,
+            pages,
+            limits,
+            secret,
+        })
+    }
+
+    /// `NAUTH_SECRET`, required for anything that reads or writes the store.
+    pub fn secret(&self) -> Result<&str, ConfigError> {
+        let s = self.secret.as_ref().ok_or_else(|| invalid("NAUTH_SECRET is not set"))?;
+        if s.len() < 32 {
+            return Err(invalid("NAUTH_SECRET must be at least 32 characters; generate one with `nauth secret`"));
+        }
+        Ok(s)
+    }
+
+    pub fn is_public(&self, path: &str) -> bool {
+        self.public_paths.iter().any(|p| public_match(p, path))
+    }
+}
+
+/// `"/public/"` matches everything under it; `"/healthz"` matches itself and anything under `/healthz/`.
+pub fn public_match(prefix: &str, path: &str) -> bool {
+    if prefix.ends_with('/') {
+        path.starts_with(prefix)
+    } else {
+        path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+fn is_css_colour(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix('#') else { return false };
+    matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIN: &str = r#"
+[site]
+url = "https://app.example.com"
+[upstream]
+url = "http://127.0.0.1:9000"
+[store]
+url = "memory://"
+"#;
+
+    fn parse(text: &str) -> Result<Config, ConfigError> {
+        Config::parse(text, Path::new("nauth.toml"), &Env::default())
+    }
+
+    #[test]
+    fn minimal() {
+        let c = parse(MIN).unwrap();
+        assert_eq!(c.site.origin, "https://app.example.com");
+        assert_eq!(c.site.host, "app.example.com");
+        assert_eq!(c.lifetimes.identity_jwt, Duration::from_secs(60));
+        assert_eq!(c.listen.port(), 8080);
+        assert_eq!(c.signup_mode, SignupMode::Invite);
+    }
+
+    #[test]
+    fn unknown_key_is_an_error() {
+        let text = format!("{MIN}\n[pages]\ncolour = \"red\"\n");
+        assert!(parse(&text).is_err());
+    }
+
+    #[test]
+    fn site_with_path_refused() {
+        assert!(parse(&MIN.replace("https://app.example.com", "https://app.example.com/x")).is_err());
+        assert!(parse(&MIN.replace("https://app.example.com", "ftp://app.example.com")).is_err());
+    }
+
+    #[test]
+    fn port_in_host() {
+        let c = parse(&MIN.replace("https://app.example.com", "http://localhost:8080")).unwrap();
+        assert_eq!(c.site.host, "localhost:8080");
+        assert!(!c.site.https);
+    }
+
+    #[test]
+    fn spans() {
+        assert_eq!(Span::parse("30d").unwrap().secs(), 30 * 86_400);
+        assert_eq!(Span::parse("1h").unwrap().secs(), 3600);
+        assert!(Span::parse("10").is_err());
+        assert!(Span::parse("0s").is_err());
+        assert!(Span::parse("5w").is_err());
+        assert!(Span::parse("s").is_err());
+    }
+
+    #[test]
+    fn public_paths() {
+        assert!(public_match("/public/", "/public/x"));
+        assert!(!public_match("/public/", "/public"));
+        assert!(public_match("/healthz", "/healthz"));
+        assert!(public_match("/healthz", "/healthz/deep"));
+        assert!(!public_match("/healthz", "/healthzx"));
+        let bad = MIN.replace("[upstream]", "public_paths = [\"/.nauth/\"]\n[upstream]");
+        assert!(parse(&bad).is_err());
+        let root = MIN.replace("[upstream]", "public_paths = [\"/\"]\n[upstream]");
+        assert!(parse(&root).unwrap().is_public("/anything"));
+    }
+
+    #[test]
+    fn upstream_both_refused() {
+        let text = MIN.replace("url = \"http://127.0.0.1:9000\"", "url = \"http://127.0.0.1:9000\"\ncommand = [\"x\"]");
+        assert!(parse(&text).is_err());
+    }
+
+    #[test]
+    fn provider_needs_secret() {
+        let text = format!("{MIN}\n[login.google]\nclient_id = \"abc\"\n");
+        assert!(parse(&text).is_err());
+        let env = Env::from_map(BTreeMap::from([("NAUTH_GOOGLE_CLIENT_SECRET".into(), "s".into())]));
+        let c = Config::parse(&text, Path::new("nauth.toml"), &env).unwrap();
+        assert_eq!(c.google.unwrap().client_secret, "s");
+    }
+
+    #[test]
+    fn secret_length() {
+        let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "short".into())]));
+        let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
+        assert!(c.secret().is_err());
+        let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "x".repeat(40))]));
+        let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
+        assert!(c.secret().is_ok());
+    }
+
+    #[test]
+    fn store_options_from_env() {
+        let env = Env::from_map(BTreeMap::from([("NAUTH_STORE_ACCESS_KEY_ID".into(), "AK".into())]));
+        let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
+        assert_eq!(c.store_options, vec![("access_key_id".to_string(), "AK".to_string())]);
+    }
+}
