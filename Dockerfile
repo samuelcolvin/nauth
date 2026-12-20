@@ -3,9 +3,9 @@ FROM rust:1-trixie AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-# the workspace lists the spikes; the image builds only nauth
-RUN sed -i '/^\[workspace\]/,$d' Cargo.toml \
-    && cargo build --release --locked --bin nauth
+# the workspace includes the phase 0 spikes, which the lock file covers; only nauth is built
+COPY spikes ./spikes
+RUN cargo build --release --locked -p nauth --bin nauth
 
 FROM debian:trixie-slim
 # nauth verifies Google, GitHub, the object store and Logfire with the system's certificates (plan section 16)
