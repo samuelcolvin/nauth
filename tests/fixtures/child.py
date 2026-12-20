@@ -3,6 +3,9 @@
 import http.server
 import json
 import os
+import sys
+
+print(f'child {os.getpid()}: {sys.executable} {sys.version.split()[0]}', file=sys.stderr, flush=True)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -21,4 +24,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
+server = http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler)
+print(f'child {os.getpid()}: listening on {server.server_address}', file=sys.stderr, flush=True)
+server.serve_forever()
