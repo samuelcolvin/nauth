@@ -1,0 +1,18 @@
+[package]
+name = "spike-tls"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+object_store = { version = "0.14.3", features = ["aws", "gcp"] }
+logfire = { version = "0.15", default-features = false, features = ["export-http-protobuf", "tls-aws-lc"] }
+tokio = { version = "1.54", features = ["full"] }
+futures = "0.3"
+tracing = "0.1"
+
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
+# the same crate rustls-platform-verifier reads the system store with on Linux
+rustls-native-certs = "0.8"

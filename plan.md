@@ -1,6 +1,6 @@
 # nauth - plan
 
-Status: draft for review. Nothing here is built.
+Status: phase 0 done (findings in `spikes/README.md`, folded in below). Phases 1-5 in progress.
 
 nauth (said "north") is an open source, MIT licensed, identity-aware reverse proxy: one small binary that sits in
 front of one web application, decides who is asking, and passes that answer to the application in a signed JWT.
@@ -209,7 +209,7 @@ Everything nauth serves is under `/.nauth/`, with two exceptions the specs requi
 | Path                                                        | What                                      |
 | ----------------------------------------------------------- | ----------------------------------------- |
 | `/.well-known/oauth-authorization-server`                   | Authorization server metadata (RFC 8414). |
-| `/.well-known/oauth-protected-resource`                     | Protected resource metadata (RFC 9728).   |
+| `/.well-known/oauth-protected-resource`, and `/<any path>`  | Protected resource metadata (RFC 9728).   |
 | `/.nauth/login`                                             | The sign-in page.                         |
 | `/.nauth/login/google`, `/github` and their callbacks       | The two sign-in methods.                  |
 | `/.nauth/logout`                                            | `POST` ends the session.                  |
@@ -257,7 +257,7 @@ API clients and nauth's own HTTP admin API.
   no implicit grant, no password grant.
 - **Clients**:
   - *Registered dynamically* (RFC 7591), which is what MCP clients do. Always public clients, never granted a
-    scope. Redirect URIs are matched exactly. A registration that never completes a sign-in is deleted after 24
+    scope. claude.ai asks for `client_secret_post`; the response says `none`, and it works with that. Redirect URIs are matched exactly. A registration that never completes a sign-in is deleted after 24
     hours; one that has been used, 30 days after its last token expired or was revoked. The client registers
     again.
   - *Created by an admin*: confidential clients with a secret, for services. They may be given scopes.
@@ -272,8 +272,12 @@ API clients and nauth's own HTTP admin API.
 - **Tokens**: access tokens are keys (section 5), not JWTs, because nauth itself checks them; they last one hour
   by default. Refresh tokens last 30 days by default and rotate on every use; reuse of an old one revokes the
   whole chain.
-- **Resource indicators** (RFC 8707): `resource` must be the site URL or a URL under it. A missing `resource` is
-  accepted, because current clients do not send it reliably, and every token is for this one site anyway.
+- **Resource indicators** (RFC 8707): `resource` must be the site URL or a URL under it, compared after
+  normalising an empty path to `/`: Claude Code sends the site URL with a trailing slash, Codex, claude.ai and
+  ChatGPT without, and the ChatGPT app sends the MCP endpoint's URL. A missing `resource` is accepted, because
+  every token is for this one site anyway.
+- **Protected resource metadata** is served at the root and at every path suffix (RFC 9728 section 3.1): Claude
+  Code asks only for `/.well-known/oauth-protected-resource/mcp`, the other clients only for the root.
 - **Scopes**: two, both for nauth's own API. `nauth:admin` is the admin API. `nauth:links` only creates temporary
   links, for the application itself. A token with no scope is for the upstream.
 - **Revocation**: RFC 7009.
@@ -382,6 +386,9 @@ keys/<kid>.json            signing keys: public JWK, private key encrypted
   briefly too, so random ids cannot be used to hammer the store.
 - Expired records are removed by a periodic sweep; a bucket lifecycle rule does the same job.
 - Several nauth instances can share one store.
+- **A store that ignores preconditions is refused.** GCS through its S3-compatible API accepts `If-None-Match`
+  and `If-Match` and ignores them, so every racer wins. At start, `nauth serve` and `nauth check` create a probe
+  object twice and update it once with a stale version, and refuse to start unless both fail as they should.
 
 ## 11. Upstream
 
@@ -443,9 +450,11 @@ claims, temporary links, and the `/.nauth/admin/` endpoints.
 - Built on the `logfire` crate, which is OpenTelemetry underneath.
 - **Logfire**: set a token, in `nauth.toml` or `NAUTH_LOGFIRE_TOKEN`, and nothing else. The crate works out the
   endpoint from the token, which names its region.
-- **Any other OpenTelemetry service**: as the `logfire` crate itself supports, through the standard
-  `OTEL_EXPORTER_OTLP_*` variables (endpoint, headers, protocol), or the same settings under `[otel]` in
-  `nauth.toml`. Both can be on at once.
+- **Any other OpenTelemetry service**: through `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_HEADERS`,
+  or the same settings under `[otel]` in `nauth.toml`. The `logfire` crate does not read the endpoint itself,
+  so nauth reads it and adds the exporter. Both can be on at once. `OTEL_EXPORTER_OTLP_HEADERS` is also sent on
+  the Logfire export (opentelemetry-otlp adds it to every exporter), so a collector's API key belongs in
+  `[otel].headers`, not in that variable, when both are on.
 - With neither set, nothing is exported.
 - The documentation recommends Logfire and shows its one-line setup first, then the generic OpenTelemetry setup.
 - `traceparent` is set on the proxied request, so the upstream's spans and logs nest under nauth's.
@@ -518,7 +527,8 @@ Unknown keys are an error, and `nauth check` validates the file without starting
 
 Every variable nauth reads starts with `NAUTH_`, with one exception: the standard `OTEL_*` variables, which are
 the OpenTelemetry specification's own configuration and which the `logfire` crate reads. nauth reads no others:
-not `AWS_*`, not `LOGFIRE_TOKEN`.
+not `AWS_*`, not `LOGFIRE_TOKEN`. (One exception the `logfire` crate imposes: it reads `LOGFIRE_BASE_URL`
+when no base URL is passed.)
 
 | Variable                     | For                                                                  |
 | ---------------------------- | -------------------------------------------------------------------- |
@@ -628,7 +638,11 @@ Logfire) is verified against the operating system's trust store, through `rustls
   configured, and checked in phase 0, to use the system store.
 - A minimal container image has no certificates. The published image installs `ca-certificates`, the docs say so
   for people building their own, and `nauth serve` and `nauth check` fail at start with a clear message when the
-  system store is empty.
+  system store is empty. This check is required: with an empty store `reqwest::Client::new()` panics.
+- `webpki-root-certs` is in the graph only for wasm32, through `rustls-platform-verifier`, so `deny.toml` names
+  the targets nauth ships for.
+- `chrono` (via `object_store`) is unmaintained (RUSTSEC-2026-0543) with no fix; `deny.toml` ignores that one
+  advisory, with the reason, until `object_store` moves off it.
 
 CI runs `cargo deny` against the RustSec database on every change and daily, so a new advisory in any dependency
 fails the build.
@@ -648,7 +662,8 @@ get wrong.
 
 - What nauth needs to know about its own address (the scheme and host, for cookies, redirects and the token
   issuer) comes from `site.url` in the config.
-- A request whose `Host` is not the site's host is refused with a 400.
+- A request whose `Host` is not the site's host is refused with a 400. One exception: `GET /.nauth/jwks.json`,
+  public data, which a subprocess fetches from nauth's loopback address.
 - The cost: behind the platform's load balancer, the address nauth sees is the load balancer's. So the upstream
   is not told the visitor's address, and nauth cannot limit by address. Neither is needed for the first version:
   with no passwords and no magic link there is nothing to guess, since every secret is 256 random bits.
@@ -689,7 +704,7 @@ Each line needs a test before a release.
 
 Each ends with something usable and tested.
 
-**Phase 0 - spikes**
+**Phase 0 - spikes** (done, `spikes/README.md`)
 
 - Conditional puts through `object_store` under concurrency: update-if-unchanged on S3 and GCS, create-if-absent
   on all three including the local directory.
@@ -726,6 +741,9 @@ Temporary links, PyPI and crates.io releases, the container image, the security 
 ## 19. Open questions
 
 None at present. Settled since the first draft:
+
+- Phase 0: every client tried (Claude Code, Codex, claude.ai, ChatGPT web and app) registers as a public client
+  with PKCE `S256`, sends `state`, asks for no scope and registers again on each login.
 
 - The token endpoint accepts a client secret both ways, `client_secret_basic` and `client_secret_post`.
 - Single use is by update-if-unchanged, and by marker objects on a local directory only (section 5).

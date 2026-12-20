@@ -1,0 +1,11 @@
+[package]
+name = "spike-store"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+object_store = { version = "0.14.3", features = ["aws", "gcp", "azure"] }
+tokio = { version = "1.54", features = ["full"] }
+futures = "0.3"
