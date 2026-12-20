@@ -1,6 +1,7 @@
 # nauth - plan
 
-Status: phase 0 done (findings in `spikes/README.md`, folded in below). Phases 1-5 in progress.
+Status: phases 0-5 implemented, except the fuzz targets (section 16), which are deferred. Not yet released.
+Decisions taken during implementation are listed at the end of section 19.
 
 nauth (said "north") is an open source, MIT licensed, identity-aware reverse proxy: one small binary that sits in
 front of one web application, decides who is asking, and passes that answer to the application in a signed JWT.
@@ -749,6 +750,21 @@ None at present. Settled since the first draft:
 - Single use is by update-if-unchanged, and by marker objects on a local directory only (section 5).
 - Subprocesses are reached over loopback TCP with `PORT` (section 11).
 - The name stays `nauth`, although WirelessCar's NAuth, a Kubernetes operator for NATS authentication, shares it.
+
+Decided while implementing phases 1-5:
+
+- A session cookie that is no longer valid is cleared and treated as no cookie, not answered with 401 as other
+  invalid credentials are. Otherwise a stale cookie breaks public pages and stops a browser being sent to sign in.
+- An access token with a scope (from client credentials) is refused by the proxy: scopes are for nauth's API only.
+- A public client that sends a client secret at the token endpoint is refused. claude.ai, which registers asking
+  for `client_secret_post`, sends none.
+- Content-Length with Transfer-Encoding: hyper handles it as RFC 9112 section 6.3 allows (chunked wins, then the
+  connection closes), and nothing after the chunked body is read as a request. nauth does not answer it with 400.
+- `lifetimes.cache = "0s"` turns the cache off.
+- The admin API cannot remove the admin making the call; the CLI can.
+- A service client created over HTTP may hold `nauth:links` only; `nauth:admin` is given only through `admins`.
+- Keys are indexed under their user, client and refresh chain (`index/<owner>/<kind>/<id>`), which is how
+  deactivation, client deletion and refresh-token reuse find what to revoke.
 
 ## 20. Later
 
