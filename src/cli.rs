@@ -553,7 +553,7 @@ pub async fn run_server(
         }
         Upstream::Command { argv, processes } => {
             let env = ChildEnv {
-                jwks_url: format!("http://{}/.nauth/jwks.json", loopback_or(local)),
+                jwks_url: format!("http://{}{}", loopback_or(local), crate::path::JWKS),
                 issuer: config.site.origin.clone(),
             };
             let (u, done) = crate::upstream::supervise(argv, *processes, &env, &stop_children);
@@ -562,7 +562,7 @@ pub async fn run_server(
     };
     let proxy = Proxy::new(upstreams, config.limits.upstream_timeout);
     let config = Arc::new(config);
-    let pages = crate::pages::Pages::load(&config.pages, &config.paths.login).map_err(other)?;
+    let pages = crate::pages::Pages::load(&config.pages, &config.paths).map_err(other)?;
     let login = crate::login::shared_login(crate::tls::http_client().map_err(other)?);
     let router = crate::endpoints::router(crate::endpoints::Shared {
         auth: auth.clone(),

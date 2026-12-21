@@ -60,7 +60,7 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
         let config = nauth::config::Config::parse(&text, std::path::Path::new("nauth.toml"), &env).unwrap();
         tokio::spawn(nauth::cli::run_server(config, listener, tokio_util::sync::CancellationToken::new()));
         for _ in 0..500 {
-            if exchange(addr, b"GET /.nauth/jwks.json HTTP/1.1\r\nHost: fuzz.example\r\n\r\n")
+            if exchange(addr, b"GET /.well-known/jwks.json HTTP/1.1\r\nHost: fuzz.example\r\n\r\n")
                 .await
                 .starts_with(b"HTTP/1.1 200")
             {

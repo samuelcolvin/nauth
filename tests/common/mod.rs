@@ -152,7 +152,7 @@ pub async fn nauth_with(upstream: &str, public: &[&str], extra: &str, mut env: B
     });
     // wait until it serves: the first start generates a signing key
     for _ in 0..200 {
-        if client().get(format!("{origin}/.nauth/jwks.json")).send().await.is_ok_and(|r| r.status() == 200) {
+        if client().get(format!("{origin}/.well-known/jwks.json")).send().await.is_ok_and(|r| r.status() == 200) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

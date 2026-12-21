@@ -157,7 +157,7 @@ pub fn safe_next(next: Option<&str>, paths: &crate::config::Paths) -> String {
         && !n.chars().any(|c| c.is_control() || c == '\\')
         && crate::path::check(path).is_ok()
         // nauth's own pages are not somewhere to come back to, except the OAuth consent step
-        && (!paths.is_reserved(path) || path == "/.nauth/oauth/authorize");
+        && (!paths.is_reserved(path) || path.strip_prefix(paths.oauth().as_str()) == Some("/authorize"));
     if ok { n.to_string() } else { "/".into() }
 }
 
@@ -644,12 +644,14 @@ mod tests {
             "evil.com",
             "/../x",
             "/a//b",
-            "/.nauth/static/nauth.css",
+            "/auth/static/nauth.css",
+            "/.well-known/jwks.json",
+            "/auth/login/oauth/token",
             "/auth/login",
             "/auth/login/google",
             "/auth/admin/tokens",
             "/auth/logout",
-            "/.nauth/oauth/authorize/x",
+            "/auth/login/oauth/authorize/x",
             "/x\n",
             "/a?b\\c",
             "/a?b\tc",
@@ -659,6 +661,12 @@ mod tests {
             assert_eq!(safe_next(Some(bad)), "/", "{bad}");
         }
         assert_eq!(safe_next(None), "/");
+        assert_eq!(
+            safe_next(Some("/auth/login/oauth/authorize?client_id=x")),
+            "/auth/login/oauth/authorize?client_id=x"
+        );
+        // nauth has nothing under /.nauth, so it is the application's
+        assert_eq!(safe_next(Some("/.nauth/x")), "/.nauth/x");
     }
 
     #[test]

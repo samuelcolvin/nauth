@@ -30,7 +30,7 @@ async fn get(n: &Nauth, path: &str, bearer: Option<&str>) -> reqwest::Response {
 }
 
 async fn verify(n: &Nauth, jwt: &str) -> Value {
-    let jwks: Value = client().get(n.url("/.nauth/jwks.json")).send().await.unwrap().json().await.unwrap();
+    let jwks: Value = client().get(n.url("/.well-known/jwks.json")).send().await.unwrap().json().await.unwrap();
     let kid = nauth::jwt::decode_header(jwt).unwrap().kid.unwrap();
     let k = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == kid.as_str()).unwrap();
     let expect = nauth::jwt::Expect { issuers: &[&n.origin], audience: &n.origin, leeway: 0 };
@@ -267,11 +267,13 @@ async fn jwks_from_loopback_with_any_host() {
     let up = upstream().await;
     let n = nauth_private(up, "").await;
     let host = format!("127.0.0.1:{}", n.addr.port());
-    let r = raw(n.addr, b"GET /.nauth/jwks.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+    let r = raw(n.addr, b"GET /.well-known/jwks.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
     assert!(status_line(&r).contains("200"), "{r}");
-    let r =
-        raw(n.addr, format!("GET /.nauth/nothing HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes())
-            .await;
+    let r = raw(
+        n.addr,
+        format!("GET /auth/login/oauth/nothing HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await;
     assert!(status_line(&r).contains("404"), "{r}");
     n.shutdown().await;
 }
@@ -281,7 +283,7 @@ async fn store_shared_by_two_instances() {
     // a second nauth on the same store and secret signs with the same key
     let up = upstream().await;
     let n = nauth_private(up, "").await;
-    let jwks1: Value = client().get(n.url("/.nauth/jwks.json")).send().await.unwrap().json().await.unwrap();
+    let jwks1: Value = client().get(n.url("/.well-known/jwks.json")).send().await.unwrap().json().await.unwrap();
     let ops = n.ops();
     let signer = nauth::identity::Signer::load(
         ops.store.clone(),

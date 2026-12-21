@@ -1,4 +1,4 @@
-//! The axum router for nauth's own HTTP endpoints: the JWKS and static files under `/.nauth/`, sign-in and
+//! The axum router for nauth's own HTTP endpoints: the JWKS, the pages' static files, sign-in and
 //! sign-out, the OAuth server and its `/.well-known/` metadata, and the admin API.
 //! The handlers are in `login`, `oauth` and `admin`, apart from the few short ones defined here.
 
@@ -35,7 +35,7 @@ async fn not_found() -> Response {
     crate::server::plain(StatusCode::NOT_FOUND, "not found")
 }
 
-/// Serves `nauth.css`, `theme.css` or `nauth.js` from `/.nauth/static/`; 404 for any other name.
+/// Serves `nauth.css`, `theme.css` or `nauth.js` from under `paths.static`; 404 for any other name.
 async fn stylesheet(State(s): State<Shared>, Path(name): Path<String>) -> Response {
     s.pages.stylesheet(&name).unwrap_or_else(|| crate::server::plain(StatusCode::NOT_FOUND, "not found"))
 }
@@ -78,10 +78,11 @@ async fn login_callback(
 /// The router for every path nauth answers itself. `server::route` passes it only reserved paths, and one that
 /// matches no route gets a 404.
 pub fn router(shared: Shared) -> Router {
-    let crate::config::Paths { login, admin, logout } = shared.config.paths.clone();
+    let oauth = shared.config.paths.oauth();
+    let crate::config::Paths { login, admin, logout, static_files } = shared.config.paths.clone();
     Router::new()
-        .route("/.nauth/jwks.json", get(jwks))
-        .route("/.nauth/static/{name}", get(stylesheet))
+        .route(crate::path::JWKS, get(jwks))
+        .route(&format!("{static_files}/{{name}}"), get(stylesheet))
         .route(&login, get(crate::login::page))
         .route(&format!("{login}/{{method}}"), get(login_start))
         .route(&format!("{login}/{{method}}/callback"), get(login_callback))
@@ -91,10 +92,10 @@ pub fn router(shared: Shared) -> Router {
         .route("/.well-known/oauth-authorization-server/{*rest}", get(oauth::authorization_server))
         .route("/.well-known/oauth-protected-resource", get(oauth::protected_resource))
         .route("/.well-known/oauth-protected-resource/{*rest}", get(oauth::protected_resource))
-        .route("/.nauth/oauth/authorize", get(oauth::authorize).post(oauth::decide))
-        .route("/.nauth/oauth/token", post(oauth::token))
-        .route("/.nauth/oauth/register", post(oauth::register))
-        .route("/.nauth/oauth/revoke", post(oauth::revoke))
+        .route(&format!("{oauth}/authorize"), get(oauth::authorize).post(oauth::decide))
+        .route(&format!("{oauth}/token"), post(oauth::token))
+        .route(&format!("{oauth}/register"), post(oauth::register))
+        .route(&format!("{oauth}/revoke"), post(oauth::revoke))
         // the admin API
         .route(&format!("{admin}/tokens"), get(admin::list_tokens).post(admin::create_token))
         .route(&format!("{admin}/tokens/{{id}}"), delete(admin::revoke_token))
