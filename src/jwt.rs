@@ -89,7 +89,9 @@ pub fn verify(token: &str, n: &str, e: &str, expect: &Expect<'_>, now: i64) -> R
     Ok(claims)
 }
 
+// miri cannot call aws-lc, which is C, or open a socket
 #[cfg(test)]
+#[cfg(not(miri))]
 mod tests {
     use aws_lc_rs::rsa::{KeySize, PublicKeyComponents};
     use aws_lc_rs::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};

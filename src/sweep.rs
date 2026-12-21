@@ -80,7 +80,9 @@ pub async fn run(ops: Ops, stop: tokio_util::sync::CancellationToken) {
     }
 }
 
+// miri cannot call aws-lc, which is C, or open a socket
 #[cfg(test)]
+#[cfg(not(miri))]
 mod tests {
     use std::sync::Arc;
 

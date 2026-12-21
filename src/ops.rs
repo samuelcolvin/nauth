@@ -540,6 +540,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc or open a socket")]
     async fn email_unique_and_normalised() {
         let o = ops();
         let u = o.create_user(new(" Ada@Example.com ")).await.unwrap();
@@ -553,6 +554,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc or open a socket")]
     async fn concurrent_creation_one_wins() {
         let o = ops();
         let tasks: Vec<_> = (0..8)
@@ -569,6 +571,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc or open a socket")]
     async fn email_change_moves_index() {
         let o = ops();
         let a = o.create_user(new("a@example.com")).await.unwrap();
@@ -594,6 +597,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc or open a socket")]
     async fn deactivating_revokes_tokens() {
         let o = ops();
         let u = o.create_user(new("a@example.com")).await.unwrap();
@@ -611,6 +615,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc or open a socket")]
     async fn delete_frees_email() {
         let o = ops();
         let u = o.create_user(new("a@example.com")).await.unwrap();
@@ -621,6 +626,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc or open a socket")]
     async fn clients() {
         let o = ops();
         let c = o.create_client(ClientKind::Admin, "ops", vec![crate::model::SCOPE_ADMIN.into()]).await.unwrap();
@@ -642,6 +648,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc or open a socket")]
     async fn user_changes_and_their_keys() {
         let o = ops();
         let u = o.create_user(new("a@b.com")).await.unwrap();
@@ -665,6 +672,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc or open a socket")]
     async fn link_rules() {
         let o = ops();
         o.create_user(new("a@b.com")).await.unwrap();
@@ -695,6 +703,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc or open a socket")]
     async fn admin_found_by_name_or_id() {
         let o = ops();
         let c = o.create_client(ClientKind::Admin, "ops", vec![]).await.unwrap();

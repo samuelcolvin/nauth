@@ -125,7 +125,9 @@ pub fn valid_id(id: &str) -> bool {
     canonical(id, ID_BYTES)
 }
 
+// miri cannot call aws-lc, which is C, or open a socket
 #[cfg(test)]
+#[cfg(not(miri))]
 mod tests {
     use super::*;
 
