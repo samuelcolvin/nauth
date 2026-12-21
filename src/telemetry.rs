@@ -32,8 +32,9 @@ impl Telemetry {
     }
 }
 
-/// Sets up the console output and the span exporters. Called once, from `nauth serve`.
-pub fn init(config: &Config) -> Result<Telemetry, TelemetryError> {
+/// Sets up the span exporters, and the console output when `console` is set. Called once: `nauth serve` prints
+/// spans and events to the console, and `nauth check` does not, because it prints its own report.
+pub fn init(config: &Config, console: bool) -> Result<Telemetry, TelemetryError> {
     // The endpoint comes from [otel] or OTEL_EXPORTER_OTLP_ENDPOINT: the crate does not read the latter.
     let otel_endpoint = config
         .otel
@@ -47,7 +48,9 @@ pub fn init(config: &Config) -> Result<Telemetry, TelemetryError> {
         .with_service_name("nauth")
         .with_service_version(env!("CARGO_PKG_VERSION"))
         .with_install_panic_handler(true)
-        .with_console(Some(logfire::config::ConsoleOptions::default().with_min_log_level(tracing::Level::INFO)))
+        .with_console(
+            console.then(|| logfire::config::ConsoleOptions::default().with_min_log_level(tracing::Level::INFO)),
+        )
         // explicit, so no LOGFIRE_* variable decides it
         .send_to_logfire(config.logfire_token.is_some());
     if let Some(token) = &config.logfire_token {

@@ -183,8 +183,8 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
 
-  # Mutation testing of the lines of src that a pull request changes, see "Mutation testing" in AGENTS.md. It is
-  # not one of the jobs `check` needs, since a mutant that survives may be one no test should catch.
+  # Mutation testing of the lines of src that a pull request changes, see "Mutation testing" in AGENTS.md. `check`
+  # needs it: a mutant that survives gets a test, or a comment on its line that says why no test can catch it.
   mutants:
     name: mutants in the diff
     if: github.event_name == 'pull_request'
@@ -405,13 +405,15 @@ jobs:
   # https://github.com/marketplace/actions/alls-green#why used for branch protection checks
   check:
     if: always()
-    needs: [lint, test, miri, fuzz, build-sdist]
+    needs: [lint, test, miri, fuzz, mutants, build-sdist]
     runs-on: ubuntu-latest
     steps:
       - name: Decide whether the needed jobs succeeded or failed
         uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
           jobs: ${{ toJSON(needs) }}
+          # mutants runs only on a pull request
+          allowed-skips: mutants
 
   release-pypi:
     name: release to PyPI

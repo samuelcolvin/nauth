@@ -4,7 +4,7 @@
 //! value and builds [`Config`]. [`Env`] holds the `NAUTH_*` variables from the process environment and from an
 //! optional `.env` file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -75,6 +75,7 @@ fn span(s: &str) -> Span {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     site: SiteFile,
+    #[serde(default)]
     upstream: UpstreamFile,
     store: StoreFile,
     #[serde(default)]
@@ -109,18 +110,13 @@ struct PathsFile {
 #[serde(deny_unknown_fields)]
 struct SiteFile {
     url: String,
-    #[serde(default = "default_listen")]
-    listen: String,
+    listen: Option<String>,
+    port: Option<u16>,
     #[serde(default)]
     public_paths: Vec<String>,
 }
 
-/// The default `site.listen`: port 8080 on every IPv4 address.
-fn default_listen() -> String {
-    "0.0.0.0:8080".into()
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct UpstreamFile {
     url: Option<String>,
@@ -369,6 +365,302 @@ pub enum Upstream {
     Command { argv: Vec<String>, processes: usize },
 }
 
+/// Settings from the command line, which replace the file's.
+#[derive(Debug, Clone, Default)]
+pub struct Overrides {
+    /// what follows `--` in `serve -- ...`: one URL, or a command and its arguments
+    pub upstream: Option<Vec<String>>,
+    /// `serve --processes`
+    pub processes: Option<usize>,
+    /// `serve --listen`
+    pub listen: Option<SocketAddr>,
+    /// `serve --port`
+    pub port: Option<u16>,
+    /// the `PORT` environment variable, which platforms that run containers set
+    pub env_port: Option<String>,
+}
+
+/// Works out the address to bind. The first of these that is set decides it:
+/// 1. `--listen`, or `--port` for that port on every IPv4 address
+/// 2. `site.listen`, or `site.port` for that port on every IPv4 address, with the port replaced by `PORT` when
+///    that is set
+/// 3. `0.0.0.0:8080`, or `PORT` in place of 8080
+///
+/// `PORT` changes only the port, so it cannot widen a `site.listen` on loopback. `listen` and `port` together
+/// are an error, on the command line and in the file.
+fn resolve_listen(listen: Option<&str>, port: Option<u16>, over: &Overrides) -> Result<SocketAddr, ConfigError> {
+    let every_address = |port: u16| SocketAddr::from(([0, 0, 0, 0], port));
+    if over.listen.is_some() && over.port.is_some() {
+        return Err(invalid("give --listen or --port, not both"));
+    }
+    if listen.is_some() && port.is_some() {
+        return Err(invalid("site: set listen or port, not both"));
+    }
+    if let Some(addr) = over.listen {
+        return Ok(addr);
+    }
+    if let Some(port) = over.port {
+        return Ok(every_address(port));
+    }
+    let mut addr = match (listen, port) {
+        (Some(l), _) => l.parse().map_err(|e| invalid(format!("site.listen {l:?}: {e}")))?,
+        (None, Some(port)) => every_address(port),
+        (None, None) => every_address(8080),
+    };
+    if let Some(p) = over.env_port.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        addr.set_port(p.parse().map_err(|_| invalid(format!("PORT {p:?} is not a port number")))?);
+    }
+    Ok(addr)
+}
+
+/// Works out the upstream from `[upstream]` and the command line. What follows `--` replaces the file's
+/// `url` or `command`, and is a URL when it starts with `http://` or `https://`. `--processes` replaces the file's
+/// `processes`. `None` when neither names an upstream.
+fn resolve_upstream(file: UpstreamFile, over: &Overrides) -> Result<Option<Upstream>, ConfigError> {
+    if file.url.is_some() && file.command.is_some() {
+        return Err(invalid("upstream: set url or command, not both"));
+    }
+    let (url, command, processes, from) = match &over.upstream {
+        Some(args) => {
+            let first = args.first().map_or("", String::as_str);
+            if first.starts_with("http://") || first.starts_with("https://") {
+                if args.len() > 1 {
+                    return Err(invalid(format!(
+                        "the upstream after -- is the URL {first}, which takes no further arguments"
+                    )));
+                }
+                // the file's processes went with the file's command, which this URL replaces
+                (Some(first.to_string()), None, over.processes, "the upstream after --")
+            } else {
+                (None, Some(args.clone()), over.processes.or(file.processes), "the upstream after --")
+            }
+        }
+        None => match (file.url, file.command) {
+            (Some(u), _) => (Some(u), None, over.processes.or(file.processes), "upstream.url"),
+            (None, Some(c)) => (None, Some(c), over.processes.or(file.processes), "upstream.command"),
+            (None, None) => (None, None, over.processes, ""),
+        },
+    };
+    let count = if over.processes.is_some() { "--processes" } else { "upstream.processes" };
+    if let Some(u) = url {
+        if processes.is_some() {
+            return Err(invalid(format!("{count} only applies to a command")));
+        }
+        let url = Url::parse(&u).map_err(|e| invalid(format!("{from} {u:?}: {e}")))?;
+        if url.scheme() != "http" {
+            return Err(invalid(format!("{from} must be http://")));
+        }
+        if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+            return Err(invalid(format!("{from} must have no path, query or fragment")));
+        }
+        // nauth connects to the host and port and sends nothing else from this URL, so a password would go unused
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(invalid(format!("{from} must not contain credentials")));
+        }
+        return Ok(Some(Upstream::Url(url)));
+    }
+    let Some(argv) = command else {
+        if processes.is_some() {
+            return Err(invalid(format!("{count} needs an upstream command")));
+        }
+        return Ok(None);
+    };
+    if argv.first().is_none_or(String::is_empty) {
+        return Err(invalid(format!("{from} must not be empty")));
+    }
+    let processes = processes.unwrap_or(1);
+    if processes == 0 || processes > 256 {
+        return Err(invalid(format!("{count} must be between 1 and 256")));
+    }
+    Ok(Some(Upstream::Command { argv, processes }))
+}
+
+/// A duration as [`Span::parse`] reads it, in the largest unit that divides it: `30d`, `1h`, `90s`.
+fn span_text(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0 => "0s".into(),
+        _ if s.is_multiple_of(86_400) => format!("{}d", s / 86_400),
+        _ if s.is_multiple_of(3600) => format!("{}h", s / 3600),
+        _ if s.is_multiple_of(60) => format!("{}m", s / 60),
+        _ => format!("{s}s"),
+    }
+}
+
+/// One line of [`Config::setup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setting {
+    /// the setting's name in the file, such as `site.url`, or `env.NAUTH_SECRET` for a variable
+    pub name: String,
+    /// the value as text, with [`MASK`] in place of a secret and [`NOT_SET`] where there is none
+    pub value: String,
+    /// whether the file, the command line or the environment set it; when not, `value` is the default
+    pub set: bool,
+}
+
+/// Adds each key that a TOML table gives a value to, under its name (`site.url`, `otel.headers.Authorization`),
+/// with the value as text: a string as it is, and a list with `, ` between its items.
+fn flatten(table: &toml::Table, prefix: &str, out: &mut BTreeMap<String, String>) {
+    for (key, value) in table {
+        let name = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+        let text = |v: &toml::Value| match v {
+            toml::Value::String(s) => s.clone(),
+            toml::Value::Integer(i) => i.to_string(),
+            toml::Value::Float(f) => f.to_string(),
+            toml::Value::Boolean(b) => b.to_string(),
+            toml::Value::Datetime(d) => d.to_string(),
+            // no setting is a list of lists or of tables
+            toml::Value::Array(_) | toml::Value::Table(_) => "...".to_string(),
+        };
+        match value {
+            toml::Value::Table(inner) => flatten(inner, &name, out),
+            toml::Value::Array(items) if items.is_empty() => {
+                out.insert(name, "(none)".into());
+            }
+            toml::Value::Array(items) => {
+                out.insert(name, items.iter().map(text).collect::<Vec<_>>().join(", "));
+            }
+            other => {
+                out.insert(name, text(other));
+            }
+        }
+    }
+}
+
+/// A URL with [`MASK`] in place of its password, or the text unchanged when it has none or is not a URL.
+fn mask_url(text: &str) -> String {
+    if let Ok(mut u) = Url::parse(text)
+        && u.password().is_some()
+        && u.set_password(Some(MASK)).is_ok()
+    {
+        return u.to_string();
+    }
+    text.to_string()
+}
+
+/// A command as one line, with quotes around an argument that is empty or has a space in it.
+fn command_text(argv: &[String]) -> String {
+    let quote = |a: &String| if a.is_empty() || a.contains(' ') { format!("{a:?}") } else { a.clone() };
+    argv.iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
+/// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
+/// under it, as `otel.headers` does for each header.
+const ORDER: [&str; 36] = [
+    "site.url",
+    "site.listen",
+    "site.port",
+    "site.public_paths",
+    "upstream.url",
+    "upstream.command",
+    "upstream.processes",
+    "store.url",
+    "signup.mode",
+    "signup.domains",
+    "login.google",
+    "login.github",
+    "lifetimes.session",
+    "lifetimes.access_token",
+    "lifetimes.refresh_token",
+    "lifetimes.identity_jwt",
+    "lifetimes.cache",
+    "lifetimes.link_max",
+    "tracing.incoming_traceparent",
+    "logfire.token",
+    "otel.endpoint",
+    "otel.headers",
+    "pages.name",
+    "pages.accent",
+    "pages.logo",
+    "pages.dir",
+    "limits.header_bytes",
+    "limits.header_timeout",
+    "limits.idle_timeout",
+    "limits.upstream_timeout",
+    "limits.concurrency",
+    "limits.registered_clients",
+    "paths.login",
+    "paths.admin",
+    "paths.logout",
+    "paths.static",
+];
+
+/// The settings that a configuration sets, read from its text without validating it: what `serve` and `check`
+/// print before the error when [`Config::parse_with`] refuses the configuration. Values are as the file has
+/// them, with secrets masked as in [`Config::setup`]. Empty when the text is not TOML.
+pub fn setup_unchecked(text: &str, env: &Env, over: &Overrides) -> Vec<Setting> {
+    let Ok(table) = toml::from_str::<toml::Table>(text) else {
+        return Vec::new();
+    };
+    let mut values = BTreeMap::new();
+    flatten(&table, "", &mut values);
+    let command = table.get("upstream").and_then(|u| u.get("command")).and_then(toml::Value::as_array);
+    if let Some(argv) = command {
+        let argv: Vec<String> = argv.iter().filter_map(|a| a.as_str().map(str::to_string)).collect();
+        values.insert("upstream.command".into(), command_text(&argv));
+    }
+    if let Some(args) = &over.upstream {
+        values.remove("upstream.url");
+        values.remove("upstream.command");
+        match args.first() {
+            Some(first) if first.starts_with("http://") || first.starts_with("https://") => {
+                values.remove("upstream.processes");
+                values.insert("upstream.url".into(), args.join(" "));
+            }
+            _ => {
+                values.insert("upstream.command".into(), command_text(args));
+            }
+        }
+    }
+    if let Some(n) = over.processes {
+        values.insert("upstream.processes".into(), n.to_string());
+    }
+    // the address as `serve` would bind it, when the file and the command line agree on one
+    // `Some(None)` is a `site.port` that is not a port number
+    let port = values.get("site.port").map(|p| p.parse::<u16>().ok());
+    if port != Some(None)
+        && let Ok(addr) = resolve_listen(values.get("site.listen").map(String::as_str), port.flatten(), over)
+        && (values.contains_key("site.listen") || port.is_some() || addr != SocketAddr::from(([0, 0, 0, 0], 8080)))
+    {
+        values.remove("site.port");
+        values.insert("site.listen".into(), addr.to_string());
+    }
+    if env.get("NAUTH_LOGFIRE_TOKEN").is_some() {
+        values.insert("logfire.token".into(), MASK.into());
+    }
+    for (name, value) in &mut values {
+        if name == "logfire.token" || name.starts_with("otel.headers.") {
+            *value = MASK.into();
+        } else if matches!(name.as_str(), "store.url" | "upstream.url" | "otel.endpoint") {
+            *value = mask_url(value);
+        }
+    }
+    let place = |name: &str| {
+        let at = |o: &&str| name == *o || name.strip_prefix(*o).is_some_and(|rest| rest.starts_with('.'));
+        ORDER.iter().position(at).unwrap_or(ORDER.len())
+    };
+    let mut names: Vec<&String> = values.keys().collect();
+    // a stable sort: names with the same place stay in alphabetical order
+    names.sort_by_key(|name| place(name));
+    let mut out: Vec<Setting> =
+        names.into_iter().map(|name| Setting { name: name.clone(), value: values[name].clone(), set: true }).collect();
+    let secret = env.get("NAUTH_SECRET").is_some();
+    let value = if secret { MASK } else { NOT_SET }.to_string();
+    out.push(Setting { name: "env.NAUTH_SECRET".into(), value, set: secret });
+    let variables = env.vars.keys().filter(|k| k.starts_with("NAUTH_STORE_")).map(String::as_str);
+    for name in variables.chain(["NAUTH_GOOGLE_CLIENT_SECRET", "NAUTH_GITHUB_CLIENT_SECRET"]) {
+        if env.get(name).is_some() {
+            out.push(Setting { name: format!("env.{name}"), value: MASK.into(), set: true });
+        }
+    }
+    out
+}
+
+/// What [`Config::setup`] shows in place of a secret.
+pub const MASK: &str = "***";
+/// What [`Config::setup`] shows for a setting with no value.
+pub const NOT_SET: &str = "(not set)";
+
 #[derive(Clone)]
 pub struct Provider {
     pub client_id: String,
@@ -511,7 +803,8 @@ pub struct Config {
     pub site: Site,
     pub listen: SocketAddr,
     pub public_paths: Vec<String>,
-    pub upstream: Upstream,
+    /// `None` when neither `[upstream]` nor `serve -- ...` names one, which only `serve` minds
+    pub upstream: Option<Upstream>,
     pub store_url: String,
     pub store_options: Vec<(String, String)>,
     pub signup_mode: SignupMode,
@@ -527,6 +820,8 @@ pub struct Config {
     pub paths: Paths,
     /// `NAUTH_SECRET`; checked when the config is loaded for anything that touches the store
     pub secret: Option<zeroize::Zeroizing<String>>,
+    /// the names, as [`Config::setup`] gives them, of the settings that the file, the command line or `PORT` set
+    given: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for Provider {
@@ -620,10 +915,15 @@ fn check_public_path(p: &str, paths: &Paths) -> Result<(), ConfigError> {
 }
 
 impl Config {
-    /// Reads the configuration file at `path` and parses it with [`Config::parse`].
-    pub fn load(path: &Path, env: &Env) -> Result<Self, ConfigError> {
+    /// Reads the configuration file at `path` and parses it with [`Config::parse_with`].
+    pub fn load(path: &Path, env: &Env, over: &Overrides) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read { path: path.into(), source })?;
-        Self::parse(&text, path, env)
+        Self::parse_with(&text, path, env, over)
+    }
+
+    /// [`Config::parse_with`] with nothing from the command line.
+    pub fn parse(text: &str, path: &Path, env: &Env) -> Result<Self, ConfigError> {
+        Self::parse_with(text, path, env, &Overrides::default())
     }
 
     /// Parses and validates the configuration.
@@ -633,46 +933,20 @@ impl Config {
     /// * `path` - the file `text` came from: errors name it, and a relative `store.url` or `pages.dir` is resolved
     ///   against its directory
     /// * `env` - the `NAUTH_*` variables, which supply the secrets and the object store's options
-    pub fn parse(text: &str, path: &Path, env: &Env) -> Result<Self, ConfigError> {
+    /// * `over` - the settings given on the command line
+    pub fn parse_with(text: &str, path: &Path, env: &Env, over: &Overrides) -> Result<Self, ConfigError> {
         let file: FileConfig =
             toml::from_str(text).map_err(|e| ConfigError::Parse { path: path.into(), source: Box::new(e) })?;
         let base = path.parent().unwrap_or(Path::new("."));
 
         let site = Site::parse(&file.site.url)?;
-        let listen: SocketAddr =
-            file.site.listen.parse().map_err(|e| invalid(format!("site.listen {:?}: {e}", file.site.listen)))?;
+        let listen = resolve_listen(file.site.listen.as_deref(), file.site.port, over)?;
         let paths = Paths::parse(file.paths)?;
         for p in &file.site.public_paths {
             check_public_path(p, &paths)?;
         }
 
-        let upstream = match (file.upstream.url, file.upstream.command) {
-            (Some(_), Some(_)) => return Err(invalid("upstream: set url or command, not both")),
-            (None, None) => return Err(invalid("upstream: set url or command")),
-            (Some(u), None) => {
-                if file.upstream.processes.is_some() {
-                    return Err(invalid("upstream.processes only applies to command"));
-                }
-                let url = Url::parse(&u).map_err(|e| invalid(format!("upstream.url {u:?}: {e}")))?;
-                if url.scheme() != "http" {
-                    return Err(invalid("upstream.url must be http://"));
-                }
-                if url.path() != "/" || url.query().is_some() {
-                    return Err(invalid("upstream.url must have no path or query"));
-                }
-                Upstream::Url(url)
-            }
-            (None, Some(argv)) => {
-                if argv.is_empty() || argv[0].is_empty() {
-                    return Err(invalid("upstream.command must not be empty"));
-                }
-                let processes = file.upstream.processes.unwrap_or(1);
-                if processes == 0 || processes > 256 {
-                    return Err(invalid("upstream.processes must be between 1 and 256"));
-                }
-                Upstream::Command { argv, processes }
-            }
-        };
+        let upstream = resolve_upstream(file.upstream, over)?;
 
         let mut store_url = file.store.url;
         if let Some(rest) = store_url.strip_prefix("file://")
@@ -785,6 +1059,25 @@ impl Config {
 
         let secret = env.get("NAUTH_SECRET").map(|s| zeroize::Zeroizing::new(s.to_string()));
 
+        // the text parsed as a `FileConfig` above, so it parses as a table
+        let mut in_file = BTreeMap::new();
+        flatten(&toml::from_str(text).unwrap_or_default(), "", &mut in_file);
+        let mut given: BTreeSet<String> = in_file.into_keys().collect();
+        let env_port = over.env_port.as_deref().is_some_and(|p| !p.trim().is_empty());
+        if given.contains("site.port") || over.listen.is_some() || over.port.is_some() || env_port {
+            given.insert("site.listen".into());
+        }
+        if over.upstream.is_some() {
+            given.extend(["upstream.url".to_string(), "upstream.command".to_string()]);
+        }
+        if over.processes.is_some() {
+            given.insert("upstream.processes".into());
+        }
+        if logfire_token.is_some() {
+            // from NAUTH_LOGFIRE_TOKEN when not from the file
+            given.insert("logfire.token".into());
+        }
+
         Ok(Self {
             site,
             listen,
@@ -804,7 +1097,90 @@ impl Config {
             limits,
             paths,
             secret,
+            given,
         })
+    }
+
+    /// Every setting as text, in the file's order and under its name in the file (`site.url`), with the defaults
+    /// filled in and [`Setting::set`] false on those. A secret is shown as [`MASK`] and a setting with no value as
+    /// [`NOT_SET`]. The `env.` entries are the `NAUTH_*` variables.
+    pub fn setup(&self) -> Vec<Setting> {
+        let mut out: Vec<Setting> = Vec::new();
+        let mut add = |k: &str, v: String| {
+            // a variable is listed with a value only when it is in the environment
+            let set = v != NOT_SET && (k.starts_with("env.") || self.given.contains(k));
+            out.push(Setting { name: k.to_string(), value: v, set });
+        };
+        let list = |v: &[String]| if v.is_empty() { "(none)".to_string() } else { v.join(", ") };
+        let masked = |set: bool| if set { MASK } else { NOT_SET }.to_string();
+
+        add("site.url", self.site.origin.clone());
+        add("site.listen", self.listen.to_string());
+        add("site.public_paths", list(&self.public_paths));
+        match &self.upstream {
+            Some(Upstream::Url(u)) => add("upstream.url", u.as_str().trim_end_matches('/').to_string()),
+            Some(Upstream::Command { argv, processes }) => {
+                add("upstream.command", command_text(argv));
+                add("upstream.processes", processes.to_string());
+            }
+            None => add("upstream", NOT_SET.to_string()),
+        }
+        // a password in the store's URL is a credential like any other
+        add("store.url", mask_url(&self.store_url));
+        add("signup.mode", format!("{:?}", self.signup_mode).to_lowercase());
+        if !self.signup_domains.is_empty() {
+            add("signup.domains", list(&self.signup_domains));
+        }
+        for (name, p) in [("google", &self.google), ("github", &self.github)] {
+            match p {
+                Some(p) => add(&format!("login.{name}.client_id"), p.client_id.clone()),
+                None => add(&format!("login.{name}"), NOT_SET.to_string()),
+            }
+        }
+        let l = &self.lifetimes;
+        add("lifetimes.session", span_text(l.session));
+        add("lifetimes.access_token", span_text(l.access_token));
+        add("lifetimes.refresh_token", span_text(l.refresh_token));
+        add("lifetimes.identity_jwt", span_text(l.identity_jwt));
+        add("lifetimes.cache", span_text(l.cache));
+        add("lifetimes.link_max", span_text(l.link_max));
+        add("tracing.incoming_traceparent", format!("{:?}", self.incoming_traceparent).to_lowercase());
+        add("logfire.token", masked(self.logfire_token.is_some()));
+        match &self.otel {
+            Some(o) => {
+                add("otel.endpoint", mask_url(&o.endpoint));
+                for name in o.headers.keys() {
+                    add(&format!("otel.headers.{name}"), MASK.to_string());
+                }
+            }
+            None => add("otel", NOT_SET.to_string()),
+        }
+        add("pages.name", self.pages.name.clone());
+        add("pages.accent", self.pages.accent.clone());
+        add("pages.logo", self.pages.logo.clone().unwrap_or_else(|| NOT_SET.to_string()));
+        add("pages.dir", self.pages.dir.as_ref().map_or_else(|| NOT_SET.to_string(), |d| d.display().to_string()));
+        let m = &self.limits;
+        add("limits.header_bytes", m.header_bytes.to_string());
+        add("limits.header_timeout", span_text(m.header_timeout));
+        add("limits.idle_timeout", span_text(m.idle_timeout));
+        add("limits.upstream_timeout", span_text(m.upstream_timeout));
+        add("limits.concurrency", m.concurrency.to_string());
+        add("limits.registered_clients", m.registered_clients.to_string());
+        add("paths.login", self.paths.login.clone());
+        add("paths.admin", self.paths.admin.clone());
+        add("paths.logout", self.paths.logout.clone());
+        add("paths.static", self.paths.static_files.clone());
+        add("env.NAUTH_SECRET", masked(self.secret.is_some()));
+        for (option, _) in &self.store_options {
+            add(&format!("env.NAUTH_STORE_{}", option.to_ascii_uppercase()), MASK.to_string());
+        }
+        if self.google.is_some() {
+            add("env.NAUTH_GOOGLE_CLIENT_SECRET", MASK.to_string());
+        }
+        if self.github.is_some() {
+            add("env.NAUTH_GITHUB_CLIENT_SECRET", MASK.to_string());
+        }
+        out
     }
 
     /// `NAUTH_SECRET`, required for anything that reads or writes the store.
@@ -910,6 +1286,11 @@ url = "memory://"
         Config::parse(text, Path::new("nauth.toml"), &Env::default())
     }
 
+    /// The name and value of each line of [`Config::setup`].
+    fn pairs(c: &Config) -> Vec<(String, String)> {
+        c.setup().into_iter().map(|s| (s.name, s.value)).collect()
+    }
+
     #[test]
     fn minimal() {
         let c = parse(MIN).unwrap();
@@ -937,6 +1318,18 @@ url = "memory://"
         let c = parse(&MIN.replace("https://app.example.com", "http://localhost:8080")).unwrap();
         assert_eq!(c.site.host, "localhost:8080");
         assert!(!c.site.https);
+    }
+
+    #[test]
+    fn spans_as_text() {
+        for (secs, text) in
+            [(0, "0s"), (90, "90s"), (60, "1m"), (5400, "90m"), (3600, "1h"), (86_400, "1d"), (129_600, "36h")]
+        {
+            assert_eq!(span_text(Duration::from_secs(secs)), text);
+            if secs > 0 {
+                assert_eq!(Span::parse(text).unwrap().secs(), secs, "{text} reads back");
+            }
+        }
     }
 
     #[test]
@@ -1076,11 +1469,339 @@ url = "memory://"
         ]));
         let text = format!("{MIN}\n[login.google]\nclient_id = \"abc\"\n");
         let c = Config::parse(&text, Path::new("nauth.toml"), &env).unwrap();
-        let d = format!("{c:?} {env:?}");
+        let d = format!("{c:?} {env:?} {:?}", c.setup());
         for secret in ["a-root-secret", "google-client-secret", "store-secret-key", "logfire-write-token"] {
             assert!(!d.contains(secret), "{secret} in {d}");
         }
         assert!(d.contains("abc"));
+    }
+
+    #[test]
+    fn setup_lists_every_setting() {
+        let env = Env::from_map(BTreeMap::from([
+            ("NAUTH_SECRET".to_string(), "x".repeat(40)),
+            ("NAUTH_GITHUB_CLIENT_SECRET".to_string(), "gh-secret".to_string()),
+            ("NAUTH_STORE_ACCESS_KEY_ID".to_string(), "AK".to_string()),
+        ]));
+        let text = MIN.replace("memory://", "s3://user:hunter2@bucket/nauth")
+            + "[login.github]\nclient_id = \"gh\"\n[otel]\nendpoint = \"http://otel:4318\"\n\
+               [otel.headers]\nAuthorization = \"Bearer otel-secret\"\n[lifetimes]\ncache = \"0s\"\nsession = \"90s\"\n";
+        let c = Config::parse(&text, Path::new("nauth.toml"), &env).unwrap();
+        let setup = pairs(&c);
+        let get = |k: &str| setup.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        for (key, want) in [
+            ("site.url", "https://app.example.com"),
+            ("site.listen", "0.0.0.0:8080"),
+            ("site.public_paths", "(none)"),
+            ("upstream.url", "http://127.0.0.1:9000"),
+            ("store.url", "s3://user:***@bucket/nauth"),
+            ("signup.mode", "invite"),
+            ("login.google", NOT_SET),
+            ("login.github.client_id", "gh"),
+            ("lifetimes.session", "90s"),
+            ("lifetimes.access_token", "1h"),
+            ("lifetimes.refresh_token", "30d"),
+            ("lifetimes.cache", "0s"),
+            ("tracing.incoming_traceparent", "ignore"),
+            ("logfire.token", NOT_SET),
+            ("otel.endpoint", "http://otel:4318"),
+            ("otel.headers.Authorization", MASK),
+            ("pages.name", "app.example.com"),
+            ("pages.logo", NOT_SET),
+            ("limits.header_bytes", "32768"),
+            ("limits.header_timeout", "10s"),
+            ("paths.static", "/auth/static"),
+            ("env.NAUTH_SECRET", MASK),
+            ("env.NAUTH_STORE_ACCESS_KEY_ID", MASK),
+            ("env.NAUTH_GITHUB_CLIENT_SECRET", MASK),
+        ] {
+            assert_eq!(get(key), Some(want), "{key}");
+        }
+        assert_eq!(get("env.NAUTH_GOOGLE_CLIENT_SECRET"), None);
+        let all = format!("{setup:?}");
+        for secret in ["hunter2", "gh-secret", "otel-secret", "AK", "xxxx"] {
+            assert!(!all.contains(secret), "{secret} in {all}");
+        }
+
+        let c = parse(&MIN.replace("url = \"http://127.0.0.1:9000\"", "command = [\"uv\", \"run\", \"my app.py\"]"))
+            .unwrap();
+        let setup = pairs(&c);
+        assert!(setup.contains(&("upstream.command".into(), "uv run \"my app.py\"".into())), "{setup:?}");
+        assert!(setup.contains(&("upstream.processes".into(), "1".into())));
+        assert!(setup.contains(&("env.NAUTH_SECRET".into(), NOT_SET.into())));
+    }
+
+    /// The names of the settings that [`Config::setup`] marks as set.
+    fn names_set(text: &str, env: &[&str], over: &Overrides) -> Vec<String> {
+        let env = Env::from_map(env.iter().map(|k| ((*k).to_string(), "x".repeat(40))).collect());
+        let c = Config::parse_with(text, Path::new("nauth.toml"), &env, over).unwrap();
+        c.setup().into_iter().filter(|s| s.set).map(|s| s.name).collect()
+    }
+
+    #[test]
+    fn setup_marks_what_was_set() {
+        let none = Overrides::default();
+        assert_eq!(names_set(MIN, &[], &none), ["site.url", "upstream.url", "store.url"]);
+        // a default is not set, and a section with nothing in it is not either
+        let all = parse(MIN).unwrap().setup();
+        for name in ["site.listen", "site.public_paths", "login.google", "lifetimes.cache", "logfire.token", "otel"] {
+            assert!(all.iter().any(|s| s.name == name && !s.set), "{name}");
+        }
+        assert!(all.contains(&Setting { name: "env.NAUTH_SECRET".into(), value: NOT_SET.into(), set: false }));
+
+        let text = MIN.replace("[upstream]", "port = 9000\npublic_paths = []\n[upstream]")
+            + "[otel]\nendpoint = \"http://otel:4318\"\nheaders = { Authorization = \"x\" }\n\
+               [lifetimes]\ncache = \"30s\"\n[paths]\nstatic = \"/s\"\n[login.github]\nclient_id = \"gh\"\n";
+        assert_eq!(
+            names_set(&text, &["NAUTH_SECRET", "NAUTH_GITHUB_CLIENT_SECRET", "NAUTH_STORE_REGION"], &none),
+            [
+                "site.url",
+                "site.listen",
+                "site.public_paths",
+                "upstream.url",
+                "store.url",
+                "login.github.client_id",
+                "lifetimes.cache",
+                "otel.endpoint",
+                "otel.headers.Authorization",
+                "paths.static",
+                "env.NAUTH_SECRET",
+                "env.NAUTH_STORE_REGION",
+                "env.NAUTH_GITHUB_CLIENT_SECRET",
+            ]
+        );
+        assert!(names_set(MIN, &["NAUTH_LOGFIRE_TOKEN"], &none).contains(&"logfire.token".to_string()));
+
+        // the command line and PORT set what they replace
+        let listen = |over: Overrides| names_set(MIN, &[], &over).contains(&"site.listen".to_string());
+        assert!(listen(Overrides { port: Some(9000), ..Overrides::default() }));
+        assert!(listen(Overrides { listen: Some(([127, 0, 0, 1], 9000).into()), ..Overrides::default() }));
+        assert!(listen(Overrides { env_port: Some("3000".into()), ..Overrides::default() }));
+        assert!(!listen(Overrides { env_port: Some(" ".into()), ..Overrides::default() }));
+        let bare = MIN.replace("[upstream]\nurl = \"http://127.0.0.1:9000\"\n", "");
+        assert_eq!(names_set(&bare, &[], &none), ["site.url", "store.url"]);
+        let command = Overrides { upstream: Some(vec!["uv".into()]), ..Overrides::default() };
+        assert_eq!(names_set(&bare, &[], &command), ["site.url", "upstream.command", "store.url"]);
+        let counted = Overrides { processes: Some(2), ..command };
+        assert_eq!(
+            names_set(&bare, &[], &counted),
+            ["site.url", "upstream.command", "upstream.processes", "store.url"]
+        );
+        let url = Overrides { upstream: Some(vec!["http://127.0.0.1:7000".into()]), ..Overrides::default() };
+        assert_eq!(names_set(&bare, &[], &url), ["site.url", "upstream.url", "store.url"]);
+    }
+
+    #[test]
+    fn setup_of_a_refused_configuration() {
+        let unchecked = |text: &str, env: &[&str], over: &Overrides| -> Vec<(String, String)> {
+            let env = Env::from_map(env.iter().map(|k| ((*k).to_string(), "x".repeat(40))).collect());
+            assert!(Config::parse_with(text, Path::new("nauth.toml"), &env, over).is_err(), "{text}");
+            setup_unchecked(text, &env, over).into_iter().map(|s| (s.name, s.value)).collect()
+        };
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let none = Overrides::default();
+
+        // a provider with no secret: everything the file sets, in the order of `Config::setup`
+        let text = "[paths]\nstatic = \"/s\"\n[login.google]\nclient_id = \"abc\"\n[lifetimes]\ncache = \"30s\"\n\
+                    [otel]\nendpoint = \"http://u:otel-pass@otel:4318\"\nheaders = { Authorization = \"otel-secret\" }\n\
+                    [logfire]\ntoken = \"logfire-secret\"\n[upstream]\ncommand = [\"uv\", \"run\", \"my app.py\"]\n\
+                    processes = 2\n[store]\nurl = \"s3://user:hunter2@bucket/nauth\"\n\
+                    [site]\npublic_paths = [\"/a\", \"/b\"]\nport = 9000\nurl = \"https://app.example.com\"\n";
+        let got = unchecked(text, &["NAUTH_SECRET", "NAUTH_STORE_REGION"], &none);
+        let want = [
+            ("site.url", "https://app.example.com"),
+            ("site.listen", "0.0.0.0:9000"),
+            ("site.public_paths", "/a, /b"),
+            ("upstream.command", "uv run \"my app.py\""),
+            ("upstream.processes", "2"),
+            ("store.url", "s3://user:***@bucket/nauth"),
+            ("login.google.client_id", "abc"),
+            ("lifetimes.cache", "30s"),
+            ("logfire.token", MASK),
+            ("otel.endpoint", "http://u:***@otel:4318/"),
+            ("otel.headers.Authorization", MASK),
+            ("paths.static", "/s"),
+            ("env.NAUTH_SECRET", MASK),
+            ("env.NAUTH_STORE_REGION", MASK),
+        ];
+        assert_eq!(got, want.map(|(k, v)| pair(k, v)));
+        let all = format!("{got:?}");
+        for secret in ["hunter2", "otel-pass", "otel-secret", "logfire-secret", "xxxx"] {
+            assert!(!all.contains(secret), "{secret} in {all}");
+        }
+
+        // what the command line gives replaces the file's, as it does in a configuration that is accepted
+        let bad = MIN.replace("memory://", "not a url");
+        let over = Overrides {
+            upstream: Some(vec!["http://127.0.0.1:7000".into()]),
+            listen: Some(([127, 0, 0, 1], 5000).into()),
+            ..Overrides::default()
+        };
+        let got = unchecked(&bad, &[], &over);
+        assert_eq!(
+            got,
+            [
+                pair("site.url", "https://app.example.com"),
+                pair("site.listen", "127.0.0.1:5000"),
+                pair("upstream.url", "http://127.0.0.1:7000"),
+                pair("store.url", "not a url"),
+                pair("env.NAUTH_SECRET", NOT_SET),
+            ]
+        );
+        let command = MIN.replace("url = \"http://127.0.0.1:9000\"", "command = [\"a\"]").replace("memory://", "x y");
+        let over =
+            Overrides { upstream: Some(vec!["b".into(), String::new()]), processes: Some(3), ..Overrides::default() };
+        let got = unchecked(&command, &["NAUTH_GITHUB_CLIENT_SECRET", "NAUTH_LOGFIRE_TOKEN"], &over);
+        assert!(got.contains(&pair("upstream.command", "b \"\"")) && got.contains(&pair("upstream.processes", "3")));
+        assert!(got.contains(&pair("logfire.token", MASK)), "{got:?}");
+        assert_eq!(got.last(), Some(&pair("env.NAUTH_GITHUB_CLIENT_SECRET", MASK)));
+        // a URL after -- takes the file's process count away with its command
+        let counted = command.replace("command = [\"a\"]", "command = [\"a\"]\nprocesses = 2");
+        let over = Overrides { upstream: Some(vec!["http://h".into(), "extra".into()]), ..Overrides::default() };
+        let got = unchecked(&counted, &[], &over);
+        assert!(got.contains(&pair("upstream.url", "http://h extra")), "{got:?}");
+        assert!(!got.iter().any(|(k, _)| k == "upstream.processes" || k == "upstream.command"), "{got:?}");
+        // PORT is applied, and an address that cannot be worked out is left as the file has it
+        let over = Overrides { env_port: Some("3000".into()), ..Overrides::default() };
+        assert!(unchecked(&bad, &[], &over).contains(&pair("site.listen", "0.0.0.0:3000")));
+        assert!(!unchecked(&bad, &[], &none).iter().any(|(k, _)| k == "site.listen"));
+        // an address the file gives is listed even when it is the default one
+        let default = bad.replace("[upstream]", "listen = \"0.0.0.0:8080\"\n[upstream]");
+        assert!(unchecked(&default, &[], &none).contains(&pair("site.listen", "0.0.0.0:8080")));
+        let default = bad.replace("[upstream]", "port = 8080\n[upstream]");
+        assert!(unchecked(&default, &[], &none).contains(&pair("site.listen", "0.0.0.0:8080")));
+        let both = MIN.replace("[upstream]", "listen = \"127.0.0.1:1\"\nport = 2\n[upstream]");
+        let got = unchecked(&both, &[], &none);
+        assert!(got.contains(&pair("site.listen", "127.0.0.1:1")) && got.contains(&pair("site.port", "2")), "{got:?}");
+        let wide = MIN.replace("[upstream]", "port = 70000\npublic_paths = []\n[upstream]");
+        let got = unchecked(&wide, &[], &none);
+        assert!(got.contains(&pair("site.port", "70000")) && got.contains(&pair("site.public_paths", "(none)")));
+        // a key nauth does not read is listed too, after the ones it does
+        let unknown = MIN.replace("[upstream]", "colour = true\n[upstream]");
+        let got = unchecked(&unknown, &[], &none);
+        assert_eq!(got[got.len() - 2], pair("site.colour", "true"));
+        // text that is not TOML has no settings to list
+        assert_eq!(setup_unchecked("[site", &Env::default(), &none), Vec::new());
+    }
+
+    /// A configuration that is accepted lists the same settings, in the same order, whether it is validated or not.
+    #[test]
+    fn unchecked_setup_matches_setup() {
+        let text = include_str!("../examples/nauth.full.toml");
+        let names = ["NAUTH_SECRET", "NAUTH_GOOGLE_CLIENT_SECRET", "NAUTH_GITHUB_CLIENT_SECRET", "NAUTH_STORE_REGION"];
+        let env = Env::from_map(names.iter().map(|k| ((*k).to_string(), "x".repeat(40))).collect());
+        let over = Overrides::default();
+        let config = Config::parse_with(text, Path::new("examples/nauth.full.toml"), &env, &over).unwrap();
+        let checked: Vec<String> = config.setup().into_iter().filter(|s| s.set).map(|s| s.name).collect();
+        let unchecked: Vec<String> = setup_unchecked(text, &env, &over).into_iter().map(|s| s.name).collect();
+        assert_eq!(unchecked, checked);
+        assert!(checked.len() > 35, "{checked:?}");
+    }
+
+    #[test]
+    fn listen_address() {
+        let with = |site: &str, listen: Option<&str>, port: Option<u16>, env_port: Option<&str>| {
+            let text = MIN.replace("[upstream]", &format!("{site}\n[upstream]"));
+            let over = Overrides {
+                listen: listen.map(|l| l.parse().unwrap()),
+                port,
+                env_port: env_port.map(str::to_string),
+                ..Overrides::default()
+            };
+            Config::parse_with(&text, Path::new("nauth.toml"), &Env::default(), &over).map(|c| c.listen.to_string())
+        };
+        let ok = |site, listen, port, env_port| with(site, listen, port, env_port).unwrap();
+        assert_eq!(ok("", None, None, None), "0.0.0.0:8080");
+        assert_eq!(ok("port = 9000", None, None, None), "0.0.0.0:9000");
+        assert_eq!(ok("listen = \"127.0.0.1:7000\"", None, None, None), "127.0.0.1:7000");
+        // PORT changes the port and nothing else
+        assert_eq!(ok("", None, None, Some("3000")), "0.0.0.0:3000");
+        assert_eq!(ok("port = 9000", None, None, Some("3000")), "0.0.0.0:3000");
+        assert_eq!(ok("listen = \"127.0.0.1:7000\"", None, None, Some(" 3000 ")), "127.0.0.1:3000");
+        assert_eq!(ok("listen = \"[::1]:7000\"", None, None, Some("3000")), "[::1]:3000");
+        assert_eq!(ok("port = 9000", None, None, Some("")), "0.0.0.0:9000");
+        // the command line decides it alone
+        assert_eq!(ok("listen = \"127.0.0.1:7000\"", None, Some(5000), None), "0.0.0.0:5000");
+        assert_eq!(ok("port = 9000", Some("127.0.0.1:5000"), None, None), "127.0.0.1:5000");
+        assert_eq!(ok("port = 9000", None, Some(5000), Some("3000")), "0.0.0.0:5000");
+        assert_eq!(ok("", Some("127.0.0.1:5000"), None, Some("3000")), "127.0.0.1:5000");
+
+        for (site, listen, port, env_port) in [
+            ("listen = \"127.0.0.1:7000\"\nport = 9000", None, None, None),
+            ("listen = \"127.0.0.1:7000\"\nport = 9000", None, Some(5000), None),
+            ("", Some("127.0.0.1:5000"), Some(5000), None),
+            ("listen = \"localhost\"", None, None, None),
+            ("port = 70000", None, None, None),
+            ("port = \"9000\"", None, None, None),
+            ("", None, None, Some("http")),
+            ("", None, None, Some("70000")),
+            ("port = 9000", None, None, Some("-1")),
+        ] {
+            assert!(with(site, listen, port, env_port).is_err(), "{site:?} {listen:?} {port:?} {env_port:?}");
+        }
+    }
+
+    #[test]
+    fn upstream_from_the_command_line() {
+        let with = |text: &str, upstream: &[&str], processes: Option<usize>| {
+            let upstream = (!upstream.is_empty()).then(|| upstream.iter().map(ToString::to_string).collect());
+            let over = Overrides { upstream, processes, ..Overrides::default() };
+            Config::parse_with(text, Path::new("nauth.toml"), &Env::default(), &over).map(|c| c.upstream)
+        };
+        let none = MIN.replace("[upstream]\nurl = \"http://127.0.0.1:9000\"\n", "");
+        let command = MIN.replace("url = \"http://127.0.0.1:9000\"", "command = [\"a\"]\nprocesses = 3");
+        let argv = |u: Option<Upstream>| match u {
+            Some(Upstream::Command { argv, processes }) => (argv.join(" "), processes),
+            other => panic!("not a command: {other:?}"),
+        };
+        let url = |u: Option<Upstream>| match u {
+            Some(Upstream::Url(u)) => u.to_string(),
+            other => panic!("not a URL: {other:?}"),
+        };
+
+        // no upstream anywhere is no error here: only `serve` needs one
+        assert!(with(&none, &[], None).unwrap().is_none());
+        assert_eq!(argv(with(&none, &["uv", "run", "--port", "1"], None).unwrap()), ("uv run --port 1".into(), 1));
+        assert_eq!(argv(with(&none, &["uv"], Some(4)).unwrap()), ("uv".into(), 4));
+        assert_eq!(argv(with(&none, &["uv"], Some(256)).unwrap()), ("uv".into(), 256));
+        assert_eq!(url(with(&none, &["http://127.0.0.1:7000"], None).unwrap()), "http://127.0.0.1:7000/");
+        // the command line replaces the file's upstream, and --processes the file's count
+        assert_eq!(argv(with(MIN, &["b", "c"], None).unwrap()), ("b c".into(), 1));
+        assert_eq!(argv(with(&command, &["b"], None).unwrap()), ("b".into(), 3));
+        assert_eq!(argv(with(&command, &["b"], Some(2)).unwrap()), ("b".into(), 2));
+        assert_eq!(argv(with(&command, &[], Some(2)).unwrap()), ("a".into(), 2));
+        assert_eq!(argv(with(&command, &[], None).unwrap()), ("a".into(), 3));
+        // a URL replaces the file's command, whose process count goes with it
+        assert_eq!(url(with(&command, &["http://127.0.0.1:7000"], None).unwrap()), "http://127.0.0.1:7000/");
+
+        for (text, upstream, processes) in [
+            (&none, &["https://app.internal"][..], None),
+            (&none, &["http://127.0.0.1:7000", "extra"][..], None),
+            (&none, &["http://127.0.0.1:7000/path"][..], None),
+            (&none, &["http://127.0.0.1:7000?a=b"][..], None),
+            (&none, &["http://127.0.0.1:7000/#top"][..], None),
+            (&none, &["http://user@127.0.0.1:7000"][..], None),
+            (&none, &["http://user:pass@127.0.0.1:7000"][..], None),
+            (&none, &["http://:pass@127.0.0.1:7000"][..], None),
+            (&none, &["http://127.0.0.1:7000"][..], Some(2)),
+            (&none, &[""][..], None),
+            (&none, &[][..], Some(2)),
+            (&none, &["uv"][..], Some(0)),
+            (&none, &["uv"][..], Some(257)),
+            (&MIN.to_string(), &[][..], Some(2)),
+        ] {
+            assert!(with(text, upstream, processes).is_err(), "{upstream:?} {processes:?}");
+        }
+        let both = MIN.replace("url = \"http://127.0.0.1:9000\"", "url = \"http://127.0.0.1:9000\"\nprocesses = 2");
+        assert!(parse(&both).is_err());
+        // the file's URL is held to the same rules
+        for bad in ["http://127.0.0.1:9000/app", "http://127.0.0.1:9000?a=b", "http://127.0.0.1:9000/#top"] {
+            assert!(parse(&MIN.replace("http://127.0.0.1:9000", bad)).is_err(), "{bad}");
+        }
+        for bad in ["http://user@127.0.0.1:9000", "http://user:pass@127.0.0.1:9000"] {
+            let e = parse(&MIN.replace("http://127.0.0.1:9000", bad)).unwrap_err().to_string();
+            assert!(e.contains("upstream.url must not contain credentials") && !e.contains("pass"), "{e}");
+        }
     }
 
     #[test]

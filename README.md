@@ -32,6 +32,36 @@ curl -H "Authorization: Bearer nauth_token_..." http://localhost:8080/
 ```
 
 `examples/nauth.toml` runs `examples/python/app.py` as the upstream, which prints the identity it was given.
+The upstream can be given on the command line instead, after `--`:
+
+```bash
+nauth serve -- uv run server.py              # a command to run
+nauth serve --processes 4 -- uv run server.py
+nauth serve -- http://127.0.0.1:9000         # an application that is already running
+```
+
+Everything after `--` is the upstream, and it is a URL when it starts with `http://` or `https://`.
+It replaces `[upstream]` in the file, which can then be left out, and `--processes` replaces `upstream.processes`.
+
+The address to bind can be given there too, with `--listen 127.0.0.1:9000` or `--port 9000` (before the `--`).
+`--port`, like `site.port` in the file, binds that port on every address, `0.0.0.0`.
+`listen` and `port` together are an error, on the command line and in the file.
+If the `PORT` environment variable is set, as container platforms set it, it replaces the port of the file's
+address and leaves the host alone. `--listen` and `--port` come before `PORT`.
+
+`nauth serve` and `nauth check` start by printing the setup to stderr: the settings that the file, the command line
+or the environment set, with `***` in place of each secret.
+`--show-all` prints every setting, with the ones left at their default dimmed.
+When the configuration is refused, they print what it sets and then the error.
+`check` then tries each part and exits 1 if one fails:
+
+- the store, by writing to it, which tests the `NAUTH_STORE_*` credentials and that it enforces conditional writes.
+  An `s3://`, `gs://` or `az://` store with no `NAUTH_STORE_*` variable is not tried, which is a warning;
+- the upstream, given the same way as to `serve`: a URL must answer a request, with any status, and a command's
+  program must exist and be executable. No upstream at all is a warning.
+
+A warning leaves the exit code at 0.
+`serve` also records it on the `nauth launch` span, which covers the start up to the first request.
 
 ## What the application receives
 
@@ -198,12 +228,14 @@ nauth removes the parameter before forwarding, and its responses carry `Referrer
 
 ## Configuration
 
-Settings go in `nauth.toml`, which holds no secret and can be committed:
+Settings go in `nauth.toml`, which holds no secret and can be committed.
+[`examples/nauth.full.toml`](examples/nauth.full.toml) has every setting with a comment on each.
+The main ones:
 
 ```toml
 [site]
 url = "https://app.example.com"        # scheme and host come only from here
-listen = "0.0.0.0:8080"
+listen = "0.0.0.0:8080"                # or: port = 8080
 public_paths = ["/public/", "/healthz"] # "/x/" matches under it; "/x" matches /x and /x/...
 
 [upstream]
