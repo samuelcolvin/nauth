@@ -92,10 +92,12 @@ pub fn check(path: &str) -> Result<(), PathError> {
         if seg.is_empty() && !last {
             return Err(PathError::EmptySegment);
         }
-        // Tomcat, Jetty and Spring drop `;params` before resolving dot segments, so `..;x` is `..` to them
-        // and some decode before they do, so `..%3B` counts the same
-        let bare = seg.split(';').next().unwrap_or("");
-        let bare = bare.split("%3B").next().unwrap_or("").split("%3b").next().unwrap_or("");
+        // Tomcat, Jetty and Spring drop `;params` before resolving dot segments, so `..;x` is `..` to them, and
+        // some decode before they do, so `..%3B` counts the same. An upstream that parses the decoded path as a URL
+        // again ends the path at `%23` (`#`) or `%3F` (`?`), so `..%23x` is `..` to it.
+        let lower = seg.to_ascii_lowercase();
+        let end = [";", "%3b", "%23", "%3f"].iter().filter_map(|d| lower.find(d)).min().unwrap_or(lower.len());
+        let bare = &lower[..end];
         if bare == "." || bare == ".." {
             return Err(PathError::DotSegment);
         }
@@ -137,9 +139,12 @@ mod tests {
             "/a%2541",
             "/a%25zz",
             "/a%252",
+            // an encoded `#` or `?` after something other than a dot segment
+            "/a%23b",
+            "/a/..b%3Fc",
             // UTF-8, encoded and raw
-            "/caf%C3%A9",
-            "/caf\u{e9}",
+            "/jos%C3%A9",
+            "/jos\u{e9}",
             "/%E2%82%AC/%F0%9F%98%80",
         ];
         for p in ok {
@@ -164,6 +169,10 @@ mod tests {
             ("/a/.;x/b", PathError::DotSegment),
             ("/public/..%3B/admin", PathError::DotSegment),
             ("/public/..%3bx/admin", PathError::DotSegment),
+            ("/healthz/..%23555", PathError::DotSegment),
+            ("/public/..%3F/admin", PathError::DotSegment),
+            ("/public/..%3fx=1/admin", PathError::DotSegment),
+            ("/a/.%23/b", PathError::DotSegment),
             ("/a%2fb", PathError::EncodedSeparator),
             ("/a%2Fb", PathError::EncodedSeparator),
             ("/%2e%2e/x", PathError::EncodedSeparator),
@@ -187,7 +196,7 @@ mod tests {
             ("/a%c0%afb", PathError::NotUtf8),
             ("/a%e0%80%aeb", PathError::NotUtf8),
             ("/a%80", PathError::NotUtf8),
-            ("/caf%E9", PathError::NotUtf8),
+            ("/jos%E9", PathError::NotUtf8),
             ("/a%ff", PathError::NotUtf8),
             // the bytes after an escape are still checked
             ("/abc%41x\\y", PathError::Backslash),

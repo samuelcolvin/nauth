@@ -634,6 +634,7 @@ async fn revoke_family(s: &Shared, family: Option<&str>) {
     if let Some(f) = family {
         let first = s.auth.ops.revoke_all(f).await;
         let second = s.auth.ops.revoke_all(f).await;
+        // mutants-equivalent: `+ with -` the sum is only the count in the log line
         match first.and_then(|a| second.map(|b| a + b)) {
             Ok(n) => tracing::warn!(
                 family = f,

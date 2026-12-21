@@ -1,0 +1,183 @@
+# Security Issues
+
+This file lists every security weakness in nauth that its authors know of and have not fully closed.
+Security through obscurity is not an option: nauth is open source and stands between the internet and an application
+that trusts every request it receives, so an attacker can find these as easily as a reader of this file can.
+Someone deploying nauth needs the list to decide what to put in front of it and what to leave to it.
+
+Each section describes one issue and ends with its potential impact.
+An issue is removed from this file when it is fixed and has a test.
+Report a new one as [`SECURITY.md`](SECURITY.md) describes.
+
+## A local process can take the port chosen for a subprocess
+
+With `[upstream] command`, nauth asks the operating system for a free loopback port, closes it, and passes the number
+to the child in `PORT`.
+It takes the child as ready once anything accepts a connection on that port.
+Another process on the same machine that binds the port first receives the requests until the child exits because
+it cannot bind, and a child that retries or picks another port never exits.
+Closing this needs another way to give the child its socket, such as an inherited listening socket or a Unix socket
+in a private directory.
+
+**Potential impact: another local user or container sharing the network namespace reads request bodies, application
+cookies and valid identity JWTs, and answers as the application.**
+
+## A client that reads a response slowly holds a concurrency permit
+
+At most `limits.concurrency` requests are in flight, and a request counts until the last part of its response body
+is ready to send.
+nauth has no write timeout: a client that asks for a response larger than the socket buffers and then stops reading
+keeps its place until it closes the connection.
+The attacker needs a large response, so a credential or a large file on a public path.
+nauth's own short answers are not affected.
+
+**Potential impact: about `limits.concurrency` slow connections make every other request get a 503.**
+
+## Connections are not limited or timed out when idle
+
+nauth has no limit on the number of connections, per client or in total.
+An idle HTTP/1 connection is closed after `limits.header_timeout`, but an idle HTTP/2 connection whose client
+answers pings stays open, and an open WebSocket has no idle timeout.
+Open WebSockets count against `limits.concurrency`.
+nauth also has no rate limits on any endpoint.
+The README says to put connection and rate limits in the load balancer or CDN.
+
+**Potential impact: exposed without a load balancer, nauth can be made to run out of file descriptors or memory, or
+have its WebSocket places filled, by one client.**
+
+## Dynamic client registration can be filled
+
+Any caller can register an OAuth client without a credential, up to `limits.registered_clients` (10,000).
+A client that gets no token is deleted after 24 hours.
+Someone who sends 10,000 registrations stops new MCP clients registering until then, and can repeat it each day.
+Each record may hold 20 KB of redirect URIs, and the read cache is bounded by entries and not by bytes, so the
+records can also take about 200 MB of the store and of each instance's memory.
+
+**Potential impact: new MCP clients cannot connect; existing clients and browser sign-in are not affected.**
+
+## A consent page can name any application
+
+The name on the Allow page is the one the client registered, and anyone can register any name.
+The page also shows the host of the redirect URI, but for a loopback or private-scheme redirect
+(`http://127.0.0.1`, `cursor://`) that host says nothing about which program on the person's computer receives the
+code.
+Redirect URI schemes are refused from a list of those the browser or the operating system handles, so a scheme
+missing from the list is accepted.
+
+**Potential impact: a person who clicks Allow on a page they did not start gives the registering party an access
+token and a 30-day refresh chain as themselves.**
+
+## A person is identified by email address alone
+
+nauth finds a user by the verified email address a provider reports, and does not record which provider or which
+provider account it was.
+A GitHub account whose verified primary email is a user's address signs in as that user, whatever provider they used
+before.
+The Google Workspace domain (`hd`) is checked when `signup.mode = "domains"` creates a user, not at later sign-ins.
+An address that is given to someone else later belongs to the old user's record.
+
+**Potential impact: someone removed from the Workspace, or who receives a recycled address, signs in as the existing
+user until an admin deactivates it.**
+
+## A `nauth:links` client can act as any user
+
+A service client with the `nauth:links` scope can create a link for any user, on any path including `/` with
+`prefix`, for any methods, lasting up to `lifetimes.link_max` (7 days).
+The upstream sees `nauth_via: "link"` in the identity JWT, and nothing else tells such a request from the user's own.
+
+**Potential impact: a leaked `nauth:links` client secret lets its holder act as every user toward the application.**
+
+## Revocation reaches other instances after the cache window
+
+Each instance caches a record for `lifetimes.cache` (30 s).
+A credential that is revoked, or a user that is deactivated, on one instance or by the CLI stays valid on the others
+until their copy expires.
+A read that was in flight during a revocation can put the record back in the revoking instance's cache for the same
+time.
+Issuing an authorization code reads the store itself, so no new grant starts in a revoked session.
+Open streams and WebSockets are rechecked once a minute.
+
+**Potential impact: a revoked credential works for up to `lifetimes.cache` longer, and an open stream for up to a
+minute more.**
+
+## Refresh token chains have no absolute lifetime
+
+Each use of a refresh token issues a new one valid for `lifetimes.refresh_token` (30 days).
+A client that refreshes at least that often keeps access until the user is deactivated, the client is deleted or
+the chain is revoked.
+
+**Potential impact: access granted once to a client, including one a person allowed by mistake, lasts indefinitely
+if nobody revokes it.**
+
+## A directory store cannot make updates conditional
+
+A `file://` store has no update-if-unchanged, so updates are last write wins.
+An update that overlaps a deletion or a deactivation can write the old record back: a client record deleted while
+it was getting a token, or a user deactivated during their own sign-in.
+Two instances, or an instance and the CLI, using one directory make this more likely.
+Codes and refresh tokens are still single use.
+A reused refresh token revokes its chain on every store, but that race has no deterministic test.
+
+**Potential impact: on a directory store, a deletion or deactivation made at the same moment as another write to the
+record may not take effect.**
+
+## The conditional-write check at start is sequential
+
+`nauth serve` and `nauth check` refuse a store that accepts a second create or a stale update.
+The check makes its writes one after another, so it does not detect a backend whose conditions hold in sequence but
+not under concurrent writes.
+S3, GCS through `gs://` and Azure enforce them; other S3-compatible services have not been tested.
+
+**Potential impact: on such a backend, a code or refresh token could be exchanged twice, and one email could get two
+users.**
+
+## Responses the application marks public are cached as it says
+
+nauth adds `Cache-Control: private` to a response for a signed-in request only when the application set no
+`Cache-Control`.
+A response the application marks `public` passes through unchanged for a session or a token, and a shared cache in
+front may serve it to people who are not signed in.
+A link's response is always kept out of shared caches.
+
+**Potential impact: with a CDN in front, a private page that the application marks cacheable is served to anyone who
+asks for the same URL.**
+
+## Path checks cover the decodings nauth knows of
+
+nauth refuses a path with a dot segment or an encoded separator, encoded once or twice, and a path that is not UTF-8
+once decoded.
+It does not model an upstream that decodes three times, that normalises Unicode before routing (a fullwidth `．` or
+`／`), or that trims trailing dots and spaces from a segment as Windows does.
+With such an upstream, a path under a public prefix or a link's prefix could be routed outside it.
+
+**Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under a public
+prefix reaches a private path.**
+
+## Headers that only a proxy should set are removed from a list
+
+nauth removes `Forwarded`, every `X-Forwarded-*` header, every header with an underscore in its name, and a list of
+client address, host and method override headers.
+A header outside the list that the application or its framework trusts is forwarded as the client sent it.
+
+**Potential impact: an application that reads such a header takes the client's word for its address, host or
+method.**
+
+## `NAUTH_SECRET` is checked for length only
+
+nauth requires 32 characters and does not measure entropy.
+Every id nauth issues carries a 64-bit tag made with a key derived from the secret, and a client id can be had from
+the registration endpoint without a credential.
+So a guess at a weak secret can be tested offline.
+`nauth secret` generates 256 random bits.
+
+**Potential impact: a guessable `NAUTH_SECRET` lets an attacker who also has the store's contents forge any
+credential.**
+
+## The application can read nauth's secrets
+
+A subprocess gets nauth's environment without the `NAUTH_*` variables, but it runs as the same operating-system
+user.
+It can read nauth's environment from the operating system and use whatever the machine's cloud identity can.
+
+**Potential impact: an application that an attacker controls can obtain `NAUTH_SECRET` and the object store
+credentials.**

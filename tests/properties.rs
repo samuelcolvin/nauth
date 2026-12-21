@@ -45,6 +45,9 @@ const PATH: &[&str] = &[
     "%32%65",
     "%e0%80%ae",
     "%c3%a9",
+    "%23",
+    "%3f",
+    "%3F",
 ];
 const COOKIE_BYTES: &[&[u8]] = &[
     b"__Host-nauth",

@@ -1085,3 +1085,18 @@ async fn consent_needs_a_session_the_store_still_has() {
     assert!(r.headers().get("location").is_none());
     n.shutdown().await;
 }
+
+/// The largest registration nauth accepts, ten redirect URIs of 2000 bytes, fits in the body limit of its
+/// endpoints.
+#[tokio::test]
+async fn largest_registration_fits_the_body_limit() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let uris: Vec<String> = (0..10).map(|i| format!("https://a.example/{i}{}", "x".repeat(2000 - 19))).collect();
+    assert!(uris.iter().all(|u| u.len() == 2000));
+    let body = json!({"client_name": "n".repeat(100), "redirect_uris": uris});
+    assert!(body.to_string().len() > 20_000);
+    let r = client().post(n.url("/auth/login/oauth/register")).json(&body).send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    n.shutdown().await;
+}
