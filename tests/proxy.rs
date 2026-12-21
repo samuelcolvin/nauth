@@ -322,15 +322,17 @@ async fn subprocesses_run_round_robin_and_restart() {
         assert!(allowed.contains(&k.as_str()), "{k} reached the child");
     }
 
-    // both children answer, in turn
+    // Both children answer. A child gets no request until it accepts a connection, and the second one can take
+    // seconds longer than the first to do that, so this waits up to 30s as `wait_json` does.
     let mut pids = std::collections::BTreeSet::new();
-    for _ in 0..20 {
+    for _ in 0..600 {
         if let Ok(v) = get_json(&n.url("/public/x")).await {
             pids.insert(v["pid"].as_u64().unwrap());
         }
         if pids.len() == 2 {
             break;
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(pids.len(), 2, "round robin over two children");
 
