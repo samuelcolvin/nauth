@@ -45,6 +45,7 @@ Rules the code already follows, which a change must not weaken:
 make install         # cargo check, and install the prek git hooks from .pre-commit-config.yaml
 make format          # cargo fmt
 make lint            # cargo fmt --check, clippy on all targets with -D warnings, and cargo deny
+make format-md       # mdformat on the tracked markdown files; `make lint-md` checks without writing
 make test            # cargo nextest run
 make all             # lint and test
 make help            # list every recipe; `make` alone does the same
@@ -55,7 +56,7 @@ cargo nextest run --lib path::                      # the unit tests of one modu
 
 make miri            # the unit tests under miri; needs nightly with the miri component
 make fuzz TARGET=headers TIME=60    # needs nightly and cargo-fuzz; targets: paths, headers, urls, decode, request
-make build           # the PyPI wheel, built with maturin into ./dist
+make build-py        # the PyPI wheel, built with maturin into ./dist
 uvx prek run --all-files            # every hook, as the lint job in CI runs them
 ```
 
@@ -145,9 +146,9 @@ The `mutants` job in CI runs `make mutants-diff` on a pull request that changes 
 
 1. If the survivor changes behaviour a caller could see, write a test that fails with the mutant, then rerun that
    mutant with `-F` to confirm the test catches it.
-1. If it changes nothing a caller could see, say so in a `mutants-equivalent` comment on the line.
+2. If it changes nothing a caller could see, say so in a `mutants-equivalent` comment on the line.
    Do not write a test that pins an internal detail to kill a mutant.
-1. A mutant that makes a loop run for ever times out, which counts as caught once a `mutants-timeout` comment on
+3. A mutant that makes a loop run for ever times out, which counts as caught once a `mutants-timeout` comment on
    the line says so.
 
 ```rust
@@ -193,6 +194,7 @@ A docstring must match the code: correct one that is out of date when you find i
 
 Rust lines are at most 120 characters, comments included.
 Markdown files are wrapped at 120 characters with each sentence starting on a new line.
+`make format-md` formats them with mdformat, which aligns tables and lists and leaves the line breaks as they are.
 
 ## Worktrees
 

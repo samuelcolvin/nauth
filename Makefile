@@ -23,6 +23,17 @@ lint: ## Check formatting, lint with clippy, and check the dependencies with car
 	cargo clippy --all-targets -- -D warnings
 	cargo deny --workspace check
 
+# the tracked markdown files
+MD_FILES := $(shell git ls-files '*.md')
+
+.PHONY: format-md
+format-md: .uv ## Format markdown with mdformat
+	uvx --with mdformat-gfm mdformat $(MD_FILES)
+
+.PHONY: lint-md
+lint-md: .uv ## Check markdown formatting with mdformat
+	uvx --with mdformat-gfm mdformat --check $(MD_FILES)
+
 .PHONY: test
 test: ## Run the tests with nextest
 	cargo nextest run
@@ -60,8 +71,8 @@ fuzz: ## Run a fuzz target, as TARGET=headers TIME=60; one of paths, headers, ur
 	# a cargo-fuzz binary built for musl defaults to the musl target, which sanitizers do not support
 	cargo +nightly fuzz run --target=$$(rustc +nightly --print host-tuple) $(TARGET) -- -max_total_time=$(TIME) $(if $(filter request,$(TARGET)),-dict=fuzz/request.dict)
 
-.PHONY: build
-build: .uv ## Build the PyPI wheel, which holds only the binary, into ./dist
+.PHONY: build-py
+build-py: .uv ## Build the PyPI wheel, which holds only the binary, into ./dist
 	uvx maturin build --release --locked --out dist
 
 .PHONY: all

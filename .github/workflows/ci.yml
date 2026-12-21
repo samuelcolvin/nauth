@@ -8,9 +8,9 @@ on:
       - '**'
   pull_request: {}
 
-# the repository is private, so a job needs this to check it out
-permissions:
-  contents: read
+# No job gets a permission it does not ask for. The repository is private, so each job that checks it out asks for
+# `contents: read`.
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,6 +20,8 @@ env:
 jobs:
   resolve:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       MSRV: ${{ steps.resolve-msrv.outputs.MSRV }}
     steps:
@@ -33,6 +35,8 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,6 +68,9 @@ jobs:
         uses: j178/prek-action@7b101f8338a08d2bd6fdb3625e4e7692428763a3 # v3.1.1
         with:
           cache: false
+        env:
+          # the hook is for a developer's machine: a push to main runs this job on main
+          SKIP: no-commit-to-branch
 
       - run: cargo doc --no-deps --document-private-items
         env:
@@ -84,6 +91,8 @@ jobs:
             runs-on: ubuntu
 
     runs-on: ${{ matrix.runs-on }}-latest
+    permissions:
+      contents: read
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -111,6 +120,8 @@ jobs:
   # template code, with the unsafe code of the crates it calls
   miri:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -137,6 +148,8 @@ jobs:
   fuzz:
     name: fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     strategy:
       fail-fast: false
@@ -174,6 +187,8 @@ jobs:
     name: mutants in the diff
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 60
 
     env:
@@ -234,6 +249,8 @@ jobs:
   build-sdist:
     name: build sdist
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -287,6 +304,8 @@ jobs:
             # no Windows wheel: src/upstream.rs uses Unix process groups and signals
 
     runs-on: ${{ matrix.runs-on || (matrix.os == 'linux' && 'ubuntu-latest') || 'macos-latest' }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

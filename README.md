@@ -79,12 +79,12 @@ The upstream cannot set a cookie named `__Host-nauth*`.
 
 ## Credentials
 
-| How it is sent                  | Kind                    | Created by                              |
-| ------------------------------- | ----------------------- | --------------------------------------- |
-| `__Host-nauth` cookie           | session                 | signing in with Google or GitHub        |
-| `Authorization: Bearer`         | static token            | `nauth tokens create`, or the admin API |
-| `Authorization: Bearer`         | OAuth access token      | the OAuth flow (MCP clients)            |
-| `?auth=` query parameter        | temporary link          | `nauth links create`, or the admin API  |
+| How it is sent           | Kind               | Created by                              |
+| ------------------------ | ------------------ | --------------------------------------- |
+| `__Host-nauth` cookie    | session            | signing in with Google or GitHub        |
+| `Authorization: Bearer`  | static token       | `nauth tokens create`, or the admin API |
+| `Authorization: Bearer`  | OAuth access token | the OAuth flow (MCP clients)            |
+| `?auth=` query parameter | temporary link     | `nauth links create`, or the admin API  |
 
 Every key has the form `nauth_<kind>_<id>.<secret>`.
 The store holds the record at `cred/<kind>/<id>.json` with an HMAC of the secret, keyed from `NAUTH_SECRET`.
@@ -171,14 +171,14 @@ nauth sweep
 Over HTTP, an admin exchanges its client id and secret at `/auth/login/oauth/token` (`grant_type=client_credentials`)
 for a one-hour token, then calls:
 
-| Endpoint                            | Methods                                     |
-| ----------------------------------- | ------------------------------------------- |
-| `/auth/admin/tokens`                | `GET`, `POST`; `DELETE /{id}`               |
-| `/auth/admin/admins`                | `GET`, `POST`; `DELETE /{name}`             |
-| `/auth/admin/clients`               | `GET`, `POST`; `DELETE /{client_id}`        |
-| `/auth/admin/sessions?user=`        | `GET`, `DELETE`; `DELETE /{kind}/{id}`      |
-| `/auth/admin/links`                 | `GET`, `POST` (also `nauth:links`); `DELETE /{id}` |
-| `/auth/admin/keys`                  | `GET`; `POST /rotate`                       |
+| Endpoint                     | Methods                                            |
+| ---------------------------- | -------------------------------------------------- |
+| `/auth/admin/tokens`         | `GET`, `POST`; `DELETE /{id}`                      |
+| `/auth/admin/admins`         | `GET`, `POST`; `DELETE /{name}`                    |
+| `/auth/admin/clients`        | `GET`, `POST`; `DELETE /{client_id}`               |
+| `/auth/admin/sessions?user=` | `GET`, `DELETE`; `DELETE /{kind}/{id}`             |
+| `/auth/admin/links`          | `GET`, `POST` (also `nauth:links`); `DELETE /{id}` |
+| `/auth/admin/keys`           | `GET`; `POST /rotate`                              |
 
 Users are managed with `nauth users` only: the admin API has no endpoint for them.
 Deactivating or deleting a user revokes everything they hold.
@@ -259,13 +259,13 @@ A value may be in single quotes, taken as written, or double quotes, with `\n`, 
 Nothing is expanded, so a `$` in a secret is read as written.
 The variables:
 
-| Variable                     | For                                                         |
-| ---------------------------- | ----------------------------------------------------------- |
+| Variable                     | For                                                            |
+| ---------------------------- | -------------------------------------------------------------- |
 | `NAUTH_SECRET`               | key hashing, signing-key encryption, sign-in state (32+ chars) |
-| `NAUTH_STORE_*`              | the store's credentials, e.g. `NAUTH_STORE_ACCESS_KEY_ID`   |
-| `NAUTH_GOOGLE_CLIENT_SECRET` | Google sign-in                                              |
-| `NAUTH_GITHUB_CLIENT_SECRET` | GitHub sign-in                                              |
-| `NAUTH_LOGFIRE_TOKEN`        | sending nauth's traces to Logfire                           |
+| `NAUTH_STORE_*`              | the store's credentials, e.g. `NAUTH_STORE_ACCESS_KEY_ID`      |
+| `NAUTH_GOOGLE_CLIENT_SECRET` | Google sign-in                                                 |
+| `NAUTH_GITHUB_CLIENT_SECRET` | GitHub sign-in                                                 |
+| `NAUTH_LOGFIRE_TOKEN`        | sending nauth's traces to Logfire                              |
 
 No `NAUTH_*` variable reaches a process nauth runs.
 Traces also go to any OpenTelemetry collector set in `[otel]` or `OTEL_EXPORTER_OTLP_ENDPOINT`.
@@ -302,7 +302,7 @@ make cov        # coverage with cargo llvm-cov
 make miri       # the unit tests that miri can run; needs nightly with the miri component
 make mutants    # cargo-mutants over the crate
 make fuzz TARGET=request TIME=60   # cargo-fuzz; needs nightly and `cargo install cargo-fuzz`
-make build      # the PyPI wheel, built with maturin into ./dist
+make build-py   # the PyPI wheel, built with maturin into ./dist
 make help       # every recipe; also what `make` alone prints
 ```
 

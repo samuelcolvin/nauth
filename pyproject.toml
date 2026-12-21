@@ -7,7 +7,7 @@ name = "nauth"
 description = "An identity-aware reverse proxy: sign-in, OAuth 2.1 and MCP authorization in front of one web application"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 authors = [{ name = "Samuel Colvin" }]
 keywords = ["proxy", "oauth", "authentication", "mcp"]
 classifiers = [
@@ -36,7 +36,7 @@ exclude = ["fuzz/**", "tests/**"]
 [tool.ruff]
 # for the scripts in ./scripts
 line-length = 120
-target-version = "py39"
+target-version = "py311"
 
 [tool.ruff.format]
 quote-style = "single"

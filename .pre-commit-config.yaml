@@ -4,6 +4,7 @@ repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
     hooks:
+      - id: no-commit-to-branch # prevent direct commits to the `main` branch
       - id: check-yaml
       - id: check-toml
       - id: end-of-file-fixer
@@ -53,5 +54,11 @@ repos:
         name: Lint Rust
         entry: make lint
         types: [rust]
+        language: system
+        pass_filenames: false
+      - id: format-md
+        name: Format Markdown
+        entry: make format-md
+        types: [markdown]
         language: system
         pass_filenames: false
