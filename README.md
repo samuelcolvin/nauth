@@ -32,6 +32,28 @@ curl -H "Authorization: Bearer nauth_token_..." http://localhost:8080/
 ```
 
 `examples/nauth.toml` runs `examples/python/app.py` as the upstream, which prints the identity it was given.
+The upstream can be given on the command line instead, after `--`:
+
+```bash
+nauth serve -- uv run server.py              # a command to run
+nauth serve --processes 4 -- uv run server.py
+nauth serve -- http://127.0.0.1:9000         # an application that is already running
+```
+
+Everything after `--` is the upstream, and it is a URL when it starts with `http://` or `https://`.
+It replaces `[upstream]` in the file, which can then be left out, and `--processes` replaces `upstream.processes`.
+
+`nauth serve` and `nauth check` start by printing the setup to stderr: every setting with the defaults filled in,
+and `***` in place of each secret.
+`check` then tries each part and exits 1 if one fails:
+
+- the store, by writing to it, which tests the `NAUTH_STORE_*` credentials and that it enforces conditional writes.
+  An `s3://`, `gs://` or `az://` store with no `NAUTH_STORE_*` variable is not tried, which is a warning;
+- the upstream, given the same way as to `serve`: a URL must answer a request, with any status, and a command's
+  program must exist and be executable. No upstream at all is a warning.
+
+A warning leaves the exit code at 0.
+`serve` also records it on the `nauth launch` span, which covers the start up to the first request.
 
 ## What the application receives
 
@@ -198,7 +220,9 @@ nauth removes the parameter before forwarding, and its responses carry `Referrer
 
 ## Configuration
 
-Settings go in `nauth.toml`, which holds no secret and can be committed:
+Settings go in `nauth.toml`, which holds no secret and can be committed.
+[`examples/nauth.full.toml`](examples/nauth.full.toml) has every setting with a comment on each.
+The main ones:
 
 ```toml
 [site]

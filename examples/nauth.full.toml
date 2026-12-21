@@ -1,0 +1,70 @@
+# Every setting nauth reads, each at its default or, where there is no default, an example value.
+# examples/nauth.toml is the short one the README's quick start runs.
+#
+# Secrets are not in this file. They come from NAUTH_* variables, in the environment or in --env-file:
+#   NAUTH_SECRET                  always
+#   NAUTH_GOOGLE_CLIENT_SECRET    with [login.google]
+#   NAUTH_GITHUB_CLIENT_SECRET    with [login.github]
+#   NAUTH_STORE_*                 the store's credentials, such as NAUTH_STORE_ACCESS_KEY_ID
+#   NAUTH_LOGFIRE_TOKEN           to send traces to Logfire
+
+[site]
+url = "https://app.example.com"         # required; the scheme and host of every URL nauth builds
+listen = "0.0.0.0:8080"                 # the address nauth binds
+public_paths = ["/public/", "/healthz"] # forwarded with no sign-in; the default is none
+
+[upstream]                              # or leave this out and run: nauth serve -- uv run server.py
+command = ["uv", "run", "server.py"]    # a program nauth runs, which listens on $PORT
+processes = 1                           # how many copies of the command to run, from 1 to 256
+# url = "http://127.0.0.1:9000"         # in place of command: an application that is already running
+
+[store]
+url = "s3://my-bucket/nauth"            # required; also gs://, az:// or file:///var/lib/nauth
+
+[signup]
+mode = "domains"                        # who gets a user at first sign-in: "invite" (the default), "domains" or "open"
+domains = ["example.com"]               # only with mode = "domains": the Google Workspace domains that may join
+
+[login.google]                          # leave the table out to turn Google sign-in off
+client_id = "1234.apps.googleusercontent.com"
+
+[login.github]                          # leave the table out to turn GitHub sign-in off
+client_id = "Iv1.0123456789abcdef"
+
+[lifetimes]
+session = "30d"                         # a browser session
+access_token = "1h"                     # an OAuth access token
+refresh_token = "30d"                   # an OAuth refresh token
+identity_jwt = "60s"                    # the JWT sent to the application; at most 1h
+cache = "30s"                           # how long a change takes to reach other instances; "0s" turns it off
+link_max = "7d"                         # the longest a temporary link may last
+
+[tracing]
+incoming_traceparent = "ignore"         # "respect" continues the trace of a request's traceparent header
+
+[logfire]
+# token = "..."                         # a secret, so NAUTH_LOGFIRE_TOKEN is the better place for it
+
+[otel]                                  # leave the table out to export nothing over OTLP
+endpoint = "http://127.0.0.1:4318"      # an OTLP/HTTP collector
+headers = { Authorization = "Bearer ..." } # sent with every export; the default is none
+
+[pages]
+name = "Example"                        # shown on nauth's pages; the default is the site's host
+accent = "#4f46e5"                      # the focus ring and notices
+logo = "https://example.com/logo.svg"   # shown above the heading; the default is the name's first letter
+dir = "./pages"                         # templates here replace the built-in ones of the same name
+
+[limits]
+header_bytes = 32768                    # the largest request line and headers
+header_timeout = "10s"                  # how long a client has to send its headers
+idle_timeout = "60s"                    # how long a connection may sit idle
+upstream_timeout = "60s"                # how long the upstream has to start its response
+concurrency = 1000                      # requests in flight at once
+registered_clients = 10000              # OAuth clients that may register themselves
+
+[paths]
+login = "/auth/login"                   # the sign-in page; the provider callbacks and OAuth endpoints are under it
+admin = "/auth/admin"                   # the prefix of the admin API
+logout = "/auth/logout"                 # POST here ends the session
+static = "/auth/static"                 # the prefix of the stylesheets and script of nauth's pages
