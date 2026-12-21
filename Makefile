@@ -11,6 +11,7 @@
 .PHONY: install
 install: .cargo .uv ## Fetch the dependencies and install the prek git hooks
 	cargo check --all-targets
+	uv sync --locked
 	uvx prek install --install-hooks
 
 .PHONY: format
@@ -28,11 +29,11 @@ MD_FILES := $(shell git ls-files '*.md')
 
 .PHONY: format-md
 format-md: .uv ## Format markdown with mdformat
-	uvx --with mdformat-gfm mdformat $(MD_FILES)
+	uv run --locked mdformat $(MD_FILES)
 
 .PHONY: lint-md
 lint-md: .uv ## Check markdown formatting with mdformat
-	uvx --with mdformat-gfm mdformat --check $(MD_FILES)
+	uv run --locked mdformat --check $(MD_FILES)
 
 .PHONY: test
 test: ## Run the tests with nextest
@@ -62,7 +63,7 @@ mutants-commits: ## Mutate only the lines that commits change, as COMMITS=HEAD~3
 
 .PHONY: test-scripts
 test-scripts: .uv ## Test the scripts in ./scripts
-	uv run --no-project --with pytest pytest scripts
+	uv run --locked pytest scripts
 
 TARGET ?= request
 TIME ?= 60
@@ -73,7 +74,7 @@ fuzz: ## Run a fuzz target, as TARGET=headers TIME=60; one of paths, headers, ur
 
 .PHONY: build-py
 build-py: .uv ## Build the PyPI wheel, which holds only the binary, into ./dist
-	uvx maturin build --release --locked --out dist
+	uv run --locked maturin build --release --locked --out dist
 
 .PHONY: all
 all: lint test ## Lint and test

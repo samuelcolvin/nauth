@@ -60,6 +60,10 @@ make build-py        # the PyPI wheel, built with maturin into ./dist
 uvx prek run --all-files            # every hook, as the lint job in CI runs them
 ```
 
+The Python tools the recipes use (maturin, mdformat, pytest) are the `dev` group of `pyproject.toml`, pinned in
+`uv.lock`.
+The recipes run them with `uv run --locked`; after changing the group, run `uv lock`.
+
 Run `make format` and `make lint` after every Rust change, and the relevant tests before finishing.
 Clippy runs with `pedantic` denied; the exceptions and the reason for each are in `Cargo.toml`.
 `unwrap`, `dbg!`, `println!` and `eprintln!` are denied outside tests; the CLI prints through `cli::out` and `cli::err`.

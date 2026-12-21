@@ -26,6 +26,25 @@ dynamic = ["version"]
 [project.urls]
 Source = "https://github.com/samuelcolvin/nauth"
 
+[dependency-groups]
+# what the Makefile recipes run with `uv run`; the versions are in uv.lock
+dev = [
+    # `make build-py`
+    "maturin>=1.9,<2",
+    # `make format-md` and `make lint-md`; the style is in .mdformat.toml
+    "mdformat>=1.0.0",
+    "mdformat-gfm>=1.0.0",
+    # `make test-scripts`
+    "pytest>=9",
+]
+
+[tool.uv]
+required-version = ">=0.13.4"
+# the wheel holds a Rust binary: `uv run` installs the dev group and does not build nauth
+package = false
+# a release has to be a week old before `uv lock` takes it, the cooldown Dependabot is given
+exclude-newer = "7 days"
+
 [tool.maturin]
 # the wheel carries the nauth binary and nothing else: `uv tool install nauth`, `uvx nauth serve`
 bindings = "bin"
@@ -44,4 +63,4 @@ quote-style = "single"
 [tool.codespell]
 # "te" is the HTTP TE header, "abd" is in a test vector
 ignore-words-list = "te,abd"
-skip = ["Cargo.lock", "fuzz/Cargo.lock", "fuzz/corpus", "fuzz/artifacts", "tests/fixtures"]
+skip = ["Cargo.lock", "fuzz/Cargo.lock", "uv.lock", "fuzz/corpus", "fuzz/artifacts", "tests/fixtures"]

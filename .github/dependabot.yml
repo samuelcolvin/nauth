@@ -23,6 +23,17 @@ updates:
         patterns:
           - '*'
 
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns:
+          - '*'
+
   - package-ecosystem: cargo
     directories:
       - /
