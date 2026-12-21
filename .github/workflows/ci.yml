@@ -71,6 +71,8 @@ jobs:
         env:
           # the hook is for a developer's machine: a push to main runs this job on main
           SKIP: no-commit-to-branch
+          # zizmor skips its online audits, including known-vulnerable-actions, without a token
+          GH_TOKEN: ${{ github.token }}
 
       - run: cargo doc --no-deps --document-private-items
         env:
