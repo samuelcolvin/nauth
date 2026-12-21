@@ -1,4 +1,4 @@
-//! The identity JWT given to the upstream, and the keys that sign it (plan section 4).
+//! The identity JWT given to the upstream, and the keys that sign it.
 
 use std::sync::Arc;
 use std::time::Duration;

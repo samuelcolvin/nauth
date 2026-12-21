@@ -1,4 +1,4 @@
-//! The upstream: an HTTP address, or subprocesses nauth runs (plan section 11).
+//! The upstream: an HTTP address, or subprocesses nauth runs.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};

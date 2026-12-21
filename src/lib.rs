@@ -1,4 +1,4 @@
-//! nauth: an identity-aware reverse proxy. See `plan.md`.
+//! nauth: an identity-aware reverse proxy. See `README.md`.
 
 pub mod admin;
 pub mod auth;

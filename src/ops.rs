@@ -1,5 +1,5 @@
 //! The operations on nauth's state. The CLI and the HTTP admin API both call these, so neither can do anything
-//! the other cannot (plan section 9).
+//! the other cannot.
 
 use std::sync::Arc;
 use std::time::Duration;

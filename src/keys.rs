@@ -1,4 +1,4 @@
-//! The one shape every credential has: `nauth_<kind>_<id>.<secret>` (plan section 5).
+//! The one shape every credential has: `nauth_<kind>_<id>.<secret>`.
 
 use std::fmt;
 

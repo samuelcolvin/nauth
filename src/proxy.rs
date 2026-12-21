@@ -1,4 +1,4 @@
-//! Forwarding to the upstream: bodies stream both ways, WebSockets are spliced (plan section 3).
+//! Forwarding to the upstream: bodies stream both ways, WebSockets are spliced.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 use crate::headers::{self, Forwarding};
 use crate::upstream::Upstreams;
 
-/// Something that says, every so often, whether a long-lived request may go on (plan section 3: open
-/// connections are rechecked once a minute and closed when the credential is no longer valid).
+/// Something that says, every so often, whether a long-lived request may go on:
+/// open connections are rechecked once a minute and closed when the credential is no longer valid.
 pub type Recheck = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 pub const RECHECK_EVERY: Duration = Duration::from_secs(60);

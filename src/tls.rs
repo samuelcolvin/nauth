@@ -1,4 +1,4 @@
-//! Outbound TLS uses the operating system's trust store, never a bundled list (plan section 16).
+//! Outbound TLS uses the operating system's trust store, never a bundled list.
 
 /// Fails with a clear message when the system store is empty, as in a minimal container image. Without this,
 /// building any HTTPS client panics ("No CA certificates were loaded from the system").

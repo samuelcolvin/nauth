@@ -1,6 +1,5 @@
 target
-spikes/*/target
-spikes/oauth/logs
 mutants.out*
 .spike-secrets
 .git
+fuzz

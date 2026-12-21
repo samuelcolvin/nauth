@@ -1,4 +1,4 @@
-//! The pages a person sees (plan section 12).
+//! The pages a person sees.
 
 use std::sync::Arc;
 

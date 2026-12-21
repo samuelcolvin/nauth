@@ -1,4 +1,4 @@
-//! The admin API under `paths.admin`, `/auth/admin/` by default (plan section 9). Plain JSON; every endpoint calls into `ops`.
+//! The admin API under `paths.admin`, `/auth/admin/` by default. Plain JSON; every endpoint calls into `ops`.
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};

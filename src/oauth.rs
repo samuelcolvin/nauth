@@ -1,4 +1,4 @@
-//! The OAuth 2.1 authorization server for the one site (plan section 8).
+//! The OAuth 2.1 authorization server for the one site.
 
 use std::collections::BTreeMap;
 use std::time::Duration;

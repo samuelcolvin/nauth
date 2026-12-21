@@ -371,18 +371,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
-name = "const-hex"
-version = "1.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.2",
- "proptest",
- "serde_core",
-]
-
-[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1409,14 +1397,9 @@ version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d576f5dddc3299341bcd85a04be17b2564844c0c9563214f02d85f2524d1afae"
 dependencies = [
- "base64 0.22.1",
- "const-hex",
  "opentelemetry",
  "opentelemetry_sdk",
  "prost",
- "serde",
- "tonic",
- "tonic-prost",
 ]
 
 [[package]]
@@ -2205,56 +2188,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spike-oauth"
-version = "0.0.0"
-dependencies = [
- "aws-lc-rs",
- "axum",
- "base64 0.22.1",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "spike-store"
-version = "0.0.0"
-dependencies = [
- "futures",
- "object_store",
- "tokio",
-]
-
-[[package]]
-name = "spike-telemetry"
-version = "0.0.0"
-dependencies = [
- "axum",
- "logfire",
- "opentelemetry",
- "opentelemetry-proto",
- "opentelemetry_sdk",
- "prost",
- "reqwest",
- "tokio",
- "tracing",
- "tracing-opentelemetry",
-]
-
-[[package]]
-name = "spike-tls"
-version = "0.0.0"
-dependencies = [
- "futures",
- "logfire",
- "object_store",
- "reqwest",
- "rustls-native-certs",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "spin"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2533,17 +2466,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
-]
-
-[[package]]
-name = "tonic-prost"
-version = "0.14.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b9b1c05c69c6c411668895468406dc13fe15785ca349e50d3817ccc24b21dbc"
-dependencies = [
- "bytes",
- "prost",
- "tonic",
 ]
 
 [[package]]

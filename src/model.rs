@@ -1,4 +1,4 @@
-//! What is kept in the store (plan section 10).
+//! What is kept in the store.
 
 use serde::{Deserialize, Serialize};
 
@@ -99,7 +99,7 @@ impl Client {
     }
 }
 
-/// A key's record, `cred/<kind>/<id>.json` (plan section 5). One shape for every kind; each kind uses the fields
+/// A key's record, `cred/<kind>/<id>.json`. One shape for every kind; each kind uses the fields
 /// it needs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Cred {

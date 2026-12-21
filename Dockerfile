@@ -3,12 +3,10 @@ FROM rust:1-trixie AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-# the workspace includes the phase 0 spikes, which the lock file covers; only nauth is built
-COPY spikes ./spikes
-RUN cargo build --release --locked -p nauth --bin nauth
+RUN cargo build --release --locked --bin nauth
 
 FROM debian:trixie-slim
-# nauth verifies Google, GitHub, the object store and Logfire with the system's certificates (plan section 16)
+# nauth verifies Google, GitHub, the object store and Logfire with the system's certificates
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

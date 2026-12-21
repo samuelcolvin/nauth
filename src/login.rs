@@ -1,4 +1,4 @@
-//! Signing in with Google or GitHub, sessions, and who may sign up (plan section 7).
+//! Signing in with Google or GitHub, sessions, and who may sign up.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -78,7 +78,7 @@ pub enum Refused {
     Op(#[from] OpError),
 }
 
-/// Decides whether a verified person may sign in, creating them when the sign-up mode allows (plan section 7).
+/// Decides whether a verified person may sign in, creating them when the sign-up mode allows.
 pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> Result<User, Refused> {
     if !v.email_verified {
         return Err(Refused::Unverified(method.name()));

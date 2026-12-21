@@ -1,4 +1,4 @@
-//! The listener and the per-request flow (plan section 3).
+//! The listener and the per-request flow.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;

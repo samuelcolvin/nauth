@@ -1,4 +1,4 @@
-//! Removes what has expired (plan section 10). Every instance may run it; each step is safe to repeat.
+//! Removes what has expired. Every instance may run it; each step is safe to repeat.
 
 use std::time::Duration;
 

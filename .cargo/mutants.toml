@@ -1,7 +1,7 @@
-# cargo-mutants settings (plan section 16). `make mutants` runs the whole crate, `make mutants-diff` the lines
+# cargo-mutants settings. `make mutants` runs the whole crate, `make mutants-diff` the lines
 # changed against main, `make mutants-commits` the lines changed by the last N commits.
 test_tool = "nextest"
 timeout_multiplier = 3.0
-exclude_globs = ["src/main.rs", "src/cli.rs", "src/telemetry.rs", "spikes/**"]
+exclude_globs = ["src/main.rs", "src/cli.rs", "src/telemetry.rs"]
 # logging only: changing a log call changes nothing a test can see
 exclude_re = ["tracing::", "impl (std::)?(fmt::)?Debug", "impl (std::)?(fmt::)?Display"]

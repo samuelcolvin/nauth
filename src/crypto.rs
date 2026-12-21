@@ -1,4 +1,4 @@
-//! Keys derived from `NAUTH_SECRET` and the operations that use them (plan section 5).
+//! Keys derived from `NAUTH_SECRET` and the operations that use them.
 //!
 //! Every primitive comes from `aws-lc-rs`; nothing cryptographic is written here.
 

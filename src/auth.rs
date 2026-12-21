@@ -1,4 +1,4 @@
-//! Finding and checking the credential on a proxied request (plan section 3, steps 3 and 4).
+//! Finding and checking the credential on a proxied request.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -239,7 +239,7 @@ impl Auth {
 
 pub const CLEAR_COOKIE: &str = "__Host-nauth=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax";
 
-/// A browser loading a page: the exact rule from plan section 3.
+/// A browser loading a page: `GET` with `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`.
 pub fn is_navigation<B>(req: &Request<B>) -> bool {
     let h = req.headers();
     req.method() == Method::GET

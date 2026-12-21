@@ -1,4 +1,4 @@
-//! Phase 3: signing in with a stubbed Google and GitHub, sessions, the sign-up modes, the pages.
+//! Signing in with a stubbed Google and GitHub, sessions, the sign-up modes, the pages.
 
 mod common;
 

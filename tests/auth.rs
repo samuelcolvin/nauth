@@ -1,4 +1,4 @@
-//! Phase 2: credentials on proxied requests, the identity JWT, public paths.
+//! Credentials on proxied requests, the identity JWT, public paths.
 
 mod common;
 

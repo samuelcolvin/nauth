@@ -20,7 +20,7 @@ yanked = "deny"
 unmaintained = "all"
 ignore = [
     # chrono is unmaintained (not a vulnerability) and object_store 0.14 depends on it; no
-    # replacement exists yet. Phase 0 finding, to revisit when object_store moves off it.
+    # replacement exists yet. To revisit when object_store moves off it.
     { id = "RUSTSEC-2026-0543", reason = "chrono via object_store, unmaintained, no fix" },
 ]
 
@@ -28,7 +28,7 @@ ignore = [
 multiple-versions = "allow"
 wildcards = "deny"
 deny = [
-    # nauth verifies against the operating system's trust store, never a bundled list (plan section 16)
+    # nauth verifies against the operating system's trust store, never a bundled list
     { crate = "webpki-roots", reason = "bundled TLS roots; use the system store" },
     { crate = "webpki-root-certs", reason = "bundled TLS roots; use the system store" },
     # all cryptography comes from aws-lc-rs

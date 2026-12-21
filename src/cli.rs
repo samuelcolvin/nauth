@@ -1,4 +1,4 @@
-//! The `nauth` command (plan section 9, CLI).
+//! The `nauth` command.
 
 use std::path::PathBuf;
 use std::sync::Arc;

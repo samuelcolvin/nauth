@@ -1,4 +1,4 @@
-//! Configuration: `nauth.toml` for settings, `NAUTH_*` variables for secrets (plan section 15).
+//! Configuration: `nauth.toml` for settings, `NAUTH_*` variables for secrets.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

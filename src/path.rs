@@ -1,4 +1,4 @@
-//! Path rules (plan section 3, step 1).
+//! Path rules.
 //!
 //! nauth never rewrites a path: a path is either already normal, and then exactly that string is matched and
 //! forwarded, or it is refused with a 400. So nauth and the upstream cannot disagree about which path was asked
@@ -80,7 +80,7 @@ pub fn check(path: &str) -> Result<(), PathError> {
     Ok(())
 }
 
-/// The fixed paths nauth answers itself (plan section 6). `config::Paths::is_reserved` adds the configured ones.
+/// The fixed paths nauth answers itself. `config::Paths::is_reserved` adds the configured ones.
 pub fn is_reserved(path: &str) -> bool {
     path == "/.nauth"
         || path.starts_with("/.nauth/")

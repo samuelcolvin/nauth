@@ -1,4 +1,4 @@
-//! OpenTelemetry through the `logfire` crate (plan section 14, as corrected by phase 0).
+//! OpenTelemetry through the `logfire` crate.
 
 use std::collections::HashMap;
 

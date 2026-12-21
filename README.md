@@ -301,8 +301,6 @@ make fuzz TARGET=request TIME=60   # cargo-fuzz; needs nightly and `cargo instal
 `request` sends raw bytes to a running nauth in front of an echo upstream.
 `tests/properties.rs` checks the same rules with proptest on every test run.
 
-`plan.md` is the design; `spikes/` holds the phase 0 experiments and what the OAuth clients actually sent.
-
 ## Licence
 
 MIT

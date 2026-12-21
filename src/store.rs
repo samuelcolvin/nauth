@@ -1,4 +1,4 @@
-//! The object store, cached (plan section 10).
+//! The object store, cached.
 
 use std::sync::Arc;
 use std::time::Duration;

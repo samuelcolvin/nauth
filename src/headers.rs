@@ -1,4 +1,4 @@
-//! What nauth changes on the way to the upstream and back (plan section 3, step 5).
+//! What nauth changes on the way to the upstream and back.
 
 use std::net::SocketAddr;
 

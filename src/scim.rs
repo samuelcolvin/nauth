@@ -1,4 +1,4 @@
-//! SCIM 2.0 users (RFC 7643, RFC 7644) under `{paths.admin}/scim/v2/`, `/auth/admin/scim/v2/` by default (plan section 9).
+//! SCIM 2.0 users (RFC 7643, RFC 7644) under `{paths.admin}/scim/v2/`, `/auth/admin/scim/v2/` by default.
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};

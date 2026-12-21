@@ -87,7 +87,3 @@ print_stderr = "deny"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-
-[workspace]
-members = ["spikes/*"]
-resolver = "3"

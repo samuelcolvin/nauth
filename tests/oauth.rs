@@ -1,4 +1,4 @@
-//! Phase 4: the OAuth server as an MCP client uses it, the admin API, SCIM.
+//! The OAuth server as an MCP client uses it, the admin API, SCIM.
 
 mod common;
 

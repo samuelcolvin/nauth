@@ -23,8 +23,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      # the phase 0 spikes are kept as they were written
-      - run: cargo fmt -p nauth --check
+      - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
 
   test:

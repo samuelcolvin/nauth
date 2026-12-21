@@ -1,4 +1,4 @@
-//! Phase 1: the proxy with no authentication. Paths, headers, streaming, WebSockets, subprocesses, limits.
+//! The proxy with no authentication. Paths, headers, streaming, WebSockets, subprocesses, limits.
 
 mod common;
 

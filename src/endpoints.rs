@@ -1,4 +1,4 @@
-//! nauth's own HTTP endpoints, under `/.nauth/`, `/.well-known/` and the paths in `[paths]` (plan section 6).
+//! nauth's own HTTP endpoints, under `/.nauth/`, `/.well-known/` and the paths in `[paths]`.
 
 use std::sync::Arc;
 
@@ -76,7 +76,7 @@ pub fn router(shared: Shared) -> Router {
         .route(&format!("{login}/{{method}}"), get(login_start))
         .route(&format!("{login}/{{method}}/callback"), get(login_callback))
         .route(&logout, post(crate::login::logout))
-        // OAuth (plan section 8)
+        // OAuth
         .route("/.well-known/oauth-authorization-server", get(oauth::authorization_server))
         .route("/.well-known/oauth-authorization-server/{*rest}", get(oauth::authorization_server))
         .route("/.well-known/oauth-protected-resource", get(oauth::protected_resource))
@@ -85,7 +85,7 @@ pub fn router(shared: Shared) -> Router {
         .route("/.nauth/oauth/token", post(oauth::token))
         .route("/.nauth/oauth/register", post(oauth::register))
         .route("/.nauth/oauth/revoke", post(oauth::revoke))
-        // the admin API (plan section 9)
+        // the admin API
         .route(&format!("{admin}/tokens"), get(admin::list_tokens).post(admin::create_token))
         .route(&format!("{admin}/tokens/{{id}}"), delete(admin::revoke_token))
         .route(&format!("{admin}/admins"), get(admin::list_admins).post(admin::create_admin))
