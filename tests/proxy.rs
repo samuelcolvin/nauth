@@ -177,6 +177,9 @@ async fn odd_request_targets_refused() {
     let c = format!("GET /public/x#/../admin HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     let r = raw(n.addr, c.as_bytes()).await;
     assert!(r.contains("\"/public/x\"") && !r.contains("admin"), "{r}");
+    // two Host headers: a proxy in front could have routed by the other one
+    let c = format!("GET /public/x HTTP/1.1\r\nHost: {host}\r\nHost: evil.com\r\nConnection: close\r\n\r\n");
+    assert!(status_line(&raw(n.addr, c.as_bytes()).await).contains("400"));
     let c = format!("CONNECT {host} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     assert!(!status_line(&raw(n.addr, c.as_bytes()).await).contains("200"));
     // absolute form naming the site is the same request as the plain path

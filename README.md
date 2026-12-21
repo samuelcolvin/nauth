@@ -192,8 +192,8 @@ nauth links create ada@example.com /reports/q3.pdf --expires 1h --data '{"mode":
 ```
 
 This prints `https://app.example.com/reports/q3.pdf?auth=nauth_link_...`.
-The link works only on that path, or under it with `--prefix`, and only for `GET` and `HEAD` unless `--method` adds
-others.
+The link works only on that path, or under it with `--prefix`, and only for `GET` and `HEAD` unless `--method` names
+the methods it allows instead (`--method GET --method POST` for a form and its submission).
 Every link must expire, within `lifetimes.link_max` (7 days by default).
 nauth removes the parameter before forwarding, and its responses carry `Referrer-Policy: no-referrer`.
 
@@ -270,6 +270,11 @@ In a minimal container image, install `ca-certificates`.
 With `command`, nauth starts `processes` copies, each with `PORT` set to a free loopback port, and sends requests to
 them in turn.
 A copy that exits is restarted, with a longer delay each time it keeps failing.
+The copies get nauth's environment without its `NAUTH_*` variables, which hold every secret nauth uses.
+That keeps the secrets out of the application's logs and error pages, but not from an application an attacker has
+taken over: it runs as the same operating-system user, so it can read nauth's environment and use whatever the
+machine's cloud identity can.
+Run an application you do not trust as another user or in another container, and give nauth its `url`.
 On `SIGTERM` nauth stops accepting, waits up to 30 seconds for requests in flight, sends `SIGTERM` to the copies and
 kills any still running after 10 seconds.
 

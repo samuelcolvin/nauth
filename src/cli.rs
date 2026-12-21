@@ -102,7 +102,7 @@ pub enum LinksCmd {
         /// also under the path, not only the path itself
         #[arg(long)]
         prefix: bool,
-        /// methods beyond GET and HEAD, e.g. --method POST
+        /// the methods it works for, instead of GET and HEAD, e.g. --method GET --method POST
         #[arg(long = "method")]
         methods: Vec<String>,
         /// JSON given to the upstream as nauth_link
@@ -188,6 +188,19 @@ pub enum KeysCmd {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+#[test]
+fn children_reach_nauth_where_it_listens() {
+    for (listen, reach) in [
+        ("0.0.0.0:80", "127.0.0.1:80"),
+        ("[::]:80", "[::1]:80"),
+        ("[::1]:80", "[::1]:80"),
+        ("10.0.0.5:80", "10.0.0.5:80"),
+    ] {
+        assert_eq!(loopback_or(listen.parse().unwrap()).to_string(), reach);
+    }
+}
+
 pub const TEST_SECRET: &str = "a test secret that is long enough to be used";
 
 /// Writes a line of the CLI's output. The CLI's job is printing, so this is the one place it is allowed.
@@ -262,6 +275,17 @@ pub fn ops(config: &Config) -> Result<Ops, CliError> {
     let secrets = Arc::new(Secrets::new(config.secret()?).map_err(other)?);
     let store = Store::open(&config.store_url, &config.store_options, std::time::Duration::ZERO).map_err(other)?;
     Ok(Ops::new(store, secrets))
+}
+
+/// The address a child reaches nauth on: the listening address, or loopback of the same family when nauth listens on
+/// every address.
+fn loopback_or(local: std::net::SocketAddr) -> std::net::SocketAddr {
+    let ip: std::net::IpAddr = match local.ip() {
+        std::net::IpAddr::V4(a) if a.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+        std::net::IpAddr::V6(a) if a.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    std::net::SocketAddr::new(ip, local.port())
 }
 
 fn json(v: &impl serde::Serialize) {
@@ -503,7 +527,7 @@ pub async fn run_server(
         }
         Upstream::Command { argv, processes } => {
             let env = ChildEnv {
-                jwks_url: format!("http://127.0.0.1:{}/.nauth/jwks.json", local.port()),
+                jwks_url: format!("http://{}/.nauth/jwks.json", loopback_or(local)),
                 issuer: config.site.origin.clone(),
             };
             let (u, done) = crate::upstream::supervise(argv, *processes, &env, &stop_children);

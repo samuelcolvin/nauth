@@ -100,6 +100,10 @@ fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Bo
     if h.contains_key(header::TRANSFER_ENCODING) && h.contains_key(header::CONTENT_LENGTH) {
         return Some(plain(StatusCode::BAD_REQUEST, "bad request: both Content-Length and Transfer-Encoding"));
     }
+    // RFC 9112 section 3.2: a proxy in front could route by the other one
+    if h.get_all(header::HOST).iter().nth(1).is_some() {
+        return Some(plain(StatusCode::BAD_REQUEST, "bad request: more than one Host header"));
+    }
     let size: usize = h.iter().map(|(k, v)| k.as_str().len() + v.len() + 4).sum::<usize>()
         + req.uri().path_and_query().map_or(0, |p| p.as_str().len());
     if size > header_bytes {
