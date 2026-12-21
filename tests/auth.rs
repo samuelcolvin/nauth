@@ -170,7 +170,7 @@ async fn revocation_and_deactivation() {
 
 #[tokio::test]
 async fn user_made_inactive_elsewhere_refused() {
-    // as when another instance or a SCIM push changed the record: the check reads `active` itself
+    // as when another instance changed the record: the check reads `active` itself
     let up = upstream().await;
     let n = nauth_private(up, NO_CACHE).await;
     let u = user(&n, "ada@example.com").await;

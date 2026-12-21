@@ -349,7 +349,6 @@ mod tests {
             family_name: None,
             picture: None,
             active: true,
-            external_id: None,
             created: 0,
             updated: 0,
         }

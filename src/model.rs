@@ -33,8 +33,6 @@ pub struct User {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<String>,
     pub active: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_id: Option<String>,
     pub created: i64,
     pub updated: i64,
 }

@@ -108,7 +108,6 @@ pub struct NewUser {
     pub given_name: Option<String>,
     pub family_name: Option<String>,
     pub picture: Option<String>,
-    pub external_id: Option<String>,
     pub active: bool,
 }
 
@@ -181,7 +180,6 @@ impl Ops {
             family_name: new.family_name,
             picture: new.picture,
             active: new.active,
-            external_id: new.external_id,
             created: t,
             updated: t,
         };

@@ -1,6 +1,6 @@
 //! The axum router for nauth's own HTTP endpoints: the JWKS and static files under `/.nauth/`, sign-in and
-//! sign-out, the OAuth server and its `/.well-known/` metadata, the admin API and SCIM.
-//! The handlers are in `login`, `oauth`, `admin` and `scim`, apart from the few short ones defined here.
+//! sign-out, the OAuth server and its `/.well-known/` metadata, and the admin API.
+//! The handlers are in `login`, `oauth` and `admin`, apart from the few short ones defined here.
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use http::{HeaderMap, HeaderValue, StatusCode, header};
 
 use crate::auth::Auth;
 use crate::login::Method;
-use crate::{admin, oauth, scim};
+use crate::{admin, oauth};
 
 #[derive(Clone)]
 pub struct Shared {
@@ -108,15 +108,6 @@ pub fn router(shared: Shared) -> Router {
         .route(&format!("{admin}/links/{{id}}"), delete(admin::revoke_link))
         .route(&format!("{admin}/keys"), get(admin::list_keys))
         .route(&format!("{admin}/keys/rotate"), post(admin::rotate_keys))
-        // SCIM
-        .route(&format!("{admin}/scim/v2/Users"), get(scim::list).post(scim::create))
-        .route(
-            &format!("{admin}/scim/v2/Users/{{id}}"),
-            get(scim::get_user).put(scim::replace).patch(scim::patch).delete(scim::delete),
-        )
-        .route(&format!("{admin}/scim/v2/ServiceProviderConfig"), get(scim::service_provider_config))
-        .route(&format!("{admin}/scim/v2/ResourceTypes"), get(scim::resource_types))
-        .route(&format!("{admin}/scim/v2/Schemas"), get(scim::schemas))
         .fallback(not_found)
         .with_state(shared)
 }

@@ -1,4 +1,4 @@
-//! The OAuth server as an MCP client uses it, the admin API, SCIM.
+//! The OAuth server as an MCP client uses it, and the admin API.
 
 mod common;
 
@@ -733,98 +733,6 @@ async fn admin_api() {
     let echo: Value = client().get(n.url("/x")).bearer_auth(&user_token).send().await.unwrap().json().await.unwrap();
     let jwt = echo["headers"]["nauth-jwt-assertion"][0].as_str().unwrap();
     assert_eq!(nauth::jwt::decode_header(jwt).unwrap().kid.unwrap(), r["kid"].as_str().unwrap());
-    n.shutdown().await;
-}
-
-#[tokio::test]
-async fn scim_users() {
-    let up = upstream().await;
-    let n = nauth_private(up, NO_CACHE).await;
-    let t = admin_token(&n).await;
-    let scim = |method: reqwest::Method, path: &str| {
-        client().request(method, n.url(&format!("/auth/admin/scim/v2{path}"))).bearer_auth(&t)
-    };
-    assert_eq!(client().get(n.url("/auth/admin/scim/v2/Users")).send().await.unwrap().status(), 401);
-
-    let r = scim(reqwest::Method::POST, "/Users")
-        .json(&json!({"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "Ada@Example.com", "name": {"givenName": "Ada", "familyName": "Lovelace"}, "externalId": "okta-1", "active": true}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 201);
-    assert_eq!(r.headers()["content-type"], "application/scim+json");
-    let location = r.headers()["location"].to_str().unwrap().to_string();
-    let u: Value = r.json().await.unwrap();
-    let id = u["id"].as_str().unwrap().to_string();
-    assert_eq!(location, n.url(&format!("/auth/admin/scim/v2/Users/{id}")));
-    assert_eq!(u["meta"]["location"], location);
-    assert_eq!(u["userName"], "ada@example.com");
-    assert_eq!(u["name"]["formatted"], "Ada Lovelace");
-    assert_eq!(u["meta"]["resourceType"], "User");
-    let r = scim(reqwest::Method::POST, "/Users").json(&json!({"userName": "ada@example.com"})).send().await.unwrap();
-    assert_eq!(r.status(), 409);
-    assert_eq!(r.json::<Value>().await.unwrap()["scimType"], "uniqueness");
-
-    let list: Value = scim(reqwest::Method::GET, "/Users?filter=userName%20eq%20%22ADA%40example.com%22")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(list["totalResults"], 1);
-    assert_eq!(list["Resources"][0]["id"], id);
-    let list: Value = scim(reqwest::Method::GET, "/Users?filter=userName%20eq%20%22nobody%40example.com%22")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(list["totalResults"], 0);
-    assert_eq!(scim(reqwest::Method::GET, "/Users?filter=name%20co%20%22a%22").send().await.unwrap().status(), 400);
-
-    // deactivating through PATCH revokes what the user holds
-    let key = n.ops().create_token(&id, "x", None).await.unwrap().key;
-    assert_eq!(status_with(&n, "/x", &key).await, 200);
-    let r = scim(reqwest::Method::PATCH, &format!("/Users/{id}"))
-        .json(&json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "Replace", "path": "active", "value": "False"}]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
-    assert_eq!(r.json::<Value>().await.unwrap()["active"], false);
-    assert_eq!(status_with(&n, "/x", &key).await, 401);
-    let r = scim(reqwest::Method::PATCH, &format!("/Users/{id}"))
-        .json(&json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "value": {"active": true}}]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.json::<Value>().await.unwrap()["active"], true);
-    let r = scim(reqwest::Method::PATCH, &format!("/Users/{id}"))
-        .json(&json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "path": "userName", "value": "x@y.com"}]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 400);
-
-    // replace
-    let r = scim(reqwest::Method::PUT, &format!("/Users/{id}"))
-        .json(&json!({"userName": "ada@new.example.com", "active": true}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
-    let u: Value = r.json().await.unwrap();
-    assert_eq!(u["userName"], "ada@new.example.com");
-    assert!(u.get("name").is_none(), "a replace clears what it leaves out");
-
-    for p in ["/ServiceProviderConfig", "/ResourceTypes", "/Schemas"] {
-        assert_eq!(scim(reqwest::Method::GET, p).send().await.unwrap().status(), 200, "{p}");
-    }
-    assert_eq!(scim(reqwest::Method::DELETE, &format!("/Users/{id}")).send().await.unwrap().status(), 204);
-    assert_eq!(scim(reqwest::Method::GET, &format!("/Users/{id}")).send().await.unwrap().status(), 404);
-    assert_eq!(scim(reqwest::Method::DELETE, &format!("/Users/{id}")).send().await.unwrap().status(), 404);
     n.shutdown().await;
 }
 

@@ -124,7 +124,7 @@ nauth rechecks the credential once a minute on connections that stay open, and c
 
 `[signup] mode` sets who may sign in:
 
-- `invite`: only users that already exist (`nauth users add`, or SCIM).
+- `invite`: only users that already exist (`nauth users add`).
 - `domains`: as `invite`, and a Google sign-in whose Workspace domain (`hd`) is in `signup.domains` creates the user.
 - `open`: any verified email creates a user.
 
@@ -179,8 +179,8 @@ for a one-hour token, then calls:
 | `/auth/admin/sessions?user=`        | `GET`, `DELETE`; `DELETE /{kind}/{id}`      |
 | `/auth/admin/links`                 | `GET`, `POST` (also `nauth:links`); `DELETE /{id}` |
 | `/auth/admin/keys`                  | `GET`; `POST /rotate`                       |
-| `/auth/admin/scim/v2/Users`         | SCIM 2.0: create, read, replace, `PATCH` of `active`, delete, `userName eq` |
 
+Users are managed with `nauth users` only: the admin API has no endpoint for them.
 Deactivating or deleting a user revokes everything they hold.
 No endpoint or command accepts a secret chosen by the caller: nauth generates every secret and shows it once.
 
@@ -239,7 +239,7 @@ accent = "#4f46e5"                      # the focus ring and notices; the pages 
 
 [paths]                                 # the defaults
 login = "/auth/login"                   # the sign-in page; the provider callbacks are under it
-admin = "/auth/admin"                   # the prefix of the admin API, SCIM included
+admin = "/auth/admin"                   # the prefix of the admin API
 logout = "/auth/logout"
 ```
 

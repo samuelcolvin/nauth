@@ -135,7 +135,6 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
         given_name: v.given_name.clone(),
         family_name: v.family_name.clone(),
         picture: v.picture.clone(),
-        external_id: None,
         active: true,
     };
     match ops.create_user(new).await {
