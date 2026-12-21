@@ -153,7 +153,7 @@ pub fn redirect_uri_ok(u: &str) -> bool {
 }
 
 pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
-    let Ok(Value::Object(mut req)) = serde_json::from_slice::<Value>(&body) else {
+    let Ok(Value::Object(req)) = serde_json::from_slice::<Value>(&body) else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", "the body must be a JSON object");
     };
     let uris: Vec<String> = match req.get("redirect_uris") {
@@ -205,13 +205,7 @@ pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
         return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
     };
     let client_id = format!("{}{id}", crate::model::CLIENT_PREFIX);
-    // only what is shown on the consent page is kept; never a secret or a scope
-    let mut metadata = BTreeMap::new();
-    for k in ["client_uri", "logo_uri", "software_id", "software_version"] {
-        if let Some(v) = req.remove(k).filter(|v| v.as_str().is_some_and(|s| s.len() <= 500)) {
-            metadata.insert(k.to_string(), v);
-        }
-    }
+    // only the name and redirect URIs are kept: never a secret, a scope, or URLs nobody checks (logo_uri, client_uri)
     let created = now();
     let client = Client {
         client_id: client_id.clone(),
@@ -222,14 +216,13 @@ pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
         secret_hash: None,
         created,
         last_token_expires: None,
-        metadata: metadata.clone(),
     };
     if let Err(e) = s.auth.ops.store.create(&Client::path(&client_id), &client).await {
         tracing::error!(error = %e, "registering a client failed");
         return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
     }
     tracing::info!(client = %client_id, name = %name, "registered a client");
-    let mut out = json!({
+    let out = json!({
         "client_id": client_id,
         "client_id_issued_at": created,
         "client_name": name,
@@ -239,9 +232,6 @@ pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
     });
-    for (k, v) in metadata {
-        out[k] = v;
-    }
     json_response(StatusCode::CREATED, &out)
 }
 

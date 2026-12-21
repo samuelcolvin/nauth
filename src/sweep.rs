@@ -113,7 +113,6 @@ mod tests {
             secret_hash: None,
             created: t,
             last_token_expires: last,
-            metadata: std::collections::BTreeMap::default(),
         };
         let ids = [
             ops.secrets.new_id(crate::model::CLIENT_KIND).unwrap(),

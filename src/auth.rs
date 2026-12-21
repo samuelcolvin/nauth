@@ -197,13 +197,14 @@ impl Auth {
         source: Source,
         id: Identity,
     ) -> Response<Body> {
-        // SameSite=Lax still sends the cookie from a sibling subdomain, and a WebSocket is not subject to CORS, so a
-        // page there could otherwise talk to the application as the signed-in user
+        // SameSite=Lax still sends the cookie with a form post from a sibling subdomain, and a WebSocket is not
+        // subject to CORS, so a page there could otherwise act on the application as the signed-in user
+        let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
         if source == Source::Cookie
-            && headers::is_websocket_upgrade(req.method(), req.headers())
-            && !crate::login::same_origin(req.headers(), &app.config.site.origin)
+            && (unsafe_method || headers::is_websocket_upgrade(req.method(), req.headers()))
+            && from_another_origin(req.headers(), &app.config.site.origin)
         {
-            return plain(StatusCode::FORBIDDEN, "forbidden: a WebSocket from another origin");
+            return plain(StatusCode::FORBIDDEN, "forbidden: a request from another origin");
         }
         let span = tracing::Span::current();
         span.record("enduser.id", id.sub());
@@ -244,6 +245,12 @@ pub fn is_navigation<B>(req: &Request<B>) -> bool {
     req.method() == Method::GET
         && h.get("sec-fetch-mode").is_some_and(|v| v == "navigate")
         && h.get("sec-fetch-dest").is_some_and(|v| v == "document")
+}
+
+/// Whether a browser says the request came from a page on another origin. A request with neither `Sec-Fetch-Site`
+/// nor `Origin` was not made by a web page, so another site cannot have sent it.
+fn from_another_origin(h: &HeaderMap, origin: &str) -> bool {
+    (h.contains_key("sec-fetch-site") || h.contains_key(header::ORIGIN)) && !crate::login::same_origin(h, origin)
 }
 
 pub fn redirect_to_login(app: &App, next: &str) -> Response<Body> {

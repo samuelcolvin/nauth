@@ -1,7 +1,5 @@
 //! What is kept in the store (plan section 10).
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 pub const SCOPE_ADMIN: &str = "nauth:admin";
@@ -84,9 +82,6 @@ pub struct Client {
     /// when the last token issued to it expires; drives clean-up of dynamic clients
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_token_expires: Option<i64>,
-    /// what the client sent at registration, for display
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
 pub const CLIENT_PREFIX: &str = "nauth_client_";

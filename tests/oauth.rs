@@ -49,6 +49,41 @@ async fn cookie_websocket_needs_same_origin() {
     n.shutdown().await;
 }
 
+/// SameSite=Lax sends the cookie with a form post from a sibling subdomain, so a cookie-authenticated request that
+/// changes something must come from the site itself; one from no web page at all is let through.
+#[tokio::test]
+async fn cookie_posts_need_same_origin() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let s = session(&n, "ada@example.com").await;
+    let post = |headers: &[(&str, &str)]| {
+        let mut r = client().post(n.url("/echo")).header("cookie", format!("__Host-nauth={s}")).body("x");
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        r.send()
+    };
+    for refused in [
+        vec![("sec-fetch-site", "same-site")],
+        vec![("sec-fetch-site", "cross-site")],
+        vec![("origin", "https://evil.example.com")],
+    ] {
+        assert_eq!(post(&refused).await.unwrap().status(), 403, "{refused:?}");
+    }
+    assert_eq!(post(&[("sec-fetch-site", "same-origin")]).await.unwrap().status(), 200);
+    assert_eq!(post(&[("origin", n.origin.as_str())]).await.unwrap().status(), 200);
+    assert_eq!(post(&[]).await.unwrap().status(), 200, "not from a web page");
+    let r = client()
+        .get(n.url("/echo"))
+        .header("cookie", format!("__Host-nauth={s}"))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "a link from another site still works");
+    n.shutdown().await;
+}
+
 /// A response for a signed-in person is marked private unless the application says otherwise, so a shared cache
 /// in front of nauth does not serve it to others.
 #[tokio::test]
@@ -897,7 +932,6 @@ async fn authorize_only_for_registered_clients_and_real_challenges() {
         secret_hash: None,
         created: nauth::model::now(),
         last_token_expires: None,
-        metadata: std::collections::BTreeMap::default(),
     };
     n.ops().store.create(&nauth::model::Client::path(&id), &service).await.unwrap();
     let r = client().get(authorize_url(&n, &id, &challenge, "")).header("cookie", &cookie).send().await.unwrap();
@@ -931,8 +965,8 @@ async fn registration_limits() {
     assert_eq!(r.status(), 201);
     let id = r.json::<Value>().await.unwrap()["client_id"].as_str().unwrap().to_string();
     let c = n.ops().client(&id).await.unwrap().unwrap();
-    assert!(!c.metadata.contains_key("client_uri"), "over 500 characters is dropped");
-    assert_eq!(c.metadata["logo_uri"], "https://a.com/logo.png");
+    let stored = serde_json::to_string(&c).unwrap();
+    assert!(!stored.contains("a.com"), "URLs nobody checks are not kept: {stored}");
 
     let r = client()
         .post(n.url("/.nauth/oauth/register"))

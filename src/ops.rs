@@ -447,7 +447,6 @@ impl Ops {
             scopes,
             created: now(),
             last_token_expires: None,
-            metadata: std::collections::BTreeMap::new(),
         };
         self.store.create(&Client::path(&client_id), &client).await?;
         Ok(Created { key: secret.reveal().to_string(), record: client })

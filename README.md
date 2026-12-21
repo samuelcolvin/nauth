@@ -106,13 +106,18 @@ With no credential, a private path gets a 302 to the sign-in page for a browser 
 Anything else gets a 401 with `WWW-Authenticate: Bearer resource_metadata=...`, which starts an MCP client's OAuth flow.
 
 nauth has no rate limits: put them in the load balancer or CDN, which sees the client's address.
+Let it limit connections per client too: nauth closes an idle HTTP/1 connection after `limits.header_timeout`
+(10 s), but an idle HTTP/2 connection whose client answers pings stays open.
 The number of clients that dynamic registration may create is capped at 10,000 (`registered_clients` under
 `[limits]`), and a registered client that gets no token within a day is deleted.
 
 WebSockets and streaming responses (server-sent events) pass through unbuffered.
 Only a WebSocket upgrade (a `GET` with no body) is passed on; any other `Upgrade`, such as `h2c`, is removed, since
 after the upstream switches protocol nauth sees nothing more of what is sent.
-A WebSocket signed in by the session cookie must come from the site's own origin.
+A request signed in by the session cookie that could change something (any method but `GET`, `HEAD` and `OPTIONS`,
+and any WebSocket) is refused when the browser says it came from another origin (`Sec-Fetch-Site` or `Origin`).
+`SameSite=Lax` alone lets a page on a sibling subdomain post a form with the cookie.
+So a page on another host cannot call the application with nauth's cookie, even with CORS allowing it; use a token.
 A request body that stops arriving for `limits.idle_timeout` (60 s) is ended.
 nauth rechecks the credential once a minute on connections that stay open, and closes them once it is revoked.
 
