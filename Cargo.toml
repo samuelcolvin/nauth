@@ -83,6 +83,11 @@ dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 
+# what cargo-mutants builds each mutant with, see .cargo/mutants.toml
+[profile.mutants]
+inherits = "test"
+debug = "none"
+
 [profile.release]
 # Optimised for size: 8.9 MB on aarch64 macOS against 13.1 MB with opt-level 3 and thin LTO. Requests per second
 # through the proxy were within 3% of that build; "z" is smaller again (6.8 MB) but was 5 to 8% slower.

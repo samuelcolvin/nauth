@@ -33,3 +33,16 @@ bindings = "bin"
 strip = true
 include = [{ path = "LICENSE", format = "sdist" }]
 exclude = ["fuzz/**", "tests/**"]
+
+[tool.ruff]
+# for the scripts in ./scripts
+line-length = 120
+target-version = "py39"
+
+[tool.ruff.format]
+quote-style = "single"
+
+[tool.codespell]
+# "te" is the HTTP TE header, "abd" is in a test vector
+ignore-words-list = "te,abd"
+skip = ["Cargo.lock", "fuzz/Cargo.lock", "fuzz/corpus", "fuzz/artifacts", "tests/fixtures"]

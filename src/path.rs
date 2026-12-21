@@ -57,11 +57,13 @@ pub fn check(path: &str) -> Result<(), PathError> {
                     0..=0x1f | 0x7f => return Err(PathError::Control),
                     _ => {}
                 }
+                // mutants-timeout: `+= with -=` goes back to the same escape and never ends
                 i += 3;
                 continue;
             }
             _ => {}
         }
+        // mutants-timeout: `+= with *=` leaves the index where it is and never ends
         i += 1;
     }
     // segments: everything between slashes, the last one may be empty (a trailing slash)
@@ -133,6 +135,9 @@ mod tests {
             ("/a%", PathError::BadEscape),
             ("/a%2", PathError::BadEscape),
             ("/a%zz", PathError::BadEscape),
+            // the bytes after an escape are still checked
+            ("/abc%41x\\y", PathError::Backslash),
+            ("/abc%41%42x%00", PathError::Control),
         ];
         for (p, e) in cases {
             assert_eq!(check(p), Err(e), "{p:?}");
