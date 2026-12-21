@@ -171,6 +171,7 @@ Actions are pinned to a commit hash with the version in a comment; Dependabot up
 
 The wheels are built with maturin on pushes to `main`, on tags, and on a pull request with the `Full Build` label.
 Each holds the `nauth` binary and no Python code.
+There is no Windows wheel: `src/upstream.rs` uses Unix process groups and signals, so nauth does not compile there.
 Pushing a tag that matches the version in `Cargo.toml` runs `release-pypi` and then `release-crates`.
 Both use trusted publishing through the GitHub environments of the same names, so the repository holds no token.
 

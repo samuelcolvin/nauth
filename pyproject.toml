@@ -17,7 +17,6 @@ classifiers = [
     "Intended Audience :: System Administrators",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
-    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Rust",
     "Topic :: Internet :: Proxy Servers",
     "Topic :: Security",

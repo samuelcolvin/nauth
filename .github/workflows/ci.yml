@@ -269,7 +269,7 @@ jobs:
 
   # One wheel for each platform. It holds the nauth binary and no Python code, so it is not tied to a Python version.
   build:
-    name: build on ${{ matrix.os }} (${{ matrix.target }} - ${{ matrix.manylinux || 'manylinux' }})
+    name: build on ${{ matrix.os }} (${{ matrix.target }}${{ matrix.os == 'linux' && format(' - {0}', matrix.manylinux || 'manylinux') || '' }})
     # only run on push to main, on tags, or if 'Full Build' label is present
     if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main' || contains(github.event.pull_request.labels.*.name, 'Full Build')
     strategy:
@@ -292,10 +292,9 @@ jobs:
             target: aarch64
           - os: macos
             target: x86_64
-          - os: windows
-            target: x86_64
+            # no Windows wheel: src/upstream.rs uses Unix process groups and signals
 
-    runs-on: ${{ matrix.runs-on || (matrix.os == 'linux' && 'ubuntu-latest') || (matrix.os == 'macos' && 'macos-latest') || (matrix.os == 'windows' && 'windows-latest') }}
+    runs-on: ${{ matrix.runs-on || (matrix.os == 'linux' && 'ubuntu-latest') || 'macos-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -336,9 +335,6 @@ jobs:
           - name: macos-x86_64
             artifacts: macos-x86_64
             runs-on: macos-15-intel
-          - name: windows-x86_64
-            artifacts: windows-x86_64
-            runs-on: windows-latest
 
     steps:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -376,8 +372,8 @@ jobs:
         run: |
           ls -lhR dist/
           count=$(find dist/ -maxdepth 1 -type f | wc -l)
-          echo "Found $count files; expected 8 (7 wheels and the sdist)"
-          test "$count" -eq 8
+          echo "Found $count files; expected 7 (6 wheels and the sdist)"
+          test "$count" -eq 7
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
