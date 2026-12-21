@@ -1,4 +1,8 @@
-//! The upstream: an HTTP address, or subprocesses nauth runs.
+//! The upstream nauth forwards to: one fixed HTTP address, or `processes` copies of a command.
+//!
+//! With a command, [`supervise`] starts each copy on a free loopback port, restarts it when it exits (after 1s,
+//! doubling to 30s while it keeps failing), and at shutdown sends SIGTERM, then SIGKILL after [`CHILD_GRACE`].
+//! [`Upstreams::pick`] chooses round-robin among the copies that accept connections.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
@@ -38,6 +42,7 @@ impl Upstreams {
         })
     }
 
+    /// `n` targets on 127.0.0.1 with no port yet. Each is unhealthy until its child accepts a connection.
     fn slots(n: usize) -> Arc<Self> {
         Arc::new(Self {
             targets: (0..n)
@@ -57,6 +62,7 @@ impl Upstreams {
         })
     }
 
+    /// How many targets are accepting connections.
     pub fn healthy(&self) -> usize {
         self.targets.iter().filter(|t| t.healthy.load(Ordering::Acquire)).count()
     }
@@ -77,6 +83,12 @@ pub struct ChildEnv {
 
 /// Starts `processes` copies of `argv` and keeps them running until `shutdown`.
 /// Returns the targets and a handle that resolves once every child has stopped.
+///
+/// # Arguments
+/// * `argv` - the command and its arguments
+/// * `processes` - how many copies to run, each with its own `PORT`
+/// * `env` - the JWKS URL and issuer set in each child's environment
+/// * `shutdown` - when cancelled, each child gets SIGTERM, then SIGKILL after [`CHILD_GRACE`]
 pub fn supervise(
     argv: &[String],
     processes: usize,
@@ -100,6 +112,8 @@ pub fn supervise(
     (ups, done)
 }
 
+/// Runs the child for one slot until `shutdown`. Starts it on a free port, marks the target healthy once the
+/// port accepts a connection, and starts it again when it exits.
 async fn run_slot(slot: usize, argv: &[String], env: &ChildEnv, ups: &Upstreams, shutdown: CancellationToken) {
     let target = &ups.targets[slot];
     let mut delay = Duration::from_secs(1);

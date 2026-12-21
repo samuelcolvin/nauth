@@ -1,4 +1,6 @@
-//! nauth's own HTTP endpoints, under `/.nauth/`, `/.well-known/` and the paths in `[paths]`.
+//! The axum router for nauth's own HTTP endpoints: the JWKS and static files under `/.nauth/`, sign-in and
+//! sign-out, the OAuth server and its `/.well-known/` metadata, the admin API and SCIM.
+//! The handlers are in `login`, `oauth`, `admin` and `scim`, apart from the few short ones defined here.
 
 use std::sync::Arc;
 
@@ -21,16 +23,19 @@ pub struct Shared {
     pub registrations: Arc<crate::oauth::Registrations>,
 }
 
+/// Serves the public signing keys as a JWKS, cacheable for 5 minutes.
 async fn jwks(State(s): State<Shared>) -> Response {
     let mut r = axum::Json(s.auth.signer.jwks().await).into_response();
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
     r
 }
 
+/// A plain-text 404, for a reserved path that matches no route.
 async fn not_found() -> Response {
     crate::server::plain(StatusCode::NOT_FOUND, "not found")
 }
 
+/// Serves `nauth.css`, `theme.css` or `nauth.js` from `/.nauth/static/`; 404 for any other name.
 async fn stylesheet(State(s): State<Shared>, Path(name): Path<String>) -> Response {
     s.pages.stylesheet(&name).unwrap_or_else(|| crate::server::plain(StatusCode::NOT_FOUND, "not found"))
 }
@@ -40,6 +45,7 @@ struct Next {
     next: Option<String>,
 }
 
+/// The sign-in provider named by the `{method}` path segment.
 fn method(name: &str) -> Option<Method> {
     match name {
         "google" => Some(Method::Google),
@@ -48,6 +54,7 @@ fn method(name: &str) -> Option<Method> {
     }
 }
 
+/// Starts sign-in with the provider named in the path; 404 for any other name.
 async fn login_start(State(s): State<Shared>, Path(m): Path<String>, Query(q): Query<Next>) -> Response {
     match method(&m) {
         Some(m) => crate::login::start(&s, m, q.next.as_deref()),
@@ -55,6 +62,7 @@ async fn login_start(State(s): State<Shared>, Path(m): Path<String>, Query(q): Q
     }
 }
 
+/// Handles the provider's redirect back to nauth; 404 for an unknown provider name.
 async fn login_callback(
     State(s): State<Shared>,
     Path(m): Path<String>,
@@ -67,6 +75,8 @@ async fn login_callback(
     }
 }
 
+/// The router for every path nauth answers itself. `server::route` passes it only reserved paths, and one that
+/// matches no route gets a 404.
 pub fn router(shared: Shared) -> Router {
     let crate::config::Paths { login, admin, logout } = shared.config.paths.clone();
     Router::new()

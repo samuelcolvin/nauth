@@ -23,6 +23,7 @@ pub struct Expect<'a> {
     pub leeway: i64,
 }
 
+/// Splits a compact JWT into its header, payload and signature. Fails unless there are exactly three parts.
 fn parts(token: &str) -> Result<[&str; 3], String> {
     let mut it = token.split('.');
     match (it.next(), it.next(), it.next(), it.next()) {
@@ -31,6 +32,7 @@ fn parts(token: &str) -> Result<[&str; 3], String> {
     }
 }
 
+/// Decodes one base64url part as JSON. `what` names the part in the error.
 fn json<T: serde::de::DeserializeOwned>(part: &str, what: &str) -> Result<T, String> {
     let bytes = B64.decode(part).map_err(|_| format!("the {what} is not base64url"))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("the {what}: {e}"))
@@ -41,7 +43,16 @@ pub fn decode_header(token: &str) -> Result<Header, String> {
     json(parts(token)?[0], "header")
 }
 
-/// Checks the signature with the RSA key (`n`, `e`, base64url as in a JWK) and the claims, and returns them.
+/// Verifies an RS256 JWT's signature and claims, and returns the claims.
+///
+/// Fails unless `exp` is in the future, `nbf` (when present) has passed, `iss` and `aud` match `expect`, and `sub`
+/// is a string.
+///
+/// # Arguments
+/// * `token` - the compact JWT
+/// * `n`, `e` - the RSA public key's modulus and exponent, base64url as in a JWK
+/// * `expect` - the accepted issuers, the audience and the clock leeway
+/// * `now` - the current time, in Unix seconds
 pub fn verify(token: &str, n: &str, e: &str, expect: &Expect<'_>, now: i64) -> Result<Value, String> {
     let [h, p, s] = parts(token)?;
     let header: Header = json(h, "header")?;

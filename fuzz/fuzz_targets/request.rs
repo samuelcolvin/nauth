@@ -1,7 +1,8 @@
 #![no_main]
 //! Raw HTTP bytes sent to a running nauth with a recording upstream behind it. Whatever reaches the upstream:
 //! a request with no identity JWT is for a public path however the upstream reads it, no key presented as a
-//! credential gets through (no Authorization, nauth cookie or `auth` parameter, by any common parser), and the JWT, when there is one, was made by nauth.
+//! credential gets through (no Authorization, nauth cookie or `auth` parameter, by any common parser), and the
+//! JWT, when there is one, was made by nauth.
 //!
 //! `@T@`, `@S@` and `@L@` in the input are replaced by a valid token, session and link (for `/doc`). A key the
 //! client puts anywhere else (another header, cookie or parameter) is its own data and is forwarded like any.
@@ -30,6 +31,7 @@ struct World {
     _dir: tempfile::TempDir,
 }
 
+/// The upstream's handler: records the request target and headers in `seen`.
 async fn record(State(seen): State<Seen>, req: Request) -> &'static str {
     let headers = req.headers().iter().map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
     seen.lock().unwrap().push((req.uri().to_string(), headers));
@@ -97,6 +99,7 @@ async fn exchange(addr: std::net::SocketAddr, data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Replaces every occurrence of each marker in `data` with its key.
 fn substitute(data: &[u8], keys: &[(&[u8], String)]) -> Vec<u8> {
     let mut out = data.to_vec();
     for (mark, key) in keys {
@@ -107,6 +110,7 @@ fn substitute(data: &[u8], keys: &[(&[u8], String)]) -> Vec<u8> {
     out
 }
 
+/// Whether `needle` is non-empty and occurs in `hay`.
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
 }

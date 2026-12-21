@@ -1,4 +1,5 @@
-//! Path rules.
+//! Checks on request paths: [`check`] refuses any path that is not already normalised, and [`is_reserved`]
+//! matches the fixed paths nauth answers itself.
 //!
 //! nauth never rewrites a path: a path is either already normal, and then exactly that string is matched and
 //! forwarded, or it is refused with a 400. So nauth and the upstream cannot disagree about which path was asked
@@ -22,6 +23,7 @@ pub enum PathError {
     BadEscape,
 }
 
+/// The value of one ASCII hex digit.
 fn hex(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),

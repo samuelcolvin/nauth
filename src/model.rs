@@ -1,4 +1,5 @@
-//! What is kept in the store.
+//! The records nauth keeps in the object store and the path of each: users, the email index, OAuth clients,
+//! credentials ([`Cred`]), the per-owner index of credentials, and signing keys.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,7 @@ pub fn now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// A `Duration` as whole seconds, saturating at `i64::MAX`.
 pub fn secs(d: std::time::Duration) -> i64 {
     i64::try_from(d.as_secs()).unwrap_or(i64::MAX)
 }
@@ -38,6 +40,7 @@ pub struct User {
 }
 
 impl User {
+    /// The store path of a user's record: `users/<id>.json`.
     pub fn path(id: &str) -> String {
         format!("users/{id}.json")
     }
@@ -50,6 +53,7 @@ pub struct EmailIndex {
 }
 
 impl EmailIndex {
+    /// The store path of an email's index entry: `emails/<hmac>`.
     pub fn path(hmac: &str) -> String {
         format!("emails/{hmac}")
     }
@@ -89,6 +93,7 @@ pub const CLIENT_PREFIX: &str = "nauth_client_";
 pub const CLIENT_KIND: &str = "client";
 
 impl Client {
+    /// The store path of a client's record: `clients/<client_id>.json`.
     pub fn path(client_id: &str) -> String {
         format!("clients/{client_id}.json")
     }
@@ -141,6 +146,7 @@ pub struct Cred {
 }
 
 impl Cred {
+    /// Whether `expires` is set and is at or before `at` (Unix seconds). A record with no `expires` never expires.
     pub fn expired(&self, at: i64) -> bool {
         self.expires.is_some_and(|e| e <= at)
     }
@@ -151,6 +157,7 @@ pub fn index_path(owner: &str, kind: crate::keys::Kind, id: &str) -> String {
     format!("index/{owner}/{}/{id}", kind.as_str())
 }
 
+/// The prefix of every index marker of one user or client: `index/<owner>`.
 pub fn index_prefix(owner: &str) -> String {
     format!("index/{owner}")
 }
@@ -170,6 +177,7 @@ pub struct SigningKey {
 }
 
 impl SigningKey {
+    /// The store path of a signing key's record: `keys/<kid>.json`.
     pub fn path(kid: &str) -> String {
         format!("keys/{kid}.json")
     }

@@ -1,4 +1,9 @@
-//! Signing in with Google or GitHub, sessions, and who may sign up.
+//! Browser sign-in with Google (OpenID Connect) or GitHub (OAuth), and sign-out.
+//!
+//! [`start`] redirects to the provider with a `state`, a nonce and a PKCE challenge, and keeps them in an
+//! encrypted cookie for 10 minutes. [`callback`] exchanges the code and verifies who the person is, and [`admit`]
+//! decides whether they may sign in: an existing active user may, and a new person only as `signup.mode` allows.
+//! A sign-in that succeeds creates a session key and sets it as the `__Host-nauth` cookie.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,12 +32,14 @@ pub enum Method {
 }
 
 impl Method {
+    /// The provider's name as shown to a person.
     fn name(self) -> &'static str {
         match self {
             Method::Google => "Google",
             Method::Github => "GitHub",
         }
     }
+    /// The provider's name in URLs.
     fn slug(self) -> &'static str {
         match self {
             Method::Google => "google",
@@ -79,6 +86,10 @@ pub enum Refused {
 }
 
 /// Decides whether a verified person may sign in, creating them when the sign-up mode allows.
+///
+/// Refuses an email the provider has not verified, an inactive user, and a new person that `signup.mode` does not
+/// admit: `invite` admits none, `domains` only a Google Workspace account in `signup.domains`, and `open` anyone.
+/// An existing user's missing name and picture are filled in from the provider.
 pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> Result<User, Refused> {
     if !v.email_verified {
         return Err(Refused::Unverified(method.name()));
@@ -135,7 +146,9 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
     }
 }
 
-/// Only a path on this site: no scheme, no host, no `//` or `/\` (which browsers read as another host).
+/// Where to go after sign-in: `next` if it is a path on this site, otherwise `/`.
+/// Such a path has no scheme, no host, and no `//` or `/\` (which browsers read as another host), and is not one
+/// of nauth's own pages, apart from the OAuth consent step.
 pub fn safe_next(next: Option<&str>, paths: &crate::config::Paths) -> String {
     let Some(n) = next else { return "/".into() };
     let path = n.split(['?', '#']).next().unwrap_or("");
@@ -157,12 +170,14 @@ pub fn same_origin(h: &HeaderMap, origin: &str) -> bool {
     }
 }
 
+/// A `Set-Cookie` value with `Path=/; Secure; HttpOnly; SameSite=Lax`. A `max_age` of 0 deletes the cookie.
 pub fn cookie(name: &str, value: &str, max_age: i64) -> HeaderValue {
     let v = format!("{name}={value}; Max-Age={max_age}; Path=/; Secure; HttpOnly; SameSite=Lax");
     HeaderValue::from_str(&v)
         .unwrap_or_else(|_| HeaderValue::from_static("__Host-nauth-invalid=; Max-Age=0; Path=/; Secure"))
 }
 
+/// The value of the first cookie called `name`.
 fn read_cookie(h: &HeaderMap, name: &str) -> Option<String> {
     h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|p| {
         let (k, v) = p.split_once('=')?;
@@ -170,6 +185,7 @@ fn read_cookie(h: &HeaderMap, name: &str) -> Option<String> {
     })
 }
 
+/// A 302 to `to` with `Cache-Control: no-store`.
 fn redirect(to: &str) -> Response<Body> {
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::FOUND;
@@ -180,6 +196,7 @@ fn redirect(to: &str) -> Response<Body> {
     r
 }
 
+/// `base` with `params` appended as a form-encoded query.
 fn form_url(base: &str, params: &[(&str, &str)]) -> String {
     let mut u = url::Url::parse(base).map_or_else(|_| base.to_string(), |u| u.to_string());
     let q = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(params).finish();
@@ -194,10 +211,13 @@ pub struct GoogleKeys {
 }
 
 impl GoogleKeys {
+    /// An empty set of keys. The keys are fetched on first use.
     pub fn new() -> Self {
         Self { keys: RwLock::new((Vec::new(), None)) }
     }
 
+    /// The JWK with that `kid`. Fetches `url` if the key is not among those held, unless `url` was fetched in the
+    /// last minute.
     async fn find(&self, http: &reqwest::Client, url: &str, kid: &str) -> Result<serde_json::Value, String> {
         let fresh = {
             let k = self.keys.read().await;
@@ -238,11 +258,13 @@ pub struct Login {
 }
 
 impl Login {
+    /// The state sign-in needs: the outbound HTTP client and Google's keys.
     pub fn new(http: reqwest::Client) -> Self {
         Self { http, google_keys: GoogleKeys::new() }
     }
 }
 
+/// The configuration of a sign-in method, or `None` if it is not configured.
 fn provider(config: &Config, m: Method) -> Option<&Provider> {
     match m {
         Method::Google => config.google.as_ref(),
@@ -266,6 +288,7 @@ pub async fn page(State(s): State<Shared>, Query(q): Query<NextQuery>, headers: 
     login_page(&s, &next, None, StatusCode::OK)
 }
 
+/// The sign-in page, with a link for each configured provider and an optional message.
 fn login_page(s: &Shared, next: &str, message: Option<&str>, status: StatusCode) -> Response<Body> {
     let providers: Vec<_> = [Method::Google, Method::Github]
         .into_iter()
@@ -278,7 +301,8 @@ fn login_page(s: &Shared, next: &str, message: Option<&str>, status: StatusCode)
     s.pages.page(status, "login.html", minijinja::context! { providers => minijinja::Value::from(minijinja::value::Serde(providers)), message => message.unwrap_or("") })
 }
 
-/// `GET {paths.login}/{google,github}`: off to the provider.
+/// `GET {paths.login}/{google,github}`: redirects to the provider's authorization page.
+/// The `state`, the nonce, the PKCE verifier and `next` are set in an encrypted cookie that lasts 10 minutes.
 pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
     let Some(p) = provider(&s.config, method) else {
         return s.pages.error(StatusCode::NOT_FOUND, "Not available", "That sign-in method is not configured.");
@@ -335,7 +359,8 @@ pub struct Callback {
     error: Option<String>,
 }
 
-/// `GET {paths.login}/{google,github}/callback`.
+/// `GET {paths.login}/{google,github}/callback`: finishes the sign-in, and deletes the sign-in cookie whether or
+/// not it succeeded.
 pub async fn callback(s: &Shared, method: Method, q: Callback, headers: &HeaderMap) -> Response<Body> {
     let mut resp = callback_inner(s, method, q, headers).await;
     // the sign-in state is used once, whatever happened
@@ -343,6 +368,8 @@ pub async fn callback(s: &Shared, method: Method, q: Callback, headers: &HeaderM
     resp
 }
 
+/// Checks the sign-in cookie against `state`, exchanges the code, verifies the person, admits them, creates a
+/// session and redirects to `next` with the session cookie. Any failure gives an error page instead.
 async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &HeaderMap) -> Response<Body> {
     let bad = |msg: &str| s.pages.error(StatusCode::BAD_REQUEST, "Sign-in failed", msg);
     let Some(p) = provider(&s.config, method) else { return bad("That sign-in method is not configured.") };
@@ -430,6 +457,8 @@ struct TokenResponse {
     error: Option<String>,
 }
 
+/// Exchanges an authorization code for tokens at the provider's token endpoint, sending the client secret and
+/// the PKCE verifier.
 async fn exchange(
     s: &Shared,
     p: &Provider,
@@ -475,6 +504,8 @@ struct GoogleClaims {
     picture: Option<String>,
 }
 
+/// Verifies a Google sign-in. Exchanges the code, then checks the ID token: its signature against Google's
+/// keys, its issuer, audience and expiry, and its nonce against the one in the sign-in cookie.
 async fn google(
     s: &Shared,
     p: &Provider,
@@ -524,6 +555,8 @@ struct GithubUser {
     avatar_url: Option<String>,
 }
 
+/// Verifies a GitHub sign-in. Exchanges the code, then reads the account's primary email from `/user/emails`,
+/// and the name and avatar from `/user`.
 async fn github(
     s: &Shared,
     p: &Provider,
@@ -568,7 +601,8 @@ async fn github(
     })
 }
 
-/// `POST {paths.logout}`.
+/// `POST {paths.logout}`: revokes the session in the cookie, deletes the cookie and shows the signed-out page.
+/// 403 unless the request comes from one of this site's own pages.
 pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Body> {
     if !same_origin(&headers, &s.config.site.origin) {
         return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", "Signing out must come from this site.");
@@ -588,6 +622,7 @@ pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Bod
     r
 }
 
+/// A [`Login`] in an `Arc`, as [`crate::endpoints::Shared`] holds it.
 pub fn shared_login(http: reqwest::Client) -> Arc<Login> {
     Arc::new(Login::new(http))
 }

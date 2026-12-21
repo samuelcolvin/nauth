@@ -1,4 +1,6 @@
-//! Outbound TLS uses the operating system's trust store, never a bundled list.
+//! Outbound TLS: the start-up check that the operating system's certificate store is not empty, and the
+//! `reqwest` client used for Google, GitHub and other outbound requests.
+//! Certificates come from the system store, never from a list compiled into the binary.
 
 /// Fails with a clear message when the system store is empty, as in a minimal container image. Without this,
 /// building any HTTPS client panics ("No CA certificates were loaded from the system").

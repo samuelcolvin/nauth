@@ -1,4 +1,9 @@
-//! What nauth changes on the way to the upstream and back.
+//! Header and query rewriting between the client and the upstream.
+//!
+//! [`to_upstream`] removes hop-by-hop headers, `Authorization`, nauth's cookies and every forwarding or override
+//! header a client could have set, then adds `X-Forwarded-*`, the identity JWT and `traceparent`.
+//! [`to_client`] removes hop-by-hop headers and any `Set-Cookie` for one of nauth's cookies from the response.
+//! [`split_auth_param`] takes the `auth` parameter out of the query.
 
 use std::net::SocketAddr;
 
@@ -36,6 +41,7 @@ const HOP_BY_HOP: [&str; 8] = [
     "proxy-authorization",
 ];
 
+/// Removes the headers in [`HOP_BY_HOP`] and every header named in `Connection`.
 fn remove_hop_by_hop(headers: &mut HeaderMap) {
     // headers named in Connection are hop-by-hop too
     let named: Vec<HeaderName> = headers
@@ -135,6 +141,11 @@ pub struct Forwarding<'a> {
 }
 
 /// Rewrites a client's request headers for the upstream.
+///
+/// Removes hop-by-hop headers, `Authorization`, nauth's cookies, and the headers only nauth or a proxy sets:
+/// `Forwarded`, `X-Forwarded-*`, the identity header, `traceparent`, `tracestate`, those in `OVERRIDES` and any
+/// name with an underscore. Then sets `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For`, and the
+/// identity JWT and `traceparent` when `f` has them.
 pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     remove_hop_by_hop(headers);
     // may hold a nauth key the upstream must never see
@@ -186,7 +197,8 @@ pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     }
 }
 
-/// Rewrites the upstream's response headers for the client.
+/// Rewrites the upstream's response headers for the client: removes hop-by-hop headers and any `Set-Cookie`
+/// whose name is one of nauth's. With `websocket`, sets `Connection: upgrade` and `Upgrade: websocket` for the 101.
 pub fn to_client(headers: &mut HeaderMap, websocket: bool) {
     remove_hop_by_hop(headers);
     if websocket {

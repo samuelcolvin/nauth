@@ -1,4 +1,9 @@
-//! The listener and the per-request flow.
+//! The HTTP listener and the steps every request goes through.
+//!
+//! [`serve`] accepts HTTP/1 and HTTP/2 connections until shutdown, then waits up to [`DRAIN`] for requests in
+//! flight. [`handle`] applies the concurrency limit, the header size limit and the body idle timeout, and checks
+//! the path and the host. A reserved path then goes to nauth's own router, and any other path to
+//! [`crate::auth::Auth::proxy`].
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -36,12 +41,14 @@ pub struct App {
 }
 
 impl App {
+    /// Builds the app. `limits.concurrency` in `config` sets how many requests may be in flight at once.
     pub fn new(config: Config, proxy: Proxy, router: axum::Router, auth: Arc<crate::auth::Auth>) -> Self {
         let limit = Arc::new(Semaphore::new(config.limits.concurrency));
         Self { config, proxy, router, auth, limit }
     }
 }
 
+/// A plain-text response from nauth with `Cache-Control: no-store`. A newline is appended to `msg`.
 pub fn plain(status: StatusCode, msg: &str) -> Response<Body> {
     let mut r = Response::new(Body::from(format!("{msg}\n")));
     *r.status_mut() = status;
@@ -59,6 +66,9 @@ fn requested_host<B>(req: &Request<B>) -> Option<&str> {
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub SocketAddr);
 
+/// Handles one request from `peer`; every connection calls this for each request.
+/// Returns 503 when `limits.concurrency` requests are already in flight. Opens the `request` span, and continues
+/// the caller's trace when `tracing.incoming_traceparent = "respect"`.
 pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
     let Ok(permit) = app.limit.clone().try_acquire_owned() else {
         return plain(StatusCode::SERVICE_UNAVAILABLE, "too many concurrent requests");
@@ -92,7 +102,9 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> 
     resp.map(|b| Body::new(Held { inner: b, _permit: permit }))
 }
 
-/// Refuses header blocks over the limit (hyper's own buffer limit is not exact, and HTTP/2 counts differently).
+/// Refuses a request with both `Content-Length` and `Transfer-Encoding`, with more than one `Host` header, or
+/// whose headers and target are larger than `header_bytes` (hyper's own buffer limit is not exact, and HTTP/2
+/// counts differently). `None` means the request passes.
 fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Body>> {
     // hyper itself refuses conflicting Content-Lengths and bad chunking, and resolves Content-Length with
     // Transfer-Encoding as RFC 9112 6.3 allows (chunked, then close); any pair it lets through is refused here
@@ -112,6 +124,9 @@ fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Bo
     None
 }
 
+/// Checks the path and the host, then sends a reserved path to nauth's router and any other path to
+/// [`crate::auth::Auth::proxy`]. The JWKS is served whatever the host, because a subprocess fetches it from
+/// nauth's loopback address.
 async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response<Body> {
     let path = req.uri().path().to_string();
     if let Err(e) = crate::path::check(&path) {
@@ -132,7 +147,14 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
     app.auth.clone().proxy(app, req, peer).await
 }
 
-/// Forwards a request that has passed the checks.
+/// Forwards a request that has passed the checks, with the site's scheme and host and the current span's
+/// `traceparent`.
+///
+/// # Arguments
+/// * `peer` - the client's address, sent as `X-Forwarded-For`
+/// * `path_and_query` - the target to send, with any `auth` parameter already removed
+/// * `jwt` - the identity JWT, or `None` for an anonymous request to a public path
+/// * `recheck` - called every minute while the response is open; the response ends when it returns false
 pub async fn forward(
     app: &App,
     req: Request<Body>,

@@ -1,4 +1,8 @@
 //! SCIM 2.0 users (RFC 7643, RFC 7644) under `{paths.admin}/scim/v2/`, `/auth/admin/scim/v2/` by default.
+//!
+//! An identity provider uses these endpoints to create, list, replace, deactivate and delete nauth's users.
+//! Only the `User` resource is implemented. The one filter is `userName eq "..."`, and `PATCH` changes only
+//! `active`. Every endpoint requires an access token with the `nauth:admin` scope.
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
@@ -19,6 +23,7 @@ const LIST_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
 const PATCH_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 const MAX_RESULTS: usize = 200;
 
+/// A JSON response with the `application/scim+json` content type and `Cache-Control: no-store`.
 fn scim(status: StatusCode, v: &Value) -> R {
     let mut r = (status, axum::Json(v)).into_response();
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/scim+json"));
@@ -26,6 +31,7 @@ fn scim(status: StatusCode, v: &Value) -> R {
     r
 }
 
+/// A SCIM error body (RFC 7644 section 3.12). `scim_type` is its `scimType`, such as `uniqueness`.
 fn scim_error(status: StatusCode, detail: &str, scim_type: Option<&str>) -> R {
     let mut v = json!({"schemas": [ERROR_SCHEMA], "status": status.as_u16().to_string(), "detail": detail});
     if let Some(t) = scim_type {
@@ -34,6 +40,8 @@ fn scim_error(status: StatusCode, detail: &str, scim_type: Option<&str>) -> R {
     scim(status, &v)
 }
 
+/// The SCIM error for a failed operation: 404, 409 `uniqueness`, 400 `invalidValue`, or a 500 with the cause
+/// logged for a store or crypto error.
 fn op_error(e: &OpError) -> R {
     match e {
         OpError::NotFound(_) => scim_error(StatusCode::NOT_FOUND, &e.to_string(), None),
@@ -68,6 +76,7 @@ fn scim_url(s: &Shared, rest: &str) -> String {
     s.config.site.url(&format!("{}/scim/v2{rest}", s.config.paths.admin))
 }
 
+/// A user as a SCIM `User` resource. `userName` and the one entry in `emails` are both the user's email.
 fn resource(s: &Shared, u: &User) -> Value {
     let mut name = json!({});
     if let Some(n) = &u.name {
@@ -104,6 +113,7 @@ fn resource(s: &Shared, u: &User) -> Value {
     v
 }
 
+/// Requires an access token with `nauth:admin`. The error is a 401 in SCIM's error format.
 async fn admin(s: &Shared, h: &HeaderMap) -> Result<(), R> {
     match crate::admin::caller(s, h, &[SCOPE_ADMIN]).await {
         Ok(_) => Ok(()),
@@ -134,6 +144,7 @@ struct Fields {
     active: Option<bool>,
 }
 
+/// A JSON boolean, or the string `true` or `false` in any case.
 fn as_bool(v: &Value) -> Option<bool> {
     // some identity providers send "True" and "False" as strings
     match v {
@@ -144,6 +155,9 @@ fn as_bool(v: &Value) -> Option<bool> {
     }
 }
 
+/// Reads the attributes nauth keeps from a SCIM user body. The email is `userName`, or else the primary or
+/// first entry of `emails`. The name is `name.formatted`, or else `displayName`, or else the given and family
+/// names joined.
 fn fields(b: &Value) -> Fields {
     let s = |v: &Value| v.as_str().map(str::to_string).filter(|x| !x.trim().is_empty());
     let email = s(&b["userName"]).or_else(|| {
@@ -168,6 +182,7 @@ fn fields(b: &Value) -> Fields {
     }
 }
 
+/// Parses a request body, which must be a JSON object. The error is a 400 `invalidSyntax` response.
 fn body_json(body: &[u8]) -> Result<Value, R> {
     match serde_json::from_slice::<Value>(body) {
         Ok(v @ Value::Object(_)) => Ok(v),
@@ -195,6 +210,8 @@ fn parse_filter(f: &str) -> Option<String> {
     serde_json::from_str::<String>(&format!("\"{inner}\"")).ok()
 }
 
+/// `GET Users`: every user sorted by email, or the one matching `filter`. `startIndex` is 1-based, and `count` is
+/// capped at 200.
 pub async fn list(State(s): State<Shared>, h: HeaderMap, Query(q): Query<ListQuery>) -> R {
     guard!(s, h);
     let users = match &q.filter {
@@ -226,6 +243,7 @@ pub async fn list(State(s): State<Shared>, h: HeaderMap, Query(q): Query<ListQue
     )
 }
 
+/// `GET Users/{id}`: one user, or 404.
 pub async fn get_user(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> R {
     guard!(s, h);
     match s.auth.ops.user(&id).await {
@@ -235,6 +253,7 @@ pub async fn get_user(State(s): State<Shared>, h: HeaderMap, Path(id): Path<Stri
     }
 }
 
+/// `POST Users`: creates a user, active unless the body says otherwise. 409 if the email is taken.
 pub async fn create(State(s): State<Shared>, h: HeaderMap, body: Bytes) -> R {
     guard!(s, h);
     let b = match body_json(&body) {
@@ -266,6 +285,8 @@ pub async fn create(State(s): State<Shared>, h: HeaderMap, body: Bytes) -> R {
     }
 }
 
+/// `PUT Users/{id}`: sets every attribute nauth keeps from the body. An attribute the body leaves out is cleared,
+/// and `active` defaults to true.
 pub async fn replace(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>, body: Bytes) -> R {
     guard!(s, h);
     let b = match body_json(&body) {
@@ -346,6 +367,7 @@ pub async fn patch(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>
     r.map_or_else(|e| op_error(&e), |u| scim(StatusCode::OK, &resource(&s, &u)))
 }
 
+/// `DELETE Users/{id}`: deletes the user and revokes every key they hold.
 pub async fn delete(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> R {
     guard!(s, h);
     match s.auth.ops.delete_user(&id).await {
@@ -354,6 +376,8 @@ pub async fn delete(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String
     }
 }
 
+/// `GET ServiceProviderConfig`: says that PATCH and filtering are supported, and bulk, sort, ETags and password
+/// change are not.
 pub async fn service_provider_config(State(s): State<Shared>, h: HeaderMap) -> R {
     guard!(s, h);
     scim(
@@ -377,6 +401,7 @@ pub async fn service_provider_config(State(s): State<Shared>, h: HeaderMap) -> R
     )
 }
 
+/// `GET ResourceTypes`: the one resource type, `User`.
 pub async fn resource_types(State(s): State<Shared>, h: HeaderMap) -> R {
     guard!(s, h);
     let user = json!({
@@ -390,6 +415,7 @@ pub async fn resource_types(State(s): State<Shared>, h: HeaderMap) -> R {
     )
 }
 
+/// `GET Schemas`: the `User` schema with the attributes nauth keeps.
 pub async fn schemas(State(s): State<Shared>, h: HeaderMap) -> R {
     guard!(s, h);
     let attr = |name: &str, kind: &str, required: bool, unique: &str| {

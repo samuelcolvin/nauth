@@ -1,5 +1,7 @@
-//! The operations on nauth's state. The CLI and the HTTP admin API both call these, so neither can do anything
-//! the other cannot.
+//! Operations on the records in the store: creating, listing, changing and deleting users, credentials (bearer
+//! tokens, sessions, links) and OAuth clients.
+//!
+//! The CLI and the HTTP admin API both call these, so neither can do anything the other cannot.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,6 +69,7 @@ pub struct CredInfo {
 }
 
 impl CredInfo {
+    /// Copies the fields of a record that may be listed. `id` is the key's id, which the record does not hold.
     fn new(id: &str, c: &Cred) -> Self {
         Self {
             kind: c.kind.clone(),
@@ -85,6 +88,8 @@ impl CredInfo {
     }
 }
 
+/// Trims and ASCII-lowercases an email address and checks its form: at most 254 characters, one `@`, a non-empty
+/// local part, a domain with a dot, and no whitespace, control character, `<`, `>` or `"`.
 pub fn normalise_email(email: &str) -> Result<String, OpError> {
     // ASCII only: Unicode lowercasing maps distinct addresses together (the Kelvin sign K to k, for one)
     let e = email.trim().to_ascii_lowercase();
@@ -108,12 +113,14 @@ pub struct NewUser {
 }
 
 impl Ops {
+    /// Operations on `store`, using the keys derived from `NAUTH_SECRET`.
     pub fn new(store: Store, secrets: Arc<Secrets>) -> Self {
         Self { store, secrets }
     }
 
     // ---- users ----
 
+    /// The user with that id. `None` if there is none, or if `id` is not a UUID.
     pub async fn user(&self, id: &str) -> Result<Option<User>, OpError> {
         if uuid::Uuid::parse_str(id).is_err() {
             return Ok(None);
@@ -121,6 +128,7 @@ impl Ops {
         Ok(self.store.get(&User::path(id)).await?)
     }
 
+    /// The user with that email, found through the email index. `None` if there is none, or the address is not valid.
     pub async fn user_by_email(&self, email: &str) -> Result<Option<User>, OpError> {
         let Ok(email) = normalise_email(email) else { return Ok(None) };
         let Some(ix) = self.store.get::<EmailIndex>(&EmailIndex::path(&self.secrets.email_index(&email))).await? else {
@@ -135,6 +143,7 @@ impl Ops {
         u.ok_or_else(|| OpError::NotFound(format!("user {who}")))
     }
 
+    /// Creates a user with a new UUIDv7 id. Fails with `Conflict` if another user has the email.
     pub async fn create_user(&self, new: NewUser) -> Result<User, OpError> {
         let email = normalise_email(&new.email)?;
         let id = uuid::Uuid::now_v7().to_string();
@@ -180,6 +189,7 @@ impl Ops {
         Ok(user)
     }
 
+    /// Every user, sorted by email.
     pub async fn list_users(&self) -> Result<Vec<User>, OpError> {
         let mut users: Vec<User> = self.store.list_records("users").await?;
         users.sort_by(|a, b| a.email.cmp(&b.email));
@@ -187,6 +197,8 @@ impl Ops {
     }
 
     /// Changes a user, refusing to overwrite a concurrent change. Moving to an email that is taken is a conflict.
+    /// `change` edits the record; a change it makes to `id` is discarded. Making the user inactive revokes every key
+    /// they hold.
     pub async fn update_user<F>(&self, id: &str, change: F) -> Result<User, OpError>
     where
         F: FnOnce(&mut User) -> Result<(), OpError>,
@@ -224,6 +236,7 @@ impl Ops {
         Ok(user)
     }
 
+    /// Deletes a user: revokes every key they hold, then deletes the record and the email index entry.
     pub async fn delete_user(&self, id: &str) -> Result<(), OpError> {
         let Some(user) = self.user(id).await? else { return Err(OpError::NotFound(format!("user {id}"))) };
         self.revoke_all(&user.id).await?;
@@ -237,7 +250,13 @@ impl Ops {
 
     // ---- credentials ----
 
-    /// Creates a key for `owner` (a user id or a client id) and its index marker.
+    /// Creates a key and stores its record, with an index marker under each of the user, the client and the refresh
+    /// chain named in `cred`.
+    ///
+    /// # Arguments
+    /// * `kind` - the kind of key
+    /// * `cred` - the record's fields; `kind`, `hash`, `created` and `expires` are set here
+    /// * `ttl` - how long the key is valid, or `None` for a key that does not expire
     pub async fn issue(&self, kind: Kind, mut cred: Cred, ttl: Option<Duration>) -> Result<Key, OpError> {
         let key = Key::generate(kind, &self.secrets)?;
         cred.kind = kind.as_str().to_string();
@@ -254,6 +273,8 @@ impl Ops {
         Ok(key)
     }
 
+    /// Deletes a key's record and its index markers. Returns false if `id` was not issued under this `NAUTH_SECRET`,
+    /// or the record is already gone.
     pub async fn revoke(&self, kind: Kind, id: &str) -> Result<bool, OpError> {
         if !self.secrets.id_issued(kind.as_str(), id) {
             return Ok(false);
@@ -306,6 +327,8 @@ impl Ops {
 
     // ---- static bearer tokens ----
 
+    /// Creates a bearer token for a user, given by id or email. `name` must not be empty, and a `ttl` of `None` gives
+    /// a token that does not expire. The returned `key` is the only copy of the secret.
     pub async fn create_token(
         &self,
         user: &str,
@@ -322,6 +345,7 @@ impl Ops {
         Ok(Created { key: key.reveal().to_string(), record: CredInfo::new(&key.id, &rec) })
     }
 
+    /// Every bearer token, or only those of one user (an id or an email), oldest first.
     pub async fn list_tokens(&self, user: Option<&str>) -> Result<Vec<CredInfo>, OpError> {
         match user {
             Some(u) => {
@@ -347,6 +371,17 @@ impl Ops {
 
     // ---- temporary links ----
 
+    /// Creates a link: a key that, sent as the `auth` query parameter, authenticates as `user` on one path.
+    ///
+    /// # Arguments
+    /// * `user` - the id or email of an active user
+    /// * `path` - the path the link is for, which may not be one of nauth's own
+    /// * `prefix` - also allow every path under `path`
+    /// * `methods` - the HTTP methods allowed; empty means GET and HEAD
+    /// * `ttl` - how long the link is valid: more than zero and at most `max`
+    /// * `max` - `lifetimes.link_max`
+    /// * `paths` - the configured `[paths]`, used to refuse a reserved `path`
+    /// * `data` - JSON given to the upstream in the `nauth_link` claim, at most 4 KiB
     #[allow(clippy::too_many_arguments)]
     pub async fn create_link(
         &self,
@@ -384,6 +419,7 @@ impl Ops {
         Ok(Created { key: key.reveal().to_string(), record: CredInfo::new(&key.id, &rec) })
     }
 
+    /// Every link, or only those of one user (an id or an email), oldest first.
     pub async fn list_links(&self, user: Option<&str>) -> Result<Vec<CredInfo>, OpError> {
         match user {
             Some(u) => {
@@ -394,6 +430,7 @@ impl Ops {
         }
     }
 
+    /// Every credential of one kind, oldest first, from a listing of `cred/<kind>/`.
     async fn list_kind(&self, kind: Kind) -> Result<Vec<CredInfo>, OpError> {
         let mut out = Vec::new();
         for p in self.store.list(&format!("cred/{}", kind.as_str())).await? {
@@ -409,6 +446,7 @@ impl Ops {
 
     // ---- clients ----
 
+    /// The client with that id. `None` if there is none, or if the id was not issued under this `NAUTH_SECRET`.
     pub async fn client(&self, client_id: &str) -> Result<Option<Client>, OpError> {
         if !Client::id_part(client_id).is_some_and(|id| self.secrets.id_issued(CLIENT_KIND, id)) {
             return Ok(None);
@@ -416,7 +454,8 @@ impl Ops {
         Ok(self.store.get(&Client::path(client_id)).await?)
     }
 
-    /// Creates a confidential client with a secret, shown once.
+    /// Creates a confidential client with a secret, shown once. `scopes` may hold only `nauth:admin` and
+    /// `nauth:links`, and an admin's name must not be that of another admin.
     pub async fn create_client(
         &self,
         kind: ClientKind,
@@ -453,6 +492,7 @@ impl Ops {
         Ok(Created { key: secret.reveal().to_string(), record: client })
     }
 
+    /// Whether `secret` is the client's secret. Always false for a dynamic client, which has none.
     pub fn client_secret_ok(&self, client: &Client, secret: &str) -> bool {
         // only something in nauth's own format is checked at all
         Key::parse(secret).is_some_and(|k| k.kind == Kind::Secret)
@@ -462,12 +502,14 @@ impl Ops {
                 .is_some_and(|h| self.secrets.verify_secret(Kind::Secret.as_str(), &client.client_id, secret, h))
     }
 
+    /// Every client of every kind, oldest first.
     pub async fn list_clients(&self) -> Result<Vec<Client>, OpError> {
         let mut c: Vec<Client> = self.store.list_records("clients").await?;
         c.sort_by_key(|c| c.created);
         Ok(c)
     }
 
+    /// Deletes a client and revokes every key issued to it. `NotFound` if there is no such client.
     pub async fn delete_client(&self, client_id: &str) -> Result<(), OpError> {
         if self.client(client_id).await?.is_none() {
             return Err(OpError::NotFound(format!("client {client_id}")));
@@ -477,6 +519,7 @@ impl Ops {
         Ok(())
     }
 
+    /// The admin client with that name or client id.
     pub async fn find_admin(&self, name: &str) -> Result<Client, OpError> {
         self.list_clients()
             .await?

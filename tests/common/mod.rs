@@ -1,4 +1,5 @@
-//! A real nauth in front of a test upstream.
+//! Shared by the integration tests: a test upstream, and a real nauth started in front of it on a loopback
+//! port with a `file://` store in a temporary directory.
 
 #![allow(dead_code)]
 
@@ -85,6 +86,7 @@ pub struct Nauth {
 }
 
 impl Nauth {
+    /// The absolute URL of `path` on this nauth.
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.origin)
     }
@@ -96,15 +98,15 @@ impl Nauth {
         nauth::ops::Ops::new(store, std::sync::Arc::new(nauth::crypto::Secrets::new(&self.env_secret).unwrap()))
     }
 
+    /// Cancels the server and waits up to 40 seconds for it to stop, which covers the 30 second drain.
     pub async fn shutdown(self) {
         self.stop.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(40), self.done).await;
     }
 }
 
-/// Starts nauth with `extra` TOML appended to a config whose site is its own loopback address.
-/// `upstream` is the `[upstream]` table's body.
 /// nauth with every path public, for tests of the proxy itself.
+/// `upstream` is the body of the `[upstream]` table, and `extra` is TOML appended to the config.
 pub async fn nauth(upstream: &str, extra: &str) -> Nauth {
     nauth_with(upstream, &["/"], extra, BTreeMap::new()).await
 }
@@ -122,6 +124,13 @@ fn log_to_test_output() {
         .try_init();
 }
 
+/// Starts nauth on a free loopback port, with that address as its site, and waits until it serves its JWKS.
+///
+/// # Arguments
+/// * `upstream` - the body of the `[upstream]` table, such as `url = "http://127.0.0.1:9000"`
+/// * `public` - `site.public_paths`
+/// * `extra` - TOML appended to the config
+/// * `env` - the `NAUTH_*` variables; `NAUTH_SECRET` is set to [`SECRET`] unless given
 pub async fn nauth_with(upstream: &str, public: &[&str], extra: &str, mut env: BTreeMap<String, String>) -> Nauth {
     log_to_test_output();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -151,10 +160,12 @@ pub async fn nauth_with(upstream: &str, public: &[&str], extra: &str, mut env: B
     Nauth { addr, origin, stop, done, dir, env_secret: SECRET.into() }
 }
 
+/// nauth with every path public in front of an upstream at `upstream_addr`.
 pub async fn nauth_for(upstream_addr: SocketAddr) -> Nauth {
     nauth(&format!("url = \"http://{upstream_addr}\""), "").await
 }
 
+/// An HTTP client that does not follow redirects, so a test sees nauth's own 302.
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap()
 }
@@ -168,6 +179,7 @@ pub async fn raw(addr: SocketAddr, request: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The first line of a raw HTTP response, such as `HTTP/1.1 400 Bad Request`.
 pub fn status_line(resp: &str) -> &str {
     resp.lines().next().unwrap_or("")
 }

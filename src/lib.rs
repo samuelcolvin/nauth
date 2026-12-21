@@ -1,4 +1,7 @@
-//! nauth: an identity-aware reverse proxy. See `README.md`.
+//! nauth: a reverse proxy that signs people in with Google or GitHub, checks bearer tokens and OAuth 2.1 access
+//! tokens, and forwards each request to the upstream with a signed identity JWT.
+//!
+//! The binary is [`cli::main`]. `README.md` describes the configuration and the HTTP endpoints.
 
 pub mod admin;
 pub mod auth;

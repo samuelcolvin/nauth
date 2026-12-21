@@ -1,4 +1,8 @@
-//! Forwarding to the upstream: bodies stream both ways, WebSockets are spliced.
+//! Forwards a request to the upstream over HTTP/1.1 and returns the response.
+//!
+//! Request and response bodies are streamed, not buffered. For a WebSocket upgrade the client gets the
+//! upstream's 101 and bytes are then copied between the two connections. A streamed response or WebSocket is
+//! closed when its credential stops being valid, which is checked every [`RECHECK_EVERY`].
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -42,6 +46,7 @@ pub struct Outgoing<'a> {
     pub recheck: Option<Recheck>,
 }
 
+/// A plain-text error response from nauth itself, not from the upstream.
 fn error(status: StatusCode, msg: &'static str) -> Response<Body> {
     let mut r = Response::new(Body::from(msg));
     *r.status_mut() = status;
@@ -50,6 +55,7 @@ fn error(status: StatusCode, msg: &'static str) -> Response<Body> {
 }
 
 impl Proxy {
+    /// A proxy to `upstreams`. `timeout` bounds the wait for the upstream's response headers, not for the body.
     pub fn new(upstreams: Arc<Upstreams>, timeout: Duration) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
@@ -58,10 +64,15 @@ impl Proxy {
         Self { client, upstreams, timeout }
     }
 
+    /// The targets this proxy forwards to.
     pub fn upstreams(&self) -> &Arc<Upstreams> {
         &self.upstreams
     }
 
+    /// Sends `req` to the next healthy target and returns its response. [`headers::to_upstream`] rewrites the
+    /// request headers and [`headers::to_client`] the response headers.
+    /// Returns 503 when no target is healthy, 504 when the upstream does not answer in time and 502 when the
+    /// request fails.
     pub async fn forward(&self, mut req: Request<Body>, out: Outgoing<'_>) -> Response<Body> {
         let Some(authority) = self.upstreams.pick() else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "no upstream is available\n");
@@ -176,6 +187,7 @@ struct Rechecked {
 }
 
 impl Rechecked {
+    /// Wraps `inner` and starts a task that calls `recheck` every [`RECHECK_EVERY`]. Dropping the body stops the task.
     fn new(inner: Body, recheck: Recheck) -> Self {
         let cancelled = CancellationToken::new();
         let done = CancellationToken::new();

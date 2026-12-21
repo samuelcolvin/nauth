@@ -1,4 +1,6 @@
-//! Keys derived from `NAUTH_SECRET` and the operations that use them.
+//! Keys derived from `NAUTH_SECRET` with HKDF, and the operations that use them: hashing the secret part of a
+//! key, tagging ids, indexing emails by HMAC, and encrypting signing keys and sign-in state with AES-256-GCM.
+//! Also random bytes, the PKCE challenge and constant-time string comparison.
 //!
 //! Every primitive comes from `aws-lc-rs`; nothing cryptographic is written here.
 
@@ -44,6 +46,7 @@ impl hkdf::KeyType for Len32 {
     }
 }
 
+/// Expands the HKDF pseudorandom key to 32 bytes for `label`. Each label gives an independent key.
 fn derive(prk: &hkdf::Prk, label: &'static [u8]) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
     let info = [label];
     let okm = prk.expand(&info, Len32).map_err(|_| CryptoError::Derive)?;
@@ -52,6 +55,7 @@ fn derive(prk: &hkdf::Prk, label: &'static [u8]) -> Result<Zeroizing<[u8; 32]>, 
     Ok(out)
 }
 
+/// An AES-256-GCM key from 32 bytes.
 fn aead_key(bytes: &[u8; 32]) -> Result<aead::LessSafeKey, CryptoError> {
     let k = aead::UnboundKey::new(&aead::AES_256_GCM, bytes).map_err(|_| CryptoError::Derive)?;
     Ok(aead::LessSafeKey::new(k))
@@ -66,6 +70,7 @@ pub enum Purpose {
 }
 
 impl Secrets {
+    /// Derives the five keys from `root` (`NAUTH_SECRET`) with HKDF-SHA-256 and the salt `nauth v1`.
     pub fn new(root: &str) -> Result<Self, CryptoError> {
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"nauth v1");
         let prk = salt.extract(root.as_bytes());
@@ -99,6 +104,7 @@ impl Secrets {
         hmac::verify(&self.hash, format!("{kind}:{id}:{secret}").as_bytes(), &stored).is_ok()
     }
 
+    /// The first 8 bytes of `HMAC-SHA-256(id_tag_key, kind || 0 || random)`.
     fn tag(&self, kind: &str, random: &[u8]) -> [u8; ID_TAG] {
         let mut msg = Vec::with_capacity(kind.len() + 1 + random.len());
         msg.extend_from_slice(kind.as_bytes());
@@ -136,6 +142,7 @@ impl Secrets {
         B64.encode(tag.as_ref())
     }
 
+    /// The AES key for a purpose.
     fn key(&self, purpose: Purpose) -> &aead::LessSafeKey {
         match purpose {
             Purpose::SigningKey => &self.signing_key,
@@ -143,7 +150,9 @@ impl Secrets {
         }
     }
 
-    /// AES-256-GCM with a random nonce; output is base64url(nonce || ciphertext || tag).
+    /// Encrypts with AES-256-GCM under the key for `purpose` and a random nonce. Returns
+    /// base64url(nonce || ciphertext || tag).
+    /// `context` is authenticated but not encrypted: [`Secrets::decrypt`] fails unless it gets the same `context`.
     pub fn encrypt(&self, purpose: Purpose, context: &str, plaintext: &[u8]) -> Result<String, CryptoError> {
         let mut nonce = [0u8; aead::NONCE_LEN];
         rand::fill(&mut nonce).map_err(|_| CryptoError::Random)?;
@@ -160,6 +169,8 @@ impl Secrets {
         Ok(B64.encode(out))
     }
 
+    /// Reverses [`Secrets::encrypt`]. Fails with [`CryptoError::Decrypt`] if `sealed` was altered, or was made with
+    /// another purpose, context or `NAUTH_SECRET`.
     pub fn decrypt(&self, purpose: Purpose, context: &str, sealed: &str) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         let raw = B64.decode(sealed).map_err(|_| CryptoError::Decrypt)?;
         // anything too short fails here or in `open_in_place`, which checks the tag

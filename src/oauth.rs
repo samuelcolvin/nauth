@@ -1,4 +1,10 @@
-//! The OAuth 2.1 authorization server for the one site.
+//! The OAuth 2.1 authorization server, which issues access tokens for this one site.
+//!
+//! An MCP client registers itself (RFC 7591) and uses the authorization code grant with PKCE: [`authorize`]
+//! shows the consent page, [`decide`] issues the code, and [`token`] exchanges it for an access token and a
+//! refresh token. A refresh token is single use, and presenting a used one revokes every token in its chain.
+//! A client created by an admin has a secret and uses the client credentials grant.
+//! The discovery metadata (RFC 8414, RFC 9728) and revocation (RFC 7009) are here too.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -42,6 +48,7 @@ impl Registrations {
         self.reserve_at(store, cap, std::time::Instant::now()).await
     }
 
+    /// [`Registrations::reserve`] with the current time as a parameter, so tests can move the clock.
     async fn reserve_at(
         &self,
         store: &crate::store::Store,
@@ -60,6 +67,7 @@ impl Registrations {
     }
 }
 
+/// A JSON response with `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1).
 fn json_response(status: StatusCode, v: &Value) -> Response<Body> {
     let mut r = (status, axum::Json(v)).into_response();
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -67,12 +75,14 @@ fn json_response(status: StatusCode, v: &Value) -> Response<Body> {
     r
 }
 
+/// An OAuth error response: a JSON body with `error` and `error_description`.
 fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response<Body> {
     json_response(status, &json!({"error": error, "error_description": description}))
 }
 
 // ---- discovery ----
 
+/// The authorization server metadata (RFC 8414) for a site at `origin`.
 pub fn authorization_server_metadata(origin: &str) -> Value {
     json!({
         "issuer": origin,
@@ -92,6 +102,7 @@ pub fn authorization_server_metadata(origin: &str) -> Value {
     })
 }
 
+/// `GET /.well-known/oauth-authorization-server`: the metadata, cacheable for 5 minutes.
 pub async fn authorization_server(State(s): State<Shared>) -> Response<Body> {
     let mut r = axum::Json(authorization_server_metadata(&s.config.site.origin)).into_response();
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
@@ -152,6 +163,8 @@ pub fn redirect_uri_ok(u: &str) -> bool {
     }
 }
 
+/// `POST /.nauth/oauth/register`: registers a public client (RFC 7591). Only the name and 1 to 10 redirect URIs
+/// are kept, and the client gets no secret and no scope. 503 once `limits.registered_clients` clients exist.
 pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
     let Ok(Value::Object(req)) = serde_json::from_slice::<Value>(&body) else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", "the body must be a JSON object");
@@ -263,6 +276,7 @@ struct ConsentRequest {
     exp: i64,
 }
 
+/// `base` with `params` appended to its query.
 fn with_params(base: &str, params: &[(&str, &str)]) -> String {
     let Ok(mut u) = url::Url::parse(base) else { return base.to_string() };
     {
@@ -274,6 +288,7 @@ fn with_params(base: &str, params: &[(&str, &str)]) -> String {
     u.to_string()
 }
 
+/// A 302 to `to` with `Cache-Control: no-store`.
 fn found(to: &str) -> Response<Body> {
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::FOUND;
@@ -300,6 +315,9 @@ async fn signed_in(s: &Shared, headers: &HeaderMap) -> Option<(crate::identity::
     Some((id, Key::parse(&k)?.id))
 }
 
+/// `GET /.nauth/oauth/authorize`: validates the request, sends a browser that is not signed in to the login
+/// page, and otherwise shows the consent page.
+/// An invalid request gets an error page here and is never redirected to the client.
 pub async fn authorize(
     State(s): State<Shared>,
     Query(q): Query<AuthorizeParams>,
@@ -389,6 +407,9 @@ pub struct Decision {
     decision: String,
 }
 
+/// `POST /.nauth/oauth/authorize`: the consent form's submission. On `allow` it issues an authorization code
+/// valid for 60 seconds and redirects to the client with it; otherwise it redirects with `access_denied`.
+/// The submission must come from this site, within 10 minutes, in the session that was shown the page.
 pub async fn decide(
     State(s): State<Shared>,
     headers: HeaderMap,
@@ -471,6 +492,7 @@ struct Caller {
     authenticated: bool,
 }
 
+/// The client id and secret from `Authorization: Basic`, each percent-decoded (RFC 6749 section 2.3.1).
 fn basic(headers: &HeaderMap) -> Option<(String, String)> {
     let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, b) = v.split_once(' ')?;
@@ -485,6 +507,8 @@ fn basic(headers: &HeaderMap) -> Option<(String, String)> {
 }
 
 /// Finds the client. A confidential client must present its secret; a public one only names itself.
+/// The id and secret come from `Authorization: Basic` or from the form. The error is a 401 `invalid_client`
+/// response.
 async fn caller(s: &Shared, headers: &HeaderMap, form: &BTreeMap<String, String>) -> Result<Caller, Response<Body>> {
     let invalid = || {
         let mut r = oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "client authentication failed");
@@ -519,7 +543,8 @@ async fn caller(s: &Shared, headers: &HeaderMap, form: &BTreeMap<String, String>
     Ok(Caller { client, authenticated })
 }
 
-/// A presented key of `kind` whose record exists, matches and has not expired.
+/// A presented key of `kind` and its record, if the record exists and the secret matches.
+/// Expiry is not checked here: the callers check it after marking the key used.
 async fn load(s: &Shared, kind: Kind, presented: &str) -> Option<(Key, Cred)> {
     let key = Key::parse(presented).filter(|k| k.kind == kind && s.auth.ops.secrets.id_issued(kind.as_str(), &k.id))?;
     let (cred, _) = s.auth.ops.store.get_fresh::<Cred>(&key.path()).await.ok()??;
@@ -530,7 +555,7 @@ async fn load(s: &Shared, kind: Kind, presented: &str) -> Option<(Key, Cred)> {
     Some((key, cred))
 }
 
-/// Marks a single-use key used. `Err` means it was already used: reuse.
+/// Marks a single-use key used. `Err` means it was already used: reuse. `Ok(false)` means the store failed.
 async fn use_once(s: &Shared, key: &Key) -> Result<bool, ()> {
     let r = s
         .auth
@@ -554,6 +579,7 @@ async fn use_once(s: &Shared, key: &Key) -> Result<bool, ()> {
     }
 }
 
+/// Revokes every key in a refresh chain. Called when a used code or refresh token is presented again.
 async fn revoke_family(s: &Shared, family: Option<&str>) {
     if let Some(f) = family {
         match s.auth.ops.revoke_all(f).await {
@@ -567,6 +593,13 @@ async fn revoke_family(s: &Shared, family: Option<&str>) {
     }
 }
 
+/// Issues an access token and a refresh token, and returns the token response.
+///
+/// # Arguments
+/// * `client` - the client the tokens are issued to
+/// * `user_id` - the user the tokens act as
+/// * `family` - the refresh chain both belong to; reuse of a refresh token in it revokes them all
+/// * `resource` - the RFC 8707 resource the code was issued for, copied to both records
 async fn issue_pair(
     s: &Shared,
     client: &Client,
@@ -611,6 +644,7 @@ async fn note_token(s: &Shared, client: &Client, expires: i64) {
     }
 }
 
+/// Parses a form-encoded body. A parameter sent twice is a 400 `invalid_request`.
 fn parse_form(body: &[u8]) -> Result<BTreeMap<String, String>, Response<Body>> {
     let mut out = BTreeMap::new();
     for (k, v) in url::form_urlencoded::parse(body) {
@@ -622,6 +656,8 @@ fn parse_form(body: &[u8]) -> Result<BTreeMap<String, String>, Response<Body>> {
     Ok(out)
 }
 
+/// `POST /.nauth/oauth/token`: the `authorization_code`, `refresh_token` and `client_credentials` grants.
+/// A code or a refresh token is used once, and presenting a used one revokes its whole chain.
 pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
     let form = match parse_form(&body) {
         Ok(f) => f,
@@ -748,6 +784,8 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
 
 // ---- revocation (RFC 7009) ----
 
+/// `POST /.nauth/oauth/revoke` (RFC 7009): revokes an access or refresh token of the calling client. Revoking a
+/// refresh token revokes its chain. Answers 200 whether or not the token existed.
 pub async fn revoke(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
     let form = match parse_form(&body) {
         Ok(f) => f,

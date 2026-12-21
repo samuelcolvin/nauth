@@ -1,4 +1,9 @@
-//! Removes what has expired. Every instance may run it; each step is safe to repeat.
+//! The periodic sweep: deletes expired credentials, dynamic client registrations unused for 24 hours or idle
+//! for 30 days, and signing keys whose retirement time has passed.
+//!
+//! Every `nauth serve` instance runs it every 10 minutes with no coordination between instances. Revoking a
+//! credential or deleting a signing key that another instance already deleted is not an error. A sweep that
+//! fails part way is logged, and the next one starts from the beginning.
 
 use std::time::Duration;
 
@@ -22,6 +27,8 @@ pub struct Swept {
     pub signing_keys: usize,
 }
 
+/// Runs one sweep as of `at` (Unix seconds) and returns how many records of each kind it deleted.
+/// A credential record that cannot be read is logged and skipped.
 pub async fn sweep(ops: &Ops, at: i64) -> Result<Swept, OpError> {
     let mut out = Swept::default();
     for kind in Kind::ALL {

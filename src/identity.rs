@@ -1,4 +1,9 @@
-//! The identity JWT given to the upstream, and the keys that sign it.
+//! The identity JWT sent to the upstream, and the RSA keys that sign it.
+//!
+//! [`Signer`] holds the signing keys, which are kept in the object store with the private half encrypted under a
+//! key derived from `NAUTH_SECRET`. It signs one RS256 JWT per request and publishes the public keys as a JWKS.
+//! [`rotate`] adds a key and retires the others, and [`remove_retired`] deletes a retired key once its
+//! `retire_after` time has passed.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +41,7 @@ pub enum Via {
 }
 
 impl Via {
+    /// The value of the `nauth_via` claim.
     pub fn as_str(self) -> &'static str {
         match self {
             Via::Session => "session",
@@ -59,6 +65,7 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// The `sub` claim: the user's id, or the client id when there is no user.
     pub fn sub(&self) -> &str {
         self.user.as_ref().map_or(&self.client_id, |u| &u.id)
     }
@@ -98,6 +105,7 @@ struct Loaded {
 }
 
 impl Loaded {
+    /// Whether the key still signs, which is until a rotation retires it.
     fn active(&self) -> bool {
         self.record.retire_after.is_none()
     }
@@ -117,6 +125,7 @@ pub struct Signer {
     set: RwLock<KeySet>,
 }
 
+/// Generates a 2048-bit RSA key with a random `kid`. The private half is encrypted with the `kid` as context.
 fn generate(secrets: &Secrets) -> Result<SigningKey, IdentityError> {
     let pair = RsaKeyPair::generate(KeySize::Rsa2048).map_err(|e| IdentityError::Key("new".into(), e.to_string()))?;
     let der = pair.as_der().map_err(|e| IdentityError::Key("new".into(), e.to_string()))?;
@@ -132,6 +141,7 @@ fn generate(secrets: &Secrets) -> Result<SigningKey, IdentityError> {
     })
 }
 
+/// Decrypts and parses a signing key's private half. Fails if `NAUTH_SECRET` is not the one it was encrypted under.
 fn open(secrets: &Secrets, k: &SigningKey) -> Result<RsaKeyPair, IdentityError> {
     let der = secrets
         .decrypt(Purpose::SigningKey, &k.kid, &k.private_sealed)
@@ -141,6 +151,13 @@ fn open(secrets: &Secrets, k: &SigningKey) -> Result<RsaKeyPair, IdentityError> 
 
 impl Signer {
     /// Loads the signing keys, creating the first on first start.
+    ///
+    /// # Arguments
+    /// * `store` - where the keys are kept, under `keys/`
+    /// * `secrets` - decrypts the private keys
+    /// * `issuer` - the `iss` and `aud` of every JWT, which is the site's URL
+    /// * `lifetime` - how long each JWT is valid
+    /// * `refresh` - how long the loaded keys are used before the store is read again
     pub async fn load(
         store: Store,
         secrets: Arc<Secrets>,
@@ -159,6 +176,8 @@ impl Signer {
         })
     }
 
+    /// Reads every signing key from the store, newest first. With `create`, generates a key when none is active.
+    /// A retired key that cannot be decrypted is skipped with a warning; an active one is an error.
     async fn read(store: &Store, secrets: &Secrets, create: bool) -> Result<Vec<Loaded>, IdentityError> {
         let mut records: Vec<SigningKey> = Vec::new();
         for p in store.list("keys").await? {
@@ -207,13 +226,15 @@ impl Signer {
         set.downgrade()
     }
 
+    /// Reads the keys from the store now, without waiting for `refresh`. Creates a key if none is active.
     pub async fn reload(&self) -> Result<(), IdentityError> {
         let keys = Self::read(&self.store, &self.secrets, true).await?;
         *self.set.write().await = KeySet { keys, loaded_at: std::time::Instant::now() };
         Ok(())
     }
 
-    /// Signs the identity JWT for one request.
+    /// Signs the identity JWT for one request with the newest active key. The JWT is RS256 with `typ: at+jwt`, and
+    /// its `iss` and `aud` are both the issuer.
     pub async fn sign(&self, id: &Identity) -> Result<String, IdentityError> {
         let set = self.current().await;
         let Some((kid, pair)) = set.keys.iter().find(|k| k.active()).map(|k| (&k.record.kid, k.pair.clone())) else {
@@ -265,13 +286,20 @@ impl Signer {
         serde_json::json!({ "keys": keys })
     }
 
+    /// The records of the signing keys currently loaded, newest first.
     pub async fn records(&self) -> Vec<SigningKey> {
         self.current().await.keys.iter().map(|k| k.record.clone()).collect()
     }
 }
 
 /// Adds a new signing key and retires the others: they stop signing at once and leave the JWKS once every JWT
-/// they signed has expired and every instance has seen the new key.
+/// they signed has expired and every instance has seen the new key. Returns the new key's `kid`.
+///
+/// # Arguments
+/// * `lifetime` - the lifetime of an identity JWT
+/// * `cache` - how long an instance uses its loaded keys before rereading the store
+///
+/// The old keys are retired `lifetime + 2 * cache + 60` seconds from now.
 pub async fn rotate(
     store: &Store,
     secrets: &Secrets,

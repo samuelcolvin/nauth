@@ -1,4 +1,8 @@
-//! The pages a person sees.
+//! The HTML pages nauth serves itself: sign-in, OAuth consent, signed-out and error.
+//!
+//! The pages are minijinja templates compiled into the binary. A file of the same name in `pages.dir` replaces
+//! a template or `nauth.css`. Every page is sent with a CSP that allows no inline script or style.
+//! [`Pages::stylesheet`] serves the two stylesheets and the script under `/.nauth/static/`.
 
 use std::sync::Arc;
 
@@ -45,12 +49,14 @@ pub struct Provider {
     pub url: String,
 }
 
+/// Whether `a` is a hex colour: `#` followed by 3, 6 or 8 hex digits.
 fn accent_ok(a: &str) -> bool {
     a.strip_prefix('#').is_some_and(|h| matches!(h.len(), 3 | 6 | 8) && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 impl Pages {
-    /// The built-in pages, with any of the same name in `pages.dir` in their place.
+    /// Loads the built-in templates, taking any with a file of the same name in `pages.dir` from that file instead.
+    /// Renders each page once, so a template that does not parse or render fails here and not during a request.
     pub fn load(config: &PagesConfig, login_path: &str) -> Result<Arc<Self>, PagesError> {
         let mut env = Environment::new();
         // every template is HTML, so every one escapes its variables
@@ -95,6 +101,7 @@ impl Pages {
         Ok(Arc::new(pages))
     }
 
+    /// Renders the template `name` with `ctx`, plus the site name, logo and login path that every page gets.
     fn render(&self, name: &str, ctx: minijinja::Value) -> Result<String, PagesError> {
         let base = minijinja::context! { site_name => self.site_name.clone(), logo => self.logo.clone(), login_path => self.login_path.clone() };
         let t = self.env.get_template(name).map_err(|e| PagesError(e.to_string()))?;
@@ -112,6 +119,7 @@ impl Pages {
         }
     }
 
+    /// The error page, with the given status, title and message.
     pub fn error(&self, status: StatusCode, title: &str, message: &str) -> Response<Body> {
         self.page(status, "error.html", minijinja::context! { title, message })
     }
@@ -133,6 +141,8 @@ impl Pages {
     }
 }
 
+/// An HTML response with the CSP, `Cache-Control: no-store`, `nosniff`, `X-Frame-Options: DENY` and
+/// `Referrer-Policy: no-referrer`.
 pub fn html_response(status: StatusCode, html: String) -> Response<Body> {
     let mut r = Response::new(Body::from(html));
     *r.status_mut() = status;

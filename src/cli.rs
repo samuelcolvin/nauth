@@ -1,4 +1,10 @@
-//! The `nauth` command.
+//! The `nauth` command line.
+//!
+//! `serve` runs the proxy and `check` validates the configuration, the certificate store and the object store.
+//! The other subcommands (`users`, `tokens`, `admins`, `clients`, `sessions`, `links`, `keys`, `sweep`) act on
+//! the object store directly through [`crate::ops::Ops`], without a running server.
+//! Records are printed as JSON and confirmations as a line of text. An error goes to stderr and the exit code
+//! is 1.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -209,6 +215,7 @@ pub fn out(line: &str) {
     println!("{line}");
 }
 
+/// Writes a line to stderr.
 #[allow(clippy::print_stderr)]
 pub fn err(line: &str) {
     eprintln!("{line}");
@@ -222,10 +229,13 @@ pub enum CliError {
     Other(String),
 }
 
+/// Turns any error into [`CliError::Other`] with the error's message.
 fn other(e: impl std::fmt::Display) -> CliError {
     CliError::Other(e.to_string())
 }
 
+/// Parses the arguments, runs the command on a new multi-threaded tokio runtime and returns the exit code.
+/// An error is printed to stderr as `nauth: <error>`.
 pub fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
@@ -244,6 +254,8 @@ pub fn main() -> std::process::ExitCode {
     }
 }
 
+/// Runs one parsed command. `secret` needs no configuration; every other command first loads the env file and
+/// `nauth.toml`.
 pub async fn run(cli: Cli) -> Result<(), CliError> {
     if let Command::Secret = cli.command {
         let s = crate::crypto::random_token().map_err(other)?;
@@ -288,10 +300,13 @@ fn loopback_or(local: std::net::SocketAddr) -> std::net::SocketAddr {
     std::net::SocketAddr::new(ip, local.port())
 }
 
+/// Prints a value to stdout as indented JSON.
 fn json(v: &impl serde::Serialize) {
     out(&serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
+/// `nauth check`: reports the site's origin, checks that the system certificate store is not empty, and checks
+/// that the object store enforces conditional writes.
 async fn check(config: &Config) -> Result<(), CliError> {
     let certs = crate::tls::check_system_store().map_err(CliError::Other)?;
     out(&format!("configuration: ok ({})", config.site.origin));
@@ -302,6 +317,7 @@ async fn check(config: &Config) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `nauth users`: add, list, show, deactivate, activate or remove a user.
 async fn users(o: &Ops, c: UsersCmd) -> Result<(), CliError> {
     match c {
         UsersCmd::Add { email, name, inactive } => {
@@ -322,6 +338,7 @@ async fn users(o: &Ops, c: UsersCmd) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Sets a user's `active` flag and prints the user. Deactivating revokes every key the user holds.
 async fn set_active(o: &Ops, user: &str, active: bool) -> Result<(), CliError> {
     let u = o.find_user(user).await.map_err(other)?;
     let u = o
@@ -335,6 +352,7 @@ async fn set_active(o: &Ops, user: &str, active: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `nauth tokens`: create, list or revoke a bearer token. `revoke` takes the token's id or the whole token.
 async fn tokens(o: &Ops, c: TokensCmd) -> Result<(), CliError> {
     match c {
         TokensCmd::Create { user, name, expires } => {
@@ -354,6 +372,7 @@ async fn tokens(o: &Ops, c: TokensCmd) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `nauth admins`: add, list or remove an admin client. `add` prints the client id and secret.
 async fn admins(o: &Ops, c: AdminsCmd) -> Result<(), CliError> {
     match c {
         AdminsCmd::Add { name } => {
@@ -383,6 +402,7 @@ async fn admins(o: &Ops, c: AdminsCmd) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `nauth clients`: add or remove a service client, or list the service and dynamic clients.
 async fn clients(o: &Ops, c: ClientsCmd) -> Result<(), CliError> {
     match c {
         ClientsCmd::Add { name, links } => {
@@ -411,6 +431,7 @@ async fn clients(o: &Ops, c: ClientsCmd) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `nauth sessions`: list or revoke a user's sessions, access tokens and refresh tokens.
 async fn sessions(o: &Ops, c: SessionsCmd) -> Result<(), CliError> {
     match c {
         SessionsCmd::List { user } => json(&o.sessions(&user).await.map_err(other)?),
@@ -429,6 +450,8 @@ async fn sessions(o: &Ops, c: SessionsCmd) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `nauth links`: create, list or revoke a link. `create` prints the URL, and `revoke` takes the link's id or
+/// its whole key.
 async fn links(config: &Config, c: LinksCmd) -> Result<(), CliError> {
     let o = ops(config)?;
     match c {
@@ -453,6 +476,7 @@ async fn links(config: &Config, c: LinksCmd) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `nauth keys`: list the signing keys, or rotate them.
 async fn keys(config: &Config, c: KeysCmd) -> Result<(), CliError> {
     let o = ops(config)?;
     match c {
@@ -478,6 +502,8 @@ async fn keys(config: &Config, c: KeysCmd) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `nauth serve`: checks the certificate store, sets up telemetry, binds `listen` and runs until SIGTERM or
+/// Ctrl-C.
 pub async fn serve(config: Config) -> Result<(), CliError> {
     crate::tls::check_system_store().map_err(CliError::Other)?;
     let telemetry = crate::telemetry::init(&config).map_err(other)?;
@@ -556,6 +582,7 @@ pub async fn run_server(
     Ok(())
 }
 
+/// Resolves on SIGTERM or Ctrl-C. On systems that are not Unix, only on Ctrl-C.
 async fn shutdown_signal() {
     #[cfg(unix)]
     {

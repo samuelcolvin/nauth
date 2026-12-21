@@ -6,6 +6,7 @@ use percent_encoding::percent_decode_str;
 
 pub const PUBLIC: [&str; 2] = ["/public/", "/healthz"];
 
+/// Whether nauth treats the path as public when `site.public_paths` is [`PUBLIC`].
 pub fn nauth_public(p: &str) -> bool {
     PUBLIC.iter().any(|pre| public_match(pre, p))
 }

@@ -1,4 +1,7 @@
-//! The one shape every credential has: `nauth_<kind>_<id>.<secret>`.
+//! The format of every credential nauth issues: `nauth_<kind>_<id>.<secret>`.
+//!
+//! This module generates a key, parses one a client presents, and gives the store path of its record.
+//! The id is 24 bytes and the secret 32, both as unpadded base64url.
 
 use std::fmt;
 
@@ -30,6 +33,7 @@ impl Kind {
     pub const ALL: [Kind; 7] =
         [Kind::Session, Kind::Token, Kind::Access, Kind::Refresh, Kind::Code, Kind::Link, Kind::Secret];
 
+    /// The kind as written in a key and in store paths, such as `session`.
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Session => "session",
@@ -42,6 +46,7 @@ impl Kind {
         }
     }
 
+    /// The kind with that name, or `None`.
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.as_str() == s)
     }
@@ -110,6 +115,7 @@ impl Key {
     }
 }
 
+/// The store path of a credential's record: `cred/<kind>/<id>.json`.
 pub fn record_path(kind: Kind, id: &str) -> String {
     format!("cred/{kind}/{id}.json")
 }

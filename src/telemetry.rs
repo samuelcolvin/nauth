@@ -1,4 +1,10 @@
-//! OpenTelemetry through the `logfire` crate.
+//! Tracing, through the `logfire` crate. Only spans are exported: there are no OpenTelemetry log records.
+//!
+//! A `tracing` event such as `tracing::info!` is exported as a zero-duration span, a child of the current span
+//! when there is one. That is how the `logfire` crate handles events.
+//! [`init`] prints spans and events to the console, sends them to Logfire when a token is configured, and
+//! exports them to an OTLP collector when `[otel]` or `OTEL_EXPORTER_OTLP_ENDPOINT` names one.
+//! [`continue_trace`] and [`traceparent`] read and write the W3C `traceparent` header.
 
 use std::collections::HashMap;
 
@@ -18,6 +24,7 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
+    /// Flushes pending spans and logs, then stops the exporters.
     pub fn shutdown(mut self) {
         if let Some(g) = self.logfire.take() {
             let _ = g.shutdown();
@@ -25,7 +32,7 @@ impl Telemetry {
     }
 }
 
-/// Where nauth's own spans and logs go. Called once, from `nauth serve`.
+/// Sets up the console output and the span exporters. Called once, from `nauth serve`.
 pub fn init(config: &Config) -> Result<Telemetry, TelemetryError> {
     // The endpoint comes from [otel] or OTEL_EXPORTER_OTLP_ENDPOINT: the crate does not read the latter.
     let otel_endpoint = config

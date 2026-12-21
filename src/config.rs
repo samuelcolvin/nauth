@@ -1,4 +1,8 @@
-//! Configuration: `nauth.toml` for settings, `NAUTH_*` variables for secrets.
+//! Configuration: `nauth.toml` for settings, `NAUTH_*` environment variables for secrets.
+//!
+//! [`Config::parse`] reads the TOML into the `*File` structs, which refuse unknown keys, then validates each
+//! value and builds [`Config`]. [`Env`] holds the `NAUTH_*` variables from the process environment and from an
+//! optional `.env` file.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -18,6 +22,7 @@ pub enum ConfigError {
     Invalid(String),
 }
 
+/// A [`ConfigError::Invalid`] with that message.
 fn invalid(msg: impl Into<String>) -> ConfigError {
     ConfigError::Invalid(msg.into())
 }
@@ -27,6 +32,7 @@ fn invalid(msg: impl Into<String>) -> ConfigError {
 pub struct Span(pub Duration);
 
 impl Span {
+    /// Parses a whole number followed by a unit: `s`, `m`, `h` or `d`. Zero is refused.
     pub fn parse(s: &str) -> Result<Self, String> {
         let s = s.trim();
         let split = s.find(|c: char| !c.is_ascii_digit()).ok_or_else(|| format!("{s:?} needs a unit: s, m, h or d"))?;
@@ -46,6 +52,7 @@ impl Span {
         Ok(Self(Duration::from_secs(secs)))
     }
 
+    /// The duration in whole seconds.
     pub fn secs(self) -> u64 {
         self.0.as_secs()
     }
@@ -58,6 +65,7 @@ impl<'de> Deserialize<'de> for Span {
     }
 }
 
+/// A [`Span`] from one of the default literals in this file.
 fn span(s: &str) -> Span {
     // only called with the literals below
     Span::parse(s).unwrap_or(Span(Duration::from_secs(60)))
@@ -105,6 +113,7 @@ struct SiteFile {
     public_paths: Vec<String>,
 }
 
+/// The default `site.listen`: port 8080 on every IPv4 address.
 fn default_listen() -> String {
     "0.0.0.0:8080".into()
 }
@@ -321,6 +330,7 @@ pub struct Site {
 }
 
 impl Site {
+    /// Parses `site.url`, which must be an `http` or `https` origin with no path, query, fragment or credentials.
     fn parse(url: &str) -> Result<Self, ConfigError> {
         let u = Url::parse(url).map_err(|e| invalid(format!("site.url {url:?}: {e}")))?;
         let https = match u.scheme() {
@@ -345,6 +355,7 @@ impl Site {
         Ok(Self { origin, host, https })
     }
 
+    /// The absolute URL of `path` on the site. `path` starts with `/`.
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.origin)
     }
@@ -412,11 +423,14 @@ impl Default for Paths {
     }
 }
 
+/// Whether `path` is `prefix` or is below it at a `/` boundary.
 fn under(prefix: &str, path: &str) -> bool {
     path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 impl Paths {
+    /// Fills in the defaults for `[paths]` and checks each path: segments of letters, digits and `-._~` with no
+    /// trailing slash, not one of nauth's fixed paths, and not equal to or under another of the three.
     fn parse(file: PathsFile) -> Result<Self, ConfigError> {
         let d = Self::default();
         let paths = Self {
@@ -554,10 +568,12 @@ impl Env {
         Ok(Self { vars })
     }
 
+    /// An `Env` holding exactly `vars`. The process environment is not read.
     pub fn from_map(vars: BTreeMap<String, String>) -> Self {
         Self { vars }
     }
 
+    /// The variable's value. An empty value counts as unset.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.vars.get(key).map(String::as_str).filter(|v| !v.is_empty())
     }
@@ -579,11 +595,19 @@ fn check_public_path(p: &str, paths: &Paths) -> Result<(), ConfigError> {
 }
 
 impl Config {
+    /// Reads the configuration file at `path` and parses it with [`Config::parse`].
     pub fn load(path: &Path, env: &Env) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read { path: path.into(), source })?;
         Self::parse(&text, path, env)
     }
 
+    /// Parses and validates the configuration.
+    ///
+    /// # Arguments
+    /// * `text` - the TOML
+    /// * `path` - the file `text` came from: errors name it, and a relative `store.url` or `pages.dir` is resolved
+    ///   against its directory
+    /// * `env` - the `NAUTH_*` variables, which supply the secrets and the object store's options
     pub fn parse(text: &str, path: &Path, env: &Env) -> Result<Self, ConfigError> {
         let file: FileConfig =
             toml::from_str(text).map_err(|e| ConfigError::Parse { path: path.into(), source: Box::new(e) })?;
@@ -767,6 +791,7 @@ impl Config {
         Ok(s)
     }
 
+    /// Whether `path` matches one of `site.public_paths`, and so is forwarded without a credential.
     pub fn is_public(&self, path: &str) -> bool {
         self.public_paths.iter().any(|p| public_match(p, path))
     }
@@ -835,6 +860,7 @@ fn trailing(after: &str, n: usize) -> Result<(), String> {
     if after.is_empty() || after.starts_with('#') { Ok(()) } else { Err(format!("line {n}: text after the quote")) }
 }
 
+/// Whether `s` is `#` followed by 3, 4, 6 or 8 hex digits.
 fn is_css_colour(s: &str) -> bool {
     let Some(hex) = s.strip_prefix('#') else {
         return false;

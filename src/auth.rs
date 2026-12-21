@@ -1,4 +1,9 @@
-//! Finding and checking the credential on a proxied request.
+//! Authenticates a proxied request.
+//!
+//! [`Auth::proxy`] takes the credential from `Authorization: Bearer`, the `auth` query parameter or the session
+//! cookie, and [`Auth::check`] validates it against its record in the store. A request with a valid credential
+//! is forwarded with an identity JWT. Without one, a public path is forwarded anonymously, a browser navigation
+//! is redirected to the login page, and anything else gets a 401.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -23,6 +28,8 @@ pub enum Source {
 }
 
 impl Source {
+    /// Whether a key of `kind` is accepted from this place: tokens and access tokens as a bearer, links in the query,
+    /// sessions in the cookie.
     fn accepts(self, kind: Kind) -> bool {
         match self {
             Source::Bearer => matches!(kind, Kind::Token | Kind::Access),
@@ -44,6 +51,8 @@ pub fn bearer(h: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
 }
 
+/// Whether a link covers this request. The path must equal the link's path, or be under it when `prefix` is set.
+/// The method must be one of the link's `methods`, or GET or HEAD when the link lists none.
 pub fn link_matches(cred: &Cred, path: &str, method: &Method) -> bool {
     let Some(p) = cred.path.as_deref() else { return false };
     let path_ok = path == p
@@ -62,6 +71,11 @@ pub fn link_matches(cred: &Cred, path: &str, method: &Method) -> bool {
 impl Auth {
     /// Checks a presented key: its record, its hash, its expiry, its owner. `None` is invalid, whatever the
     /// reason, so a caller learns nothing about which part failed.
+    ///
+    /// # Arguments
+    /// * `presented` - the key as the client sent it
+    /// * `source` - where the client sent it, which limits the kinds accepted
+    /// * `path`, `method` - the request's path and method, compared only with a link's path and methods
     pub async fn check(&self, presented: &str, source: Source, path: &str, method: &Method) -> Option<Identity> {
         let key = Key::parse(presented)?;
         // an id nauth did not issue is refused before the store is read
@@ -122,6 +136,7 @@ impl Auth {
         }
     }
 
+    /// The user with that id, if the record exists and is active. A store error is logged and gives `None`.
     async fn active_user(&self, id: &str) -> Option<User> {
         match self.ops.store.get::<User>(&User::path(id)).await {
             Ok(Some(u)) if u.active => Some(u),
@@ -185,6 +200,16 @@ impl Auth {
         resp
     }
 
+    /// Forwards an authenticated request with a signed identity JWT. Sets `Cache-Control: private` on the response
+    /// unless the upstream set `Cache-Control` itself.
+    /// Returns 403 for a cookie-authenticated unsafe method or WebSocket upgrade that the browser says came from
+    /// another origin.
+    ///
+    /// # Arguments
+    /// * `path_and_query` - the target to send, with the `auth` parameter removed
+    /// * `path` - the request path, kept to recheck a link
+    /// * `key`, `source` - the presented key and where it was sent, kept to recheck the key every minute
+    /// * `id` - the identity the key resolved to
     #[allow(clippy::too_many_arguments)]
     async fn forward(
         self: Arc<Self>,
@@ -253,6 +278,7 @@ fn from_another_origin(h: &HeaderMap, origin: &str) -> bool {
     (h.contains_key("sec-fetch-site") || h.contains_key(header::ORIGIN)) && !crate::login::same_origin(h, origin)
 }
 
+/// A 302 to the login page, with `next` (a path and query) percent-encoded into its `next` parameter.
 pub fn redirect_to_login(app: &App, next: &str) -> Response<Body> {
     let next = percent_encoding::utf8_percent_encode(next, percent_encoding::NON_ALPHANUMERIC);
     let mut r = Response::new(Body::empty());
@@ -265,6 +291,7 @@ pub fn redirect_to_login(app: &App, next: &str) -> Response<Body> {
 }
 
 /// 401 with the pointer to the protected resource metadata (RFC 9728 section 5.1) that starts an OAuth flow.
+/// `error` is added to the challenge as its `error` parameter, such as `invalid_token`.
 pub fn unauthorized(app: &App, path: &str, error: Option<&str>) -> Response<Body> {
     let _ = path;
     let mut r = plain(StatusCode::UNAUTHORIZED, "unauthorized");

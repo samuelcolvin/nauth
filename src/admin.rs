@@ -1,4 +1,9 @@
-//! The admin API under `paths.admin`, `/auth/admin/` by default. Plain JSON; every endpoint calls into `ops`.
+//! The admin API under `paths.admin`, `/auth/admin/` by default: bearer tokens, admins, service clients,
+//! sessions, links and signing keys.
+//!
+//! Requests and responses are JSON. Every endpoint requires an access token from the client credentials grant
+//! with the `nauth:admin` scope, except creating a link, which `nauth:links` also allows.
+//! Each handler calls [`crate::ops::Ops`], which the CLI calls too.
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -16,10 +21,13 @@ use crate::ops::OpError;
 
 type R = Response<Body>;
 
+/// A JSON error response: `{"error": msg}`.
 pub fn error(status: StatusCode, msg: &str) -> R {
     (status, axum::Json(json!({"error": msg}))).into_response()
 }
 
+/// The response for a failed operation: 404, 409 or 400 with the error's message, or a 500 with the cause logged
+/// for a store or crypto error.
 pub fn op_error(e: &OpError) -> R {
     match e {
         OpError::NotFound(_) => error(StatusCode::NOT_FOUND, &e.to_string()),
@@ -32,12 +40,14 @@ pub fn op_error(e: &OpError) -> R {
     }
 }
 
+/// A 200 JSON response with `Cache-Control: no-store`.
 fn ok(v: impl serde::Serialize) -> R {
     let mut r = axum::Json(v).into_response();
     r.headers_mut().insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
     r
 }
 
+/// A 201 JSON response with `Cache-Control: no-store`.
 fn created(v: impl serde::Serialize) -> R {
     let mut r = ok(v);
     *r.status_mut() = StatusCode::CREATED;
@@ -45,6 +55,7 @@ fn created(v: impl serde::Serialize) -> R {
 }
 
 /// The caller, who must hold an access token from the client credentials grant with one of `scopes`.
+/// The error is the response to send: 401 for a missing or invalid token, 403 for a token without the scope.
 pub async fn caller(s: &Shared, headers: &HeaderMap, scopes: &[&str]) -> Result<Identity, R> {
     let unauthorized = || {
         let mut r = error(StatusCode::UNAUTHORIZED, "an access token with the nauth:admin scope is required");
@@ -74,6 +85,7 @@ macro_rules! admin {
     };
 }
 
+/// Parses an optional duration written as in `nauth.toml`. The error is a 400 response.
 fn ttl(s: Option<&str>) -> Result<Option<std::time::Duration>, R> {
     s.map(|e| crate::config::Span::parse(e).map(|s| s.0)).transpose().map_err(|e| error(StatusCode::BAD_REQUEST, &e))
 }
@@ -85,6 +97,7 @@ pub struct UserFilter {
     user: Option<String>,
 }
 
+/// `GET {admin}/tokens`: every bearer token, or one user's with `?user=`.
 pub async fn list_tokens(State(s): State<Shared>, h: HeaderMap, Query(q): Query<UserFilter>) -> R {
     admin!(s, h);
     s.auth.ops.list_tokens(q.user.as_deref()).await.map_or_else(|e| op_error(&e), ok)
@@ -97,6 +110,7 @@ pub struct NewToken {
     expires: Option<String>,
 }
 
+/// `POST {admin}/tokens`: creates a bearer token for a user. The response holds the key, which is not stored.
 pub async fn create_token(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewToken>) -> R {
     admin!(s, h);
     let ttl = match ttl(b.expires.as_deref()) {
@@ -106,6 +120,7 @@ pub async fn create_token(State(s): State<Shared>, h: HeaderMap, axum::Json(b): 
     s.auth.ops.create_token(&b.user, &b.name, ttl).await.map_or_else(|e| op_error(&e), created)
 }
 
+/// Revokes one key: 204, or 404 if there is no such key.
 async fn revoke_kind(s: &Shared, kind: Kind, id: &str) -> R {
     match s.auth.ops.revoke(kind, id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -114,6 +129,7 @@ async fn revoke_kind(s: &Shared, kind: Kind, id: &str) -> R {
     }
 }
 
+/// `DELETE {admin}/tokens/{id}`: revokes a bearer token.
 pub async fn revoke_token(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> R {
     admin!(s, h);
     revoke_kind(&s, Kind::Token, &id).await
@@ -121,6 +137,7 @@ pub async fn revoke_token(State(s): State<Shared>, h: HeaderMap, Path(id): Path<
 
 // ---- admins and clients ----
 
+/// A client as the API returns it, without the hash of its secret.
 fn client_json(c: &crate::model::Client) -> Value {
     json!({
         "client_id": c.client_id, "kind": c.kind, "name": c.name, "scopes": c.scopes,
@@ -128,6 +145,7 @@ fn client_json(c: &crate::model::Client) -> Value {
     })
 }
 
+/// `GET {admin}/admins`: the admin clients.
 pub async fn list_admins(State(s): State<Shared>, h: HeaderMap) -> R {
     admin!(s, h);
     match s.auth.ops.list_clients().await {
@@ -141,6 +159,8 @@ pub struct NewAdmin {
     name: String,
 }
 
+/// `POST {admin}/admins`: creates an admin client with `nauth:admin`. The response holds its secret, which is
+/// not stored.
 pub async fn create_admin(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewAdmin>) -> R {
     admin!(s, h);
     match s.auth.ops.create_client(ClientKind::Admin, &b.name, vec![SCOPE_ADMIN.into()]).await {
@@ -149,6 +169,7 @@ pub async fn create_admin(State(s): State<Shared>, h: HeaderMap, axum::Json(b): 
     }
 }
 
+/// `DELETE {admin}/admins/{name}`: deletes an admin, given by name or client id. 409 if it is the caller.
 pub async fn remove_admin(State(s): State<Shared>, h: HeaderMap, Path(name): Path<String>) -> R {
     let me = admin!(s, h);
     let a = match s.auth.ops.find_admin(&name).await {
@@ -165,6 +186,7 @@ pub async fn remove_admin(State(s): State<Shared>, h: HeaderMap, Path(name): Pat
     }
 }
 
+/// `GET {admin}/clients`: the dynamic and service clients. Admins are listed by `list_admins`.
 pub async fn list_clients(State(s): State<Shared>, h: HeaderMap) -> R {
     admin!(s, h);
     match s.auth.ops.list_clients().await {
@@ -180,6 +202,8 @@ pub struct NewClient {
     scopes: Vec<String>,
 }
 
+/// `POST {admin}/clients`: creates a service client, which may hold only `nauth:links`. The response holds its
+/// secret, which is not stored.
 pub async fn create_client(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewClient>) -> R {
     admin!(s, h);
     // nauth:admin is given only through `admins`
@@ -197,6 +221,7 @@ pub async fn create_client(State(s): State<Shared>, h: HeaderMap, axum::Json(b):
     }
 }
 
+/// `DELETE {admin}/clients/{id}`: deletes a dynamic or service client and revokes its keys. 400 for an admin.
 pub async fn delete_client(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> R {
     admin!(s, h);
     match s.auth.ops.client(&id).await {
@@ -220,11 +245,14 @@ pub struct NeedUser {
     user: String,
 }
 
+/// `GET {admin}/sessions?user=`: a user's sessions, access tokens and refresh tokens.
 pub async fn list_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Query<NeedUser>) -> R {
     admin!(s, h);
     s.auth.ops.sessions(&q.user).await.map_or_else(|e| op_error(&e), ok)
 }
 
+/// `DELETE {admin}/sessions?user=`: revokes a user's sessions, access tokens and refresh tokens, and returns
+/// how many.
 pub async fn revoke_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Query<NeedUser>) -> R {
     admin!(s, h);
     let user = match s.auth.ops.find_user(&q.user).await {
@@ -242,6 +270,7 @@ pub async fn revoke_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Qu
     ok(json!({"revoked": n}))
 }
 
+/// `DELETE {admin}/sessions/{kind}/{id}`: revokes one session, access token or refresh token.
 pub async fn revoke_session(State(s): State<Shared>, h: HeaderMap, Path((kind, id)): Path<(String, String)>) -> R {
     admin!(s, h);
     match Kind::parse(&kind) {
@@ -264,6 +293,7 @@ pub struct NewLink {
     data: Option<Value>,
 }
 
+/// `POST {admin}/links`: creates a link and returns its URL.
 /// Creating a link is the one thing a `nauth:links` token may do: it is how the application makes them.
 pub async fn create_link(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewLink>) -> R {
     if let Err(r) = caller(&s, &h, &[SCOPE_ADMIN, SCOPE_LINKS]).await {
@@ -288,11 +318,13 @@ pub async fn create_link(State(s): State<Shared>, h: HeaderMap, axum::Json(b): a
     }
 }
 
+/// `GET {admin}/links`: every link, or one user's with `?user=`.
 pub async fn list_links(State(s): State<Shared>, h: HeaderMap, Query(q): Query<UserFilter>) -> R {
     admin!(s, h);
     s.auth.ops.list_links(q.user.as_deref()).await.map_or_else(|e| op_error(&e), ok)
 }
 
+/// `DELETE {admin}/links/{id}`: revokes a link.
 pub async fn revoke_link(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> R {
     admin!(s, h);
     revoke_kind(&s, Kind::Link, &id).await
@@ -300,6 +332,7 @@ pub async fn revoke_link(State(s): State<Shared>, h: HeaderMap, Path(id): Path<S
 
 // ---- signing keys ----
 
+/// `GET {admin}/keys`: each signing key's `kid`, creation time and retirement time.
 pub async fn list_keys(State(s): State<Shared>, h: HeaderMap) -> R {
     admin!(s, h);
     let keys: Vec<_> = s
@@ -313,6 +346,7 @@ pub async fn list_keys(State(s): State<Shared>, h: HeaderMap) -> R {
     ok(keys)
 }
 
+/// `POST {admin}/keys/rotate`: adds a signing key, retires the others and reloads this instance's keys.
 pub async fn rotate_keys(State(s): State<Shared>, h: HeaderMap) -> R {
     admin!(s, h);
     let l = &s.config.lifetimes;

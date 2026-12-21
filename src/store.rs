@@ -1,4 +1,10 @@
-//! The object store, cached.
+//! Reads and writes JSON records in the object store: a local directory, memory, S3, GCS or Azure, through the
+//! `object_store` crate.
+//!
+//! [`Store::get`] caches a record for `cache_ttl` and remembers a missing path for 5 seconds.
+//! Writes can be conditional: [`Store::create`] writes only if nothing is at the path, and [`Store::update`]
+//! only if the record is unchanged since it was read. [`Store::consume`] uses those to make a record single use,
+//! and [`Store::probe`] checks at start that the backend enforces them.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +32,7 @@ pub enum StoreError {
     Unsafe(String),
 }
 
+/// Converts an `object_store` error, giving `AlreadyExists` and `Precondition` their own variants.
 fn map(e: object_store::Error) -> StoreError {
     match e {
         object_store::Error::AlreadyExists { .. } => StoreError::AlreadyExists,
@@ -50,14 +57,17 @@ struct Cache<V> {
 }
 
 impl<V: Clone> Cache<V> {
+    /// An empty cache that keeps each entry for `ttl` and holds at most `cap` entries.
     fn new(ttl: Duration, cap: usize) -> Self {
         Self { ttl, cap, map: Arc::default() }
     }
 
+    /// Locks the map. A lock poisoned by a panic in another thread is used anyway.
     fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, (std::time::Instant, V)>> {
         self.map.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The value for `key`, if it has not expired. An expired entry is removed.
     fn get(&self, key: &str) -> Option<V> {
         let mut m = self.lock();
         match m.get(key) {
@@ -70,6 +80,7 @@ impl<V: Clone> Cache<V> {
         }
     }
 
+    /// Stores `value` for `ttl`. When the cache is full it first drops expired entries, then every entry.
     fn insert(&self, key: &str, value: V) {
         let now = std::time::Instant::now();
         let mut m = self.lock();
@@ -82,6 +93,7 @@ impl<V: Clone> Cache<V> {
         m.insert(key.to_string(), (now + self.ttl, value));
     }
 
+    /// Removes the entry for `key`, if there is one.
     fn remove(&self, key: &str) {
         self.lock().remove(key);
     }
@@ -113,8 +125,12 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
-    /// Opens the store named by `url`: `file:///dir`, `memory://`, `s3://bucket/prefix`, `gs://...`, `az://...`.
-    /// `options` are the backend's settings (NAUTH_STORE_* with the prefix removed).
+    /// Opens the store named by `url`.
+    ///
+    /// # Arguments
+    /// * `url` - `file:///dir`, `memory://`, `s3://bucket/prefix`, `gs://...` or `az://...`
+    /// * `options` - the backend's settings (`NAUTH_STORE_*` with the prefix removed)
+    /// * `cache_ttl` - how long [`Store::get`] may return a cached record; zero turns the cache off
     pub fn open(url: &str, options: &[(String, String)], cache_ttl: Duration) -> Result<Self, StoreError> {
         let parsed = url::Url::parse(url).map_err(|e| StoreError::Config(format!("{url}: {e}")))?;
         let (inner, local): (Arc<dyn ObjectStore>, bool) = match parsed.scheme() {
@@ -139,10 +155,12 @@ impl Store {
         Ok(Self::from_parts(inner, local, cache_ttl))
     }
 
+    /// An in-memory store with a 30 second cache.
     pub fn memory() -> Self {
         Self::from_parts(Arc::new(object_store::memory::InMemory::new()), false, Duration::from_secs(30))
     }
 
+    /// Wraps a backend. `local` marks a directory store, which cannot update a record only if it is unchanged.
     fn from_parts(inner: Arc<dyn ObjectStore>, local: bool, cache_ttl: Duration) -> Self {
         let cache = !cache_ttl.is_zero();
         Self {
@@ -155,6 +173,7 @@ impl Store {
         }
     }
 
+    /// Removes `path` from both caches. Called after every write and delete.
     fn forget(&self, path: &str) {
         self.found.remove(path);
         self.missing.remove(path);
@@ -165,10 +184,12 @@ impl Store {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Counts one GET or LIST sent to the backend.
     fn count_read(&self) {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Reads the bytes and version at `path` from the backend, never from the cache. `None` when nothing is there.
     async fn fetch(&self, path: &str) -> Result<Option<(Bytes, Version)>, StoreError> {
         self.count_read();
         match self.inner.get(&Path::from(path)).await {
@@ -181,11 +202,13 @@ impl Store {
         }
     }
 
+    /// Parses a record's JSON. The error names `path`.
     fn decode<T: DeserializeOwned>(path: &str, bytes: &[u8]) -> Result<T, StoreError> {
         serde_json::from_slice(bytes).map_err(|error| StoreError::Json { path: path.to_string(), error })
     }
 
-    /// Reads a record, through the cache.
+    /// Reads a record, through the cache. The record may be up to `cache_ttl` old, and a path found missing is
+    /// reported missing for the next 5 seconds.
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>, StoreError> {
         if self.cache {
             if let Some(b) = self.found.get(path) {
@@ -219,11 +242,14 @@ impl Store {
         }
     }
 
+    /// Serialises a record as JSON.
     fn encode<T: Serialize>(value: &T) -> PutPayload {
         // serialising these plain structs cannot fail
         PutPayload::from(serde_json::to_vec(value).unwrap_or_default())
     }
 
+    /// Writes `payload` under the condition `mode`, and removes `path` from the caches whether or not the write
+    /// succeeded.
     async fn put_mode(&self, path: &str, payload: PutPayload, mode: PutMode) -> Result<(), StoreError> {
         let r = self.inner.put_opts(&Path::from(path), payload, PutOptions::from(mode)).await;
         self.forget(path);
@@ -252,6 +278,7 @@ impl Store {
         self.put_mode(path, Self::encode(value), mode).await
     }
 
+    /// Deletes the object at `path`. Deleting a path that holds nothing is not an error.
     pub async fn delete(&self, path: &str) -> Result<(), StoreError> {
         let r = self.inner.delete(&Path::from(path)).await;
         self.forget(path);
@@ -285,8 +312,12 @@ impl Store {
         Ok(out)
     }
 
-    /// Claims a single-use record. Of any number of concurrent callers, exactly one gets `true`; once used,
-    /// every later call gets `false` too. `mark` records the use in the record.
+    /// Claims a single-use record. Of any number of concurrent callers, exactly one gets `Some`; once the record is
+    /// used, every later call gets `None`.
+    ///
+    /// # Arguments
+    /// * `path` - the record to claim
+    /// * `mark` - sets the record's used field and returns true, or returns false if the field was already set
     pub async fn consume<T, F>(&self, path: &str, mark: F) -> Result<Option<T>, StoreError>
     where
         T: Serialize + DeserializeOwned,
