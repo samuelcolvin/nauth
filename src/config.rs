@@ -1,8 +1,9 @@
 //! Configuration: `nauth.toml` for settings, `NAUTH_*` environment variables for secrets.
 //!
 //! [`Config::parse`] reads the TOML into the `*File` structs, which refuse unknown keys, then validates each
-//! value and builds [`Config`]. [`Env`] holds the `NAUTH_*` variables from the process environment and from an
-//! optional `.env` file.
+//! value and builds [`Config`]. Every setting has a default, so the file is optional: [`read`] finds it, and
+//! an empty text stands for no file. [`Env`] holds the `NAUTH_*` variables from the process environment and
+//! from an optional `.env` file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -74,9 +75,11 @@ fn span(s: &str) -> Span {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
+    #[serde(default)]
     site: SiteFile,
     #[serde(default)]
     upstream: UpstreamFile,
+    #[serde(default)]
     store: StoreFile,
     #[serde(default)]
     signup: SignupFile,
@@ -106,10 +109,10 @@ struct PathsFile {
     static_files: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct SiteFile {
-    url: String,
+    url: Option<String>,
     listen: Option<String>,
     port: Option<u16>,
     #[serde(default)]
@@ -124,10 +127,10 @@ struct UpstreamFile {
     processes: Option<usize>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct StoreFile {
-    url: String,
+    url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +356,17 @@ impl Site {
         Ok(Self { origin, host, https })
     }
 
+    /// The site when nothing sets `site.url`: `http://localhost` on the port nauth listens on. Only a request
+    /// whose `Host` is that is answered, so a site with any other name needs `site.url`.
+    fn local(port: u16) -> Result<Self, ConfigError> {
+        if port == 0 {
+            return Err(invalid(
+                "site.url is not set, and cannot default to http://localhost:<port> when the port is 0",
+            ));
+        }
+        Self::parse(&format!("http://localhost:{port}"))
+    }
+
     /// The absolute URL of `path` on the site. `path` starts with `/`.
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.origin)
@@ -368,6 +382,10 @@ pub enum Upstream {
 /// Settings from the command line, which replace the file's.
 #[derive(Debug, Clone, Default)]
 pub struct Overrides {
+    /// `--site-url`, in place of `site.url`
+    pub site_url: Option<String>,
+    /// `--store`, in place of `store.url`; a relative `file://` directory is already resolved (see [`under_dir`])
+    pub store: Option<String>,
     /// what follows `--` in `serve -- ...`: one URL, or a command and its arguments
     pub upstream: Option<Vec<String>>,
     /// `serve --processes`
@@ -378,6 +396,34 @@ pub struct Overrides {
     pub port: Option<u16>,
     /// the `PORT` environment variable, which platforms that run containers set
     pub env_port: Option<String>,
+}
+
+/// The file read when no other is named, in the working directory.
+pub const DEFAULT_FILE: &str = "nauth.toml";
+
+/// The store when nothing sets `store.url`: the directory `nauth-store` beside the configuration file, or in
+/// the working directory when there is no file.
+const DEFAULT_STORE: &str = "file://nauth-store";
+
+/// Reads the configuration file: `named` when `--config` or `NAUTH_CONFIG` names one, which must then exist,
+/// and otherwise [`DEFAULT_FILE`] in the working directory. Returns the path and the text, or `None` when no
+/// file is named and there is no `nauth.toml`, which leaves every setting at its default.
+pub fn read(named: Option<&Path>) -> Result<Option<(PathBuf, String)>, ConfigError> {
+    let path = named.unwrap_or(Path::new(DEFAULT_FILE));
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some((path.into(), text))),
+        Err(e) if named.is_none() && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigError::Read { path: path.into(), source }),
+    }
+}
+
+/// A `file://` URL whose directory is relative, with the directory resolved against `base`. Any other URL is
+/// returned as it is.
+pub fn under_dir(url: String, base: &Path) -> String {
+    match url.strip_prefix("file://") {
+        Some(rest) if !rest.starts_with('/') => format!("file://{}", base.join(rest).display()),
+        _ => url,
+    }
 }
 
 /// Works out the address to bind. The first of these that is set decides it:
@@ -614,6 +660,12 @@ pub fn setup_unchecked(text: &str, env: &Env, over: &Overrides) -> Vec<Setting> 
     }
     if let Some(n) = over.processes {
         values.insert("upstream.processes".into(), n.to_string());
+    }
+    if let Some(url) = &over.site_url {
+        values.insert("site.url".into(), url.clone());
+    }
+    if let Some(url) = &over.store {
+        values.insert("store.url".into(), url.clone());
     }
     // the address as `serve` would bind it, when the file and the command line agree on one
     // `Some(None)` is a `site.port` that is not a port number
@@ -943,8 +995,11 @@ impl Config {
             toml::from_str(text).map_err(|e| ConfigError::Parse { path: path.into(), source: Box::new(e) })?;
         let base = path.parent().unwrap_or(Path::new("."));
 
-        let site = Site::parse(&file.site.url)?;
         let listen = resolve_listen(file.site.listen.as_deref(), file.site.port, over)?;
+        let site = match over.site_url.as_ref().or(file.site.url.as_ref()) {
+            Some(url) => Site::parse(url)?,
+            None => Site::local(listen.port())?,
+        };
         let paths = Paths::parse(file.paths)?;
         for p in &file.site.public_paths {
             check_public_path(p, &paths)?;
@@ -952,13 +1007,11 @@ impl Config {
 
         let upstream = resolve_upstream(file.upstream, over)?;
 
-        let mut store_url = file.store.url;
-        if let Some(rest) = store_url.strip_prefix("file://")
-            && !rest.starts_with('/')
-        {
+        let store_url = match &over.store {
+            Some(url) => url.clone(),
             // a relative directory, relative to the config file
-            store_url = format!("file://{}", base.join(rest).display());
-        }
+            None => under_dir(file.store.url.unwrap_or_else(|| DEFAULT_STORE.into()), base),
+        };
         Url::parse(&store_url).map_err(|e| invalid(format!("store.url {store_url:?}: {e}")))?;
         let store_options = env
             .vars
@@ -1076,6 +1129,12 @@ impl Config {
         }
         if over.processes.is_some() {
             given.insert("upstream.processes".into());
+        }
+        if over.site_url.is_some() {
+            given.insert("site.url".into());
+        }
+        if over.store.is_some() {
+            given.insert("store.url".into());
         }
         if logfire_token.is_some() {
             // from NAUTH_LOGFIRE_TOKEN when not from the file
@@ -1842,5 +1901,95 @@ url = "memory://"
             let e = Config::parse(&text, Path::new("nauth.toml"), &Env::from_map(BTreeMap::new())).unwrap_err();
             assert!(e.to_string().contains("no query or fragment"), "{e}");
         }
+    }
+
+    /// With no file the text is empty, and every setting is its default.
+    #[test]
+    fn no_file_is_every_default() {
+        let at = |text: &str, over: &Overrides| {
+            Config::parse_with(text, Path::new("/srv/app/nauth.toml"), &Env::default(), over)
+        };
+        let c = at("", &Overrides::default()).unwrap();
+        assert_eq!(
+            (c.site.origin.as_str(), c.site.host.as_str(), c.site.https),
+            ("http://localhost:8080", "localhost:8080", false)
+        );
+        assert_eq!(c.listen, SocketAddr::from(([0, 0, 0, 0], 8080)));
+        // beside the file, or in the working directory, which the command line gives as the file's directory
+        assert_eq!(c.store_url, "file:///srv/app/nauth-store");
+        assert!(c.upstream.is_none() && c.google.is_none() && c.github.is_none());
+        assert_eq!(c.signup_mode, SignupMode::Invite);
+        let set: Vec<String> = c.setup().into_iter().filter(|s| s.set).map(|s| s.name).collect();
+        assert_eq!(set, Vec::<String>::new());
+
+        // the site is on the port nauth listens on, wherever the port comes from
+        let origin = |text: &str, over: Overrides| at(text, &over).map(|c| c.site.origin).map_err(|e| e.to_string());
+        let none = Overrides::default;
+        assert_eq!(origin("", Overrides { port: Some(9000), ..none() }).unwrap(), "http://localhost:9000");
+        assert_eq!(origin("", Overrides { env_port: Some("3000".into()), ..none() }).unwrap(), "http://localhost:3000");
+        assert_eq!(origin("", Overrides { port: Some(80), ..none() }).unwrap(), "http://localhost");
+        assert_eq!(origin("[site]\nlisten = \"127.0.0.1:7000\"\n", none()).unwrap(), "http://localhost:7000");
+        let any_port = Overrides { listen: Some(([127, 0, 0, 1], 0).into()), ..none() };
+        assert!(origin("", any_port).unwrap_err().contains("site.url is not set"));
+        // a file may leave out either one
+        let c = at("[site]\nurl = \"https://app.example.com\"\n", &none()).unwrap();
+        assert_eq!(
+            (c.site.origin.as_str(), c.store_url.as_str()),
+            ("https://app.example.com", "file:///srv/app/nauth-store")
+        );
+        let c = at("[store]\nurl = \"memory://\"\n", &none()).unwrap();
+        assert_eq!((c.site.origin.as_str(), c.store_url.as_str()), ("http://localhost:8080", "memory://"));
+    }
+
+    #[test]
+    fn site_url_and_store_from_the_command_line() {
+        let over = Overrides {
+            site_url: Some("https://b.example".into()),
+            store: Some("s3://user:hunter2@bucket/b".into()),
+            ..Overrides::default()
+        };
+        // in place of the file's, and with no file
+        for text in [MIN, ""] {
+            let c = Config::parse_with(text, Path::new("nauth.toml"), &Env::default(), &over).unwrap();
+            assert_eq!((c.site.origin.as_str(), c.site.https), ("https://b.example", true));
+            assert_eq!(c.store_url, "s3://user:hunter2@bucket/b");
+            let setup = c.setup();
+            for (name, value) in [("site.url", "https://b.example"), ("store.url", "s3://user:***@bucket/b")] {
+                let s = setup.iter().find(|s| s.name == name).unwrap();
+                assert_eq!((s.value.as_str(), s.set), (value, true), "{name}");
+            }
+            let unchecked = setup_unchecked(text, &Env::default(), &over);
+            assert!(unchecked.iter().any(|s| s.name == "site.url" && s.value == "https://b.example"), "{unchecked:?}");
+            assert!(unchecked.iter().any(|s| s.name == "store.url" && s.value == "s3://user:***@bucket/b"));
+            assert!(!format!("{unchecked:?}{setup:?}").contains("hunter2"));
+        }
+        // checked as site.url in the file is
+        for bad in ["ftp://b.example", "https://b.example/path", "https://user:pw@b.example", "b.example"] {
+            let over = Overrides { site_url: Some(bad.into()), ..Overrides::default() };
+            assert!(Config::parse_with(MIN, Path::new("nauth.toml"), &Env::default(), &over).is_err(), "{bad}");
+        }
+        let over = Overrides { store: Some("not a url".into()), ..Overrides::default() };
+        assert!(Config::parse_with(MIN, Path::new("nauth.toml"), &Env::default(), &over).is_err());
+    }
+
+    #[test]
+    fn relative_store_directories() {
+        let base = Path::new("/srv/app");
+        for (url, want) in [
+            ("file://data", "file:///srv/app/data"),
+            ("file://./data", "file:///srv/app/./data"),
+            ("file:///var/lib/nauth", "file:///var/lib/nauth"),
+            ("memory://", "memory://"),
+            ("s3://bucket/nauth", "s3://bucket/nauth"),
+        ] {
+            assert_eq!(under_dir(url.into(), base), want);
+        }
+        // --store is not resolved against the file: the command line has done it against the working directory
+        let over = Overrides { store: Some("file:///cwd/data".into()), ..Overrides::default() };
+        let c = Config::parse_with(MIN, Path::new("/srv/app/nauth.toml"), &Env::default(), &over).unwrap();
+        assert_eq!(c.store_url, "file:///cwd/data");
+        let text = MIN.replace("memory://", "file://data");
+        let c = Config::parse(&text, Path::new("/srv/app/nauth.toml"), &Env::default()).unwrap();
+        assert_eq!(c.store_url, "file:///srv/app/data");
     }
 }

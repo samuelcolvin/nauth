@@ -1,4 +1,5 @@
-# Every setting nauth reads, each at its default or, where there is no default, an example value.
+# Every setting nauth reads, each at its default or, where the default suits only one machine or there is none,
+# an example value.
 # examples/nauth.toml is the short one the README's quick start runs.
 #
 # Secrets are not in this file. They come from NAUTH_* variables, in the environment or in --env-file:
@@ -9,7 +10,7 @@
 #   NAUTH_LOGFIRE_TOKEN           to send traces to Logfire
 
 [site]
-url = "https://app.example.com"         # required; the scheme and host of every URL nauth builds
+url = "https://app.example.com"         # the scheme and host of every URL nauth builds; default http://localhost:<port>
 listen = "0.0.0.0:8080"                 # the address nauth binds; PORT, when set, replaces its port
 # port = 8080                           # in place of listen: this port on every address (0.0.0.0)
 public_paths = ["/public/", "/healthz"] # forwarded with no sign-in; the default is none
@@ -20,7 +21,7 @@ processes = 1                           # how many copies of the command to run,
 # url = "http://127.0.0.1:9000"         # in place of command: an application that is already running
 
 [store]
-url = "s3://my-bucket/nauth"            # required; also gs://, az:// or file:///var/lib/nauth
+url = "s3://my-bucket/nauth"            # also gs://, az:// or file:///var/lib/nauth; default file://nauth-store
 
 [signup]
 mode = "domains"                        # who gets a user at first sign-in: "invite" (the default), "domains" or "open"

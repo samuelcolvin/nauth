@@ -250,6 +250,7 @@ nauth removes the parameter before forwarding, and its responses carry `Referrer
 ## Configuration
 
 Settings go in `nauth.toml`, which holds no secret and can be committed.
+The file is optional: see [Running without a file](#running-without-a-file).
 [`examples/nauth.full.toml`](examples/nauth.full.toml) has every setting with a comment on each.
 The main ones:
 
@@ -305,6 +306,40 @@ A template in `pages.dir` gets `paths.static` as `{{ static_path }}`, `paths.log
 OAuth prefix as `{{ oauth_path }}`.
 The only other endpoints are under `/.well-known/`, and those are fixed: `jwks.json` and the two OAuth discovery
 documents.
+
+### Running without a file
+
+`nauth.toml` is optional.
+Without `-c` or `NAUTH_CONFIG`, nauth reads `nauth.toml` from the working directory if there is one.
+If there is none, every setting has its default, and `serve` takes the upstream from the command line:
+
+```bash
+export NAUTH_SECRET=$(nauth secret)
+nauth users add ada@example.com
+nauth tokens create ada@example.com --name laptop
+nauth serve -- uv run server.py              # on 0.0.0.0:8080
+```
+
+A file named with `-c` or `NAUTH_CONFIG` must exist.
+
+Two of the defaults suit only a single machine:
+
+- `site.url` is `http://localhost:<port>`, with the port nauth listens on.
+  nauth answers no request whose `Host` is anything else, so a site with another name must set it.
+- `store.url` is the directory `nauth-store` beside the configuration file, or in the working directory when
+  there is no file.
+  It is a `file://` store, for one instance, and the commands must run in the same directory to read it.
+
+`--site-url` and `--store` set the two on the command line, for every command, in place of the file's values:
+
+```bash
+nauth --site-url https://app.example.com --store s3://my-bucket/nauth serve -- uv run server.py
+```
+
+A relative directory in `--store`, such as `file://data`, is under the working directory.
+`serve` and `check` print `site.url` and `store.url` at the start, whether or not anything set them.
+The commands other than `serve` do not see `serve`'s `--port` or `--listen`, so after `serve --port 9000` with no
+`site.url`, give `links create` the `--site-url` for its link to have the right port.
 
 Secrets come from `NAUTH_*` environment variables, or from `--env-file`, which may hold only `NAUTH_*` keys.
 The env file has `KEY=value` lines and `#` comments.

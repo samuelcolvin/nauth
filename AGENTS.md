@@ -105,6 +105,7 @@ The CLI and the admin API both call it, so a new operation goes there and not in
 
 Configuration is `nauth.toml` for settings and `NAUTH_*` environment variables for secrets (`config`).
 The TOML structs refuse unknown keys.
+The file is optional: every setting has a default, and `--site-url` and `--store` replace `site.url` and `store.url`.
 
 ## Tests
 
