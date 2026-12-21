@@ -391,17 +391,26 @@ mod keys {
         }
     }
 
+    /// A secret is letters and digits only. One with `-` or `_`, as keys issued before that have, still parses,
+    /// and no other character does.
     #[test]
-    fn non_canonical_refused() {
-        let k = Key::generate(Kind::Token, &secrets()).unwrap();
-        // the last char of a 32-byte base64url secret carries 2 unused bits; flip them
-        let mut secret = k.secret.as_bytes().to_vec();
-        let last = secret[SECRET_LEN - 1];
-        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let pos = alphabet.iter().position(|&c| c == last).unwrap();
-        secret[SECRET_LEN - 1] = alphabet[(pos & !3) | ((pos + 1) & 3)];
-        let s = format!("nauth_token_{}.{}", k.id, String::from_utf8(secret).unwrap());
-        assert!(Key::parse(&s).is_none());
+    fn secret_characters() {
+        let s = secrets();
+        for _ in 0..50 {
+            let k = Key::generate(Kind::Token, &s).unwrap();
+            assert_eq!(k.secret.len(), SECRET_LEN);
+            assert!(k.secret.bytes().all(|b| b.is_ascii_alphanumeric()), "{}", k.secret.as_str());
+        }
+        let k = Key::generate(Kind::Token, &s).unwrap();
+        let with = |c: &str| format!("nauth_token_{}.{c}{}", k.id, &k.secret[1..]);
+        for old in ["-", "_"] {
+            let p = Key::parse(&with(old)).unwrap();
+            assert_eq!(p.reveal().as_str(), with(old));
+            assert_ne!(p.secret, k.secret, "each spelling is its own secret");
+        }
+        for bad in ["=", ".", "+", "/", " ", "é", "%"] {
+            assert!(Key::parse(&with(bad)).is_none(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -439,8 +448,13 @@ mod crypto {
         assert_ne!(a, random_bytes::<16>().unwrap());
         assert_ne!(a, [0; 16]);
         let t = random_token().unwrap();
-        assert_eq!(t.len(), 43);
+        assert_eq!(t.len(), TOKEN_LEN);
         assert_ne!(t, random_token().unwrap());
+        // letters and digits only, and every one of the 62 turns up in 200 tokens
+        let many: String = (0..200).map(|_| random_token().unwrap()).collect();
+        assert_eq!(many.len(), 200 * TOKEN_LEN);
+        assert!(many.bytes().all(|b| b.is_ascii_alphanumeric()), "{many}");
+        assert_eq!(many.bytes().collect::<std::collections::BTreeSet<_>>().len(), 62);
     }
 
     #[test]

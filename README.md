@@ -125,6 +125,7 @@ The upstream cannot set a cookie named `__Host-nauth*`, nor one with no name who
 | `?auth=` query parameter | temporary link     | `nauth links create`, or the admin API  |
 
 Every key has the form `nauth_<kind>_<id>.<secret>`.
+The secret is 43 random letters and digits, which is 256 bits, and `nauth secret` prints a value of the same form.
 The store holds the record at `cred/<kind>/<id>.json` with an HMAC of the secret, keyed from `NAUTH_SECRET`.
 Someone who can read the store gets no usable key.
 Someone who can write it cannot make a key, nor publish a signing key (the JWKS is made from the private keys, which

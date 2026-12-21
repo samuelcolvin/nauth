@@ -1,7 +1,7 @@
 //! The format of every credential nauth issues: `nauth_<kind>_<id>.<secret>`.
 //!
 //! This module generates a key, parses one a client presents, and gives the store path of its record.
-//! The id is 24 bytes and the secret 32, both as unpadded base64url.
+//! The id is 24 bytes as unpadded base64url, and the secret is 43 letters and digits.
 
 use std::fmt;
 
@@ -9,12 +9,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use zeroize::Zeroizing;
 
-use crate::crypto::{CryptoError, ID_BYTES, Secrets, random_bytes};
+use crate::crypto::{CryptoError, ID_BYTES, Secrets, TOKEN_LEN, random_bytes, random_token};
 
 /// base64url of 24 bytes: 16 random and an 8-byte tag (`Secrets::new_id`)
 pub const ID_LEN: usize = 32;
-/// base64url of 32 bytes
-pub const SECRET_LEN: usize = 43;
+/// the letters and digits of [`random_token`]
+pub const SECRET_LEN: usize = TOKEN_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -78,6 +78,13 @@ fn canonical(s: &str, n: usize) -> bool {
     B64.decode(s).is_ok_and(|b| b.len() == n)
 }
 
+/// Whether `s` has the form of a key's secret: [`SECRET_LEN`] letters and digits. `-` and `_` are accepted
+/// too, because the secrets of keys issued before they were letters and digits only are base64url. The secret is
+/// compared as text ([`Secrets::verify_secret`]), so each string is one secret.
+fn secret_form(s: &str) -> bool {
+    s.len() == SECRET_LEN && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// A random id for something never looked up from a request (a JWT id, a key id, a refresh chain): 16
 /// bytes, base64url.
 pub fn random_id() -> Result<String, CryptoError> {
@@ -88,7 +95,7 @@ impl Key {
     /// A new key with a random id and secret from the operating system's random source. Nothing else makes keys.
     pub fn generate(kind: Kind, secrets: &Secrets) -> Result<Self, CryptoError> {
         let id = secrets.new_id(kind.as_str())?;
-        Ok(Self { kind, id, secret: Zeroizing::new(B64.encode(random_bytes::<32>()?)) })
+        Ok(Self { kind, id, secret: Zeroizing::new(random_token()?) })
     }
 
     /// Parses a presented key. Anything not exactly in nauth's format is `None`.
@@ -97,7 +104,7 @@ impl Key {
         let (kind, rest) = rest.split_once('_')?;
         let kind = Kind::parse(kind)?;
         let (id, secret) = rest.split_once('.')?;
-        (canonical(id, ID_BYTES) && canonical(secret, 32)).then(|| Self {
+        (canonical(id, ID_BYTES) && secret_form(secret)).then(|| Self {
             kind,
             id: id.to_string(),
             secret: Zeroizing::new(secret.to_string()),

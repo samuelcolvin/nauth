@@ -473,14 +473,15 @@ fn generate_secret(config: &mut Config) -> Result<(), CliError> {
 }
 
 /// What `serve` prints when it has generated `NAUTH_SECRET`: the warning, then a shell `export` of the variable
-/// on a line of its own, indented, so that it can be copied, then a blank line. With `colour` both are yellow.
+/// on a line of its own, indented, so that it can be copied, with a blank line before and after. With `colour`
+/// both are yellow.
 fn secret_warning(secret: &str, colour: bool) -> zeroize::Zeroizing<String> {
     let warning = "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the \
                    following environment variable:";
     zeroize::Zeroizing::new(if colour {
-        format!("\x1b[1;33m{warning}\n    export NAUTH_SECRET={secret}\x1b[0m\n")
+        format!("\n\x1b[1;33m{warning}\n    export NAUTH_SECRET={secret}\x1b[0m\n")
     } else {
-        format!("{warning}\n    export NAUTH_SECRET={secret}\n")
+        format!("\n{warning}\n    export NAUTH_SECRET={secret}\n")
     })
 }
 
@@ -1014,9 +1015,12 @@ mod tests {
         let warning = "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the \
                        following environment variable:";
         // `err` ends what it prints with a newline, so the one at the end here leaves a blank line
-        assert_eq!(*secret_warning("abc", false), format!("{warning}\n    export NAUTH_SECRET=abc\n"));
+        assert_eq!(*secret_warning("abc", false), format!("\n{warning}\n    export NAUTH_SECRET=abc\n"));
         // both lines in the yellow of a warning
-        assert_eq!(*secret_warning("abc", true), format!("\x1b[1;33m{warning}\n    export NAUTH_SECRET=abc\x1b[0m\n"));
+        assert_eq!(
+            *secret_warning("abc", true),
+            format!("\n\x1b[1;33m{warning}\n    export NAUTH_SECRET=abc\x1b[0m\n")
+        );
     }
 
     #[test]

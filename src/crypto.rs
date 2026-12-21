@@ -197,9 +197,28 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N], CryptoError> {
     Ok(b)
 }
 
-/// 32 random bytes, base64url: for `state`, `nonce` and PKCE verifiers.
+/// The length of [`random_token`]. 43 letters and digits hold 256 bits, as 43 base64url characters do.
+pub const TOKEN_LEN: usize = 43;
+
+const ALPHANUMERIC: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// The letter or digit for one random byte, or `None` for a byte to skip. 248 is the largest multiple of 62
+/// that a byte can hold, so each of the 62 characters has four bytes below it; a byte from 248 up would make
+/// the first eight characters more likely than the rest.
+fn alphanumeric(byte: u8) -> Option<char> {
+    (byte < 248).then(|| char::from(ALPHANUMERIC[usize::from(byte % 62)]))
+}
+
+/// [`TOKEN_LEN`] random letters and digits: `NAUTH_SECRET`, the secret of a key, and the `state`, `nonce` and
+/// PKCE verifier of a sign-in. No other character, so that a terminal selects the whole of it as one word.
 pub fn random_token() -> Result<String, CryptoError> {
-    Ok(B64.encode(random_bytes::<32>()?))
+    let mut token = String::with_capacity(TOKEN_LEN);
+    while token.len() < TOKEN_LEN {
+        // 64 bytes give 62 characters on average, so one round is nearly always enough
+        let bytes = Zeroizing::new(random_bytes::<64>()?);
+        token.extend(bytes.iter().filter_map(|b| alphanumeric(*b)).take(TOKEN_LEN - token.len()));
+    }
+    Ok(token)
 }
 
 /// The PKCE `S256` challenge for a verifier (RFC 7636 section 4.2).
@@ -211,4 +230,28 @@ pub fn pkce_challenge(verifier: &str) -> String {
 /// Constant-time equality for two strings of public length.
 pub fn eq(a: &str, b: &str) -> bool {
     constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every character is as likely as the others: each has exactly four of the 256 bytes.
+    #[test]
+    fn bytes_to_letters_and_digits() {
+        let mut bytes_of = std::collections::BTreeMap::new();
+        for byte in 0..=u8::MAX {
+            match alphanumeric(byte) {
+                Some(c) => *bytes_of.entry(c).or_insert(0) += 1,
+                None => assert!(byte >= 248, "{byte}"),
+            }
+        }
+        assert_eq!(bytes_of.len(), 62);
+        assert!(bytes_of.keys().all(char::is_ascii_alphanumeric));
+        assert!(bytes_of.values().all(|n| *n == 4), "{bytes_of:?}");
+        assert_eq!(
+            (alphanumeric(0), alphanumeric(61), alphanumeric(62), alphanumeric(247)),
+            (Some('A'), Some('9'), Some('A'), Some('9'))
+        );
+    }
 }

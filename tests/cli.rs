@@ -149,9 +149,9 @@ fn serve_generates_a_secret() {
     assert!(first.contains("\nlistening on 127.0.0.1:"), "{first}");
     assert!(!first.contains("INFO") && !first.contains("nauth launch"), "{first}");
     let first = secret(&first);
-    // 32 random bytes as base64url
+    // 43 letters and digits
     assert_eq!(first.len(), 43, "{first}");
-    assert!(first.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{first}");
+    assert!(first.bytes().all(|b| b.is_ascii_alphanumeric()), "{first}");
 
     // the secret is usable: the same store opens again under it
     let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
