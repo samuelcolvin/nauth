@@ -1,0 +1,348 @@
+//! The object store, the operations on users, credentials and clients, and the sweep, with no nauth running.
+//!
+//! They are here and not in the modules they test because they call aws-lc and need a tokio runtime, neither of
+//! which miri can run, and `make miri` runs only the tests in `src`.
+
+/// `nauth::store`: conditional writes and the read cache.
+mod store {
+    use std::time::Duration;
+
+    use nauth::model::Cred;
+    use nauth::store::*;
+
+    async fn race(store: Store) {
+        store.put("cred/code/x.json", &Cred { kind: "code".into(), ..Cred::default() }).await.unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let s = store.clone();
+            tasks.push(tokio::spawn(async move {
+                s.consume::<Cred, _>("cred/code/x.json", |c| {
+                    if c.used.is_some() {
+                        return false;
+                    }
+                    c.used = Some(1);
+                    true
+                })
+                .await
+                .unwrap()
+                .is_some()
+            }));
+        }
+        let mut wins = 0;
+        for t in tasks {
+            wins += usize::from(t.await.unwrap());
+        }
+        assert_eq!(wins, 1);
+        let again = store.consume::<Cred, _>("cred/code/x.json", |c| c.used.is_none()).await.unwrap();
+        assert!(again.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn single_use_memory() {
+        race(Store::memory()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn single_use_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        race(Store::open(&url, &[], Duration::from_secs(30)).unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn probe_passes_on_real_stores() {
+        Store::memory().probe().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}/sub", dir.path().display());
+        Store::open(&url, &[], Duration::from_secs(30)).unwrap().probe().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cache_and_invalidation() {
+        let s = Store::memory();
+        assert!(s.get::<Cred>("a.json").await.unwrap().is_none());
+        s.create("a.json", &Cred { kind: "x".into(), ..Cred::default() }).await.unwrap();
+        assert_eq!(s.get::<Cred>("a.json").await.unwrap().unwrap().kind, "x", "own write clears the missing entry");
+        assert!(matches!(s.create("a.json", &Cred::default()).await, Err(StoreError::AlreadyExists)));
+        s.delete("a.json").await.unwrap();
+        assert!(s.get::<Cred>("a.json").await.unwrap().is_none());
+        s.delete("a.json").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cache_serves_until_ttl() {
+        // two handles on one directory: like two instances, or the CLI and a server
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        let cached = Store::open(&url, &[], Duration::from_millis(300)).unwrap();
+        let other = Store::open(&url, &[], Duration::ZERO).unwrap();
+        other.put("a.json", &Cred { kind: "one".into(), ..Cred::default() }).await.unwrap();
+        assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "one");
+        other.put("a.json", &Cred { kind: "two".into(), ..Cred::default() }).await.unwrap();
+        assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "one", "served from the cache");
+        assert_eq!(other.get::<Cred>("a.json").await.unwrap().unwrap().kind, "two", "no cache at 0s");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "two");
+    }
+
+    #[tokio::test]
+    async fn stale_update_refused() {
+        let s = Store::memory();
+        s.put("u.json", &Cred::default()).await.unwrap();
+        let (_, v) = s.get_fresh::<Cred>("u.json").await.unwrap().unwrap();
+        s.update("u.json", &Cred { kind: "a".into(), ..Cred::default() }, v.clone()).await.unwrap();
+        assert!(matches!(s.update("u.json", &Cred::default(), v).await, Err(StoreError::Precondition)));
+    }
+
+    #[tokio::test]
+    async fn list() {
+        let s = Store::memory();
+        s.create_marker("index/u1/token/a").await.unwrap();
+        s.create_marker("index/u1/session/b").await.unwrap();
+        s.create_marker("index/u2/token/c").await.unwrap();
+        assert_eq!(s.list("index/u1").await.unwrap(), vec!["index/u1/session/b", "index/u1/token/a"]);
+    }
+}
+
+/// `nauth::ops`: users, credentials and clients.
+mod ops {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use nauth::crypto::Secrets;
+    use nauth::keys::{Key, Kind};
+    use nauth::model::{ClientKind, Cred};
+    use nauth::ops::*;
+    use nauth::store::Store;
+
+    fn ops() -> Ops {
+        Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()))
+    }
+
+    fn new(email: &str) -> NewUser {
+        NewUser { email: email.into(), active: true, ..NewUser::default() }
+    }
+
+    #[tokio::test]
+    async fn email_unique_and_normalised() {
+        let o = ops();
+        let u = o.create_user(new(" Ada@Example.com ")).await.unwrap();
+        assert_eq!(u.email, "ada@example.com");
+        assert!(matches!(o.create_user(new("ada@example.com")).await, Err(OpError::Conflict(_))));
+        assert_eq!(o.find_user("ADA@example.com").await.unwrap().id, u.id);
+        assert_eq!(o.find_user(&u.id).await.unwrap().email, u.email);
+        for bad in ["", "ada", "@x.com", "a@b", "a b@c.com", "a@@b.com", "a@.com"] {
+            assert!(o.create_user(new(bad)).await.is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_creation_one_wins() {
+        let o = ops();
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let o = o.clone();
+                tokio::spawn(async move { o.create_user(new("race@example.com")).await.is_ok() })
+            })
+            .collect();
+        let mut wins = 0;
+        for t in tasks {
+            wins += usize::from(t.await.unwrap());
+        }
+        assert_eq!(wins, 1);
+    }
+
+    #[tokio::test]
+    async fn email_change_moves_index() {
+        let o = ops();
+        let a = o.create_user(new("a@example.com")).await.unwrap();
+        o.create_user(new("b@example.com")).await.unwrap();
+        assert!(matches!(
+            o.update_user(&a.id, |u| {
+                u.email = "b@example.com".into();
+                Ok(())
+            })
+            .await,
+            Err(OpError::Conflict(_))
+        ));
+        o.update_user(&a.id, |u| {
+            u.email = "c@example.com".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(o.user_by_email("a@example.com").await.unwrap().is_none());
+        assert_eq!(o.user_by_email("c@example.com").await.unwrap().unwrap().id, a.id);
+        // the old address is free again
+        o.create_user(new("a@example.com")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deactivating_revokes_tokens() {
+        let o = ops();
+        let u = o.create_user(new("a@example.com")).await.unwrap();
+        let t = o.create_token(&u.email, "ci", None).await.unwrap();
+        assert!(t.key.starts_with("nauth_token_"));
+        assert_eq!(o.list_tokens(Some(&u.id)).await.unwrap().len(), 1);
+        o.update_user(&u.id, |u| {
+            u.active = false;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(o.list_tokens(Some(&u.id)).await.unwrap().is_empty());
+        assert!(o.list_tokens(None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_frees_email() {
+        let o = ops();
+        let u = o.create_user(new("a@example.com")).await.unwrap();
+        o.create_token(&u.id, "x", None).await.unwrap();
+        o.delete_user(&u.id).await.unwrap();
+        assert!(o.list_tokens(None).await.unwrap().is_empty());
+        o.create_user(new("a@example.com")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clients() {
+        let o = ops();
+        let c = o.create_client(ClientKind::Admin, "ops", vec![nauth::model::SCOPE_ADMIN.into()]).await.unwrap();
+        assert!(c.key.starts_with("nauth_secret_"));
+        assert!(o.client_secret_ok(&c.record, &c.key));
+        assert!(!o.client_secret_ok(&c.record, "nauth_secret_x.y"));
+        assert!(matches!(o.create_client(ClientKind::Admin, "ops", vec![]).await, Err(OpError::Conflict(_))));
+        assert!(o.create_client(ClientKind::Service, "x", vec!["openid".into()]).await.is_err());
+        assert_eq!(o.find_admin("ops").await.unwrap().client_id, c.record.client_id);
+        o.delete_client(&c.record.client_id).await.unwrap();
+        assert!(o.find_admin("ops").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn user_changes_and_their_keys() {
+        let o = ops();
+        let u = o.create_user(new("a@b.com")).await.unwrap();
+        let t = o.create_token("a@b.com", " laptop ", None).await.unwrap();
+        assert_eq!(t.record.name.as_deref(), Some("laptop"));
+        assert_eq!(o.list_tokens(Some("a@b.com")).await.unwrap()[0].name.as_deref(), Some("laptop"));
+        // an edit that leaves the user active revokes nothing
+        o.update_user(&u.id, |u| {
+            u.name = Some("A".into());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(o.list_tokens(Some("a@b.com")).await.unwrap().len(), 1);
+        let cred = Cred { user_id: Some(u.id.clone()), ..Cred::default() };
+        o.issue(Kind::Session, cred, None).await.unwrap();
+        assert_eq!(o.revoke_all(&u.id).await.unwrap(), 2);
+        // deleting the user frees the email address
+        o.delete_user(&u.id).await.unwrap();
+        o.create_user(new("a@b.com")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn link_rules() {
+        let o = ops();
+        o.create_user(new("a@b.com")).await.unwrap();
+        let day = Duration::from_hours(24);
+        let link = |methods: Vec<&str>, ttl: Duration, data: Option<serde_json::Value>| {
+            let o = o.clone();
+            let methods = methods.into_iter().map(String::from).collect();
+            async move {
+                o.create_link("a@b.com", "/doc", true, methods, ttl, day, &nauth::config::Paths::default(), data).await
+            }
+        };
+        // a lifetime of exactly the maximum, and 4 KiB of data, are allowed
+        let data = serde_json::Value::String("x".repeat(4094));
+        let made = link(vec!["get", "Post"], day, Some(data.clone())).await.unwrap();
+        let key = Key::parse(&made.key).unwrap();
+        let rec = o.store.get::<Cred>(&key.path()).await.unwrap().unwrap();
+        assert!(rec.prefix);
+        assert_eq!(rec.methods, ["GET", "POST"]);
+        assert_eq!(rec.data, Some(data));
+        assert!(link(vec![], day + Duration::from_secs(1), None).await.is_err());
+        for bad in [vec![""], vec!["G3T"]] {
+            assert!(link(bad.clone(), day, None).await.is_err(), "{bad:?}");
+        }
+        let too_big = serde_json::Value::String("x".repeat(4095));
+        assert!(link(vec![], day, Some(too_big)).await.is_err());
+        assert_eq!(o.list_links(None).await.unwrap().len(), 1);
+        assert_eq!(o.list_links(Some("a@b.com")).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn admin_found_by_name_or_id() {
+        let o = ops();
+        let c = o.create_client(ClientKind::Admin, "ops", vec![]).await.unwrap();
+        assert_eq!(o.find_admin(&c.record.client_id).await.unwrap().name, "ops");
+        // a service client of the same name is not an admin
+        o.delete_client(&c.record.client_id).await.unwrap();
+        o.create_client(ClientKind::Service, "ops", vec![]).await.unwrap();
+        o.create_client(ClientKind::Admin, "other", vec![]).await.unwrap();
+        assert!(o.find_admin("ops").await.is_err());
+    }
+}
+
+/// `nauth::sweep`: the periodic sweep.
+mod sweep {
+    use std::time::Duration;
+
+    use nauth::keys::Kind;
+    use nauth::model::{Client, ClientKind, Cred, now};
+    use nauth::ops::Ops;
+    use std::sync::Arc;
+
+    use nauth::crypto::Secrets;
+    use nauth::model::index_prefix;
+    use nauth::store::Store;
+    use nauth::sweep::*;
+
+    #[tokio::test]
+    async fn removes_only_what_has_expired() {
+        let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
+        let u = ops
+            .create_user(nauth::ops::NewUser { email: "a@b.com".into(), active: true, ..Default::default() })
+            .await
+            .unwrap();
+        let short = Cred { user_id: Some(u.id.clone()), ..Cred::default() };
+        ops.issue(Kind::Session, short.clone(), Some(Duration::from_secs(10))).await.unwrap();
+        let forever = ops.issue(Kind::Token, short, None).await.unwrap();
+        assert_eq!(sweep(&ops, now()).await.unwrap(), Swept::default());
+        let s = sweep(&ops, now() + 11).await.unwrap();
+        assert_eq!(s.keys, 1);
+        assert!(ops.store.get::<Cred>(&forever.path()).await.unwrap().is_some());
+        // the index markers went with the record
+        assert_eq!(ops.store.list(&index_prefix(&u.id)).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn removes_stale_registrations() {
+        let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
+        let t = now();
+        let mk = |id: &str, last: Option<i64>| Client {
+            client_id: format!("{}{id}", nauth::model::CLIENT_PREFIX),
+            kind: ClientKind::Dynamic,
+            name: "x".into(),
+            redirect_uris: vec![],
+            scopes: vec![],
+            secret_hash: None,
+            created: t,
+            last_token_expires: last,
+        };
+        let ids = [
+            ops.secrets.new_id(nauth::model::CLIENT_KIND).unwrap(),
+            ops.secrets.new_id(nauth::model::CLIENT_KIND).unwrap(),
+        ];
+        let never = mk(&ids[0], None);
+        let used = mk(&ids[1], Some(t + 3600));
+        ops.store.create(&Client::path(&never.client_id), &never).await.unwrap();
+        ops.store.create(&Client::path(&used.client_id), &used).await.unwrap();
+        let admin = ops.create_client(ClientKind::Admin, "ops", vec![]).await.unwrap();
+        assert_eq!(sweep(&ops, t + UNUSED_CLIENT - 1).await.unwrap().clients, 0);
+        assert_eq!(sweep(&ops, t + UNUSED_CLIENT + 1).await.unwrap().clients, 1);
+        assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT - 1).await.unwrap().clients, 0);
+        assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT + 1).await.unwrap().clients, 1);
+        assert!(ops.client(&admin.record.client_id).await.unwrap().is_some(), "only registered clients");
+    }
+}

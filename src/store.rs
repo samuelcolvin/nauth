@@ -381,73 +381,12 @@ impl Store {
     }
 }
 
-// miri cannot call aws-lc, which is C, or open a socket
 #[cfg(test)]
-#[cfg(not(miri))]
 mod tests {
     use super::*;
-    use crate::model::Cred;
-
-    async fn race(store: Store) {
-        store.put("cred/code/x.json", &Cred { kind: "code".into(), ..Cred::default() }).await.unwrap();
-        let mut tasks = Vec::new();
-        for _ in 0..16 {
-            let s = store.clone();
-            tasks.push(tokio::spawn(async move {
-                s.consume::<Cred, _>("cred/code/x.json", |c| {
-                    if c.used.is_some() {
-                        return false;
-                    }
-                    c.used = Some(1);
-                    true
-                })
-                .await
-                .unwrap()
-                .is_some()
-            }));
-        }
-        let mut wins = 0;
-        for t in tasks {
-            wins += usize::from(t.await.unwrap());
-        }
-        assert_eq!(wins, 1);
-        let again = store.consume::<Cred, _>("cred/code/x.json", |c| c.used.is_none()).await.unwrap();
-        assert!(again.is_none());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn single_use_memory() {
-        race(Store::memory()).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn single_use_local() {
-        let dir = tempfile::tempdir().unwrap();
-        let url = format!("file://{}", dir.path().display());
-        race(Store::open(&url, &[], Duration::from_secs(30)).unwrap()).await;
-    }
 
     #[tokio::test]
-    async fn probe_passes_on_real_stores() {
-        Store::memory().probe().await.unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let url = format!("file://{}/sub", dir.path().display());
-        Store::open(&url, &[], Duration::from_secs(30)).unwrap().probe().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn cache_and_invalidation() {
-        let s = Store::memory();
-        assert!(s.get::<Cred>("a.json").await.unwrap().is_none());
-        s.create("a.json", &Cred { kind: "x".into(), ..Cred::default() }).await.unwrap();
-        assert_eq!(s.get::<Cred>("a.json").await.unwrap().unwrap().kind, "x", "own write clears the missing entry");
-        assert!(matches!(s.create("a.json", &Cred::default()).await, Err(StoreError::AlreadyExists)));
-        s.delete("a.json").await.unwrap();
-        assert!(s.get::<Cred>("a.json").await.unwrap().is_none());
-        s.delete("a.json").await.unwrap();
-    }
-
-    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot open the socket of a tokio runtime")]
     async fn memory_url() {
         let s = Store::open("memory://", &[], Duration::from_secs(1)).unwrap();
         s.probe().await.unwrap();
@@ -455,6 +394,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot open the socket of a tokio runtime")]
     async fn cache_expires_and_stays_bounded() {
         let c = Cache::new(Duration::from_millis(50), 3);
         c.insert("a", 1);
@@ -472,39 +412,5 @@ mod tests {
         c.insert("d", 1);
         assert!(c.lock().len() <= 3);
         assert_eq!(c.get("d"), Some(1));
-    }
-
-    #[tokio::test]
-    async fn cache_serves_until_ttl() {
-        // two handles on one directory: like two instances, or the CLI and a server
-        let dir = tempfile::tempdir().unwrap();
-        let url = format!("file://{}", dir.path().display());
-        let cached = Store::open(&url, &[], Duration::from_millis(300)).unwrap();
-        let other = Store::open(&url, &[], Duration::ZERO).unwrap();
-        other.put("a.json", &Cred { kind: "one".into(), ..Cred::default() }).await.unwrap();
-        assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "one");
-        other.put("a.json", &Cred { kind: "two".into(), ..Cred::default() }).await.unwrap();
-        assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "one", "served from the cache");
-        assert_eq!(other.get::<Cred>("a.json").await.unwrap().unwrap().kind, "two", "no cache at 0s");
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "two");
-    }
-
-    #[tokio::test]
-    async fn stale_update_refused() {
-        let s = Store::memory();
-        s.put("u.json", &Cred::default()).await.unwrap();
-        let (_, v) = s.get_fresh::<Cred>("u.json").await.unwrap().unwrap();
-        s.update("u.json", &Cred { kind: "a".into(), ..Cred::default() }, v.clone()).await.unwrap();
-        assert!(matches!(s.update("u.json", &Cred::default(), v).await, Err(StoreError::Precondition)));
-    }
-
-    #[tokio::test]
-    async fn list() {
-        let s = Store::memory();
-        s.create_marker("index/u1/token/a").await.unwrap();
-        s.create_marker("index/u1/session/b").await.unwrap();
-        s.create_marker("index/u2/token/c").await.unwrap();
-        assert_eq!(s.list("index/u1").await.unwrap(), vec!["index/u1/session/b", "index/u1/token/a"]);
     }
 }

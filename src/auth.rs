@@ -313,7 +313,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[cfg_attr(miri, ignore = "miri cannot call aws-lc or open a socket")]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
     async fn ids_nauth_did_not_issue_cost_no_store_read() {
         let store = crate::store::Store::memory();
         let secrets = Arc::new(crate::crypto::Secrets::new(crate::cli::TEST_SECRET).unwrap());

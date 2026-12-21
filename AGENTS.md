@@ -106,14 +106,17 @@ The TOML structs refuse unknown keys.
 Include a regression test with every behaviour change.
 
 - Unit tests are in a `mod tests` at the end of the module they test.
-- Integration tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the
-  helpers in `tests/common/mod.rs`.
+  Only tests that miri can run go there: no call into aws-lc, which is C, and no tokio runtime.
+  `make miri` runs them, and nothing in `tests/`.
+- A test that needs only public functions and calls aws-lc or the store goes in the appropriate file in `tests/`,
+  such as the `keys` module in `tests/auth.rs`.
+  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are four.
+- The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
+  in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the cargo-fuzz targets.
   Both check that nauth and an upstream cannot read the same bytes differently.
   A change to path, header, cookie or query handling needs a property or fuzz assertion, not only an example test.
 - `tests/secrets.rs` checks that no secret appears in the log.
-- `make miri` runs the unit tests that neither call aws-lc, which is C, nor open a socket.
-  A new unit test that does either needs `#[cfg_attr(miri, ignore = "...")]`.
 
 ## Mutation testing
 
