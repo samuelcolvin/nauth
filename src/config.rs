@@ -450,8 +450,12 @@ fn resolve_upstream(file: UpstreamFile, over: &Overrides) -> Result<Option<Upstr
         if url.scheme() != "http" {
             return Err(invalid(format!("{from} must be http://")));
         }
-        if url.path() != "/" || url.query().is_some() {
-            return Err(invalid(format!("{from} must have no path or query")));
+        if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+            return Err(invalid(format!("{from} must have no path, query or fragment")));
+        }
+        // nauth connects to the host and port and sends nothing else from this URL, so a password would go unused
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(invalid(format!("{from} must not contain credentials")));
         }
         return Ok(Some(Upstream::Url(url)));
     }
@@ -1402,6 +1406,11 @@ url = "memory://"
             (&none, &["https://app.internal"][..], None),
             (&none, &["http://127.0.0.1:7000", "extra"][..], None),
             (&none, &["http://127.0.0.1:7000/path"][..], None),
+            (&none, &["http://127.0.0.1:7000?a=b"][..], None),
+            (&none, &["http://127.0.0.1:7000/#top"][..], None),
+            (&none, &["http://user@127.0.0.1:7000"][..], None),
+            (&none, &["http://user:pass@127.0.0.1:7000"][..], None),
+            (&none, &["http://:pass@127.0.0.1:7000"][..], None),
             (&none, &["http://127.0.0.1:7000"][..], Some(2)),
             (&none, &[""][..], None),
             (&none, &[][..], Some(2)),
@@ -1413,6 +1422,14 @@ url = "memory://"
         }
         let both = MIN.replace("url = \"http://127.0.0.1:9000\"", "url = \"http://127.0.0.1:9000\"\nprocesses = 2");
         assert!(parse(&both).is_err());
+        // the file's URL is held to the same rules
+        for bad in ["http://127.0.0.1:9000/app", "http://127.0.0.1:9000?a=b", "http://127.0.0.1:9000/#top"] {
+            assert!(parse(&MIN.replace("http://127.0.0.1:9000", bad)).is_err(), "{bad}");
+        }
+        for bad in ["http://user@127.0.0.1:9000", "http://user:pass@127.0.0.1:9000"] {
+            let e = parse(&MIN.replace("http://127.0.0.1:9000", bad)).unwrap_err().to_string();
+            assert!(e.contains("upstream.url must not contain credentials") && !e.contains("pass"), "{e}");
+        }
     }
 
     #[test]
