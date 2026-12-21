@@ -29,7 +29,7 @@ pub const DRAIN: Duration = Duration::from_secs(30);
 pub struct App {
     pub config: Config,
     pub proxy: Proxy,
-    /// nauth's own endpoints, under `/.nauth/` and the two discovery documents
+    /// nauth's own endpoints: `/.nauth/`, the paths in `[paths]` and the two discovery documents
     pub router: axum::Router,
     pub auth: Arc<crate::auth::Auth>,
     limit: Arc<Semaphore>,
@@ -123,7 +123,7 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
     if !host_ok && !jwks {
         return plain(StatusCode::BAD_REQUEST, "bad request: unknown host");
     }
-    if crate::path::is_reserved(&path) {
+    if app.config.paths.is_reserved(&path) {
         return match app.router.clone().oneshot(req).await {
             Ok(r) => r,
             Err(e) => match e {},

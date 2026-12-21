@@ -136,7 +136,7 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
 }
 
 /// Only a path on this site: no scheme, no host, no `//` or `/\` (which browsers read as another host).
-pub fn safe_next(next: Option<&str>) -> String {
+pub fn safe_next(next: Option<&str>, paths: &crate::config::Paths) -> String {
     let Some(n) = next else { return "/".into() };
     let path = n.split(['?', '#']).next().unwrap_or("");
     let ok = n.starts_with('/')
@@ -145,7 +145,7 @@ pub fn safe_next(next: Option<&str>) -> String {
         && !n.chars().any(|c| c.is_control() || c == '\\')
         && crate::path::check(path).is_ok()
         // nauth's own pages are not somewhere to come back to, except the OAuth consent step
-        && (!path.starts_with("/.nauth/") || path == "/.nauth/oauth/authorize");
+        && (!paths.is_reserved(path) || path == "/.nauth/oauth/authorize");
     if ok { n.to_string() } else { "/".into() }
 }
 
@@ -255,9 +255,9 @@ pub struct NextQuery {
     next: Option<String>,
 }
 
-/// `GET /.nauth/login`: the sign-in page, or straight on when already signed in.
+/// `GET {paths.login}`: the sign-in page, or straight on when already signed in.
 pub async fn page(State(s): State<Shared>, Query(q): Query<NextQuery>, headers: HeaderMap) -> Response<Body> {
-    let next = safe_next(q.next.as_deref());
+    let next = safe_next(q.next.as_deref(), &s.config.paths);
     if let Some(k) = crate::headers::session_cookie(&headers)
         && s.auth.check(&k, crate::auth::Source::Cookie, "/", &http::Method::GET).await.is_some()
     {
@@ -272,13 +272,13 @@ fn login_page(s: &Shared, next: &str, message: Option<&str>, status: StatusCode)
         .filter(|m| provider(&s.config, *m).is_some())
         .map(|m| crate::pages::Provider {
             name: m.name(),
-            url: form_url(&format!("/.nauth/login/{}", m.slug()), &[("next", next)]),
+            url: form_url(&format!("{}/{}", s.config.paths.login, m.slug()), &[("next", next)]),
         })
         .collect();
     s.pages.page(status, "login.html", minijinja::context! { providers => minijinja::Value::from(minijinja::value::Serde(providers)), message => message.unwrap_or("") })
 }
 
-/// `GET /.nauth/login/{google,github}`: off to the provider.
+/// `GET {paths.login}/{google,github}`: off to the provider.
 pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
     let Some(p) = provider(&s.config, method) else {
         return s.pages.error(StatusCode::NOT_FOUND, "Not available", "That sign-in method is not configured.");
@@ -286,13 +286,14 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
     let (Ok(state), Ok(nonce), Ok(verifier)) = (random_token(), random_token(), random_token()) else {
         return crate::server::plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
     };
-    let st = SignInState { method, state, nonce, verifier, next: safe_next(next), exp: now() + SIGNIN_TTL };
+    let st =
+        SignInState { method, state, nonce, verifier, next: safe_next(next, &s.config.paths), exp: now() + SIGNIN_TTL };
     let Ok(sealed) =
         s.auth.ops.secrets.encrypt(Purpose::SignInState, SIGNIN_COOKIE, &serde_json::to_vec(&st).unwrap_or_default())
     else {
         return crate::server::plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
     };
-    let redirect_uri = s.config.site.url(&format!("/.nauth/login/{}/callback", method.slug()));
+    let redirect_uri = s.config.site.url(&format!("{}/{}/callback", s.config.paths.login, method.slug()));
     let challenge = pkce_challenge(&st.verifier);
     let url = match method {
         Method::Google => form_url(
@@ -334,7 +335,7 @@ pub struct Callback {
     error: Option<String>,
 }
 
-/// `GET /.nauth/login/{google,github}/callback`.
+/// `GET {paths.login}/{google,github}/callback`.
 pub async fn callback(s: &Shared, method: Method, q: Callback, headers: &HeaderMap) -> Response<Body> {
     let mut resp = callback_inner(s, method, q, headers).await;
     // the sign-in state is used once, whatever happened
@@ -366,7 +367,7 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
         return login_page(s, &st.next, Some("Sign-in was cancelled."), StatusCode::OK);
     }
     let Some(code) = q.code else { return bad("The provider sent no code.") };
-    let redirect_uri = s.config.site.url(&format!("/.nauth/login/{}/callback", method.slug()));
+    let redirect_uri = s.config.site.url(&format!("{}/{}/callback", s.config.paths.login, method.slug()));
     let verified = match method {
         Method::Google => google(s, p, &code, &redirect_uri, &st).await,
         Method::Github => github(s, p, &code, &redirect_uri, &st).await,
@@ -567,7 +568,7 @@ async fn github(
     })
 }
 
-/// `POST /.nauth/logout`.
+/// `POST {paths.logout}`.
 pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Body> {
     if !same_origin(&headers, &s.config.site.origin) {
         return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", "Signing out must come from this site.");
@@ -597,6 +598,8 @@ mod tests {
 
     #[test]
     fn next_only_local_paths() {
+        let paths = crate::config::Paths::default();
+        let safe_next = |n| safe_next(n, &paths);
         assert_eq!(safe_next(Some("/a/b?c=1")), "/a/b?c=1");
         assert_eq!(safe_next(Some("/")), "/");
         for bad in [
@@ -607,7 +610,11 @@ mod tests {
             "evil.com",
             "/../x",
             "/a//b",
-            "/.nauth/login",
+            "/.nauth/static/nauth.css",
+            "/auth/login",
+            "/auth/login/google",
+            "/auth/admin/tokens",
+            "/auth/logout",
             "/.nauth/oauth/authorize/x",
             "/x\n",
             "/a?b\\c",

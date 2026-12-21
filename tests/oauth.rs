@@ -234,7 +234,7 @@ async fn mcp_client_flow() {
     let r = client().get(authorize_url(&n, &client_id, &challenge, "")).send().await.unwrap();
     assert_eq!(r.status(), 302);
     let loc = r.headers()["location"].to_str().unwrap();
-    assert!(loc.starts_with("/.nauth/login?next=%2F%2Enauth%2Foauth%2Fauthorize%3F"), "{loc}");
+    assert!(loc.starts_with("/auth/login?next=%2F%2Enauth%2Foauth%2Fauthorize%3F"), "{loc}");
 
     let code = code_for(&n, &client_id, &challenge, &s).await;
     let (st, t) = exchange(&n, &client_id, &code, &verifier).await;
@@ -255,7 +255,7 @@ async fn mcp_client_flow() {
     assert_eq!(claims["client_id"], client_id);
     assert_eq!(claims["email"], "ada@example.com");
     // but not on nauth's admin API
-    assert_eq!(status_with(&n, "/.nauth/admin/tokens", &access).await, 401);
+    assert_eq!(status_with(&n, "/auth/admin/tokens", &access).await, 401);
 
     // the code is single use, and reusing it ends what it issued
     let (st, t) = exchange(&n, &client_id, &code, &verifier).await;
@@ -594,13 +594,13 @@ async fn admin_api() {
     let t = admin_token(&n).await;
     let api = |method: reqwest::Method, path: &str| client().request(method, n.url(path)).bearer_auth(&t);
     // no token, a user's token, a links token: refused
-    assert_eq!(client().get(n.url("/.nauth/admin/tokens")).send().await.unwrap().status(), 401);
+    assert_eq!(client().get(n.url("/auth/admin/tokens")).send().await.unwrap().status(), 401);
     n.ops().create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
     let user_token = n.ops().create_token("ada@example.com", "x", None).await.unwrap().key;
-    assert_eq!(status_with(&n, "/.nauth/admin/tokens", &user_token).await, 401);
+    assert_eq!(status_with(&n, "/auth/admin/tokens", &user_token).await, 401);
 
     // tokens
-    let r = api(reqwest::Method::POST, "/.nauth/admin/tokens")
+    let r = api(reqwest::Method::POST, "/auth/admin/tokens")
         .json(&json!({"user": "ada@example.com", "name": "ci", "expires": "30d"}))
         .send()
         .await
@@ -609,7 +609,7 @@ async fn admin_api() {
     let created: Value = r.json().await.unwrap();
     let key = created["key"].as_str().unwrap().to_string();
     assert_eq!(status_with(&n, "/x", &key).await, 200);
-    let list: Value = api(reqwest::Method::GET, "/.nauth/admin/tokens?user=ada@example.com")
+    let list: Value = api(reqwest::Method::GET, "/auth/admin/tokens?user=ada@example.com")
         .send()
         .await
         .unwrap()
@@ -618,14 +618,14 @@ async fn admin_api() {
         .unwrap();
     assert_eq!(list.as_array().unwrap().len(), 2);
     assert!(!list.to_string().contains("hash"), "never the hash");
-    let r = api(reqwest::Method::DELETE, &format!("/.nauth/admin/tokens/{}", created["id"].as_str().unwrap()))
+    let r = api(reqwest::Method::DELETE, &format!("/auth/admin/tokens/{}", created["id"].as_str().unwrap()))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 204);
     assert_eq!(status_with(&n, "/x", &key).await, 401);
     // a caller cannot choose a secret: an unknown field is just ignored, the key is nauth's
-    let r = api(reqwest::Method::POST, "/.nauth/admin/tokens")
+    let r = api(reqwest::Method::POST, "/auth/admin/tokens")
         .json(&json!({"user": "ada@example.com", "name": "x", "key": "nauth_token_mine"}))
         .send()
         .await
@@ -634,13 +634,13 @@ async fn admin_api() {
     assert_ne!(v["key"], "nauth_token_mine");
 
     // clients: a links client that the application uses to make links
-    let r = api(reqwest::Method::POST, "/.nauth/admin/clients")
+    let r = api(reqwest::Method::POST, "/auth/admin/clients")
         .json(&json!({"name": "app", "scopes": ["nauth:admin"]}))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 400, "nauth:admin only through admins");
-    let c: Value = api(reqwest::Method::POST, "/.nauth/admin/clients")
+    let c: Value = api(reqwest::Method::POST, "/auth/admin/clients")
         .json(&json!({"name": "app", "scopes": ["nauth:links"]}))
         .send()
         .await
@@ -658,9 +658,9 @@ async fn admin_api() {
     )
     .await;
     let links_token = lt["access_token"].as_str().unwrap().to_string();
-    assert_eq!(status_with(&n, "/.nauth/admin/tokens", &links_token).await, 403);
+    assert_eq!(status_with(&n, "/auth/admin/tokens", &links_token).await, 403);
     let r = client()
-        .post(n.url("/.nauth/admin/links"))
+        .post(n.url("/auth/admin/links"))
         .bearer_auth(&links_token)
         .json(&json!({"user": "ada@example.com", "path": "/pages/r.md", "expires": "1h", "data": {"mode": "view"}}))
         .send()
@@ -676,13 +676,13 @@ async fn admin_api() {
         json!({"user": "ada@example.com", "path": "/../x", "expires": "1h"}),
         json!({"user": "ada@example.com", "path": "/.nauth/x", "expires": "1h"}),
     ] {
-        let r = client().post(n.url("/.nauth/admin/links")).bearer_auth(&links_token).json(&bad).send().await.unwrap();
+        let r = client().post(n.url("/auth/admin/links")).bearer_auth(&links_token).json(&bad).send().await.unwrap();
         assert_eq!(r.status(), 400, "{bad}");
     }
 
     // sessions
     let s = session(&n, "ada@example.com").await;
-    let list: Value = api(reqwest::Method::GET, "/.nauth/admin/sessions?user=ada@example.com")
+    let list: Value = api(reqwest::Method::GET, "/auth/admin/sessions?user=ada@example.com")
         .send()
         .await
         .unwrap()
@@ -690,7 +690,7 @@ async fn admin_api() {
         .await
         .unwrap();
     assert_eq!(list.as_array().unwrap().len(), 1);
-    let r = api(reqwest::Method::DELETE, "/.nauth/admin/sessions?user=ada@example.com").send().await.unwrap();
+    let r = api(reqwest::Method::DELETE, "/auth/admin/sessions?user=ada@example.com").send().await.unwrap();
     assert_eq!(r.json::<Value>().await.unwrap()["revoked"], 1);
     assert_eq!(
         client().get(n.url("/x")).header("cookie", format!("__Host-nauth={s}")).send().await.unwrap().status(),
@@ -698,7 +698,7 @@ async fn admin_api() {
     );
 
     // admins: a second admin, removed, loses its tokens
-    let a: Value = api(reqwest::Method::POST, "/.nauth/admin/admins")
+    let a: Value = api(reqwest::Method::POST, "/auth/admin/admins")
         .json(&json!({"name": "second"}))
         .send()
         .await
@@ -716,18 +716,18 @@ async fn admin_api() {
     )
     .await;
     let t2 = t2["access_token"].as_str().unwrap().to_string();
-    assert_eq!(status_with(&n, "/.nauth/admin/admins", &t2).await, 200);
-    assert_eq!(api(reqwest::Method::DELETE, "/.nauth/admin/admins/second").send().await.unwrap().status(), 204);
-    assert_eq!(status_with(&n, "/.nauth/admin/admins", &t2).await, 401);
+    assert_eq!(status_with(&n, "/auth/admin/admins", &t2).await, 200);
+    assert_eq!(api(reqwest::Method::DELETE, "/auth/admin/admins/second").send().await.unwrap().status(), 204);
+    assert_eq!(status_with(&n, "/auth/admin/admins", &t2).await, 401);
     assert_eq!(
-        api(reqwest::Method::DELETE, "/.nauth/admin/admins/ops").send().await.unwrap().status(),
+        api(reqwest::Method::DELETE, "/auth/admin/admins/ops").send().await.unwrap().status(),
         409,
         "not itself"
     );
 
     // keys
     let before: Value = client().get(n.url("/.nauth/jwks.json")).send().await.unwrap().json().await.unwrap();
-    let r: Value = api(reqwest::Method::POST, "/.nauth/admin/keys/rotate").send().await.unwrap().json().await.unwrap();
+    let r: Value = api(reqwest::Method::POST, "/auth/admin/keys/rotate").send().await.unwrap().json().await.unwrap();
     let after: Value = client().get(n.url("/.nauth/jwks.json")).send().await.unwrap().json().await.unwrap();
     assert_eq!(before["keys"].as_array().unwrap().len() + 1, after["keys"].as_array().unwrap().len());
     let echo: Value = client().get(n.url("/x")).bearer_auth(&user_token).send().await.unwrap().json().await.unwrap();

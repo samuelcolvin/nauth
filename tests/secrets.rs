@@ -44,6 +44,7 @@ async fn keys_never_logged() {
             vec![],
             std::time::Duration::from_secs(60),
             std::time::Duration::from_secs(600),
+            &nauth::config::Paths::default(),
             None,
         )
         .await

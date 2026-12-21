@@ -34,6 +34,7 @@ pub struct Pages {
     env: Environment<'static>,
     pub site_name: String,
     logo: Option<String>,
+    login_path: String,
     css: String,
     theme: String,
 }
@@ -50,7 +51,7 @@ fn accent_ok(a: &str) -> bool {
 
 impl Pages {
     /// The built-in pages, with any of the same name in `pages.dir` in their place.
-    pub fn load(config: &PagesConfig) -> Result<Arc<Self>, PagesError> {
+    pub fn load(config: &PagesConfig, login_path: &str) -> Result<Arc<Self>, PagesError> {
         let mut env = Environment::new();
         // every template is HTML, so every one escapes its variables
         env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
@@ -80,6 +81,7 @@ impl Pages {
             env,
             site_name: config.name.clone(),
             logo: config.logo.clone(),
+            login_path: login_path.to_string(),
             css,
             theme: format!(":root {{ --accent: {}; }}\n", config.accent),
         };
@@ -94,7 +96,7 @@ impl Pages {
     }
 
     fn render(&self, name: &str, ctx: minijinja::Value) -> Result<String, PagesError> {
-        let base = minijinja::context! { site_name => self.site_name.clone(), logo => self.logo.clone() };
+        let base = minijinja::context! { site_name => self.site_name.clone(), logo => self.logo.clone(), login_path => self.login_path.clone() };
         let t = self.env.get_template(name).map_err(|e| PagesError(e.to_string()))?;
         t.render(minijinja::context! { ..base, ..ctx }).map_err(|e| PagesError(format!("{name}: {e}")))
     }
@@ -154,7 +156,7 @@ mod tests {
 
     #[test]
     fn escapes() {
-        let p = Pages::load(&cfg()).unwrap();
+        let p = Pages::load(&cfg(), "/auth/login").unwrap();
         let html = p.render("error.html", minijinja::context! { title => "<b>", message => "\"&'" }).unwrap();
         assert!(html.contains("&lt;b&gt;"));
         assert!(!html.contains("<b>"));
@@ -167,10 +169,10 @@ mod tests {
         std::fs::write(dir.path().join("signed_out.html"), "bye from {{ site_name }}").unwrap();
         let mut c = cfg();
         c.dir = Some(dir.path().to_path_buf());
-        let p = Pages::load(&c).unwrap();
+        let p = Pages::load(&c, "/auth/login").unwrap();
         assert_eq!(p.render("signed_out.html", minijinja::context! {}).unwrap(), "bye from Example");
         std::fs::write(dir.path().join("login.html"), "{{ nope }}").unwrap();
-        assert!(Pages::load(&c).is_err(), "an override using an unknown variable fails at start");
+        assert!(Pages::load(&c, "/auth/login").is_err(), "an override using an unknown variable fails at start");
     }
 
     #[test]
@@ -178,13 +180,13 @@ mod tests {
         let mut c = cfg();
         for bad in ["red", "#12", "#gggggg", "#123456; } body { display: none", ""] {
             c.accent = bad.into();
-            assert!(Pages::load(&c).is_err(), "{bad}");
+            assert!(Pages::load(&c, "/auth/login").is_err(), "{bad}");
         }
     }
 
     #[test]
     fn headers() {
-        let p = Pages::load(&cfg()).unwrap();
+        let p = Pages::load(&cfg(), "/auth/login").unwrap();
         let r = p.error(StatusCode::FORBIDDEN, "No", "no");
         assert_eq!(r.status(), 403);
         let csp = r.headers()["content-security-policy"].to_str().unwrap();

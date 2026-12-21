@@ -174,20 +174,20 @@ struct Outcome {
 
 /// Starts a sign-in, plays the provider's part, and returns nauth's answer to the callback.
 async fn sign_in(n: &Nauth, idp: &Idp, method: &str, person: Person, next: &str) -> Outcome {
-    let start = client().get(n.url(&format!("/.nauth/login/{method}?next={next}"))).send().await.unwrap();
+    let start = client().get(n.url(&format!("/auth/login/{method}?next={next}"))).send().await.unwrap();
     assert_eq!(start.status(), 302);
     let state_cookie = set_cookie(&start, "__Host-nauth-signin").unwrap();
     let loc = start.headers()["location"].to_str().unwrap().to_string();
     let q = query(&loc);
     assert_eq!(q["code_challenge_method"], "S256");
-    assert_eq!(q["redirect_uri"], n.url(&format!("/.nauth/login/{method}/callback")));
+    assert_eq!(q["redirect_uri"], n.url(&format!("/auth/login/{method}/callback")));
     let code = format!("code-{}", nauth::keys::random_id().unwrap());
     idp.state
         .lock()
         .unwrap()
         .codes
         .insert(code.clone(), (person, q.get("nonce").cloned().unwrap_or_default(), q["code_challenge"].clone()));
-    let cb = n.url(&format!("/.nauth/login/{method}/callback?code={code}&state={}", q["state"]));
+    let cb = n.url(&format!("/auth/login/{method}/callback?code={code}&state={}", q["state"]));
     let resp = client().get(cb).header("cookie", format!("__Host-nauth-signin={state_cookie}")).send().await.unwrap();
     let session = set_cookie(&resp, "__Host-nauth").filter(|s| !s.is_empty());
     Outcome { resp, session }
@@ -319,26 +319,26 @@ async fn forged_or_replayed_responses_refused() {
     assert_eq!(sign_in(&n, &idp, "google", nonce, "/").await.resp.status(), 400);
 
     // a callback without the sign-in cookie (another browser, or a forged link) is refused
-    let start = client().get(n.url("/.nauth/login/google")).send().await.unwrap();
+    let start = client().get(n.url("/auth/login/google")).send().await.unwrap();
     let state = query(start.headers()["location"].to_str().unwrap())["state"].clone();
-    let r = client().get(n.url(&format!("/.nauth/login/google/callback?code=x&state={state}"))).send().await.unwrap();
+    let r = client().get(n.url(&format!("/auth/login/google/callback?code=x&state={state}"))).send().await.unwrap();
     assert_eq!(r.status(), 400);
     // nor with the cookie of a different sign-in
-    let other = client().get(n.url("/.nauth/login/google")).send().await.unwrap();
+    let other = client().get(n.url("/auth/login/google")).send().await.unwrap();
     let other_cookie = set_cookie(&other, "__Host-nauth-signin").unwrap();
     let r = client()
-        .get(n.url(&format!("/.nauth/login/google/callback?code=x&state={state}")))
+        .get(n.url(&format!("/auth/login/google/callback?code=x&state={state}")))
         .header("cookie", format!("__Host-nauth-signin={other_cookie}"))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 400);
     // nor a GitHub sign-in finished at the Google callback
-    let gh = client().get(n.url("/.nauth/login/github")).send().await.unwrap();
+    let gh = client().get(n.url("/auth/login/github")).send().await.unwrap();
     let gh_cookie = set_cookie(&gh, "__Host-nauth-signin").unwrap();
     let gh_state = query(gh.headers()["location"].to_str().unwrap())["state"].clone();
     let r = client()
-        .get(n.url(&format!("/.nauth/login/google/callback?code=x&state={gh_state}")))
+        .get(n.url(&format!("/auth/login/google/callback?code=x&state={gh_state}")))
         .header("cookie", format!("__Host-nauth-signin={gh_cookie}"))
         .send()
         .await
@@ -367,19 +367,19 @@ async fn logout() {
     let cookie = format!("__Host-nauth={session}");
     // from another site: refused, session still works
     let r = client()
-        .post(n.url("/.nauth/logout"))
+        .post(n.url("/auth/logout"))
         .header("cookie", &cookie)
         .header("sec-fetch-site", "cross-site")
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 403);
-    let r = client().post(n.url("/.nauth/logout")).header("cookie", &cookie).send().await.unwrap();
+    let r = client().post(n.url("/auth/logout")).header("cookie", &cookie).send().await.unwrap();
     assert_eq!(r.status(), 403, "no fetch metadata and no Origin");
     assert_eq!(client().get(n.url("/x")).header("cookie", &cookie).send().await.unwrap().status(), 200);
     // from the site: the session ends
     let r = client()
-        .post(n.url("/.nauth/logout"))
+        .post(n.url("/auth/logout"))
         .header("cookie", &cookie)
         .header("sec-fetch-site", "same-origin")
         .send()
@@ -393,11 +393,59 @@ async fn logout() {
     n.shutdown().await;
 }
 
+/// With `[paths]` set, nauth answers at the new paths and the default ones go to the upstream.
+#[tokio::test]
+async fn configured_paths() {
+    let idp = idp().await;
+    let paths = "[paths]\nlogin = \"/signin\"\nadmin = \"/api/nauth-admin\"\nlogout = \"/signout\"\n";
+    let n = site(&idp, paths).await;
+    let ops = n.ops();
+    ops.create_user(nauth::ops::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() })
+        .await
+        .unwrap();
+    let token = ops.create_token("ada@example.com", "t", None).await.unwrap().key;
+
+    let html = client().get(n.url("/signin?next=%2Fdocs")).send().await.unwrap().text().await.unwrap();
+    assert!(html.replace("&#x2f;", "/").contains("href=\"/signin/google?next=%2Fdocs\""), "{html}");
+    let start = client().get(n.url("/signin/google")).send().await.unwrap();
+    assert_eq!(start.status(), 302);
+    let q = query(start.headers()["location"].to_str().unwrap());
+    assert_eq!(q["redirect_uri"], n.url("/signin/google/callback"));
+    let r = client()
+        .get(n.url("/private"))
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["location"], "/signin?next=%2Fprivate");
+    // a path to come back to is never one of nauth's own
+    let r = client().get(n.url("/signin/google?next=%2Fsignout")).send().await.unwrap();
+    assert_eq!(r.status(), 302);
+
+    let r = client().post(n.url("/signout")).header("sec-fetch-site", "same-origin").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.text().await.unwrap().replace("&#x2f;", "/").contains("href=\"/signin\""));
+    let r = client().get(n.url("/api/nauth-admin/tokens")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(r.status(), 401, "a user's token is no admin token");
+    assert!(r.text().await.unwrap().contains("nauth:admin"));
+
+    // the default paths belong to the application now
+    for (method, path) in [("GET", "/auth/login"), ("GET", "/auth/admin/tokens"), ("POST", "/auth/logout")] {
+        let r = client().request(method.parse().unwrap(), n.url(path)).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        let echo: Value = r.json().await.unwrap();
+        assert_eq!(echo["uri"], path);
+    }
+    assert_eq!(client().get(n.url("/auth/login")).send().await.unwrap().status(), 401);
+    n.shutdown().await;
+}
+
 #[tokio::test]
 async fn login_page() {
     let idp = idp().await;
     let n = site(&idp, "[pages]\nname = \"Example <Co>\"\naccent = \"#ff0000\"\n").await;
-    let r = client().get(n.url("/.nauth/login?next=%2Fdocs")).send().await.unwrap();
+    let r = client().get(n.url("/auth/login?next=%2Fdocs")).send().await.unwrap();
     assert_eq!(r.status(), 200);
     let csp = r.headers()["content-security-policy"].to_str().unwrap().to_string();
     assert!(csp.contains("default-src 'none'"));
@@ -405,8 +453,8 @@ async fn login_page() {
     assert!(html.contains("Example &lt;Co&gt;"));
     // minijinja escapes `/` as `&#x2f;` inside attributes, which browsers decode
     let html_decoded = html.replace("&#x2f;", "/");
-    assert!(html_decoded.contains("href=\"/.nauth/login/google?next=%2Fdocs\""), "{html}");
-    assert!(html_decoded.contains("href=\"/.nauth/login/github?next=%2Fdocs\""));
+    assert!(html_decoded.contains("href=\"/auth/login/google?next=%2Fdocs\""), "{html}");
+    assert!(html_decoded.contains("href=\"/auth/login/github?next=%2Fdocs\""));
     // the one script is nauth's own file; nothing inline
     assert_eq!(html.matches("<script").count(), 1);
     assert!(
@@ -430,7 +478,7 @@ async fn login_page() {
         .unwrap();
     let session = sign_in(&n, &idp, "google", ada(), "/").await.session.unwrap();
     let r = client()
-        .get(n.url("/.nauth/login?next=%2Fdocs"))
+        .get(n.url("/auth/login?next=%2Fdocs"))
         .header("cookie", format!("__Host-nauth={session}"))
         .send()
         .await
@@ -456,7 +504,7 @@ async fn finish(n: &Nauth, idp: &Idp, method: &str, st: &Value, state_param: &st
     let challenge = s256(st["verifier"].as_str().unwrap());
     idp.state.lock().unwrap().codes.insert(code.clone(), (ada(), nonce, challenge));
     client()
-        .get(n.url(&format!("/.nauth/login/{method}/callback?code={code}&state={state_param}")))
+        .get(n.url(&format!("/auth/login/{method}/callback?code={code}&state={state_param}")))
         .header("cookie", format!("__Host-nauth-signin={}", seal_signin(st)))
         .send()
         .await
@@ -470,7 +518,7 @@ async fn sign_in_state_checks() {
     let now = nauth::model::now();
     let st = |method: &str, exp: i64| json!({"method": method, "state": "the-state", "nonce": "n", "verifier": "v", "next": "/", "exp": exp});
     // the state nauth sets lasts ten minutes
-    let start = client().get(n.url("/.nauth/login/google")).send().await.unwrap();
+    let start = client().get(n.url("/auth/login/google")).send().await.unwrap();
     let sealed = set_cookie(&start, "__Host-nauth-signin").unwrap();
     let secrets = nauth::crypto::Secrets::new(SECRET).unwrap();
     let opened: Value = serde_json::from_slice(

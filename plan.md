@@ -209,19 +209,22 @@ Two things cannot be hashes, because nauth must use them:
 
 ## 6. URL space
 
-Everything nauth serves is under `/.nauth/`, with two exceptions the specs require at the root.
+Most of what nauth serves is under `/.nauth/`.
+Two documents are at the root because the specs require it.
+Sign-in, sign-out and the admin API are under `/auth/`, and the `[paths]` table in the config can move each of the
+three, for a site whose application has a route there.
 
 | Path                                                        | What                                      |
 | ----------------------------------------------------------- | ----------------------------------------- |
 | `/.well-known/oauth-authorization-server`                   | Authorization server metadata (RFC 8414). |
 | `/.well-known/oauth-protected-resource`, and `/<any path>`  | Protected resource metadata (RFC 9728).   |
-| `/.nauth/login`                                             | The sign-in page.                         |
-| `/.nauth/login/google`, `/github` and their callbacks       | The two sign-in methods.                  |
-| `/.nauth/logout`                                            | `POST` ends the session.                  |
+| `/auth/login`                                               | The sign-in page.                         |
+| `/auth/login/google`, `/github` and their callbacks         | The two sign-in methods.                  |
+| `/auth/logout`                                              | `POST` ends the session.                  |
 | `/.nauth/oauth/authorize`, `/token`, `/register`, `/revoke` | The OAuth endpoints (section 8).          |
 | `/.nauth/jwks.json`                                         | Public signing keys.                      |
 | `/.nauth/scim/v2/`                                          | SCIM users (section 9).                   |
-| `/.nauth/admin/`                                            | The rest of the admin API (section 9).    |
+| `/auth/admin/`                                              | The rest of the admin API (section 9).    |
 | `/.nauth/static/`                                           | The pages' CSS and images.                |
 
 ## 7. Signing in
@@ -328,7 +331,7 @@ custom code.
 - No `Groups` resource.
 - Setting `active` to false, or deleting the user, revokes every credential the user holds.
 
-### The rest: `/.nauth/admin/`
+### The rest: `/auth/admin/`
 
 No standard covers these, so they are plain JSON.
 
@@ -350,7 +353,7 @@ creates it.
 
 For handing a URL to curl or a coding agent.
 
-- The application calls `POST /.nauth/admin/links` with a user, a path, an expiry and any JSON to attach.
+- The application calls `POST /auth/admin/links` with a user, a path, an expiry and any JSON to attach.
   It gets the URL back: `https://app.example.com/pages/report.md?auth=nauth_link_...`.
 - nauth checks the key on every request, removes the parameter, and proxies as that user with the JSON in
   `nauth_link`. The upstream decides what a link may do; nauth carries the facts.
@@ -448,7 +451,7 @@ The pages a person sees: sign-in, approve a client, signed out, error.
 | Cookies                 | Parsing and building only, no encryption.                                               |
 
 nauth's own inventions: the `Nauth-Jwt-Assertion` header, the key format, the `nauth_via` and `nauth_link`
-claims, temporary links, and the `/.nauth/admin/` endpoints.
+claims, temporary links, and the `/auth/admin/` endpoints.
 
 ## 14. Observability
 

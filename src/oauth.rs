@@ -346,7 +346,7 @@ pub async fn authorize(
     let Some((id, session_id)) = signed_in(&s, &headers).await else {
         let next = uri.path_and_query().map_or("/.nauth/oauth/authorize", |p| p.as_str());
         let enc = percent_encoding::utf8_percent_encode(next, percent_encoding::NON_ALPHANUMERIC);
-        return found(&format!("/.nauth/login?next={enc}"));
+        return found(&format!("{}?next={enc}", s.config.paths.login));
     };
     let Some(user) = id.user else { return page_error("Only a person can allow an application.") };
     let req = ConsentRequest {

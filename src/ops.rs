@@ -356,6 +356,7 @@ impl Ops {
         methods: Vec<String>,
         ttl: Duration,
         max: Duration,
+        paths: &crate::config::Paths,
         data: Option<serde_json::Value>,
     ) -> Result<Created<CredInfo>, OpError> {
         let user = self.find_user(user).await?;
@@ -363,7 +364,7 @@ impl Ops {
             return Err(OpError::Invalid(format!("{} is not active", user.email)));
         }
         crate::path::check(path).map_err(|e| OpError::Invalid(format!("path {path:?}: {e}")))?;
-        if crate::path::is_reserved(path) {
+        if paths.is_reserved(path) {
             return Err(OpError::Invalid(format!("{path} is nauth's own")));
         }
         if ttl.is_zero() || ttl > max {
@@ -630,7 +631,9 @@ mod tests {
         let link = |methods: Vec<&str>, ttl: Duration, data: Option<serde_json::Value>| {
             let o = o.clone();
             let methods = methods.into_iter().map(String::from).collect();
-            async move { o.create_link("a@b.com", "/doc", true, methods, ttl, day, data).await }
+            async move {
+                o.create_link("a@b.com", "/doc", true, methods, ttl, day, &crate::config::Paths::default(), data).await
+            }
         };
         // a lifetime of exactly the maximum, and 4 KiB of data, are allowed
         let data = serde_json::Value::String("x".repeat(4094));

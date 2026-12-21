@@ -83,6 +83,16 @@ struct FileConfig {
     pages: PagesFile,
     #[serde(default)]
     limits: LimitsFile,
+    #[serde(default)]
+    paths: PathsFile,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PathsFile {
+    login: Option<String>,
+    admin: Option<String>,
+    logout: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -384,6 +394,68 @@ pub struct Pages {
     pub dir: Option<PathBuf>,
 }
 
+/// Where nauth answers sign-in, the admin API and sign-out. A request to one of these never reaches the
+/// upstream, so a site whose application has the same path sets another one in `[paths]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    /// the sign-in page; each provider's start and callback are under it
+    pub login: String,
+    /// the prefix of the admin API
+    pub admin: String,
+    /// `POST` here ends the session
+    pub logout: String,
+}
+
+impl Default for Paths {
+    fn default() -> Self {
+        Self { login: "/auth/login".into(), admin: "/auth/admin".into(), logout: "/auth/logout".into() }
+    }
+}
+
+fn under(prefix: &str, path: &str) -> bool {
+    path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+impl Paths {
+    fn parse(file: PathsFile) -> Result<Self, ConfigError> {
+        let d = Self::default();
+        let paths = Self {
+            login: file.login.unwrap_or(d.login),
+            admin: file.admin.unwrap_or(d.admin),
+            logout: file.logout.unwrap_or(d.logout),
+        };
+        let all = [("login", &paths.login), ("admin", &paths.admin), ("logout", &paths.logout)];
+        for (name, p) in all {
+            // letters, digits and `-._~` only: nothing a router pattern or a URL reads specially
+            let plain = p.len() > 1
+                && p.starts_with('/')
+                && !p.ends_with('/')
+                && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+                && crate::path::check(p).is_ok();
+            if !plain {
+                return Err(invalid(format!(
+                    "paths.{name} {p:?} must be a path like /auth/{name}: segments of letters, digits and -._~, \
+                     with no trailing slash"
+                )));
+            }
+            if crate::path::is_reserved(p) {
+                return Err(invalid(format!("paths.{name} {p:?} overlaps nauth's fixed paths")));
+            }
+            for (other, o) in all {
+                if other != name && under(o, p) {
+                    return Err(invalid(format!("paths.{name} {p:?} is the same as or under paths.{other} {o:?}")));
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Paths nauth answers itself, which are never proxied: these three and the fixed ones.
+    pub fn is_reserved(&self, path: &str) -> bool {
+        crate::path::is_reserved(path) || under(&self.login, path) || under(&self.admin, path) || path == self.logout
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Limits {
     pub header_bytes: usize,
@@ -413,6 +485,7 @@ pub struct Config {
     pub incoming_traceparent: IncomingTraceparent,
     pub pages: Pages,
     pub limits: Limits,
+    pub paths: Paths,
     /// `NAUTH_SECRET`; checked when the config is loaded for anything that touches the store
     pub secret: Option<zeroize::Zeroizing<String>>,
 }
@@ -491,7 +564,7 @@ impl Env {
 }
 
 /// Validates a path prefix from `site.public_paths`.
-fn check_public_path(p: &str) -> Result<(), ConfigError> {
+fn check_public_path(p: &str, paths: &Paths) -> Result<(), ConfigError> {
     if !p.starts_with('/') {
         return Err(invalid(format!("public path {p:?} must start with /")));
     }
@@ -499,7 +572,7 @@ fn check_public_path(p: &str) -> Result<(), ConfigError> {
         return Err(invalid(format!("public path {p:?} is not a normalised path")));
     }
     // "/" is allowed: a site can be public with optional sign-in. nauth's own paths are answered first anyway.
-    if crate::path::is_reserved(p) {
+    if paths.is_reserved(p) {
         return Err(invalid(format!("public path {p:?} overlaps nauth's own paths")));
     }
     Ok(())
@@ -519,8 +592,9 @@ impl Config {
         let site = Site::parse(&file.site.url)?;
         let listen: SocketAddr =
             file.site.listen.parse().map_err(|e| invalid(format!("site.listen {:?}: {e}", file.site.listen)))?;
+        let paths = Paths::parse(file.paths)?;
         for p in &file.site.public_paths {
-            check_public_path(p)?;
+            check_public_path(p, &paths)?;
         }
 
         let upstream = match (file.upstream.url, file.upstream.command) {
@@ -679,6 +753,7 @@ impl Config {
             incoming_traceparent: file.tracing.incoming_traceparent,
             pages,
             limits,
+            paths,
             secret,
         })
     }
@@ -834,6 +909,64 @@ url = "memory://"
         assert!(parse(&bad).is_err());
         let root = MIN.replace("[upstream]", "public_paths = [\"/\"]\n[upstream]");
         assert!(parse(&root).unwrap().is_public("/anything"));
+    }
+
+    #[test]
+    fn paths() {
+        let c = parse(MIN).unwrap();
+        assert_eq!(c.paths, Paths::default());
+        for (p, reserved) in [
+            ("/auth/login", true),
+            ("/auth/login/google/callback", true),
+            ("/auth/loginx", false),
+            ("/auth/admin", true),
+            ("/auth/admin/tokens", true),
+            ("/auth/administrators", false),
+            ("/auth/logout", true),
+            ("/auth/logout/x", false),
+            ("/auth", false),
+            ("/auth/", false),
+            ("/.nauth/jwks.json", true),
+            ("/.well-known/oauth-protected-resource/mcp", true),
+            ("/", false),
+        ] {
+            assert_eq!(c.paths.is_reserved(p), reserved, "{p}");
+        }
+
+        let set = |body: &str| parse(&format!("{MIN}[paths]\n{body}\n"));
+        let c = set("login = \"/signin\"\nlogout = \"/api/v1/sign-out\"").unwrap();
+        assert_eq!((c.paths.login.as_str(), c.paths.admin.as_str()), ("/signin", "/auth/admin"));
+        assert!(c.paths.is_reserved("/signin/github") && c.paths.is_reserved("/api/v1/sign-out"));
+        assert!(!c.paths.is_reserved("/auth/login") && !c.paths.is_reserved("/auth/logout"));
+        // sharing the start of a name is not an overlap
+        assert!(set("logout = \"/auth/admin-logout\"").is_ok());
+
+        for bad in [
+            "login = \"\"",
+            "login = \"/\"",
+            "login = \"signin\"",
+            "login = \"/signin/\"",
+            "login = \"/a//b\"",
+            "login = \"/a/../b\"",
+            "login = \"/{x}\"",
+            "login = \"/a*\"",
+            "login = \"/a?b\"",
+            "login = \"/a%20b\"",
+            "admin = \"/.nauth/admin\"",
+            "logout = \"/.well-known/oauth-protected-resource\"",
+            "logout = \"/auth/login\"",
+            "logout = \"/auth/login/out\"",
+            "login = \"/auth/admin/login\"",
+            "admin = \"/auth/logout\"",
+            "admin = \"/auth/logout/admin\"",
+            "signin = \"/x\"",
+        ] {
+            assert!(set(bad).is_err(), "{bad}");
+        }
+        let public = MIN.replace("[upstream]", "public_paths = [\"/auth/login\"]\n[upstream]");
+        assert!(parse(&public).is_err());
+        let moved = format!("{public}[paths]\nlogin = \"/signin\"\n");
+        assert!(parse(&moved).unwrap().is_public("/auth/login"));
     }
 
     #[test]

@@ -80,7 +80,7 @@ pub fn check(path: &str) -> Result<(), PathError> {
     Ok(())
 }
 
-/// Paths nauth answers itself, which are never proxied (plan section 6).
+/// The fixed paths nauth answers itself (plan section 6). `config::Paths::is_reserved` adds the configured ones.
 pub fn is_reserved(path: &str) -> bool {
     path == "/.nauth"
         || path.starts_with("/.nauth/")

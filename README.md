@@ -132,10 +132,10 @@ nauth rechecks the credential once a minute on connections that stay open, and c
 Both methods sign in the user with that email, and only verified emails count.
 The user is matched by email alone, not by Google or GitHub account, so whoever controls a verified address at either
 provider signs in as that user. With only one provider configured, only that provider's accounts count.
-Sessions last 30 days by default and end at `POST /.nauth/logout`.
+Sessions last 30 days by default and end at `POST /auth/logout`, sent from one of the site's own pages.
 
-Register a Google OAuth client with the redirect URI `https://<site>/.nauth/login/google/callback` and a GitHub
-OAuth app with `https://<site>/.nauth/login/github/callback`.
+Register a Google OAuth client with the redirect URI `https://<site>/auth/login/google/callback` and a GitHub
+OAuth app with `https://<site>/auth/login/github/callback`.
 
 ## OAuth and MCP
 
@@ -172,15 +172,15 @@ nauth sweep
 Over HTTP, an admin exchanges its client id and secret at `/.nauth/oauth/token` (`grant_type=client_credentials`)
 for a one-hour token, then calls:
 
-| Endpoint                          | Methods                                     |
-| --------------------------------- | ------------------------------------------- |
-| `/.nauth/admin/tokens`            | `GET`, `POST`; `DELETE /{id}`               |
-| `/.nauth/admin/admins`            | `GET`, `POST`; `DELETE /{name}`             |
-| `/.nauth/admin/clients`           | `GET`, `POST`; `DELETE /{client_id}`        |
-| `/.nauth/admin/sessions?user=`    | `GET`, `DELETE`; `DELETE /{kind}/{id}`      |
-| `/.nauth/admin/links`             | `GET`, `POST` (also `nauth:links`); `DELETE /{id}` |
-| `/.nauth/admin/keys`              | `GET`; `POST /rotate`                       |
-| `/.nauth/scim/v2/Users`           | SCIM 2.0: create, read, replace, `PATCH` of `active`, delete, `userName eq` |
+| Endpoint                            | Methods                                     |
+| ----------------------------------- | ------------------------------------------- |
+| `/auth/admin/tokens`                | `GET`, `POST`; `DELETE /{id}`               |
+| `/auth/admin/admins`                | `GET`, `POST`; `DELETE /{name}`             |
+| `/auth/admin/clients`               | `GET`, `POST`; `DELETE /{client_id}`        |
+| `/auth/admin/sessions?user=`        | `GET`, `DELETE`; `DELETE /{kind}/{id}`      |
+| `/auth/admin/links`                 | `GET`, `POST` (also `nauth:links`); `DELETE /{id}` |
+| `/auth/admin/keys`                  | `GET`; `POST /rotate`                       |
+| `/.nauth/scim/v2/Users`             | SCIM 2.0: create, read, replace, `PATCH` of `active`, delete, `userName eq` |
 
 Deactivating or deleting a user revokes everything they hold.
 No endpoint or command accepts a secret chosen by the caller: nauth generates every secret and shows it once.
@@ -237,7 +237,17 @@ name = "Example"
 accent = "#4f46e5"                      # the focus ring and notices; the pages are otherwise grey
 # logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, the name's first letter
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
+
+[paths]                                 # the defaults
+login = "/auth/login"                   # the sign-in page; the provider callbacks are under it
+admin = "/auth/admin"                   # the prefix of the admin API
+logout = "/auth/logout"
 ```
+
+nauth answers requests to the three `[paths]` itself, signed in or not, so the application never receives them.
+If the application has a route at one of them, set another path, made of letters, digits and `-._~`.
+Changing `paths.login` changes the redirect URIs registered with Google and GitHub.
+The rest of nauth's endpoints are under `/.nauth/` and `/.well-known/`, and those are fixed.
 
 Secrets come from `NAUTH_*` environment variables, or from `--env-file`, which may hold only `NAUTH_*` keys.
 The env file has `KEY=value` lines and `#` comments.

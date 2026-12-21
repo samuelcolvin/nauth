@@ -436,7 +436,7 @@ async fn links(config: &Config, c: LinksCmd) -> Result<(), CliError> {
             let ttl = crate::config::Span::parse(&expires).map_err(CliError::Other)?.0;
             let data = data.map(|d| serde_json::from_str(&d)).transpose().map_err(|e| other(format!("--data: {e}")))?;
             let c = o
-                .create_link(&user, &path, prefix, methods, ttl, config.lifetimes.link_max, data)
+                .create_link(&user, &path, prefix, methods, ttl, config.lifetimes.link_max, &config.paths, data)
                 .await
                 .map_err(other)?;
             json(&serde_json::json!({"url": format!("{}?auth={}", config.site.url(&path), c.key), "link": c.record}));
@@ -536,7 +536,7 @@ pub async fn run_server(
     };
     let proxy = Proxy::new(upstreams, config.limits.upstream_timeout);
     let config = Arc::new(config);
-    let pages = crate::pages::Pages::load(&config.pages).map_err(other)?;
+    let pages = crate::pages::Pages::load(&config.pages, &config.paths.login).map_err(other)?;
     let login = crate::login::shared_login(crate::tls::http_client().map_err(other)?);
     let router = crate::endpoints::router(crate::endpoints::Shared {
         auth: auth.clone(),

@@ -1,4 +1,4 @@
-//! The admin API under `/.nauth/admin/` (plan section 9). Plain JSON; every endpoint calls into `ops`.
+//! The admin API under `paths.admin`, `/auth/admin/` by default (plan section 9). Plain JSON; every endpoint calls into `ops`.
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -53,7 +53,7 @@ pub async fn caller(s: &Shared, headers: &HeaderMap, scopes: &[&str]) -> Result<
         r
     };
     let Some(token) = crate::auth::bearer(headers) else { return Err(unauthorized()) };
-    let Some(id) = s.auth.check(token, Source::Bearer, "/.nauth/admin", &http::Method::GET).await else {
+    let Some(id) = s.auth.check(token, Source::Bearer, &s.config.paths.admin, &http::Method::GET).await else {
         return Err(unauthorized());
     };
     if id.via != Via::Oauth || id.user.is_some() {
@@ -201,7 +201,7 @@ pub async fn delete_client(State(s): State<Shared>, h: HeaderMap, Path(id): Path
     admin!(s, h);
     match s.auth.ops.client(&id).await {
         Ok(Some(c)) if c.kind == ClientKind::Admin => {
-            return error(StatusCode::BAD_REQUEST, "remove admins through /.nauth/admin/admins");
+            return error(StatusCode::BAD_REQUEST, &format!("remove admins through {}/admins", s.config.paths.admin));
         }
         Ok(Some(_)) => {}
         Ok(None) => return error(StatusCode::NOT_FOUND, "no such client"),
@@ -274,7 +274,11 @@ pub async fn create_link(State(s): State<Shared>, h: HeaderMap, axum::Json(b): a
         Ok(None) => return error(StatusCode::BAD_REQUEST, "expires is required"),
         Err(r) => return r,
     };
-    match s.auth.ops.create_link(&b.user, &b.path, b.prefix, b.methods, ttl, s.config.lifetimes.link_max, b.data).await
+    match s
+        .auth
+        .ops
+        .create_link(&b.user, &b.path, b.prefix, b.methods, ttl, s.config.lifetimes.link_max, &s.config.paths, b.data)
+        .await
     {
         Ok(c) => {
             let url = format!("{}?auth={}", s.config.site.url(&b.path), c.key);

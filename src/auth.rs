@@ -257,11 +257,10 @@ pub fn redirect_to_login(app: &App, next: &str) -> Response<Body> {
     let next = percent_encoding::utf8_percent_encode(next, percent_encoding::NON_ALPHANUMERIC);
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::FOUND;
-    if let Ok(v) = HeaderValue::from_str(&format!("/.nauth/login?next={next}")) {
+    if let Ok(v) = HeaderValue::from_str(&format!("{}?next={next}", app.config.paths.login)) {
         r.headers_mut().insert(header::LOCATION, v);
     }
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    let _ = app;
     r
 }
 

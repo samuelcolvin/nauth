@@ -1,4 +1,4 @@
-//! nauth's own HTTP endpoints, under `/.nauth/` and `/.well-known/` (plan section 6).
+//! nauth's own HTTP endpoints, under `/.nauth/`, `/.well-known/` and the paths in `[paths]` (plan section 6).
 
 use std::sync::Arc;
 
@@ -68,13 +68,14 @@ async fn login_callback(
 }
 
 pub fn router(shared: Shared) -> Router {
+    let crate::config::Paths { login, admin, logout } = shared.config.paths.clone();
     Router::new()
         .route("/.nauth/jwks.json", get(jwks))
         .route("/.nauth/static/{name}", get(stylesheet))
-        .route("/.nauth/login", get(crate::login::page))
-        .route("/.nauth/login/{method}", get(login_start))
-        .route("/.nauth/login/{method}/callback", get(login_callback))
-        .route("/.nauth/logout", post(crate::login::logout))
+        .route(&login, get(crate::login::page))
+        .route(&format!("{login}/{{method}}"), get(login_start))
+        .route(&format!("{login}/{{method}}/callback"), get(login_callback))
+        .route(&logout, post(crate::login::logout))
         // OAuth (plan section 8)
         .route("/.well-known/oauth-authorization-server", get(oauth::authorization_server))
         .route("/.well-known/oauth-authorization-server/{*rest}", get(oauth::authorization_server))
@@ -85,18 +86,18 @@ pub fn router(shared: Shared) -> Router {
         .route("/.nauth/oauth/register", post(oauth::register))
         .route("/.nauth/oauth/revoke", post(oauth::revoke))
         // the admin API (plan section 9)
-        .route("/.nauth/admin/tokens", get(admin::list_tokens).post(admin::create_token))
-        .route("/.nauth/admin/tokens/{id}", delete(admin::revoke_token))
-        .route("/.nauth/admin/admins", get(admin::list_admins).post(admin::create_admin))
-        .route("/.nauth/admin/admins/{name}", delete(admin::remove_admin))
-        .route("/.nauth/admin/clients", get(admin::list_clients).post(admin::create_client))
-        .route("/.nauth/admin/clients/{id}", delete(admin::delete_client))
-        .route("/.nauth/admin/sessions", get(admin::list_sessions).delete(admin::revoke_sessions))
-        .route("/.nauth/admin/sessions/{kind}/{id}", delete(admin::revoke_session))
-        .route("/.nauth/admin/links", get(admin::list_links).post(admin::create_link))
-        .route("/.nauth/admin/links/{id}", delete(admin::revoke_link))
-        .route("/.nauth/admin/keys", get(admin::list_keys))
-        .route("/.nauth/admin/keys/rotate", post(admin::rotate_keys))
+        .route(&format!("{admin}/tokens"), get(admin::list_tokens).post(admin::create_token))
+        .route(&format!("{admin}/tokens/{{id}}"), delete(admin::revoke_token))
+        .route(&format!("{admin}/admins"), get(admin::list_admins).post(admin::create_admin))
+        .route(&format!("{admin}/admins/{{name}}"), delete(admin::remove_admin))
+        .route(&format!("{admin}/clients"), get(admin::list_clients).post(admin::create_client))
+        .route(&format!("{admin}/clients/{{id}}"), delete(admin::delete_client))
+        .route(&format!("{admin}/sessions"), get(admin::list_sessions).delete(admin::revoke_sessions))
+        .route(&format!("{admin}/sessions/{{kind}}/{{id}}"), delete(admin::revoke_session))
+        .route(&format!("{admin}/links"), get(admin::list_links).post(admin::create_link))
+        .route(&format!("{admin}/links/{{id}}"), delete(admin::revoke_link))
+        .route(&format!("{admin}/keys"), get(admin::list_keys))
+        .route(&format!("{admin}/keys/rotate"), post(admin::rotate_keys))
         // SCIM
         .route("/.nauth/scim/v2/Users", get(scim::list).post(scim::create))
         .route(
