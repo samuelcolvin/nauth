@@ -101,6 +101,10 @@ struct PathsFile {
     login: Option<String>,
     admin: Option<String>,
     logout: Option<String>,
+    #[serde(rename = "static")]
+    static_files: Option<String>,
+    jwks: Option<String>,
+    oauth: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -405,8 +409,9 @@ pub struct Pages {
     pub dir: Option<PathBuf>,
 }
 
-/// Where nauth answers sign-in, the admin API and sign-out. A request to one of these never reaches the
-/// upstream, so a site whose application has the same path sets another one in `[paths]`.
+/// Where nauth answers sign-in, the admin API, sign-out, its pages' static files, the JWKS and the OAuth
+/// endpoints. A request to one of these never reaches the upstream, so a site whose application has the same
+/// path sets another one in `[paths]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     /// the sign-in page; each provider's start and callback are under it
@@ -415,11 +420,24 @@ pub struct Paths {
     pub admin: String,
     /// `POST` here ends the session
     pub logout: String,
+    /// the prefix of the stylesheets and the script of nauth's pages; `static` in the file
+    pub static_files: String,
+    /// the public signing keys
+    pub jwks: String,
+    /// the prefix of the OAuth endpoints: `authorize`, `token`, `register` and `revoke`
+    pub oauth: String,
 }
 
 impl Default for Paths {
     fn default() -> Self {
-        Self { login: "/auth/login".into(), admin: "/auth/admin".into(), logout: "/auth/logout".into() }
+        Self {
+            login: "/auth/login".into(),
+            admin: "/auth/admin".into(),
+            logout: "/auth/logout".into(),
+            static_files: "/auth/static".into(),
+            jwks: "/auth/jwks.json".into(),
+            oauth: "/auth/oauth".into(),
+        }
     }
 }
 
@@ -430,16 +448,26 @@ fn under(prefix: &str, path: &str) -> bool {
 
 impl Paths {
     /// Fills in the defaults for `[paths]` and checks each path: segments of letters, digits and `-._~` with no
-    /// trailing slash, not one of nauth's fixed paths, and not equal to or under another of the three.
+    /// trailing slash, not one of nauth's fixed paths, and not equal to or under another of them.
     fn parse(file: PathsFile) -> Result<Self, ConfigError> {
         let d = Self::default();
         let paths = Self {
-            login: file.login.unwrap_or(d.login),
-            admin: file.admin.unwrap_or(d.admin),
-            logout: file.logout.unwrap_or(d.logout),
+            login: file.login.unwrap_or_else(|| d.login.clone()),
+            admin: file.admin.unwrap_or_else(|| d.admin.clone()),
+            logout: file.logout.unwrap_or_else(|| d.logout.clone()),
+            static_files: file.static_files.unwrap_or_else(|| d.static_files.clone()),
+            jwks: file.jwks.unwrap_or_else(|| d.jwks.clone()),
+            oauth: file.oauth.unwrap_or_else(|| d.oauth.clone()),
         };
-        let all = [("login", &paths.login), ("admin", &paths.admin), ("logout", &paths.logout)];
-        for (name, p) in all {
+        let all = [
+            ("login", &paths.login, &d.login),
+            ("admin", &paths.admin, &d.admin),
+            ("logout", &paths.logout, &d.logout),
+            ("static", &paths.static_files, &d.static_files),
+            ("jwks", &paths.jwks, &d.jwks),
+            ("oauth", &paths.oauth, &d.oauth),
+        ];
+        for (name, p, default) in all {
             // letters, digits and `-._~` only: nothing a router pattern or a URL reads specially
             let plain = p.len() > 1
                 && p.starts_with('/')
@@ -448,14 +476,14 @@ impl Paths {
                 && crate::path::check(p).is_ok();
             if !plain {
                 return Err(invalid(format!(
-                    "paths.{name} {p:?} must be a path like /auth/{name}: segments of letters, digits and -._~, \
+                    "paths.{name} {p:?} must be a path like {default}: segments of letters, digits and -._~, \
                      with no trailing slash"
                 )));
             }
             if crate::path::is_reserved(p) {
                 return Err(invalid(format!("paths.{name} {p:?} overlaps nauth's fixed paths")));
             }
-            for (other, o) in all {
+            for (other, o, _) in all {
                 if other != name && under(o, p) {
                     return Err(invalid(format!("paths.{name} {p:?} is the same as or under paths.{other} {o:?}")));
                 }
@@ -464,9 +492,15 @@ impl Paths {
         Ok(paths)
     }
 
-    /// Paths nauth answers itself, which are never proxied: these three and the fixed ones.
+    /// Paths nauth answers itself, which are never proxied: the configured ones and the fixed ones.
     pub fn is_reserved(&self, path: &str) -> bool {
-        crate::path::is_reserved(path) || under(&self.login, path) || under(&self.admin, path) || path == self.logout
+        crate::path::is_reserved(path)
+            || under(&self.login, path)
+            || under(&self.admin, path)
+            || path == self.logout
+            || under(&self.static_files, path)
+            || path == self.jwks
+            || under(&self.oauth, path)
     }
 }
 
@@ -931,7 +965,7 @@ url = "memory://"
         assert!(public_match("/healthz", "/healthz"));
         assert!(public_match("/healthz", "/healthz/deep"));
         assert!(!public_match("/healthz", "/healthzx"));
-        let bad = MIN.replace("[upstream]", "public_paths = [\"/.nauth/\"]\n[upstream]");
+        let bad = MIN.replace("[upstream]", "public_paths = [\"/auth/static/\"]\n[upstream]");
         assert!(parse(&bad).is_err());
         let root = MIN.replace("[upstream]", "public_paths = [\"/\"]\n[upstream]");
         assert!(parse(&root).unwrap().is_public("/anything"));
@@ -952,7 +986,16 @@ url = "memory://"
             ("/auth/logout/x", false),
             ("/auth", false),
             ("/auth/", false),
-            ("/.nauth/jwks.json", true),
+            ("/auth/jwks.json", true),
+            ("/auth/jwks.json/x", false),
+            ("/auth/static", true),
+            ("/auth/static/nauth.css", true),
+            ("/auth/staticx", false),
+            ("/auth/oauth/token", true),
+            ("/auth/oauthx", false),
+            ("/.nauth", false),
+            ("/.nauth/jwks.json", false),
+            ("/.nauth/static/nauth.css", false),
             ("/.well-known/oauth-protected-resource/mcp", true),
             ("/", false),
         ] {
@@ -964,6 +1007,13 @@ url = "memory://"
         assert_eq!((c.paths.login.as_str(), c.paths.admin.as_str()), ("/signin", "/auth/admin"));
         assert!(c.paths.is_reserved("/signin/github") && c.paths.is_reserved("/api/v1/sign-out"));
         assert!(!c.paths.is_reserved("/auth/login") && !c.paths.is_reserved("/auth/logout"));
+        let c = set("static = \"/assets/nauth\"\njwks = \"/keys.json\"\noauth = \"/o\"").unwrap();
+        assert!(c.paths.is_reserved("/assets/nauth/nauth.js") && c.paths.is_reserved("/keys.json"));
+        assert!(c.paths.is_reserved("/o/authorize"));
+        assert!(!c.paths.is_reserved("/auth/static/nauth.js") && !c.paths.is_reserved("/auth/jwks.json"));
+        assert!(!c.paths.is_reserved("/auth/oauth/token"));
+        // nothing of nauth's is under /.nauth, so a site may put its own paths there
+        assert!(set("static = \"/.nauth/static\"").is_ok());
         // sharing the start of a name is not an overlap
         assert!(set("logout = \"/auth/admin-logout\"").is_ok());
 
@@ -978,7 +1028,13 @@ url = "memory://"
             "login = \"/a*\"",
             "login = \"/a?b\"",
             "login = \"/a%20b\"",
-            "admin = \"/.nauth/admin\"",
+            "admin = \"/.well-known/oauth-authorization-server/admin\"",
+            "static = \"/auth/static/\"",
+            "static = \"/auth/login/static\"",
+            "static = \"/auth/logout\"",
+            "jwks = \"/auth/static/jwks.json\"",
+            "oauth = \"/auth/admin\"",
+            "login = \"/auth/oauth/login\"",
             "logout = \"/.well-known/oauth-protected-resource\"",
             "logout = \"/auth/login\"",
             "logout = \"/auth/login/out\"",

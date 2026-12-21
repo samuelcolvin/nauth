@@ -34,7 +34,7 @@ pub const DRAIN: Duration = Duration::from_secs(30);
 pub struct App {
     pub config: Config,
     pub proxy: Proxy,
-    /// nauth's own endpoints: `/.nauth/`, the paths in `[paths]` and the two discovery documents
+    /// nauth's own endpoints: the paths in `[paths]` and the two discovery documents
     pub router: axum::Router,
     pub auth: Arc<crate::auth::Auth>,
     limit: Arc<Semaphore>,
@@ -134,7 +134,7 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
     }
     let host_ok = requested_host(&req).is_some_and(|h| h.eq_ignore_ascii_case(&app.config.site.host));
     // the JWKS is public, and a subprocess fetches it from nauth's loopback address
-    let jwks = req.method() == Method::GET && path == "/.nauth/jwks.json";
+    let jwks = req.method() == Method::GET && path == app.config.paths.jwks;
     if !host_ok && !jwks {
         return plain(StatusCode::BAD_REQUEST, "bad request: unknown host");
     }

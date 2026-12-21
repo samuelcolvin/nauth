@@ -82,15 +82,16 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response<B
 
 // ---- discovery ----
 
-/// The authorization server metadata (RFC 8414) for a site at `origin`.
-pub fn authorization_server_metadata(origin: &str) -> Value {
+/// The authorization server metadata (RFC 8414) for a site at `origin` with its endpoints at `paths`.
+pub fn authorization_server_metadata(origin: &str, paths: &crate::config::Paths) -> Value {
+    let (oauth, jwks) = (&paths.oauth, &paths.jwks);
     json!({
         "issuer": origin,
-        "authorization_endpoint": format!("{origin}/.nauth/oauth/authorize"),
-        "token_endpoint": format!("{origin}/.nauth/oauth/token"),
-        "registration_endpoint": format!("{origin}/.nauth/oauth/register"),
-        "revocation_endpoint": format!("{origin}/.nauth/oauth/revoke"),
-        "jwks_uri": format!("{origin}/.nauth/jwks.json"),
+        "authorization_endpoint": format!("{origin}{oauth}/authorize"),
+        "token_endpoint": format!("{origin}{oauth}/token"),
+        "registration_endpoint": format!("{origin}{oauth}/register"),
+        "revocation_endpoint": format!("{origin}{oauth}/revoke"),
+        "jwks_uri": format!("{origin}{jwks}"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
@@ -104,7 +105,7 @@ pub fn authorization_server_metadata(origin: &str) -> Value {
 
 /// `GET /.well-known/oauth-authorization-server`: the metadata, cacheable for 5 minutes.
 pub async fn authorization_server(State(s): State<Shared>) -> Response<Body> {
-    let mut r = axum::Json(authorization_server_metadata(&s.config.site.origin)).into_response();
+    let mut r = axum::Json(authorization_server_metadata(&s.config.site.origin, &s.config.paths)).into_response();
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
     r
 }
@@ -163,7 +164,7 @@ pub fn redirect_uri_ok(u: &str) -> bool {
     }
 }
 
-/// `POST /.nauth/oauth/register`: registers a public client (RFC 7591). Only the name and 1 to 10 redirect URIs
+/// `POST {paths.oauth}/register`: registers a public client (RFC 7591). Only the name and 1 to 10 redirect URIs
 /// are kept, and the client gets no secret and no scope. 503 once `limits.registered_clients` clients exist.
 pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
     let Ok(Value::Object(req)) = serde_json::from_slice::<Value>(&body) else {
@@ -315,7 +316,7 @@ async fn signed_in(s: &Shared, headers: &HeaderMap) -> Option<(crate::identity::
     Some((id, Key::parse(&k)?.id))
 }
 
-/// `GET /.nauth/oauth/authorize`: validates the request, sends a browser that is not signed in to the login
+/// `GET {paths.oauth}/authorize`: validates the request, sends a browser that is not signed in to the login
 /// page, and otherwise shows the consent page.
 /// An invalid request gets an error page here and is never redirected to the client.
 pub async fn authorize(
@@ -362,7 +363,8 @@ pub async fn authorize(
         return page_error("The application asked for a scope it cannot hold.");
     }
     let Some((id, session_id)) = signed_in(&s, &headers).await else {
-        let next = uri.path_and_query().map_or("/.nauth/oauth/authorize", |p| p.as_str());
+        let authorize = format!("{}/authorize", s.config.paths.oauth);
+        let next = uri.path_and_query().map_or(authorize.as_str(), |p| p.as_str());
         let enc = percent_encoding::utf8_percent_encode(next, percent_encoding::NON_ALPHANUMERIC);
         return found(&format!("{}?next={enc}", s.config.paths.login));
     };
@@ -407,7 +409,7 @@ pub struct Decision {
     decision: String,
 }
 
-/// `POST /.nauth/oauth/authorize`: the consent form's submission. On `allow` it issues an authorization code
+/// `POST {paths.oauth}/authorize`: the consent form's submission. On `allow` it issues an authorization code
 /// valid for 60 seconds and redirects to the client with it; otherwise it redirects with `access_denied`.
 /// The submission must come from this site, within 10 minutes, in the session that was shown the page.
 pub async fn decide(
@@ -656,7 +658,7 @@ fn parse_form(body: &[u8]) -> Result<BTreeMap<String, String>, Response<Body>> {
     Ok(out)
 }
 
-/// `POST /.nauth/oauth/token`: the `authorization_code`, `refresh_token` and `client_credentials` grants.
+/// `POST {paths.oauth}/token`: the `authorization_code`, `refresh_token` and `client_credentials` grants.
 /// A code or a refresh token is used once, and presenting a used one revokes its whole chain.
 pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
     let form = match parse_form(&body) {
@@ -784,7 +786,7 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
 
 // ---- revocation (RFC 7009) ----
 
-/// `POST /.nauth/oauth/revoke` (RFC 7009): revokes an access or refresh token of the calling client. Revoking a
+/// `POST {paths.oauth}/revoke` (RFC 7009): revokes an access or refresh token of the calling client. Revoking a
 /// refresh token revokes its chain. Answers 200 whether or not the token existed.
 pub async fn revoke(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
     let form = match parse_form(&body) {

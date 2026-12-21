@@ -56,7 +56,7 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 - `nauth_via` is `session`, `token`, `oauth` or `link`. `nauth_link` holds a temporary link's JSON.
 - The JWT lasts 60 seconds. On a public path with no credential the header is absent.
 
-The application must verify the JWT: RS256 only, the key from `https://<site>/.nauth/jwks.json` matching the
+The application must verify the JWT: RS256 only, the key from `https://<site>/auth/jwks.json` matching the
 header's `kid`, `iss` and `aud` equal to the site URL, and `exp` in the future.
 When nauth runs the application, it sets `NAUTH_JWKS_URL` (on loopback) and `NAUTH_ISSUER`.
 [`examples/python/app.py`](examples/python/app.py) and [`examples/typescript/app.ts`](examples/typescript/app.ts) do
@@ -150,12 +150,12 @@ A client with scopes always gets a token limited to them.
 - Authorization code with PKCE `S256` (required), refresh tokens that rotate on every use, and client credentials.
 - Reusing a code or an old refresh token revokes every token in its chain.
 - `resource` (RFC 8707) must be the site URL or a URL under it.
-- Revocation is at `/.nauth/oauth/revoke` (RFC 7009).
+- The endpoints are under `/auth/oauth/`, and revocation is at `/auth/oauth/revoke` (RFC 7009).
 
 ## Administration
 
 The CLI writes the store directly, with the same `NAUTH_*` variables as the server.
-The HTTP API under `/.nauth/` makes the same changes through the same code.
+The HTTP API under `/auth/admin/` makes the same changes through the same code.
 
 ```bash
 nauth users add|list|show|deactivate|activate|remove
@@ -168,7 +168,7 @@ nauth keys list|rotate
 nauth sweep
 ```
 
-Over HTTP, an admin exchanges its client id and secret at `/.nauth/oauth/token` (`grant_type=client_credentials`)
+Over HTTP, an admin exchanges its client id and secret at `/auth/oauth/token` (`grant_type=client_credentials`)
 for a one-hour token, then calls:
 
 | Endpoint                            | Methods                                     |
@@ -241,12 +241,17 @@ accent = "#4f46e5"                      # the focus ring and notices; the pages 
 login = "/auth/login"                   # the sign-in page; the provider callbacks are under it
 admin = "/auth/admin"                   # the prefix of the admin API
 logout = "/auth/logout"
+static = "/auth/static"                 # the prefix of the stylesheets and script of nauth's pages
+jwks = "/auth/jwks.json"                # the public keys that verify the identity JWT
+oauth = "/auth/oauth"                   # the prefix of authorize, token, register and revoke
 ```
 
-nauth answers requests to the three `[paths]` itself, signed in or not, so the application never receives them.
+nauth answers requests to the `[paths]` itself, signed in or not, so the application never receives them.
 If the application has a route at one of them, set another path, made of letters, digits and `-._~`.
 Changing `paths.login` changes the redirect URIs registered with Google and GitHub.
-The rest of nauth's endpoints are under `/.nauth/` and `/.well-known/`, and those are fixed.
+A template in `pages.dir` gets the prefixes as `{{ static_path }}` and `{{ oauth_path }}`, and `paths.login` as
+`{{ login_path }}`.
+The only other endpoints are the two OAuth discovery documents under `/.well-known/`, and those are fixed.
 
 Secrets come from `NAUTH_*` environment variables, or from `--env-file`, which may hold only `NAUTH_*` keys.
 The env file has `KEY=value` lines and `#` comments.

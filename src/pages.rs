@@ -2,7 +2,7 @@
 //!
 //! The pages are minijinja templates compiled into the binary. A file of the same name in `pages.dir` replaces
 //! a template or `nauth.css`. Every page is sent with a CSP that allows no inline script or style.
-//! [`Pages::stylesheet`] serves the two stylesheets and the script under `/.nauth/static/`.
+//! [`Pages::stylesheet`] serves the two stylesheets and the script under `paths.static`.
 
 use std::sync::Arc;
 
@@ -23,8 +23,8 @@ const BUILT_IN: [(&str, &str); 5] = [
 const CSS: &str = include_str!("pages/nauth.css");
 const SCRIPT: &str = include_str!("pages/nauth.js");
 
-/// Script and styles only from this site's own files (nauth's are `/.nauth/static/nauth.js` and the two
-/// stylesheets), never inline; nothing from other origins except images (a logo may be elsewhere).
+/// Script and styles only from this site's own files (nauth's are `nauth.js` and the two stylesheets under
+/// `paths.static`), never inline; nothing from other origins except images (a logo may be elsewhere).
 /// `form-action` is left out on purpose: browsers apply it to the redirect after the consent form, which goes
 /// to the client.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; \
@@ -39,6 +39,8 @@ pub struct Pages {
     pub site_name: String,
     logo: Option<String>,
     login_path: String,
+    static_path: String,
+    oauth_path: String,
     css: String,
     theme: String,
 }
@@ -57,7 +59,7 @@ fn accent_ok(a: &str) -> bool {
 impl Pages {
     /// Loads the built-in templates, taking any with a file of the same name in `pages.dir` from that file instead.
     /// Renders each page once, so a template that does not parse or render fails here and not during a request.
-    pub fn load(config: &PagesConfig, login_path: &str) -> Result<Arc<Self>, PagesError> {
+    pub fn load(config: &PagesConfig, paths: &crate::config::Paths) -> Result<Arc<Self>, PagesError> {
         let mut env = Environment::new();
         // every template is HTML, so every one escapes its variables
         env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
@@ -87,7 +89,9 @@ impl Pages {
             env,
             site_name: config.name.clone(),
             logo: config.logo.clone(),
-            login_path: login_path.to_string(),
+            login_path: paths.login.clone(),
+            static_path: paths.static_files.clone(),
+            oauth_path: paths.oauth.clone(),
             css,
             theme: format!(":root {{ --accent: {}; }}\n", config.accent),
         };
@@ -101,9 +105,16 @@ impl Pages {
         Ok(Arc::new(pages))
     }
 
-    /// Renders the template `name` with `ctx`, plus the site name, logo and login path that every page gets.
+    /// Renders the template `name` with `ctx`, plus what every page gets: the site name, the logo, and the
+    /// login, static and OAuth paths.
     fn render(&self, name: &str, ctx: minijinja::Value) -> Result<String, PagesError> {
-        let base = minijinja::context! { site_name => self.site_name.clone(), logo => self.logo.clone(), login_path => self.login_path.clone() };
+        let base = minijinja::context! {
+            site_name => self.site_name.clone(),
+            logo => self.logo.clone(),
+            login_path => self.login_path.clone(),
+            static_path => self.static_path.clone(),
+            oauth_path => self.oauth_path.clone(),
+        };
         let t = self.env.get_template(name).map_err(|e| PagesError(e.to_string()))?;
         t.render(minijinja::context! { ..base, ..ctx }).map_err(|e| PagesError(format!("{name}: {e}")))
     }
@@ -124,7 +135,7 @@ impl Pages {
         self.page(status, "error.html", minijinja::context! { title, message })
     }
 
-    /// A file under `/.nauth/static/`: the two stylesheets and the script.
+    /// A file under `paths.static`: the two stylesheets and the script.
     pub fn stylesheet(&self, name: &str) -> Option<Response<Body>> {
         let (body, kind) = match name {
             "nauth.css" => (self.css.clone(), "text/css; charset=utf-8"),
@@ -159,6 +170,7 @@ pub fn html_response(status: StatusCode, html: String) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Paths;
 
     fn cfg() -> PagesConfig {
         PagesConfig { name: "Example".into(), accent: "#4f46e5".into(), logo: None, dir: None }
@@ -166,7 +178,7 @@ mod tests {
 
     #[test]
     fn escapes() {
-        let p = Pages::load(&cfg(), "/auth/login").unwrap();
+        let p = Pages::load(&cfg(), &Paths::default()).unwrap();
         let html = p.render("error.html", minijinja::context! { title => "<b>", message => "\"&'" }).unwrap();
         assert!(html.contains("&lt;b&gt;"));
         assert!(!html.contains("<b>"));
@@ -179,10 +191,24 @@ mod tests {
         std::fs::write(dir.path().join("signed_out.html"), "bye from {{ site_name }}").unwrap();
         let mut c = cfg();
         c.dir = Some(dir.path().to_path_buf());
-        let p = Pages::load(&c, "/auth/login").unwrap();
+        let p = Pages::load(&c, &Paths::default()).unwrap();
         assert_eq!(p.render("signed_out.html", minijinja::context! {}).unwrap(), "bye from Example");
         std::fs::write(dir.path().join("login.html"), "{{ nope }}").unwrap();
-        assert!(Pages::load(&c, "/auth/login").is_err(), "an override using an unknown variable fails at start");
+        assert!(Pages::load(&c, &Paths::default()).is_err(), "an override using an unknown variable fails at start");
+    }
+
+    #[test]
+    fn configured_paths() {
+        let paths = Paths { static_files: "/assets/nauth".into(), oauth: "/o".into(), ..Paths::default() };
+        let p = Pages::load(&cfg(), &paths).unwrap();
+        let ctx = minijinja::context! { client_name => "x", email => "x", redirect_host => "x", request => "x" };
+        // minijinja escapes `/` as `&#x2f;` inside attributes, which browsers decode
+        let html = p.render("consent.html", ctx).unwrap().replace("&#x2f;", "/");
+        assert!(html.contains("<link rel=\"stylesheet\" href=\"/assets/nauth/nauth.css\">"), "{html}");
+        assert!(html.contains("<link rel=\"stylesheet\" href=\"/assets/nauth/theme.css\">"));
+        assert!(html.contains("<script src=\"/assets/nauth/nauth.js\"></script>"));
+        assert!(html.contains("<form method=\"post\" action=\"/o/authorize\">"));
+        assert!(!html.contains("/auth/"));
     }
 
     #[test]
@@ -190,13 +216,13 @@ mod tests {
         let mut c = cfg();
         for bad in ["red", "#12", "#gggggg", "#123456; } body { display: none", ""] {
             c.accent = bad.into();
-            assert!(Pages::load(&c, "/auth/login").is_err(), "{bad}");
+            assert!(Pages::load(&c, &Paths::default()).is_err(), "{bad}");
         }
     }
 
     #[test]
     fn headers() {
-        let p = Pages::load(&cfg(), "/auth/login").unwrap();
+        let p = Pages::load(&cfg(), &Paths::default()).unwrap();
         let r = p.error(StatusCode::FORBIDDEN, "No", "no");
         assert_eq!(r.status(), 403);
         let csp = r.headers()["content-security-policy"].to_str().unwrap();

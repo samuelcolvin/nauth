@@ -5,7 +5,7 @@
 <p><strong>{{ client_name }}</strong> wants to act as <strong>{{ email }}</strong> on {{ site_name }}.</p>
 <p class="detail">After you allow it, you will be sent to <code>{{ redirect_host }}</code>.</p>
 <p class="detail">Only allow this if you started it, just now, from a program you trust.</p>
-<form method="post" action="/.nauth/oauth/authorize">
+<form method="post" action="{{ oauth_path }}/authorize">
   <input type="hidden" name="request" value="{{ request }}">
   <div class="actions row">
     <button type="submit" name="decision" value="allow" class="button primary">Allow</button>

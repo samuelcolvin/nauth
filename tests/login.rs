@@ -397,7 +397,8 @@ async fn logout() {
 #[tokio::test]
 async fn configured_paths() {
     let idp = idp().await;
-    let paths = "[paths]\nlogin = \"/signin\"\nadmin = \"/api/nauth-admin\"\nlogout = \"/signout\"\n";
+    let paths = "[paths]\nlogin = \"/signin\"\nadmin = \"/api/nauth-admin\"\nlogout = \"/signout\"\n\
+                 static = \"/assets/nauth\"\njwks = \"/keys.json\"\noauth = \"/o\"\n";
     let n = site(&idp, paths).await;
     let ops = n.ops();
     ops.create_user(nauth::ops::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() })
@@ -406,7 +407,27 @@ async fn configured_paths() {
     let token = ops.create_token("ada@example.com", "t", None).await.unwrap().key;
 
     let html = client().get(n.url("/signin?next=%2Fdocs")).send().await.unwrap().text().await.unwrap();
-    assert!(html.replace("&#x2f;", "/").contains("href=\"/signin/google?next=%2Fdocs\""), "{html}");
+    let html = html.replace("&#x2f;", "/");
+    assert!(html.contains("href=\"/signin/google?next=%2Fdocs\""), "{html}");
+    // the page's files, the JWKS and the OAuth endpoints are at the configured paths
+    assert!(html.contains("<script src=\"/assets/nauth/nauth.js\"></script>"), "{html}");
+    assert!(html.contains("href=\"/assets/nauth/nauth.css\"") && html.contains("href=\"/assets/nauth/theme.css\""));
+    for file in ["nauth.js", "nauth.css", "theme.css"] {
+        let r = client().get(n.url(&format!("/assets/nauth/{file}"))).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{file}");
+    }
+    assert_eq!(client().get(n.url("/assets/nauth/other.css")).send().await.unwrap().status(), 404);
+    let jwks: Value = client().get(n.url("/keys.json")).send().await.unwrap().json().await.unwrap();
+    assert!(jwks["keys"].is_array());
+    let meta: Value =
+        client().get(n.url("/.well-known/oauth-authorization-server")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(meta["jwks_uri"], n.url("/keys.json"));
+    assert_eq!(meta["authorization_endpoint"], n.url("/o/authorize"));
+    assert_eq!(meta["token_endpoint"], n.url("/o/token"));
+    assert_eq!(meta["registration_endpoint"], n.url("/o/register"));
+    assert_eq!(meta["revocation_endpoint"], n.url("/o/revoke"));
+    let r = client().post(n.url("/o/register")).json(&json!({"redirect_uris": ["http://127.0.0.1/cb"]})).send();
+    assert_eq!(r.await.unwrap().status(), 201);
     let start = client().get(n.url("/signin/google")).send().await.unwrap();
     assert_eq!(start.status(), 302);
     let q = query(start.headers()["location"].to_str().unwrap());
@@ -431,7 +452,15 @@ async fn configured_paths() {
     assert!(r.text().await.unwrap().contains("nauth:admin"));
 
     // the default paths belong to the application now
-    for (method, path) in [("GET", "/auth/login"), ("GET", "/auth/admin/tokens"), ("POST", "/auth/logout")] {
+    for (method, path) in [
+        ("GET", "/auth/login"),
+        ("GET", "/auth/admin/tokens"),
+        ("POST", "/auth/logout"),
+        ("GET", "/auth/static/nauth.css"),
+        ("GET", "/auth/jwks.json"),
+        ("POST", "/auth/oauth/token"),
+        ("GET", "/.nauth/static/nauth.css"),
+    ] {
         let r = client().request(method.parse().unwrap(), n.url(path)).bearer_auth(&token).send().await.unwrap();
         assert_eq!(r.status(), 200, "{path}");
         let echo: Value = r.json().await.unwrap();
@@ -458,18 +487,18 @@ async fn login_page() {
     // the one script is nauth's own file; nothing inline
     assert_eq!(html.matches("<script").count(), 1);
     assert!(
-        html.contains("<script src=\"/.nauth/static/nauth.js\"></script>")
-            || html_decoded.contains("<script src=\"/.nauth/static/nauth.js\"></script>")
+        html.contains("<script src=\"/auth/static/nauth.js\"></script>")
+            || html_decoded.contains("<script src=\"/auth/static/nauth.js\"></script>")
     );
     assert!(csp.contains("script-src 'self'") && !csp.contains("unsafe-inline"));
-    let js = client().get(n.url("/.nauth/static/nauth.js")).send().await.unwrap();
+    let js = client().get(n.url("/auth/static/nauth.js")).send().await.unwrap();
     assert_eq!(js.headers()["content-type"], "text/javascript; charset=utf-8");
     assert_eq!(js.headers()["x-content-type-options"], "nosniff");
     assert!(html.contains("Continue with Google") && html.contains("Continue with GitHub"), "{html}");
-    let css = client().get(n.url("/.nauth/static/theme.css")).send().await.unwrap().text().await.unwrap();
+    let css = client().get(n.url("/auth/static/theme.css")).send().await.unwrap().text().await.unwrap();
     assert!(css.contains("#ff0000"));
-    assert_eq!(client().get(n.url("/.nauth/static/nauth.css")).send().await.unwrap().status(), 200);
-    assert_eq!(client().get(n.url("/.nauth/static/other.css")).send().await.unwrap().status(), 404);
+    assert_eq!(client().get(n.url("/auth/static/nauth.css")).send().await.unwrap().status(), 200);
+    assert_eq!(client().get(n.url("/auth/static/other.css")).send().await.unwrap().status(), 404);
 
     // already signed in: straight on
     n.ops()

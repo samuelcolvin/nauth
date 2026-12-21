@@ -84,9 +84,7 @@ pub fn check(path: &str) -> Result<(), PathError> {
 
 /// The fixed paths nauth answers itself. `config::Paths::is_reserved` adds the configured ones.
 pub fn is_reserved(path: &str) -> bool {
-    path == "/.nauth"
-        || path.starts_with("/.nauth/")
-        || path == "/.well-known/oauth-authorization-server"
+    path == "/.well-known/oauth-authorization-server"
         || path.starts_with("/.well-known/oauth-authorization-server/")
         || path == "/.well-known/oauth-protected-resource"
         || path.starts_with("/.well-known/oauth-protected-resource/")
@@ -139,9 +137,8 @@ mod tests {
 
     #[test]
     fn reserved() {
-        assert!(is_reserved("/.nauth/login"));
-        assert!(is_reserved("/.nauth"));
-        assert!(!is_reserved("/.nauthx"));
+        assert!(!is_reserved("/.nauth"));
+        assert!(!is_reserved("/.nauth/static/nauth.css"));
         assert!(is_reserved("/.well-known/oauth-protected-resource"));
         assert!(is_reserved("/.well-known/oauth-protected-resource/mcp"));
         assert!(is_reserved("/.well-known/oauth-authorization-server"));

@@ -64,7 +64,7 @@ async fn keys_never_logged() {
     client().get(n.url("/x")).header("cookie", format!("__Host-nauth={session}")).send().await.unwrap();
     client().get(n.url("/x")).bearer_auth(&bad).send().await.unwrap();
     client()
-        .post(n.url("/.nauth/oauth/token"))
+        .post(n.url("/auth/oauth/token"))
         .form(&[("grant_type", "refresh_token"), ("refresh_token", &bad)])
         .send()
         .await
