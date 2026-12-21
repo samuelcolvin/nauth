@@ -139,6 +139,9 @@ fn serve_generates_a_secret() {
     };
     let first = serve_without_a_secret(dir.path());
     assert_eq!(first.matches("NAUTH_SECRET=").count(), 1, "{first}");
+    // the address is printed as a plain line, and no span or event is: those go only to Logfire or a collector
+    assert!(first.contains("\nlistening on 127.0.0.1:"), "{first}");
+    assert!(!first.contains("INFO") && !first.contains("nauth launch"), "{first}");
     let first = secret(&first);
     // 32 random bytes as base64url
     assert_eq!(first.len(), 43, "{first}");

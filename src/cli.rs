@@ -333,8 +333,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Command::Check(a) => {
             show_setup(&source, &config, a.show_all);
-            // no console output from telemetry: check prints its own lines
-            let telemetry = crate::telemetry::init(&config, false).map_err(other)?;
+            let telemetry = crate::telemetry::init(&config).map_err(other)?;
             let result = check(&config).instrument(tracing::info_span!("nauth check")).await;
             telemetry.shutdown();
             result
@@ -750,10 +749,12 @@ async fn keys(config: &Config, c: KeysCmd) -> Result<(), CliError> {
 /// Ctrl-C.
 pub async fn serve(config: Config) -> Result<(), CliError> {
     crate::tls::check_system_store().map_err(CliError::Other)?;
-    let telemetry = crate::telemetry::init(&config, true).map_err(other)?;
+    let telemetry = crate::telemetry::init(&config).map_err(other)?;
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| other(format!("cannot listen on {}: {e}", config.listen)))?;
+    // spans and events are not printed, so this line is how the terminal shows the address, which may be a default
+    err(&format!("listening on {}", listener.local_addr().unwrap_or(config.listen)));
     let stop = CancellationToken::new();
     let s = stop.clone();
     tokio::spawn(async move {
