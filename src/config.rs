@@ -110,15 +110,10 @@ struct PathsFile {
 #[serde(deny_unknown_fields)]
 struct SiteFile {
     url: String,
-    #[serde(default = "default_listen")]
-    listen: String,
+    listen: Option<String>,
+    port: Option<u16>,
     #[serde(default)]
     public_paths: Vec<String>,
-}
-
-/// The default `site.listen`: port 8080 on every IPv4 address.
-fn default_listen() -> String {
-    "0.0.0.0:8080".into()
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -377,6 +372,45 @@ pub struct Overrides {
     pub upstream: Option<Vec<String>>,
     /// `serve --processes`
     pub processes: Option<usize>,
+    /// `serve --listen`
+    pub listen: Option<SocketAddr>,
+    /// `serve --port`
+    pub port: Option<u16>,
+    /// the `PORT` environment variable, which platforms that run containers set
+    pub env_port: Option<String>,
+}
+
+/// Works out the address to bind. The first of these that is set decides it:
+/// 1. `--listen`, or `--port` for that port on every IPv4 address
+/// 2. `site.listen`, or `site.port` for that port on every IPv4 address, with the port replaced by `PORT` when
+///    that is set
+/// 3. `0.0.0.0:8080`, or `PORT` in place of 8080
+///
+/// `PORT` changes only the port, so it cannot widen a `site.listen` on loopback. `listen` and `port` together
+/// are an error, on the command line and in the file.
+fn resolve_listen(listen: Option<&str>, port: Option<u16>, over: &Overrides) -> Result<SocketAddr, ConfigError> {
+    let every_address = |port: u16| SocketAddr::from(([0, 0, 0, 0], port));
+    if over.listen.is_some() && over.port.is_some() {
+        return Err(invalid("give --listen or --port, not both"));
+    }
+    if listen.is_some() && port.is_some() {
+        return Err(invalid("site: set listen or port, not both"));
+    }
+    if let Some(addr) = over.listen {
+        return Ok(addr);
+    }
+    if let Some(port) = over.port {
+        return Ok(every_address(port));
+    }
+    let mut addr = match (listen, port) {
+        (Some(l), _) => l.parse().map_err(|e| invalid(format!("site.listen {l:?}: {e}")))?,
+        (None, Some(port)) => every_address(port),
+        (None, None) => every_address(8080),
+    };
+    if let Some(p) = over.env_port.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        addr.set_port(p.parse().map_err(|_| invalid(format!("PORT {p:?} is not a port number")))?);
+    }
+    Ok(addr)
 }
 
 /// Works out the upstream from `[upstream]` and the command line. What follows `--` replaces the file's
@@ -731,8 +765,7 @@ impl Config {
         let base = path.parent().unwrap_or(Path::new("."));
 
         let site = Site::parse(&file.site.url)?;
-        let listen: SocketAddr =
-            file.site.listen.parse().map_err(|e| invalid(format!("site.listen {:?}: {e}", file.site.listen)))?;
+        let listen = resolve_listen(file.site.listen.as_deref(), file.site.port, over)?;
         let paths = Paths::parse(file.paths)?;
         for p in &file.site.public_paths {
             check_public_path(p, &paths)?;
@@ -1291,11 +1324,54 @@ url = "memory://"
     }
 
     #[test]
+    fn listen_address() {
+        let with = |site: &str, listen: Option<&str>, port: Option<u16>, env_port: Option<&str>| {
+            let text = MIN.replace("[upstream]", &format!("{site}\n[upstream]"));
+            let over = Overrides {
+                listen: listen.map(|l| l.parse().unwrap()),
+                port,
+                env_port: env_port.map(str::to_string),
+                ..Overrides::default()
+            };
+            Config::parse_with(&text, Path::new("nauth.toml"), &Env::default(), &over).map(|c| c.listen.to_string())
+        };
+        let ok = |site, listen, port, env_port| with(site, listen, port, env_port).unwrap();
+        assert_eq!(ok("", None, None, None), "0.0.0.0:8080");
+        assert_eq!(ok("port = 9000", None, None, None), "0.0.0.0:9000");
+        assert_eq!(ok("listen = \"127.0.0.1:7000\"", None, None, None), "127.0.0.1:7000");
+        // PORT changes the port and nothing else
+        assert_eq!(ok("", None, None, Some("3000")), "0.0.0.0:3000");
+        assert_eq!(ok("port = 9000", None, None, Some("3000")), "0.0.0.0:3000");
+        assert_eq!(ok("listen = \"127.0.0.1:7000\"", None, None, Some(" 3000 ")), "127.0.0.1:3000");
+        assert_eq!(ok("listen = \"[::1]:7000\"", None, None, Some("3000")), "[::1]:3000");
+        assert_eq!(ok("port = 9000", None, None, Some("")), "0.0.0.0:9000");
+        // the command line decides it alone
+        assert_eq!(ok("listen = \"127.0.0.1:7000\"", None, Some(5000), None), "0.0.0.0:5000");
+        assert_eq!(ok("port = 9000", Some("127.0.0.1:5000"), None, None), "127.0.0.1:5000");
+        assert_eq!(ok("port = 9000", None, Some(5000), Some("3000")), "0.0.0.0:5000");
+        assert_eq!(ok("", Some("127.0.0.1:5000"), None, Some("3000")), "127.0.0.1:5000");
+
+        for (site, listen, port, env_port) in [
+            ("listen = \"127.0.0.1:7000\"\nport = 9000", None, None, None),
+            ("listen = \"127.0.0.1:7000\"\nport = 9000", None, Some(5000), None),
+            ("", Some("127.0.0.1:5000"), Some(5000), None),
+            ("listen = \"localhost\"", None, None, None),
+            ("port = 70000", None, None, None),
+            ("port = \"9000\"", None, None, None),
+            ("", None, None, Some("http")),
+            ("", None, None, Some("70000")),
+            ("port = 9000", None, None, Some("-1")),
+        ] {
+            assert!(with(site, listen, port, env_port).is_err(), "{site:?} {listen:?} {port:?} {env_port:?}");
+        }
+    }
+
+    #[test]
     fn upstream_from_the_command_line() {
         let with = |text: &str, upstream: &[&str], processes: Option<usize>| {
             let upstream = (!upstream.is_empty()).then(|| upstream.iter().map(ToString::to_string).collect());
-            Config::parse_with(text, Path::new("nauth.toml"), &Env::default(), &Overrides { upstream, processes })
-                .map(|c| c.upstream)
+            let over = Overrides { upstream, processes, ..Overrides::default() };
+            Config::parse_with(text, Path::new("nauth.toml"), &Env::default(), &over).map(|c| c.upstream)
         };
         let none = MIN.replace("[upstream]\nurl = \"http://127.0.0.1:9000\"\n", "");
         let command = MIN.replace("url = \"http://127.0.0.1:9000\"", "command = [\"a\"]\nprocesses = 3");

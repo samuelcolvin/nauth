@@ -42,6 +42,12 @@ pub struct ServeArgs {
     /// How many copies of the upstream command to run, in place of upstream.processes
     #[arg(long, value_name = "N")]
     pub processes: Option<usize>,
+    /// The address to bind, in place of site.listen or site.port
+    #[arg(long, value_name = "ADDRESS", conflicts_with = "port")]
+    pub listen: Option<std::net::SocketAddr>,
+    /// The port to bind on every address (0.0.0.0), in place of site.listen or site.port
+    #[arg(long)]
+    pub port: Option<u16>,
     /// The upstream, in place of [upstream] in the configuration: an http:// URL, or a command and its arguments
     #[arg(last = true, value_name = "URL | COMMAND")]
     pub upstream: Vec<String>,
@@ -276,7 +282,14 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
     let env = Env::load(cli.env_file.as_deref())?;
     let over = match &cli.command {
         Command::Serve(a) | Command::Check(a) => {
-            Overrides { upstream: (!a.upstream.is_empty()).then(|| a.upstream.clone()), processes: a.processes }
+            Overrides {
+                upstream: (!a.upstream.is_empty()).then(|| a.upstream.clone()),
+                processes: a.processes,
+                listen: a.listen,
+                port: a.port,
+                // not a NAUTH_* variable: the platform sets it, as it does for any server
+                env_port: std::env::var("PORT").ok(),
+            }
         }
         _ => Overrides::default(),
     };
@@ -817,6 +830,13 @@ mod tests {
         let a = serve_args(&["nauth", "serve", "--", "app", "--config", "y", "-c", "--processes", "9", "--", "--help"]);
         assert_eq!(a.upstream, ["app", "--config", "y", "-c", "--processes", "9", "--", "--help"]);
         assert_eq!(a.processes, None);
+        let a = serve_args(&["nauth", "serve", "--port", "9000", "--", "sh"]);
+        assert_eq!((a.port, a.listen), (Some(9000), None));
+        let a = serve_args(&["nauth", "serve", "--listen", "127.0.0.1:9000"]);
+        assert_eq!((a.port, a.listen), (None, Some(([127, 0, 0, 1], 9000).into())));
+        for bad in [&["--listen", "127.0.0.1:9000", "--port", "9000"][..], &["--port", "x"], &["--listen", "9000"]] {
+            assert!(Cli::try_parse_from([&["nauth", "serve"], bad].concat()).is_err(), "{bad:?}");
+        }
         let a = serve_args(&["nauth", "serve", "--", "http://127.0.0.1:9000"]);
         assert_eq!(a.upstream, ["http://127.0.0.1:9000"]);
         // without `--` nothing is taken as the upstream, and no other command has one

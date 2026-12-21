@@ -10,7 +10,8 @@
 
 [site]
 url = "https://app.example.com"         # required; the scheme and host of every URL nauth builds
-listen = "0.0.0.0:8080"                 # the address nauth binds
+listen = "0.0.0.0:8080"                 # the address nauth binds; PORT, when set, replaces its port
+# port = 8080                           # in place of listen: this port on every address (0.0.0.0)
 public_paths = ["/public/", "/healthz"] # forwarded with no sign-in; the default is none
 
 [upstream]                              # or leave this out and run: nauth serve -- uv run server.py
