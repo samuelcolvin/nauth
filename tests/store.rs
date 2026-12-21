@@ -96,6 +96,26 @@ mod store {
         Store::open(&url, &[], Duration::from_secs(30)).unwrap().probe().await.unwrap();
     }
 
+    /// A directory store gets a `.gitignore` that ignores everything in it. It is not a record, and one that is
+    /// already there is kept.
+    #[tokio::test]
+    async fn directory_store_is_ignored_by_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}/sub", dir.path().display());
+        let ignore = dir.path().join("sub/.gitignore");
+        let s = Store::open(&url, &[], Duration::ZERO).unwrap();
+        let text = std::fs::read_to_string(&ignore).unwrap();
+        assert!(text.lines().any(|l| l == "*"), "{text:?}");
+        s.probe().await.unwrap();
+        s.create("cred/token/a.json", &Cred::default()).await.unwrap();
+        // records are listed by their directory, and the .gitignore is in none of them
+        assert_eq!(s.list("cred").await.unwrap().len(), 1);
+
+        std::fs::write(&ignore, "keys/\n").unwrap();
+        Store::open(&url, &[], Duration::ZERO).unwrap();
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "keys/\n");
+    }
+
     #[tokio::test]
     async fn cache_and_invalidation() {
         let s = Store::memory();

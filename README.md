@@ -336,6 +336,8 @@ Two of the defaults suit only a single machine:
 - `store.url` is the directory `nauth-store` beside the configuration file, or in the working directory when
   there is no file.
   It is a `file://` store, for one instance, and the commands must run in the same directory to read it.
+  nauth writes a `.gitignore` into every `file://` store that ignores the whole directory, so a store inside a
+  repository is not committed.
 
 `--site-url` and `--store` set the two on the command line, for every command, in place of the file's values:
 

@@ -37,6 +37,7 @@ fn runs_without_a_configuration_file() {
     assert!(err.contains("http://localhost:8080"), "{err}");
     assert!(out.contains("configuration: ok (http://localhost:8080)"), "{out}");
     assert!(dir.path().join("nauth-store").is_dir());
+    assert!(dir.path().join("nauth-store/.gitignore").is_file());
 
     let o = nauth(dir.path(), &["users", "add", "ada@example.com"]);
     assert!(o.status.success(), "{}", stderr(&o));
