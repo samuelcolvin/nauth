@@ -45,7 +45,8 @@ fn runs_without_a_configuration_file() {
     assert!(stdout(&o).contains("ada@example.com"), "{}{}", stdout(&o), stderr(&o));
 
     // serve needs an upstream, which only the command line can give here
-    let o = nauth(dir.path(), &["serve"]);
+    // an address of its own, so that the test does not need port 8080 to be free
+    let o = nauth(dir.path(), &["serve", "--listen", "127.0.0.1:0", "--site-url", "http://localhost:1"]);
     assert!(!o.status.success());
     assert!(stderr(&o).contains("no upstream"), "{}", stderr(&o));
 }
@@ -129,9 +130,10 @@ fn serve_without_a_secret(dir: &Path) -> String {
 fn serve_generates_a_secret() {
     let dir = tempfile::tempdir().unwrap();
     let secret = |seen: &str| {
-        // the warning, then the variable on a line of its own, indented
+        // the warning, then the export of the variable on a line of its own, indented
         let mut lines = seen.lines().rev();
-        let secret = lines.next().and_then(|l| l.strip_prefix("    NAUTH_SECRET=")).unwrap_or_else(|| panic!("{seen}"));
+        let secret =
+            lines.next().and_then(|l| l.strip_prefix("    export NAUTH_SECRET=")).unwrap_or_else(|| panic!("{seen}"));
         assert_eq!(
             lines.next(),
             Some(
@@ -176,7 +178,7 @@ fn serve_generates_a_secret() {
 
     // no upstream is refused before a secret is generated
     let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
-        .arg("serve")
+        .args(["serve", "--listen", "127.0.0.1:0", "--site-url", "http://localhost:1"])
         .current_dir(dir.path())
         .env_remove("NAUTH_CONFIG")
         .env_remove("NAUTH_SECRET")
