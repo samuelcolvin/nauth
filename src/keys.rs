@@ -78,11 +78,10 @@ fn canonical(s: &str, n: usize) -> bool {
     B64.decode(s).is_ok_and(|b| b.len() == n)
 }
 
-/// Whether `s` has the form of a key's secret: [`SECRET_LEN`] letters and digits. `-` and `_` are accepted
-/// too, because the secrets of keys issued before they were letters and digits only are base64url. The secret is
-/// compared as text ([`Secrets::verify_secret`]), so each string is one secret.
+/// Whether `s` has the form of a key's secret: [`SECRET_LEN`] letters and digits. The secret is compared as
+/// text ([`Secrets::verify_secret`]), so each string is one secret.
 fn secret_form(s: &str) -> bool {
-    s.len() == SECRET_LEN && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    s.len() == SECRET_LEN && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// A random id for something never looked up from a request (a JWT id, a key id, a refresh chain): 16

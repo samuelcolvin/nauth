@@ -391,8 +391,7 @@ mod keys {
         }
     }
 
-    /// A secret is letters and digits only. One with `-` or `_`, as keys issued before that have, still parses,
-    /// and no other character does.
+    /// A secret is letters and digits only, when generated and when parsed.
     #[test]
     fn secret_characters() {
         let s = secrets();
@@ -403,12 +402,8 @@ mod keys {
         }
         let k = Key::generate(Kind::Token, &s).unwrap();
         let with = |c: &str| format!("nauth_token_{}.{c}{}", k.id, &k.secret[1..]);
-        for old in ["-", "_"] {
-            let p = Key::parse(&with(old)).unwrap();
-            assert_eq!(p.reveal().as_str(), with(old));
-            assert_ne!(p.secret, k.secret, "each spelling is its own secret");
-        }
-        for bad in ["=", ".", "+", "/", " ", "é", "%"] {
+        assert!(Key::parse(&with("a")).is_some());
+        for bad in ["-", "_", "=", ".", "+", "/", " ", "é", "%"] {
             assert!(Key::parse(&with(bad)).is_none(), "{bad:?}");
         }
     }
