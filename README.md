@@ -18,7 +18,6 @@ Which user may do what is left to the application, which reads the user from the
 ```bash
 cargo install nauth
 uv tool install nauth          # the same binary, from PyPI
-docker pull ghcr.io/samuelcolvin/nauth
 ```
 
 ## Quick start
@@ -273,7 +272,8 @@ A `file://` store is for one instance: a local directory cannot update a record 
 there are last write wins (single-use codes and refresh tokens are still used once).
 
 nauth verifies outbound TLS with the operating system's certificates.
-In a minimal container image, install `ca-certificates`.
+In a minimal container image, install `ca-certificates`, as
+[`examples/docker-proxy/Dockerfile`](examples/docker-proxy/Dockerfile) does.
 
 ## Running the application
 

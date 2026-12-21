@@ -1,4 +1,11 @@
 # syntax=docker/dockerfile:1
+# An example image that runs nauth as a proxy in front of an application elsewhere ([upstream] url).
+# Build it from the root of the repository, and mount the configuration when running it:
+#
+#   docker build -f examples/docker-proxy/Dockerfile -t nauth .
+#   docker run -p 8080:8080 -e NAUTH_SECRET -v ./nauth.toml:/etc/nauth/nauth.toml:ro nauth
+#
+# The certificates are those of the day the image was built, so rebuild it now and then.
 FROM rust:1-trixie AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
