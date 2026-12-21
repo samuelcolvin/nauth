@@ -634,11 +634,11 @@ async fn revoke_family(s: &Shared, family: Option<&str>) {
     if let Some(f) = family {
         let first = s.auth.ops.revoke_all(f).await;
         let second = s.auth.ops.revoke_all(f).await;
-        // mutants-equivalent: `+ with -` the sum is only the count in the log line
-        match first.and_then(|a| second.map(|b| a + b)) {
-            Ok(n) => tracing::warn!(
+        match first.and_then(|n| second.map(|late| (n, late))) {
+            Ok((n, late)) => tracing::warn!(
                 family = f,
                 revoked = n,
+                revoked_late = late,
                 "a used code or refresh token was presented again; revoked its chain"
             ),
             Err(e) => tracing::error!(error = %e, "revoking a token chain failed"),

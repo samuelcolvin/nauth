@@ -395,4 +395,67 @@ mod tests {
         drop(permit);
         assert_eq!(limit.available_permits(), 1);
     }
+
+    /// A body that yields what it is given, one item a poll, and never says it is at its end.
+    struct Scripted(std::collections::VecDeque<Result<&'static str, &'static str>>);
+
+    impl http_body::Body for Scripted {
+        type Data = Bytes;
+        type Error = axum::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+            Poll::Ready(
+                self.0
+                    .pop_front()
+                    .map(|item| item.map(|data| Frame::data(Bytes::from(data))).map_err(axum::Error::new)),
+            )
+        }
+    }
+
+    #[test]
+    fn permit_kept_between_the_frames_of_a_stream() {
+        let limit = Arc::new(Semaphore::new(1));
+        let mut body = held(&limit, Body::new(Scripted([Ok("a"), Ok("b")].into())));
+        for _ in 0..2 {
+            assert!(matches!(poll(&mut body), Poll::Ready(Some(Ok(_)))));
+            assert_eq!(limit.available_permits(), 0, "a stream that may send more is still in flight");
+        }
+        assert!(matches!(poll(&mut body), Poll::Ready(None)));
+        assert_eq!(limit.available_permits(), 1);
+    }
+
+    #[test]
+    fn permit_freed_when_the_body_fails() {
+        let limit = Arc::new(Semaphore::new(1));
+        let mut body = held(&limit, Body::new(Scripted([Ok("a"), Err("the upstream went away")].into())));
+        assert!(matches!(poll(&mut body), Poll::Ready(Some(Ok(_)))));
+        assert_eq!(limit.available_permits(), 0);
+        assert!(matches!(poll(&mut body), Poll::Ready(Some(Err(_)))));
+        assert_eq!(limit.available_permits(), 1);
+    }
+
+    #[test]
+    fn permit_freed_by_a_drop_while_the_slot_is_held_elsewhere() {
+        // the request's extensions hold a clone of the slot, which can outlive the response body
+        let limit = Arc::new(Semaphore::new(1));
+        let body = held(&limit, Body::from("never polled"));
+        let elsewhere = body.slot.clone();
+        drop(body);
+        assert_eq!(limit.available_permits(), 1);
+        assert!(elsewhere.take().is_none());
+    }
+
+    /// hyper reads these to send `Content-Length` and to end an HTTP/2 stream with its headers.
+    #[test]
+    fn end_and_size_are_the_inner_bodys() {
+        let limit = Arc::new(Semaphore::new(2));
+        let empty = held(&limit, Body::empty());
+        assert!(http_body::Body::is_end_stream(&empty));
+        let full = held(&limit, Body::from("unauthorized\n"));
+        assert!(!http_body::Body::is_end_stream(&full));
+        assert_eq!(http_body::Body::size_hint(&full).exact(), Some(13));
+    }
 }

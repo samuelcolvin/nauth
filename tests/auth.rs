@@ -93,6 +93,7 @@ async fn anonymous() {
         .unwrap();
     assert_eq!(r.status(), 302);
     assert_eq!(r.headers()["location"], "/auth/login?next=%2Fprivate%2Fpage%3Fx%3D1");
+    assert_eq!(r.headers()["content-length"], "0", "nauth's own responses say their length");
     // a fetch from a page is not a navigation
     let r = client()
         .get(n.url("/private"))
