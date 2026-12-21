@@ -48,7 +48,7 @@ pub struct ServeArgs {
     /// The port to bind on every address (0.0.0.0), in place of site.listen or site.port
     #[arg(long)]
     pub port: Option<u16>,
-    /// The upstream, in place of [upstream] in the configuration: an http:// URL, or a command and its arguments
+    /// The upstream, in place of the configuration's upstream table: an http:// URL, or a command and its arguments
     #[arg(last = true, value_name = "URL | COMMAND")]
     pub upstream: Vec<String>,
 }
