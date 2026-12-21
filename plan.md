@@ -223,7 +223,7 @@ three, for a site whose application has a route there.
 | `/auth/logout`                                              | `POST` ends the session.                  |
 | `/.nauth/oauth/authorize`, `/token`, `/register`, `/revoke` | The OAuth endpoints (section 8).          |
 | `/.nauth/jwks.json`                                         | Public signing keys.                      |
-| `/.nauth/scim/v2/`                                          | SCIM users (section 9).                   |
+| `/auth/admin/scim/v2/`                                      | SCIM users (section 9).                   |
 | `/auth/admin/`                                              | The rest of the admin API (section 9).    |
 | `/.nauth/static/`                                           | The pages' CSS and images.                |
 
@@ -322,7 +322,7 @@ The HTTP API needs a token with `nauth:admin`, except creating links, which also
 
 ### Users: SCIM 2.0
 
-`/.nauth/scim/v2/Users` (RFC 7643, RFC 7644), so an identity provider that speaks SCIM can push users with no
+`/auth/admin/scim/v2/Users` (RFC 7643, RFC 7644), so an identity provider that speaks SCIM can push users with no
 custom code.
 
 - Supported: create, read, replace, delete, list; `PATCH` of `active`; the filter `userName eq "..."`.

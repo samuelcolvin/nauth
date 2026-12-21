@@ -742,9 +742,9 @@ async fn scim_users() {
     let n = nauth_private(up, NO_CACHE).await;
     let t = admin_token(&n).await;
     let scim = |method: reqwest::Method, path: &str| {
-        client().request(method, n.url(&format!("/.nauth/scim/v2{path}"))).bearer_auth(&t)
+        client().request(method, n.url(&format!("/auth/admin/scim/v2{path}"))).bearer_auth(&t)
     };
-    assert_eq!(client().get(n.url("/.nauth/scim/v2/Users")).send().await.unwrap().status(), 401);
+    assert_eq!(client().get(n.url("/auth/admin/scim/v2/Users")).send().await.unwrap().status(), 401);
 
     let r = scim(reqwest::Method::POST, "/Users")
         .json(&json!({"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "Ada@Example.com", "name": {"givenName": "Ada", "familyName": "Lovelace"}, "externalId": "okta-1", "active": true}))
@@ -753,8 +753,11 @@ async fn scim_users() {
         .unwrap();
     assert_eq!(r.status(), 201);
     assert_eq!(r.headers()["content-type"], "application/scim+json");
+    let location = r.headers()["location"].to_str().unwrap().to_string();
     let u: Value = r.json().await.unwrap();
     let id = u["id"].as_str().unwrap().to_string();
+    assert_eq!(location, n.url(&format!("/auth/admin/scim/v2/Users/{id}")));
+    assert_eq!(u["meta"]["location"], location);
     assert_eq!(u["userName"], "ada@example.com");
     assert_eq!(u["name"]["formatted"], "Ada Lovelace");
     assert_eq!(u["meta"]["resourceType"], "User");

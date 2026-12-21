@@ -99,14 +99,14 @@ pub fn router(shared: Shared) -> Router {
         .route(&format!("{admin}/keys"), get(admin::list_keys))
         .route(&format!("{admin}/keys/rotate"), post(admin::rotate_keys))
         // SCIM
-        .route("/.nauth/scim/v2/Users", get(scim::list).post(scim::create))
+        .route(&format!("{admin}/scim/v2/Users"), get(scim::list).post(scim::create))
         .route(
-            "/.nauth/scim/v2/Users/{id}",
+            &format!("{admin}/scim/v2/Users/{{id}}"),
             get(scim::get_user).put(scim::replace).patch(scim::patch).delete(scim::delete),
         )
-        .route("/.nauth/scim/v2/ServiceProviderConfig", get(scim::service_provider_config))
-        .route("/.nauth/scim/v2/ResourceTypes", get(scim::resource_types))
-        .route("/.nauth/scim/v2/Schemas", get(scim::schemas))
+        .route(&format!("{admin}/scim/v2/ServiceProviderConfig"), get(scim::service_provider_config))
+        .route(&format!("{admin}/scim/v2/ResourceTypes"), get(scim::resource_types))
+        .route(&format!("{admin}/scim/v2/Schemas"), get(scim::schemas))
         .fallback(not_found)
         .with_state(shared)
 }

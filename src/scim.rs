@@ -1,4 +1,4 @@
-//! SCIM 2.0 users (RFC 7643, RFC 7644) under `/.nauth/scim/v2/` (plan section 9).
+//! SCIM 2.0 users (RFC 7643, RFC 7644) under `{paths.admin}/scim/v2/`, `/auth/admin/scim/v2/` by default (plan section 9).
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
@@ -63,6 +63,11 @@ pub fn rfc3339(t: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
+/// The absolute URL of a SCIM resource; `rest` starts with `/`.
+fn scim_url(s: &Shared, rest: &str) -> String {
+    s.config.site.url(&format!("{}/scim/v2{rest}", s.config.paths.admin))
+}
+
 fn resource(s: &Shared, u: &User) -> Value {
     let mut name = json!({});
     if let Some(n) = &u.name {
@@ -84,7 +89,7 @@ fn resource(s: &Shared, u: &User) -> Value {
             "resourceType": "User",
             "created": rfc3339(u.created),
             "lastModified": rfc3339(u.updated),
-            "location": s.config.site.url(&format!("/.nauth/scim/v2/Users/{}", u.id)),
+            "location": scim_url(s, &format!("/Users/{}", u.id)),
         },
     });
     if name.as_object().is_some_and(|o| !o.is_empty()) {
@@ -252,7 +257,7 @@ pub async fn create(State(s): State<Shared>, h: HeaderMap, body: Bytes) -> R {
     match s.auth.ops.create_user(new).await {
         Ok(u) => {
             let mut r = scim(StatusCode::CREATED, &resource(&s, &u));
-            if let Ok(v) = HeaderValue::from_str(&s.config.site.url(&format!("/.nauth/scim/v2/Users/{}", u.id))) {
+            if let Ok(v) = HeaderValue::from_str(&scim_url(&s, &format!("/Users/{}", u.id))) {
                 r.headers_mut().insert(header::LOCATION, v);
             }
             r
@@ -367,7 +372,7 @@ pub async fn service_provider_config(State(s): State<Shared>, h: HeaderMap) -> R
                 "description": "An access token from the client credentials grant, with the nauth:admin scope",
                 "primary": true,
             }],
-            "meta": {"resourceType": "ServiceProviderConfig", "location": s.config.site.url("/.nauth/scim/v2/ServiceProviderConfig")},
+            "meta": {"resourceType": "ServiceProviderConfig", "location": scim_url(&s, "/ServiceProviderConfig")},
         }),
     )
 }
@@ -377,7 +382,7 @@ pub async fn resource_types(State(s): State<Shared>, h: HeaderMap) -> R {
     let user = json!({
         "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
         "id": "User", "name": "User", "endpoint": "/Users", "schema": USER_SCHEMA,
-        "meta": {"resourceType": "ResourceType", "location": s.config.site.url("/.nauth/scim/v2/ResourceTypes/User")},
+        "meta": {"resourceType": "ResourceType", "location": scim_url(&s, "/ResourceTypes/User")},
     });
     scim(
         StatusCode::OK,
@@ -406,7 +411,7 @@ pub async fn schemas(State(s): State<Shared>, h: HeaderMap) -> R {
             {"name": "emails", "type": "complex", "multiValued": true, "required": false, "mutability": "readWrite",
              "returned": "default", "subAttributes": [attr("value", "string", false, "none"), attr("primary", "boolean", false, "none")]},
         ],
-        "meta": {"resourceType": "Schema", "location": s.config.site.url(&format!("/.nauth/scim/v2/Schemas/{USER_SCHEMA}"))},
+        "meta": {"resourceType": "Schema", "location": scim_url(&s, &format!("/Schemas/{USER_SCHEMA}"))},
     });
     scim(
         StatusCode::OK,

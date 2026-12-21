@@ -180,7 +180,7 @@ for a one-hour token, then calls:
 | `/auth/admin/sessions?user=`        | `GET`, `DELETE`; `DELETE /{kind}/{id}`      |
 | `/auth/admin/links`                 | `GET`, `POST` (also `nauth:links`); `DELETE /{id}` |
 | `/auth/admin/keys`                  | `GET`; `POST /rotate`                       |
-| `/.nauth/scim/v2/Users`             | SCIM 2.0: create, read, replace, `PATCH` of `active`, delete, `userName eq` |
+| `/auth/admin/scim/v2/Users`         | SCIM 2.0: create, read, replace, `PATCH` of `active`, delete, `userName eq` |
 
 Deactivating or deleting a user revokes everything they hold.
 No endpoint or command accepts a secret chosen by the caller: nauth generates every secret and shows it once.
@@ -240,7 +240,7 @@ accent = "#4f46e5"                      # the focus ring and notices; the pages 
 
 [paths]                                 # the defaults
 login = "/auth/login"                   # the sign-in page; the provider callbacks are under it
-admin = "/auth/admin"                   # the prefix of the admin API
+admin = "/auth/admin"                   # the prefix of the admin API, SCIM included
 logout = "/auth/logout"
 ```
 

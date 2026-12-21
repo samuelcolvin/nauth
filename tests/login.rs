@@ -429,9 +429,17 @@ async fn configured_paths() {
     let r = client().get(n.url("/api/nauth-admin/tokens")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(r.status(), 401, "a user's token is no admin token");
     assert!(r.text().await.unwrap().contains("nauth:admin"));
+    let r = client().get(n.url("/api/nauth-admin/scim/v2/Users")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    assert!(r.headers()["content-type"].to_str().unwrap().contains("scim"));
 
     // the default paths belong to the application now
-    for (method, path) in [("GET", "/auth/login"), ("GET", "/auth/admin/tokens"), ("POST", "/auth/logout")] {
+    for (method, path) in [
+        ("GET", "/auth/login"),
+        ("GET", "/auth/admin/tokens"),
+        ("GET", "/auth/admin/scim/v2/Users"),
+        ("POST", "/auth/logout"),
+    ] {
         let r = client().request(method.parse().unwrap(), n.url(path)).bearer_auth(&token).send().await.unwrap();
         assert_eq!(r.status(), 200, "{path}");
         let echo: Value = r.json().await.unwrap();
