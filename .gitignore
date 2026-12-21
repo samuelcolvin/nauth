@@ -3,3 +3,6 @@
 /mutants.out*
 /.logfire
 /worktrees
+__pycache__
+/.venv
+/dist

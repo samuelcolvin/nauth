@@ -819,6 +819,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
     async fn client_count_is_listed_once_a_minute() {
         let store = crate::store::Store::memory();
         for name in ["a", "b"] {

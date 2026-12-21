@@ -1,4 +1,7 @@
 //! Credentials on proxied requests, the identity JWT, public paths.
+//!
+//! The modules at the end test `keys`, `crypto`, `jwt` and `identity` through their public functions, with no nauth
+//! running. They call aws-lc, which miri cannot run, and `make miri` runs only the tests in `src`.
 
 mod common;
 
@@ -296,4 +299,416 @@ async fn store_shared_by_two_instances() {
     .unwrap();
     assert_eq!(signer.jwks().await, jwks1);
     n.shutdown().await;
+}
+
+/// `nauth::keys`: credential ids and parsing.
+mod keys {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use nauth::crypto::{ID_BYTES, Secrets};
+    use nauth::keys::*;
+
+    fn secrets() -> Secrets {
+        Secrets::new(nauth::cli::TEST_SECRET).unwrap()
+    }
+
+    #[test]
+    fn ids() {
+        let s = secrets();
+        let id = s.new_id("token").unwrap();
+        assert_eq!(id.len(), ID_LEN);
+        assert!(valid_id(&id));
+        assert_ne!(id, s.new_id("token").unwrap());
+        for bad in ["", "abc", &id[1..], &format!("{id}A"), &id.replace(|_| true, "/"), "../../../../etc/passwd.."] {
+            assert!(!valid_id(bad), "{bad}");
+        }
+        assert_eq!(random_id().unwrap().len(), 22);
+    }
+
+    #[test]
+    fn only_issued_ids_pass() {
+        let s = secrets();
+        let id = s.new_id("token").unwrap();
+        assert!(s.id_issued("token", &id));
+        assert!(!s.id_issued("link", &id), "the kind is part of the tag");
+        assert!(!Secrets::new("another secret that is long enough to use").unwrap().id_issued("token", &id));
+        // any change to the id, in its random part or its tag
+        for i in [0, 10, ID_LEN - 1] {
+            let mut b = id.clone().into_bytes();
+            b[i] = if b[i] == b'A' { b'B' } else { b'A' };
+            assert!(!s.id_issued("token", std::str::from_utf8(&b).unwrap()), "changed at {i}");
+        }
+        assert!(!s.id_issued("token", &random_id().unwrap()), "an untagged id");
+        // two tag bytes changed by the same bits, which an XOR of the differences would miss
+        let mut raw = B64.decode(&id).unwrap();
+        raw[ID_BYTES - 1] ^= 1;
+        raw[ID_BYTES - 2] ^= 1;
+        assert!(!s.id_issued("token", &B64.encode(&raw)));
+        assert!(!s.id_issued("token", "not base64!"));
+    }
+
+    #[test]
+    fn debug_redacts_secret() {
+        let k = Key::generate(Kind::Token, &secrets()).unwrap();
+        let d = format!("{k:?}");
+        assert!(d.contains(&k.id));
+        assert!(!d.contains(k.secret.as_str()));
+        assert!(d.contains("redacted"));
+    }
+
+    #[test]
+    fn round_trip() {
+        let s = secrets();
+        for kind in Kind::ALL {
+            let k = Key::generate(kind, &s).unwrap();
+            let shown = k.reveal();
+            assert!(shown.starts_with(&format!("nauth_{kind}_")));
+            let p = Key::parse(&shown).unwrap();
+            assert_eq!(p, k);
+            assert!(s.id_issued(kind.as_str(), &p.id));
+            assert_eq!(p.path(), format!("cred/{kind}/{}.json", k.id));
+        }
+    }
+
+    #[test]
+    fn refused() {
+        let good = Key::generate(Kind::Token, &secrets()).unwrap().reveal().to_string();
+        assert!(Key::parse(&good).is_some());
+        let bad = [
+            String::new(),
+            "nauth_".into(),
+            good.replace("nauth_token_", "nauth_bogus_"),
+            good.replace("nauth_", "nouth_"),
+            good.replace('.', "_"),
+            format!("{good}x"),
+            good[..good.len() - 1].to_string(),
+            format!(" {good}"),
+            good.replacen('_', "+", 3),
+        ];
+        for b in bad {
+            assert!(Key::parse(&b).is_none(), "{b:?}");
+        }
+    }
+
+    #[test]
+    fn non_canonical_refused() {
+        let k = Key::generate(Kind::Token, &secrets()).unwrap();
+        // the last char of a 32-byte base64url secret carries 2 unused bits; flip them
+        let mut secret = k.secret.as_bytes().to_vec();
+        let last = secret[SECRET_LEN - 1];
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let pos = alphabet.iter().position(|&c| c == last).unwrap();
+        secret[SECRET_LEN - 1] = alphabet[(pos & !3) | ((pos + 1) & 3)];
+        let s = format!("nauth_token_{}.{}", k.id, String::from_utf8(secret).unwrap());
+        assert!(Key::parse(&s).is_none());
+    }
+
+    #[test]
+    fn debug_redacts() {
+        let k = Key::generate(Kind::Session, &secrets()).unwrap();
+        assert!(!format!("{k:?}").contains(k.secret.as_str()));
+    }
+}
+
+/// `nauth::crypto`: key derivation, HMACs, encryption and PKCE.
+mod crypto {
+    use aws_lc_rs::aead;
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use nauth::crypto::*;
+
+    #[test]
+    fn debug_redacts() {
+        assert_eq!(format!("{:?}", s()), "Secrets(..)");
+    }
+
+    #[test]
+    fn email_index_stable_and_keyed() {
+        let a = s();
+        assert_eq!(a.email_index("Ada@Example.com "), a.email_index("ada@example.com"));
+        assert_ne!(a.email_index("ada@example.com"), a.email_index("bob@example.com"));
+        assert_eq!(a.email_index("ada@example.com").len(), 43);
+        let b = Secrets::new("a different secret, also long enough to use").unwrap();
+        assert_ne!(a.email_index("ada@example.com"), b.email_index("ada@example.com"));
+    }
+
+    #[test]
+    fn random() {
+        let a = random_bytes::<16>().unwrap();
+        assert_ne!(a, random_bytes::<16>().unwrap());
+        assert_ne!(a, [0; 16]);
+        let t = random_token().unwrap();
+        assert_eq!(t.len(), 43);
+        assert_ne!(t, random_token().unwrap());
+    }
+
+    #[test]
+    fn constant_time_eq() {
+        assert!(eq("abc", "abc"));
+        assert!(!eq("abc", "abd"));
+        assert!(!eq("abc", "ab"));
+        assert!(eq("", ""));
+    }
+
+    #[test]
+    fn truncated_ciphertext() {
+        let a = s();
+        let sealed = a.encrypt(Purpose::SignInState, "c", b"x").unwrap();
+        let raw = B64.decode(&sealed).unwrap();
+        for n in [0, 1, aead::NONCE_LEN - 1, aead::NONCE_LEN, aead::NONCE_LEN + 1, raw.len() - 1] {
+            assert!(a.decrypt(Purpose::SignInState, "c", &B64.encode(&raw[..n])).is_err(), "{n}");
+        }
+    }
+
+    fn s() -> Secrets {
+        Secrets::new("a test secret that is long enough to use").unwrap()
+    }
+
+    #[test]
+    fn hash_round_trip() {
+        let s = s();
+        let h = s.hash_secret("token", "abc", "sekrit");
+        assert!(s.verify_secret("token", "abc", "sekrit", &h));
+        assert!(!s.verify_secret("token", "abc", "sekriT", &h));
+        assert!(!s.verify_secret("token", "abd", "sekrit", &h), "bound to the id");
+        assert!(!s.verify_secret("session", "abc", "sekrit", &h), "bound to the kind");
+        assert!(!s.verify_secret("token", "abc", "sekrit", "not base64!"));
+    }
+
+    #[test]
+    fn different_roots_differ() {
+        let a = s().hash_secret("t", "i", "x");
+        let b = Secrets::new("another secret that is long enough to use").unwrap().hash_secret("t", "i", "x");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn encrypt_round_trip() {
+        let s = s();
+        let c = s.encrypt(Purpose::SignInState, "ctx", b"hello").unwrap();
+        assert_eq!(&*s.decrypt(Purpose::SignInState, "ctx", &c).unwrap(), b"hello");
+        assert!(s.decrypt(Purpose::SignInState, "other", &c).is_err(), "context is bound");
+        assert!(s.decrypt(Purpose::SigningKey, "ctx", &c).is_err(), "purpose is bound");
+        assert!(s.decrypt(Purpose::SignInState, "ctx", "AAAA").is_err());
+        let mut tampered = c.clone().into_bytes();
+        let last = tampered.len() - 2;
+        tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
+        assert!(s.decrypt(Purpose::SignInState, "ctx", std::str::from_utf8(&tampered).unwrap()).is_err());
+    }
+
+    #[test]
+    fn email_index_normalises() {
+        let s = s();
+        assert_eq!(s.email_index("Ada@Example.com "), s.email_index("ada@example.com"));
+    }
+
+    #[test]
+    fn pkce_rfc7636_example() {
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+}
+
+/// `nauth::jwt`: JWT verification.
+mod jwt {
+    use aws_lc_rs::rsa::{KeySize, PublicKeyComponents};
+    use aws_lc_rs::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use serde_json::Value;
+    use serde_json::json;
+
+    use nauth::jwt::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn sign(k: &RsaKeyPair, header: &Value, claims: &Value) -> String {
+        let input = format!("{}.{}", B64.encode(header.to_string()), B64.encode(claims.to_string()));
+        let mut sig = vec![0; k.public_modulus_len()];
+        k.sign(&RSA_PKCS1_SHA256, &aws_lc_rs::rand::SystemRandom::new(), input.as_bytes(), &mut sig).unwrap();
+        format!("{input}.{}", B64.encode(sig))
+    }
+
+    #[test]
+    fn checks() {
+        let k = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        let p: PublicKeyComponents<Vec<u8>> = k.public_key().into();
+        let (n, e) = (B64.encode(&p.n), B64.encode(&p.e));
+        let header = json!({"alg": "RS256", "kid": "k1"});
+        let good = json!({"iss": "https://i", "aud": "app", "sub": "s", "exp": NOW + 10});
+        let expect = Expect { issuers: &["https://i", "i"], audience: "app", leeway: 60 };
+        let check = |h: &Value, c: &Value| verify(&sign(&k, h, c), &n, &e, &expect, NOW);
+
+        assert_eq!(check(&header, &good).unwrap()["sub"], "s");
+        assert_eq!(decode_header(&sign(&k, &header, &good)).unwrap().kid.as_deref(), Some("k1"));
+        let with = |k: &str, v: Value| {
+            let mut c = good.clone();
+            c[k] = v;
+            c
+        };
+        assert!(check(&header, &with("exp", json!(NOW - 30))).is_ok(), "within the leeway");
+        assert!(check(&header, &with("aud", json!(["x", "app"]))).is_ok());
+        assert!(check(&header, &with("iss", json!("i"))).is_ok());
+        let refused = [
+            ("expired", header.clone(), with("exp", json!(NOW - 61))),
+            ("exp not a number", header.clone(), with("exp", json!("soon"))),
+            ("not valid yet", header.clone(), with("nbf", json!(NOW + 61))),
+            ("issuer", header.clone(), with("iss", json!("https://evil"))),
+            ("audience", header.clone(), with("aud", json!("other"))),
+            ("audience list", header.clone(), with("aud", json!(["other"]))),
+            ("no sub", header.clone(), with("sub", Value::Null)),
+            ("alg", json!({"alg": "HS256"}), good.clone()),
+        ];
+        for (why, h, c) in refused {
+            assert!(check(&h, &c).is_err(), "{why}");
+        }
+
+        let token = sign(&k, &header, &good);
+        let split: Vec<&str> = token.split('.').collect();
+        let (h, s) = (split[0], split[2]);
+        let forged = format!("{h}.{}.{s}", B64.encode(with("sub", json!("other")).to_string()));
+        assert!(verify(&forged, &n, &e, &expect, NOW).is_err(), "a changed payload");
+        let none = format!("{}.{}.", B64.encode(json!({"alg": "none"}).to_string()), B64.encode(good.to_string()));
+        assert!(verify(&none, &n, &e, &expect, NOW).is_err(), "alg none");
+        assert!(verify(&format!("{token}.x"), &n, &e, &expect, NOW).is_err(), "four parts");
+        let other = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        assert!(verify(&sign(&other, &header, &good), &n, &e, &expect, NOW).is_err(), "another key");
+    }
+}
+
+/// `nauth::identity`: the identity JWT and signing key rotation.
+mod identity {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use aws_lc_rs::rsa::{KeySize, PublicKeyComponents};
+    use aws_lc_rs::signature::{KeyPair, RsaKeyPair};
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use nauth::crypto::Secrets;
+    use nauth::identity::*;
+    use nauth::jwt::decode_header;
+    use nauth::model::{SigningKey, User, now};
+    use nauth::store::Store;
+
+    fn user() -> User {
+        User {
+            id: "0197c3a2-7d1e-7c53-b1a4-6f0e2d9b8a11".into(),
+            email: "ada@example.com".into(),
+            name: Some("Ada".into()),
+            given_name: None,
+            family_name: None,
+            picture: None,
+            active: true,
+            created: 0,
+            updated: 0,
+        }
+    }
+
+    fn verify(jwks: &serde_json::Value, token: &str, iss: &str) -> serde_json::Value {
+        let kid = nauth::jwt::decode_header(token).unwrap().kid.unwrap();
+        let k = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == kid.as_str()).unwrap();
+        let expect = nauth::jwt::Expect { issuers: &[iss], audience: iss, leeway: 0 };
+        nauth::jwt::verify(token, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, nauth::model::now())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sign_verify_rotate() {
+        let store = Store::memory();
+        let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
+        let iss = "https://app.example.com";
+        let s = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60), Duration::ZERO)
+            .await
+            .unwrap();
+        let id = Identity {
+            user: Some(user()),
+            client_id: "nauth-session".into(),
+            via: Via::Session,
+            link: None,
+            scopes: vec![],
+        };
+        let t = s.sign(&id).await.unwrap();
+        let header = decode_header(&t).unwrap();
+        assert_eq!(header.typ.as_deref(), Some("at+jwt"));
+        let c = verify(&s.jwks().await, &t, iss);
+        assert_eq!(c["sub"], user().id);
+        assert_eq!(c["email"], "ada@example.com");
+        assert_eq!(c["email_verified"], true);
+        assert_eq!(c["nauth_via"], "session");
+        assert!(c.get("nauth_link").is_none());
+        assert_eq!(c["exp"].as_i64().unwrap() - c["iat"].as_i64().unwrap(), 60);
+
+        // a second instance loads the same key, it does not make another
+        let s2 = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60), Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(s2.jwks().await["keys"].as_array().unwrap().len(), 1);
+
+        let new_kid = rotate(&store, &secrets, Duration::from_secs(60), Duration::from_secs(30)).await.unwrap();
+        let t2 = s.sign(&id).await.unwrap();
+        assert_eq!(decode_header(&t2).unwrap().kid.unwrap(), new_kid);
+        let jwks = s.jwks().await;
+        assert_eq!(jwks["keys"].as_array().unwrap().len(), 2, "the old key stays until its JWTs expire");
+        verify(&jwks, &t, iss);
+        verify(&jwks, &t2, iss);
+        assert_eq!(remove_retired(&store).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn client_credentials_have_no_person() {
+        let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
+        let s =
+            Signer::load(Store::memory(), secrets, "https://a.example".into(), Duration::from_secs(60), Duration::ZERO)
+                .await
+                .unwrap();
+        let id =
+            Identity { user: None, client_id: "nauth_client_x".into(), via: Via::Oauth, link: None, scopes: vec![] };
+        let c = verify(&s.jwks().await, &s.sign(&id).await.unwrap(), "https://a.example");
+        assert_eq!(c["sub"], "nauth_client_x");
+        assert!(c.get("email").is_none());
+    }
+
+    /// Someone who can write the store cannot get a key of their own into the JWKS.
+    #[tokio::test]
+    async fn jwks_comes_from_the_private_keys() {
+        let store = Store::memory();
+        let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
+        let iss = "https://a.example";
+        let s = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60), Duration::ZERO)
+            .await
+            .unwrap();
+        let real = s.jwks().await["keys"][0].clone();
+        // a planted key: retired (so it is never used to sign), its own n and e, a sealed key that is not nauth's
+        let theirs = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        let p: PublicKeyComponents<Vec<u8>> = theirs.public_key().into();
+        let planted = SigningKey {
+            kid: "planted".into(),
+            created: now(),
+            n: B64.encode(&p.n),
+            e: B64.encode(&p.e),
+            private_sealed: "garbage".into(),
+            retire_after: Some(now() + 3600),
+        };
+        store.create(&SigningKey::path(&planted.kid), &planted).await.unwrap();
+        // and the active key's n changed to theirs
+        let path = store.list("keys").await.unwrap().into_iter().find(|p| !p.contains("planted")).unwrap();
+        let (mut active, v) = store.get_fresh::<SigningKey>(&path).await.unwrap().unwrap();
+        active.n = B64.encode(&p.n);
+        store.update(&path, &active, v).await.unwrap();
+        s.reload().await.unwrap();
+        let keys = s.jwks().await["keys"].as_array().unwrap().clone();
+        assert_eq!(keys, vec![real]);
+    }
+
+    #[tokio::test]
+    async fn wrong_secret_cannot_open_key() {
+        let store = Store::memory();
+        let a = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
+        Signer::load(store.clone(), a, "https://a".into(), Duration::from_secs(60), Duration::ZERO).await.unwrap();
+        let b = Arc::new(Secrets::new("another secret that is long enough to be used").unwrap());
+        assert!(Signer::load(store, b, "https://a".into(), Duration::from_secs(60), Duration::ZERO).await.is_err());
+    }
 }

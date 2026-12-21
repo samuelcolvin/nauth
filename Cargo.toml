@@ -1,6 +1,6 @@
 [package]
 name = "nauth"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -82,6 +82,11 @@ unwrap_used = "deny"
 dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+
+# what cargo-mutants builds each mutant with, see .cargo/mutants.toml
+[profile.mutants]
+inherits = "test"
+debug = "none"
 
 [profile.release]
 # Optimised for size: 8.9 MB on aarch64 macOS against 13.1 MB with opt-level 3 and thin LTO. Requests per second
