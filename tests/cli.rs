@@ -1,7 +1,8 @@
 //! The `nauth` binary run with and without a configuration file.
 
+use std::io::{BufRead as _, BufReader};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// Runs `nauth` in `dir` with a `NAUTH_SECRET` and none of the variables that would change what it reads.
 fn nauth(dir: &Path, args: &[&str]) -> Output {
@@ -91,4 +92,88 @@ fn reads_the_file_when_there_is_one() {
     let o = nauth(dir.path(), &["check"]);
     assert!(!o.status.success());
     assert!(stderr(&o).contains("nauth.toml"), "{}", stderr(&o));
+}
+
+/// Starts `nauth serve` in `dir` with no `NAUTH_SECRET`, and returns what it printed on stderr up to and
+/// including the line that gives the secret it generated, or all of it when there is no such line.
+fn serve_without_a_secret(dir: &Path) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nauth"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--site-url", "http://localhost:1", "--", "http://127.0.0.1:9"])
+        .current_dir(dir)
+        .env_remove("NAUTH_CONFIG")
+        .env_remove("NAUTH_SECRET")
+        .env_remove("PORT")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut seen = String::new();
+    for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+        let line = line.unwrap();
+        seen.push_str(&line);
+        seen.push('\n');
+        if line.contains("NAUTH_SECRET=") {
+            break;
+        }
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    seen
+}
+
+/// `serve` with no `NAUTH_SECRET` generates one and prints it once; the other commands still refuse to run,
+/// because a secret that is not kept makes what they write unusable.
+#[test]
+fn serve_generates_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = |seen: &str| {
+        let line = seen.lines().last().unwrap_or_default().to_string();
+        let (warning, secret) = line.split_once("NAUTH_SECRET=").unwrap_or_else(|| panic!("{seen}"));
+        assert_eq!(
+            warning,
+            "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the following \
+             environment variable: "
+        );
+        secret.to_string()
+    };
+    let first = serve_without_a_secret(dir.path());
+    assert_eq!(first.matches("NAUTH_SECRET=").count(), 1, "{first}");
+    let first = secret(&first);
+    // 32 random bytes as base64url
+    assert_eq!(first.len(), 43, "{first}");
+    assert!(first.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{first}");
+
+    // the secret is usable: the same store opens again under it
+    let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
+        .args(["keys", "list"])
+        .current_dir(dir.path())
+        .env_remove("NAUTH_CONFIG")
+        .env("NAUTH_SECRET", &first)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+
+    for args in [&["users", "list"][..], &["check"], &["tokens", "list"]] {
+        let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("NAUTH_CONFIG")
+            .env_remove("NAUTH_SECRET")
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{args:?}");
+        assert!(stderr(&o).contains("NAUTH_SECRET is not set"), "{args:?}: {}", stderr(&o));
+        assert!(!stderr(&o).contains("NAUTH_SECRET="), "{args:?}: {}", stderr(&o));
+    }
+
+    // no upstream is refused before a secret is generated
+    let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
+        .arg("serve")
+        .current_dir(dir.path())
+        .env_remove("NAUTH_CONFIG")
+        .env_remove("NAUTH_SECRET")
+        .output()
+        .unwrap();
+    assert!(stderr(&o).contains("no upstream") && !stderr(&o).contains("NAUTH_SECRET="), "{}", stderr(&o));
 }

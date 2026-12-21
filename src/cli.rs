@@ -459,6 +459,25 @@ pub fn find_program(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBu
     std::env::split_paths(path?).map(|dir| dir.join(name)).find(|p| executable(p))
 }
 
+/// Gives `serve` a new `NAUTH_SECRET` when none is set, and prints it once on stderr so that the next run can
+/// be given it. Without it the next run gets another secret, under which no key or signing key made by this
+/// run is valid. The line does not go through [`warning`], which also logs it: the secret must not reach the
+/// telemetry.
+fn generate_secret(config: &mut Config) -> Result<(), CliError> {
+    if config.secret.is_some() {
+        return Ok(());
+    }
+    let secret = zeroize::Zeroizing::new(crate::crypto::random_token().map_err(other)?);
+    let line = zeroize::Zeroizing::new(format!(
+        "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the following \
+         environment variable: NAUTH_SECRET={}",
+        *secret
+    ));
+    err(&if colour() { zeroize::Zeroizing::new(format!("\x1b[1;33m{}\x1b[0m", *line)) } else { line });
+    config.secret = Some(secret);
+    Ok(())
+}
+
 /// A warning from `nauth check`: a line on stderr, yellow when it is coloured, and a `tracing` warning.
 fn warning(message: &str) {
     tracing::warn!("{message}");
@@ -779,12 +798,17 @@ pub async fn run_server(
 type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<()>>);
 
 /// Opens the store, loads the signing keys, starts the upstream's processes and builds the app.
-async fn launch(config: Config, local: std::net::SocketAddr, stop: &CancellationToken) -> Result<Launched, CliError> {
+async fn launch(
+    mut config: Config,
+    local: std::net::SocketAddr,
+    stop: &CancellationToken,
+) -> Result<Launched, CliError> {
     let Some(upstream) = config.upstream.clone() else {
         return Err(other(
             "no upstream: set [upstream] in the configuration, or give it after -- (serve -- <command>)",
         ));
     };
+    generate_secret(&mut config)?;
     let secrets = Arc::new(Secrets::new(config.secret()?).map_err(other)?);
     let store = Store::open(&config.store_url, &config.store_options, config.lifetimes.cache).map_err(other)?;
     store.probe().await.map_err(other)?;
