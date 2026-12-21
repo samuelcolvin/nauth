@@ -14,7 +14,7 @@ include = ["/src", "/README.md", "/LICENSE"]
 [dependencies]
 aws-lc-rs = "1.20"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "query", "form", "json"] }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -53,7 +53,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 proptest = "1"
 tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
 
 [lints.rust]
 unsafe_code = "forbid"
