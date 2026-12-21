@@ -18,9 +18,10 @@ format: ## Format Rust code with cargo fmt
 	cargo fmt
 
 .PHONY: lint
-lint: ## Check formatting and lint with clippy
+lint: ## Check formatting, lint with clippy, and check the dependencies with cargo-deny
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
+	cargo deny --workspace check
 
 .PHONY: test
 test: ## Run the tests with nextest
@@ -29,10 +30,6 @@ test: ## Run the tests with nextest
 .PHONY: cov
 cov: ## Run the tests with coverage and write an HTML report
 	cargo llvm-cov nextest --html
-
-.PHONY: deny
-deny: ## Check advisories, banned crates and licences with cargo-deny
-	cargo deny --workspace check
 
 .PHONY: miri
 miri: ## Run the unit tests under miri, without those that call aws-lc or open a socket (needs nightly)
@@ -68,7 +65,7 @@ build: .uv ## Build the PyPI wheel, which holds only the binary, into ./dist
 	uvx maturin build --release --locked --out dist
 
 .PHONY: all
-all: lint test deny ## Lint, test and check the dependencies
+all: lint test ## Lint and test
 
 # (must stay last!)
 .PHONY: help

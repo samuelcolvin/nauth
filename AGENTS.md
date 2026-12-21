@@ -44,10 +44,9 @@ Rules the code already follows, which a change must not weaken:
 ```bash
 make install         # cargo check, and install the prek git hooks from .pre-commit-config.yaml
 make format          # cargo fmt
-make lint            # cargo fmt --check, and clippy on all targets with -D warnings
+make lint            # cargo fmt --check, clippy on all targets with -D warnings, and cargo deny
 make test            # cargo nextest run
-make deny            # cargo deny: advisories, banned crates, licences
-make all             # lint, test and deny
+make all             # lint and test
 make help            # list every recipe; `make` alone does the same
 
 cargo nextest run -E 'test(mcp_client_flow)'        # tests whose name contains the text
@@ -164,7 +163,7 @@ and the reason is required.
 ## CI and releases
 
 `.github/workflows/ci.yml` is the only workflow.
-The `check` job passes when `lint`, `test`, `deny`, `miri`, `fuzz` and `build-sdist` pass, and is the one to
+The `check` job passes when `lint`, `test`, `miri`, `fuzz` and `build-sdist` pass, and is the one to
 require in branch protection.
 `lint` runs every hook in `.pre-commit-config.yaml` with prek, which includes `make lint` and zizmor on the workflow.
 Actions are pinned to a commit hash with the version in a comment; Dependabot updates both.
