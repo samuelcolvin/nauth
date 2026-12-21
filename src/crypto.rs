@@ -40,6 +40,7 @@ impl std::fmt::Debug for Secrets {
 }
 
 struct Len32;
+
 impl hkdf::KeyType for Len32 {
     fn len(&self) -> usize {
         32

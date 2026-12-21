@@ -2,3 +2,4 @@
 /.spike-secrets
 /mutants.out*
 /.logfire
+/worktrees
