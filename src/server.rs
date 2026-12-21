@@ -63,8 +63,8 @@ fn requested_host<B>(req: &Request<B>) -> Option<&str> {
     req.uri().authority().map(http::uri::Authority::as_str).or_else(|| req.headers().get(header::HOST)?.to_str().ok())
 }
 
-/// Holds a request's concurrency permit. [`Held`] takes it out when the response body ends, and a WebSocket tunnel
-/// takes it for as long as the tunnel is open. Whoever takes it drops it, which frees the place.
+/// Holds a request's concurrency permit. The response body (`Held`) takes it out when the body ends, and a WebSocket
+/// tunnel takes it for as long as the tunnel is open. Whoever takes it drops it, which frees the place.
 #[derive(Clone)]
 pub struct PermitSlot(Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>);
 
