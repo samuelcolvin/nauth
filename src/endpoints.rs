@@ -78,10 +78,10 @@ async fn login_callback(
 /// The router for every path nauth answers itself. `server::route` passes it only reserved paths, and one that
 /// matches no route gets a 404.
 pub fn router(shared: Shared) -> Router {
-    let crate::config::Paths { login, admin, logout, static_files, jwks: jwks_path, oauth } =
-        shared.config.paths.clone();
+    let oauth = shared.config.paths.oauth();
+    let crate::config::Paths { login, admin, logout, static_files } = shared.config.paths.clone();
     Router::new()
-        .route(&jwks_path, get(jwks))
+        .route(crate::path::JWKS, get(jwks))
         .route(&format!("{static_files}/{{name}}"), get(stylesheet))
         .route(&login, get(crate::login::page))
         .route(&format!("{login}/{{method}}"), get(login_start))

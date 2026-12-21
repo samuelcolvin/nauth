@@ -134,7 +134,7 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
     }
     let host_ok = requested_host(&req).is_some_and(|h| h.eq_ignore_ascii_case(&app.config.site.host));
     // the JWKS is public, and a subprocess fetches it from nauth's loopback address
-    let jwks = req.method() == Method::GET && path == app.config.paths.jwks;
+    let jwks = req.method() == Method::GET && path == crate::path::JWKS;
     if !host_ok && !jwks {
         return plain(StatusCode::BAD_REQUEST, "bad request: unknown host");
     }

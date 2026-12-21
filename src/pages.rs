@@ -91,7 +91,7 @@ impl Pages {
             logo: config.logo.clone(),
             login_path: paths.login.clone(),
             static_path: paths.static_files.clone(),
-            oauth_path: paths.oauth.clone(),
+            oauth_path: paths.oauth(),
             css,
             theme: format!(":root {{ --accent: {}; }}\n", config.accent),
         };
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn configured_paths() {
-        let paths = Paths { static_files: "/assets/nauth".into(), oauth: "/o".into(), ..Paths::default() };
+        let paths = Paths { static_files: "/assets/nauth".into(), login: "/signin".into(), ..Paths::default() };
         let p = Pages::load(&cfg(), &paths).unwrap();
         let ctx = minijinja::context! { client_name => "x", email => "x", redirect_host => "x", request => "x" };
         // minijinja escapes `/` as `&#x2f;` inside attributes, which browsers decode
@@ -207,7 +207,7 @@ mod tests {
         assert!(html.contains("<link rel=\"stylesheet\" href=\"/assets/nauth/nauth.css\">"), "{html}");
         assert!(html.contains("<link rel=\"stylesheet\" href=\"/assets/nauth/theme.css\">"));
         assert!(html.contains("<script src=\"/assets/nauth/nauth.js\"></script>"));
-        assert!(html.contains("<form method=\"post\" action=\"/o/authorize\">"));
+        assert!(html.contains("<form method=\"post\" action=\"/signin/oauth/authorize\">"));
         assert!(!html.contains("/auth/"));
     }
 

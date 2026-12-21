@@ -88,7 +88,7 @@ async fn bad_paths_refused() {
 async fn reserved_paths_not_proxied() {
     let up = upstream().await;
     let n = nauth_for(up).await;
-    for p in ["/auth/static/anything", "/auth/oauth/anything", "/.well-known/oauth-protected-resource/x"] {
+    for p in ["/auth/static/anything", "/auth/login/oauth/anything", "/.well-known/oauth-protected-resource/x"] {
         let r = client().get(n.url(p)).send().await.unwrap();
         let body = r.text().await.unwrap();
         assert!(!body.contains("\"uri\""), "{p} reached the upstream: {body}");
@@ -316,7 +316,7 @@ async fn subprocesses_run_round_robin_and_restart() {
     let env = &first["env"];
     assert!(env["PORT"].as_str().unwrap().parse::<u16>().is_ok());
     assert_eq!(env["NAUTH_ISSUER"], n.origin);
-    assert_eq!(env["NAUTH_JWKS_URL"], format!("http://127.0.0.1:{}/auth/jwks.json", n.addr.port()));
+    assert_eq!(env["NAUTH_JWKS_URL"], format!("http://127.0.0.1:{}/.well-known/jwks.json", n.addr.port()));
     let allowed = ["PORT", "NAUTH_ISSUER", "NAUTH_JWKS_URL"];
     for k in env.as_object().unwrap().keys() {
         assert!(allowed.contains(&k.as_str()), "{k} reached the child");

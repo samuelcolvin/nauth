@@ -398,7 +398,7 @@ async fn logout() {
 async fn configured_paths() {
     let idp = idp().await;
     let paths = "[paths]\nlogin = \"/signin\"\nadmin = \"/api/nauth-admin\"\nlogout = \"/signout\"\n\
-                 static = \"/assets/nauth\"\njwks = \"/keys.json\"\noauth = \"/o\"\n";
+                 static = \"/assets/nauth\"\n";
     let n = site(&idp, paths).await;
     let ops = n.ops();
     ops.create_user(nauth::ops::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() })
@@ -409,7 +409,7 @@ async fn configured_paths() {
     let html = client().get(n.url("/signin?next=%2Fdocs")).send().await.unwrap().text().await.unwrap();
     let html = html.replace("&#x2f;", "/");
     assert!(html.contains("href=\"/signin/google?next=%2Fdocs\""), "{html}");
-    // the page's files, the JWKS and the OAuth endpoints are at the configured paths
+    // the page's files are at the configured path, and the OAuth endpoints are under paths.login
     assert!(html.contains("<script src=\"/assets/nauth/nauth.js\"></script>"), "{html}");
     assert!(html.contains("href=\"/assets/nauth/nauth.css\"") && html.contains("href=\"/assets/nauth/theme.css\""));
     for file in ["nauth.js", "nauth.css", "theme.css"] {
@@ -417,16 +417,15 @@ async fn configured_paths() {
         assert_eq!(r.status(), 200, "{file}");
     }
     assert_eq!(client().get(n.url("/assets/nauth/other.css")).send().await.unwrap().status(), 404);
-    let jwks: Value = client().get(n.url("/keys.json")).send().await.unwrap().json().await.unwrap();
-    assert!(jwks["keys"].is_array());
     let meta: Value =
         client().get(n.url("/.well-known/oauth-authorization-server")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(meta["jwks_uri"], n.url("/keys.json"));
-    assert_eq!(meta["authorization_endpoint"], n.url("/o/authorize"));
-    assert_eq!(meta["token_endpoint"], n.url("/o/token"));
-    assert_eq!(meta["registration_endpoint"], n.url("/o/register"));
-    assert_eq!(meta["revocation_endpoint"], n.url("/o/revoke"));
-    let r = client().post(n.url("/o/register")).json(&json!({"redirect_uris": ["http://127.0.0.1/cb"]})).send();
+    assert_eq!(meta["jwks_uri"], n.url("/.well-known/jwks.json"));
+    assert_eq!(meta["authorization_endpoint"], n.url("/signin/oauth/authorize"));
+    assert_eq!(meta["token_endpoint"], n.url("/signin/oauth/token"));
+    assert_eq!(meta["registration_endpoint"], n.url("/signin/oauth/register"));
+    assert_eq!(meta["revocation_endpoint"], n.url("/signin/oauth/revoke"));
+    let r =
+        client().post(n.url("/signin/oauth/register")).json(&json!({"redirect_uris": ["http://127.0.0.1/cb"]})).send();
     assert_eq!(r.await.unwrap().status(), 201);
     let start = client().get(n.url("/signin/google")).send().await.unwrap();
     assert_eq!(start.status(), 302);
@@ -457,8 +456,7 @@ async fn configured_paths() {
         ("GET", "/auth/admin/tokens"),
         ("POST", "/auth/logout"),
         ("GET", "/auth/static/nauth.css"),
-        ("GET", "/auth/jwks.json"),
-        ("POST", "/auth/oauth/token"),
+        ("POST", "/auth/login/oauth/token"),
         ("GET", "/.nauth/static/nauth.css"),
     ] {
         let r = client().request(method.parse().unwrap(), n.url(path)).bearer_auth(&token).send().await.unwrap();

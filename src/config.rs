@@ -103,8 +103,6 @@ struct PathsFile {
     logout: Option<String>,
     #[serde(rename = "static")]
     static_files: Option<String>,
-    jwks: Option<String>,
-    oauth: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -409,12 +407,11 @@ pub struct Pages {
     pub dir: Option<PathBuf>,
 }
 
-/// Where nauth answers sign-in, the admin API, sign-out, its pages' static files, the JWKS and the OAuth
-/// endpoints. A request to one of these never reaches the upstream, so a site whose application has the same
+/// Where nauth answers sign-in, the admin API, sign-out, and its pages' static files. A request to one of these never reaches the upstream, so a site whose application has the same
 /// path sets another one in `[paths]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
-    /// the sign-in page; each provider's start and callback are under it
+    /// the sign-in page; each provider's start and callback, and the OAuth endpoints, are under it
     pub login: String,
     /// the prefix of the admin API
     pub admin: String,
@@ -422,10 +419,6 @@ pub struct Paths {
     pub logout: String,
     /// the prefix of the stylesheets and the script of nauth's pages; `static` in the file
     pub static_files: String,
-    /// the public signing keys
-    pub jwks: String,
-    /// the prefix of the OAuth endpoints: `authorize`, `token`, `register` and `revoke`
-    pub oauth: String,
 }
 
 impl Default for Paths {
@@ -435,8 +428,6 @@ impl Default for Paths {
             admin: "/auth/admin".into(),
             logout: "/auth/logout".into(),
             static_files: "/auth/static".into(),
-            jwks: "/auth/jwks.json".into(),
-            oauth: "/auth/oauth".into(),
         }
     }
 }
@@ -456,16 +447,12 @@ impl Paths {
             admin: file.admin.unwrap_or_else(|| d.admin.clone()),
             logout: file.logout.unwrap_or_else(|| d.logout.clone()),
             static_files: file.static_files.unwrap_or_else(|| d.static_files.clone()),
-            jwks: file.jwks.unwrap_or_else(|| d.jwks.clone()),
-            oauth: file.oauth.unwrap_or_else(|| d.oauth.clone()),
         };
         let all = [
             ("login", &paths.login, &d.login),
             ("admin", &paths.admin, &d.admin),
             ("logout", &paths.logout, &d.logout),
             ("static", &paths.static_files, &d.static_files),
-            ("jwks", &paths.jwks, &d.jwks),
-            ("oauth", &paths.oauth, &d.oauth),
         ];
         for (name, p, default) in all {
             // letters, digits and `-._~` only: nothing a router pattern or a URL reads specially
@@ -492,6 +479,12 @@ impl Paths {
         Ok(paths)
     }
 
+    /// The prefix of the OAuth endpoints (`authorize`, `token`, `register` and `revoke`): `oauth` under
+    /// `login`.
+    pub fn oauth(&self) -> String {
+        format!("{}/oauth", self.login)
+    }
+
     /// Paths nauth answers itself, which are never proxied: the configured ones and the fixed ones.
     pub fn is_reserved(&self, path: &str) -> bool {
         crate::path::is_reserved(path)
@@ -499,8 +492,6 @@ impl Paths {
             || under(&self.admin, path)
             || path == self.logout
             || under(&self.static_files, path)
-            || path == self.jwks
-            || under(&self.oauth, path)
     }
 }
 
@@ -986,13 +977,12 @@ url = "memory://"
             ("/auth/logout/x", false),
             ("/auth", false),
             ("/auth/", false),
-            ("/auth/jwks.json", true),
-            ("/auth/jwks.json/x", false),
+            ("/.well-known/jwks.json", true),
+            ("/.well-known/jwks.json/x", false),
             ("/auth/static", true),
             ("/auth/static/nauth.css", true),
             ("/auth/staticx", false),
-            ("/auth/oauth/token", true),
-            ("/auth/oauthx", false),
+            ("/auth/login/oauth/token", true),
             ("/.nauth", false),
             ("/.nauth/jwks.json", false),
             ("/.nauth/static/nauth.css", false),
@@ -1007,11 +997,12 @@ url = "memory://"
         assert_eq!((c.paths.login.as_str(), c.paths.admin.as_str()), ("/signin", "/auth/admin"));
         assert!(c.paths.is_reserved("/signin/github") && c.paths.is_reserved("/api/v1/sign-out"));
         assert!(!c.paths.is_reserved("/auth/login") && !c.paths.is_reserved("/auth/logout"));
-        let c = set("static = \"/assets/nauth\"\njwks = \"/keys.json\"\noauth = \"/o\"").unwrap();
-        assert!(c.paths.is_reserved("/assets/nauth/nauth.js") && c.paths.is_reserved("/keys.json"));
-        assert!(c.paths.is_reserved("/o/authorize"));
-        assert!(!c.paths.is_reserved("/auth/static/nauth.js") && !c.paths.is_reserved("/auth/jwks.json"));
-        assert!(!c.paths.is_reserved("/auth/oauth/token"));
+        let c = set("static = \"/assets/nauth\"\nlogin = \"/signin\"").unwrap();
+        assert!(c.paths.is_reserved("/assets/nauth/nauth.js") && !c.paths.is_reserved("/auth/static/nauth.js"));
+        // the OAuth endpoints follow paths.login, and the JWKS stays where it is
+        assert_eq!(c.paths.oauth(), "/signin/oauth");
+        assert!(c.paths.is_reserved("/signin/oauth/token") && !c.paths.is_reserved("/auth/login/oauth/token"));
+        assert!(c.paths.is_reserved("/.well-known/jwks.json"));
         // nothing of nauth's is under /.nauth, so a site may put its own paths there
         assert!(set("static = \"/.nauth/static\"").is_ok());
         // sharing the start of a name is not an overlap
@@ -1032,9 +1023,9 @@ url = "memory://"
             "static = \"/auth/static/\"",
             "static = \"/auth/login/static\"",
             "static = \"/auth/logout\"",
-            "jwks = \"/auth/static/jwks.json\"",
-            "oauth = \"/auth/admin\"",
-            "login = \"/auth/oauth/login\"",
+            "static = \"/.well-known/jwks.json\"",
+            "jwks = \"/keys.json\"",
+            "oauth = \"/o\"",
             "logout = \"/.well-known/oauth-protected-resource\"",
             "logout = \"/auth/login\"",
             "logout = \"/auth/login/out\"",

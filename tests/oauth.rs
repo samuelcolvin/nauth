@@ -101,7 +101,7 @@ async fn authenticated_responses_are_private() {
 
 async fn register(n: &Nauth) -> String {
     let r = client()
-        .post(n.url("/auth/oauth/register"))
+        .post(n.url("/auth/login/oauth/register"))
         .json(&json!({"client_name": "Test <MCP>", "redirect_uris": [REDIRECT], "token_endpoint_auth_method": "client_secret_post", "scope": "nauth:admin"}))
         .send()
         .await
@@ -122,7 +122,7 @@ fn pkce() -> (String, String) {
 
 fn authorize_url(n: &Nauth, client_id: &str, challenge: &str, extra: &str) -> String {
     n.url(&format!(
-        "/auth/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={}&state=st4te&code_challenge={challenge}&code_challenge_method=S256{extra}",
+        "/auth/login/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={}&state=st4te&code_challenge={challenge}&code_challenge_method=S256{extra}",
         urlencoding(REDIRECT)
     ))
 }
@@ -154,7 +154,7 @@ async fn code_for(n: &Nauth, client_id: &str, challenge: &str, session: &str) ->
     assert!(html.contains("127.0.0.1:33418"), "redirect host shown");
     let req = hidden_request(&html);
     let r = client()
-        .post(n.url("/auth/oauth/authorize"))
+        .post(n.url("/auth/login/oauth/authorize"))
         .header("cookie", format!("__Host-nauth={session}"))
         .header("sec-fetch-site", "same-origin")
         .form(&[("request", req.as_str()), ("decision", "allow")])
@@ -171,7 +171,7 @@ async fn code_for(n: &Nauth, client_id: &str, challenge: &str, session: &str) ->
 }
 
 async fn token(n: &Nauth, form: &[(&str, &str)]) -> (u16, Value) {
-    let r = client().post(n.url("/auth/oauth/token")).form(form).send().await.unwrap();
+    let r = client().post(n.url("/auth/login/oauth/token")).form(form).send().await.unwrap();
     let status = r.status().as_u16();
     assert_eq!(r.headers()["cache-control"], "no-store");
     (status, r.json().await.unwrap())
@@ -204,7 +204,7 @@ async fn discovery() {
         client().get(n.url("/.well-known/oauth-authorization-server")).send().await.unwrap().json().await.unwrap();
     assert_eq!(as_meta["issuer"], n.origin);
     assert_eq!(as_meta["code_challenge_methods_supported"], json!(["S256"]));
-    assert_eq!(as_meta["jwks_uri"], n.url("/auth/jwks.json"));
+    assert_eq!(as_meta["jwks_uri"], n.url("/.well-known/jwks.json"));
     for p in [
         "/.well-known/oauth-protected-resource",
         "/.well-known/oauth-protected-resource/mcp",
@@ -234,7 +234,7 @@ async fn mcp_client_flow() {
     let r = client().get(authorize_url(&n, &client_id, &challenge, "")).send().await.unwrap();
     assert_eq!(r.status(), 302);
     let loc = r.headers()["location"].to_str().unwrap();
-    assert!(loc.starts_with("/auth/login?next=%2Fauth%2Foauth%2Fauthorize%3F"), "{loc}");
+    assert!(loc.starts_with("/auth/login?next=%2Fauth%2Flogin%2Foauth%2Fauthorize%3F"), "{loc}");
 
     let code = code_for(&n, &client_id, &challenge, &s).await;
     let (st, t) = exchange(&n, &client_id, &code, &verifier).await;
@@ -390,7 +390,7 @@ async fn authorize_refusals() {
     let req = hidden_request(&html);
     let post = |cookie: String, site: &'static str, decision: &'static str| {
         client()
-            .post(n.url("/auth/oauth/authorize"))
+            .post(n.url("/auth/login/oauth/authorize"))
             .header("cookie", cookie)
             .header("sec-fetch-site", site)
             .form(&[("request", req.clone()), ("decision", decision.to_string())])
@@ -413,7 +413,7 @@ async fn authorize_refusals() {
     assert_eq!(query(r.headers()["location"].to_str().unwrap())["error"], "access_denied");
     // a tampered form
     let r = client()
-        .post(n.url("/auth/oauth/authorize"))
+        .post(n.url("/auth/login/oauth/authorize"))
         .header("cookie", &cookie)
         .header("sec-fetch-site", "same-origin")
         .form(&[("request", format!("{req}x")), ("decision", "allow".into())])
@@ -437,13 +437,17 @@ async fn registration_rules() {
         json!("x"),
     ];
     for b in bad {
-        let r = client().post(n.url("/auth/oauth/register")).json(&b).send().await.unwrap();
+        let r = client().post(n.url("/auth/login/oauth/register")).json(&b).send().await.unwrap();
         assert_eq!(r.status(), 400, "{b}");
     }
     register(&n).await;
     register(&n).await;
-    let r =
-        client().post(n.url("/auth/oauth/register")).json(&json!({"redirect_uris": [REDIRECT]})).send().await.unwrap();
+    let r = client()
+        .post(n.url("/auth/login/oauth/register"))
+        .json(&json!({"redirect_uris": [REDIRECT]}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 503, "the registered client limit");
     n.shutdown().await;
 }
@@ -452,7 +456,7 @@ async fn admin_token(n: &Nauth) -> String {
     let c = n.ops().create_client(nauth::model::ClientKind::Admin, "ops", vec!["nauth:admin".into()]).await.unwrap();
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", c.record.client_id, c.key));
     let r = client()
-        .post(n.url("/auth/oauth/token"))
+        .post(n.url("/auth/login/oauth/token"))
         .header("authorization", format!("Basic {basic}"))
         .form(&[("grant_type", "client_credentials")])
         .send()
@@ -536,7 +540,7 @@ async fn revocation() {
     let access = t["access_token"].as_str().unwrap();
     let refresh = t["refresh_token"].as_str().unwrap();
     let revoke = |cid: String, tok: String| {
-        client().post(n.url("/auth/oauth/revoke")).form(&[("client_id", cid), ("token", tok)]).send()
+        client().post(n.url("/auth/login/oauth/revoke")).form(&[("client_id", cid), ("token", tok)]).send()
     };
     // another client cannot revoke it (and learns nothing)
     assert_eq!(revoke(other.clone(), access.to_string()).await.unwrap().status(), 200);
@@ -670,7 +674,7 @@ async fn admin_api() {
     for bad in [
         json!({"user": "ada@example.com", "path": "/x", "expires": "8d"}),
         json!({"user": "ada@example.com", "path": "/../x", "expires": "1h"}),
-        json!({"user": "ada@example.com", "path": "/auth/oauth/x", "expires": "1h"}),
+        json!({"user": "ada@example.com", "path": "/auth/login/oauth/x", "expires": "1h"}),
     ] {
         let r = client().post(n.url("/auth/admin/links")).bearer_auth(&links_token).json(&bad).send().await.unwrap();
         assert_eq!(r.status(), 400, "{bad}");
@@ -722,9 +726,9 @@ async fn admin_api() {
     );
 
     // keys
-    let before: Value = client().get(n.url("/auth/jwks.json")).send().await.unwrap().json().await.unwrap();
+    let before: Value = client().get(n.url("/.well-known/jwks.json")).send().await.unwrap().json().await.unwrap();
     let r: Value = api(reqwest::Method::POST, "/auth/admin/keys/rotate").send().await.unwrap().json().await.unwrap();
-    let after: Value = client().get(n.url("/auth/jwks.json")).send().await.unwrap().json().await.unwrap();
+    let after: Value = client().get(n.url("/.well-known/jwks.json")).send().await.unwrap().json().await.unwrap();
     assert_eq!(before["keys"].as_array().unwrap().len() + 1, after["keys"].as_array().unwrap().len());
     let echo: Value = client().get(n.url("/x")).bearer_auth(&user_token).send().await.unwrap().json().await.unwrap();
     let jwt = echo["headers"]["nauth-jwt-assertion"][0].as_str().unwrap();
@@ -774,7 +778,7 @@ async fn token_endpoint_client_authentication() {
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", admin.record.client_id, admin.key));
     for (body_id, want) in [(admin.record.client_id.as_str(), 200), (public.as_str(), 401)] {
         let r = client()
-            .post(n.url("/auth/oauth/token"))
+            .post(n.url("/auth/login/oauth/token"))
             .header("authorization", format!("Basic {basic}"))
             .form(&[("grant_type", "client_credentials"), ("client_id", body_id)])
             .send()
@@ -809,7 +813,7 @@ async fn consent_request_expires() {
     req["exp"] = json!(now - 1);
     let expired = secrets.encrypt(purpose, nauth::oauth::CONSENT_CONTEXT, req.to_string().as_bytes()).unwrap();
     let r = client()
-        .post(n.url("/auth/oauth/authorize"))
+        .post(n.url("/auth/login/oauth/authorize"))
         .header("cookie", &cookie)
         .header("sec-fetch-site", "same-origin")
         .form(&[("request", expired.as_str()), ("decision", "allow")])
@@ -864,7 +868,7 @@ async fn registration_limits() {
     let n = nauth_private(up, "[limits]\nregistered_clients = 1\n").await;
     let long = format!("https://a.com/{}", "x".repeat(500));
     let r = client()
-        .post(n.url("/auth/oauth/register"))
+        .post(n.url("/auth/login/oauth/register"))
         .json(&json!({"redirect_uris": [REDIRECT], "client_uri": long, "logo_uri": "https://a.com/logo.png"}))
         .send()
         .await
@@ -875,13 +879,22 @@ async fn registration_limits() {
     let stored = serde_json::to_string(&c).unwrap();
     assert!(!stored.contains("a.com"), "URLs nobody checks are not kept: {stored}");
 
-    let r =
-        client().post(n.url("/auth/oauth/register")).json(&json!({"redirect_uris": [REDIRECT]})).send().await.unwrap();
+    let r = client()
+        .post(n.url("/auth/login/oauth/register"))
+        .json(&json!({"redirect_uris": [REDIRECT]}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 503, "the cap counts the registration this instance just made");
     assert_eq!(r.json::<Value>().await.unwrap()["error"], "temporarily_unavailable");
     // the count was listed once, for the first registration, and not again
     let reads = n.ops().store.reads();
-    client().post(n.url("/auth/oauth/register")).json(&json!({"redirect_uris": [REDIRECT]})).send().await.unwrap();
+    client()
+        .post(n.url("/auth/login/oauth/register"))
+        .json(&json!({"redirect_uris": [REDIRECT]}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(n.ops().store.reads(), reads);
     n.shutdown().await;
 }

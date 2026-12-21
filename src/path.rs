@@ -82,9 +82,13 @@ pub fn check(path: &str) -> Result<(), PathError> {
     Ok(())
 }
 
+/// Where the public signing keys are served. Not a registered well-known name, but where a JWKS usually is.
+pub const JWKS: &str = "/.well-known/jwks.json";
+
 /// The fixed paths nauth answers itself. `config::Paths::is_reserved` adds the configured ones.
 pub fn is_reserved(path: &str) -> bool {
-    path == "/.well-known/oauth-authorization-server"
+    path == JWKS
+        || path == "/.well-known/oauth-authorization-server"
         || path.starts_with("/.well-known/oauth-authorization-server/")
         || path == "/.well-known/oauth-protected-resource"
         || path.starts_with("/.well-known/oauth-protected-resource/")
@@ -139,6 +143,9 @@ mod tests {
     fn reserved() {
         assert!(!is_reserved("/.nauth"));
         assert!(!is_reserved("/.nauth/static/nauth.css"));
+        assert!(is_reserved("/.well-known/jwks.json"));
+        assert!(!is_reserved("/.well-known/jwks.json/x"));
+        assert!(!is_reserved("/.well-known/jwks.jsonx"));
         assert!(is_reserved("/.well-known/oauth-protected-resource"));
         assert!(is_reserved("/.well-known/oauth-protected-resource/mcp"));
         assert!(is_reserved("/.well-known/oauth-authorization-server"));

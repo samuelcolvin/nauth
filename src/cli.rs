@@ -553,7 +553,7 @@ pub async fn run_server(
         }
         Upstream::Command { argv, processes } => {
             let env = ChildEnv {
-                jwks_url: format!("http://{}{}", loopback_or(local), config.paths.jwks),
+                jwks_url: format!("http://{}{}", loopback_or(local), crate::path::JWKS),
                 issuer: config.site.origin.clone(),
             };
             let (u, done) = crate::upstream::supervise(argv, *processes, &env, &stop_children);

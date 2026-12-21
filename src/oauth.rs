@@ -84,7 +84,7 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response<B
 
 /// The authorization server metadata (RFC 8414) for a site at `origin` with its endpoints at `paths`.
 pub fn authorization_server_metadata(origin: &str, paths: &crate::config::Paths) -> Value {
-    let (oauth, jwks) = (&paths.oauth, &paths.jwks);
+    let (oauth, jwks) = (paths.oauth(), crate::path::JWKS);
     json!({
         "issuer": origin,
         "authorization_endpoint": format!("{origin}{oauth}/authorize"),
@@ -164,7 +164,7 @@ pub fn redirect_uri_ok(u: &str) -> bool {
     }
 }
 
-/// `POST {paths.oauth}/register`: registers a public client (RFC 7591). Only the name and 1 to 10 redirect URIs
+/// `POST {paths.login}/oauth/register`: registers a public client (RFC 7591). Only the name and 1 to 10 redirect URIs
 /// are kept, and the client gets no secret and no scope. 503 once `limits.registered_clients` clients exist.
 pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
     let Ok(Value::Object(req)) = serde_json::from_slice::<Value>(&body) else {
@@ -316,7 +316,7 @@ async fn signed_in(s: &Shared, headers: &HeaderMap) -> Option<(crate::identity::
     Some((id, Key::parse(&k)?.id))
 }
 
-/// `GET {paths.oauth}/authorize`: validates the request, sends a browser that is not signed in to the login
+/// `GET {paths.login}/oauth/authorize`: validates the request, sends a browser that is not signed in to the login
 /// page, and otherwise shows the consent page.
 /// An invalid request gets an error page here and is never redirected to the client.
 pub async fn authorize(
@@ -363,7 +363,7 @@ pub async fn authorize(
         return page_error("The application asked for a scope it cannot hold.");
     }
     let Some((id, session_id)) = signed_in(&s, &headers).await else {
-        let authorize = format!("{}/authorize", s.config.paths.oauth);
+        let authorize = format!("{}/authorize", s.config.paths.oauth());
         let next = uri.path_and_query().map_or(authorize.as_str(), |p| p.as_str());
         let enc = percent_encoding::utf8_percent_encode(next, percent_encoding::NON_ALPHANUMERIC);
         return found(&format!("{}?next={enc}", s.config.paths.login));
@@ -409,7 +409,7 @@ pub struct Decision {
     decision: String,
 }
 
-/// `POST {paths.oauth}/authorize`: the consent form's submission. On `allow` it issues an authorization code
+/// `POST {paths.login}/oauth/authorize`: the consent form's submission. On `allow` it issues an authorization code
 /// valid for 60 seconds and redirects to the client with it; otherwise it redirects with `access_denied`.
 /// The submission must come from this site, within 10 minutes, in the session that was shown the page.
 pub async fn decide(
@@ -658,7 +658,7 @@ fn parse_form(body: &[u8]) -> Result<BTreeMap<String, String>, Response<Body>> {
     Ok(out)
 }
 
-/// `POST {paths.oauth}/token`: the `authorization_code`, `refresh_token` and `client_credentials` grants.
+/// `POST {paths.login}/oauth/token`: the `authorization_code`, `refresh_token` and `client_credentials` grants.
 /// A code or a refresh token is used once, and presenting a used one revokes its whole chain.
 pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
     let form = match parse_form(&body) {
@@ -786,7 +786,7 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
 
 // ---- revocation (RFC 7009) ----
 
-/// `POST {paths.oauth}/revoke` (RFC 7009): revokes an access or refresh token of the calling client. Revoking a
+/// `POST {paths.login}/oauth/revoke` (RFC 7009): revokes an access or refresh token of the calling client. Revoking a
 /// refresh token revokes its chain. Answers 200 whether or not the token existed.
 pub async fn revoke(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
     let form = match parse_form(&body) {
