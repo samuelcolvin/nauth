@@ -296,10 +296,14 @@ kills any still running after 10 seconds.
 ## Development
 
 ```bash
-make            # fmt, pedantic clippy, nextest, cargo deny
+make install    # fetch the dependencies and install the prek git hooks
+make all        # fmt, pedantic clippy, nextest, cargo deny
 make cov        # coverage with cargo llvm-cov
+make miri       # the unit tests that miri can run; needs nightly with the miri component
 make mutants    # cargo-mutants over the crate
 make fuzz TARGET=request TIME=60   # cargo-fuzz; needs nightly and `cargo install cargo-fuzz`
+make build      # the PyPI wheel, built with maturin into ./dist
+make help       # every recipe; also what `make` alone prints
 ```
 
 `fuzz/` holds five cargo-fuzz targets: `paths`, `headers`, `urls` and `decode` call the parsing functions, and

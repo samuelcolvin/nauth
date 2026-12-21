@@ -42,18 +42,22 @@ Rules the code already follows, which a change must not weaken:
 ## Commands
 
 ```bash
+make install         # cargo check, and install the prek git hooks from .pre-commit-config.yaml
 make format          # cargo fmt
 make lint            # cargo fmt --check, and clippy on all targets with -D warnings
 make test            # cargo nextest run
 make deny            # cargo deny: advisories, banned crates, licences
-make                 # lint, test and deny
+make all             # lint, test and deny
+make help            # list every recipe; `make` alone does the same
 
 cargo nextest run -E 'test(mcp_client_flow)'        # tests whose name contains the text
 cargo nextest run --test oauth                      # one integration test file
 cargo nextest run --lib path::                      # the unit tests of one module
 
-make mutants-diff    # cargo-mutants on the lines changed against origin/main
+make miri            # the unit tests under miri; needs nightly with the miri component
 make fuzz TARGET=headers TIME=60    # needs nightly and cargo-fuzz; targets: paths, headers, urls, decode, request
+make build           # the PyPI wheel, built with maturin into ./dist
+uvx prek run --all-files            # every hook, as the lint job in CI runs them
 ```
 
 Run `make format` and `make lint` after every Rust change, and the relevant tests before finishing.
@@ -109,8 +113,66 @@ Include a regression test with every behaviour change.
   Both check that nauth and an upstream cannot read the same bytes differently.
   A change to path, header, cookie or query handling needs a property or fuzz assertion, not only an example test.
 - `tests/secrets.rs` checks that no secret appears in the log.
-- CI runs cargo-mutants on the lines a pull request changes, so a changed line needs a test that fails when the line
-  is wrong.
+- `make miri` runs the unit tests that neither call aws-lc, which is C, nor open a socket.
+  A new unit test that does either needs `#[cfg_attr(miri, ignore = "...")]`.
+
+## Mutation testing
+
+[`cargo-mutants`](https://mutants.rs) changes the source one expression at a time and runs the tests against each
+change.
+A mutant that no test fails on is behaviour nothing checks.
+
+```bash
+make mutants-diff                              # the lines of src this branch changes against origin/main
+make mutants-commits                           # the lines the last commit changes
+make mutants-commits COMMITS=HEAD~3..HEAD      # or a range of commits
+make mutants ARGS="-f src/path.rs"             # one file
+make mutants ARGS="-F 'in check'"              # mutants whose description matches a regex
+make mutants                                   # the whole crate, which takes hours
+```
+
+The recipes call `scripts/mutants.py`, whose header lists the environment variables it reads.
+Settings are in `.cargo/mutants.toml`.
+Add `ARGS=--in-place` to test one mutant at a time in this tree instead of four at a time in copies of it; the
+copies each compile every dependency first.
+Results go to `mutants.out/`: the survivors and timeouts that no comment accounts for are in `unexplained.txt` and
+`unexplained-timeout.txt`.
+
+The `mutants` job in CI runs `make mutants-diff` on a pull request that changes `src`.
+`check` does not need it, so it does not block a merge, but treat a failure as a missing test:
+
+1. If the survivor changes behaviour a caller could see, write a test that fails with the mutant, then rerun that
+   mutant with `-F` to confirm the test catches it.
+1. If it changes nothing a caller could see, say so in a `mutants-equivalent` comment on the line.
+   Do not write a test that pins an internal detail to kill a mutant.
+1. A mutant that makes a loop run for ever times out, which counts as caught once a `mutants-timeout` comment on
+   the line says so.
+
+```rust
+// mutants-equivalent: `+ with *` the sum is only a capacity
+let capacity = first + rest;
+// mutants-timeout: `+= with -=` goes back to the same escape and never ends
+i += 3;
+```
+
+The comment goes at the end of the mutated line or in the comment lines directly above it.
+Each text in backticks is looked for in cargo-mutants' description of the mutant, so put nothing else in backticks,
+and the reason is required.
+`make mutants-diff` does not run the mutants a comment names; `make mutants` runs them and reports a
+`mutants-equivalent` comment whose mutant was caught.
+
+## CI and releases
+
+`.github/workflows/ci.yml` is the only workflow.
+The `check` job passes when `lint`, `test`, `deny`, `miri`, `fuzz` and `build-sdist` pass, and is the one to
+require in branch protection.
+`lint` runs every hook in `.pre-commit-config.yaml` with prek, which includes `make lint` and zizmor on the workflow.
+Actions are pinned to a commit hash with the version in a comment; Dependabot updates both.
+
+The wheels are built with maturin on pushes to `main`, on tags, and on a pull request with the `Full Build` label.
+Each holds the `nauth` binary and no Python code.
+Pushing a tag that matches the version in `Cargo.toml` runs `release-pypi` and then `release-crates`.
+Both use trusted publishing through the GitHub environments of the same names, so the repository holds no token.
 
 ## Writing
 

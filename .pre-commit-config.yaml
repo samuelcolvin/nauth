@@ -1,0 +1,57 @@
+fail_fast: true
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-toml
+      - id: end-of-file-fixer
+        exclude: ^tests/fixtures/
+      - id: trailing-whitespace
+        exclude: ^tests/fixtures/
+      - id: check-added-large-files
+
+  - repo: https://github.com/codespell-project/codespell
+    # Configuration for codespell is in pyproject.toml
+    rev: v2.4.3
+    hooks:
+      - id: codespell
+        additional_dependencies:
+          - tomli
+
+  - repo: https://github.com/google/yamlfmt
+    # Configuration for yamlfmt is in .yamlfmt.yaml
+    rev: v0.21.0
+    hooks:
+      - id: yamlfmt
+
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    # Configuration is in .github/zizmor.yml
+    rev: v1.33.1
+    hooks:
+      - id: zizmor
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    # Configuration for ruff is in pyproject.toml
+    rev: v0.17.8
+    hooks:
+      - id: ruff-check
+        files: ^scripts/
+      - id: ruff-format
+        files: ^scripts/
+
+  - repo: local
+    hooks:
+      - id: format
+        name: Format Rust
+        entry: make format
+        types: [rust]
+        language: system
+        pass_filenames: false
+      - id: lint
+        name: Lint Rust
+        entry: make lint
+        types: [rust]
+        language: system
+        pass_filenames: false

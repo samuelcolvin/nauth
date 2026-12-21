@@ -1,47 +1,84 @@
-.DEFAULT_GOAL := all
+.DEFAULT_GOAL := help
+
+.PHONY: .cargo
+.cargo: ## Check that cargo is installed
+	@cargo --version || echo 'Please install cargo: https://github.com/rust-lang/cargo'
+
+.PHONY: .uv
+.uv: ## Check that uv is installed
+	@uv --version || echo 'Please install uv: https://docs.astral.sh/uv/getting-started/installation/'
+
+.PHONY: install
+install: .cargo .uv ## Fetch the dependencies and install the prek git hooks
+	cargo check --all-targets
+	uvx prek install --install-hooks
 
 .PHONY: format
-format:
+format: ## Format Rust code with cargo fmt
 	cargo fmt
 
 .PHONY: lint
-lint:
+lint: ## Check formatting and lint with clippy
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
 
 .PHONY: test
-test:
+test: ## Run the tests with nextest
 	cargo nextest run
 
 .PHONY: cov
-cov:
+cov: ## Run the tests with coverage and write an HTML report
 	cargo llvm-cov nextest --html
 
 .PHONY: deny
-deny:
+deny: ## Check advisories, banned crates and licences with cargo-deny
 	cargo deny --workspace check
 
+.PHONY: miri
+miri: ## Run the unit tests under miri, without those that call aws-lc or open a socket (needs nightly)
+	# without isolation, since a test of the page templates writes a temporary directory
+	MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri nextest run --lib
+
 .PHONY: mutants
-mutants:
-	cargo mutants -p nauth
+mutants: ## Mutate the whole crate, pass cargo-mutants arguments as ARGS="-f src/path.rs"
+	scripts/mutants.py $(ARGS)
 
 .PHONY: mutants-diff
-mutants-diff:
-	git diff origin/main... > target/mutants.diff
-	cargo mutants -p nauth --in-diff target/mutants.diff
+mutants-diff: ## Mutate only the lines of src that this branch changes against origin/main
+	scripts/mutants.py --diff $(ARGS)
 
-N ?= 1
 .PHONY: mutants-commits
-mutants-commits:
-	git diff HEAD~$(N) > target/mutants.diff
-	cargo mutants -p nauth --in-diff target/mutants.diff
+mutants-commits: export MUTANTS_COMMITS = $(or $(COMMITS),HEAD)
+mutants-commits: ## Mutate only the lines that commits change, as COMMITS=HEAD~3..HEAD, the last commit by default
+	scripts/mutants.py --diff $(ARGS)
 
-# needs a nightly toolchain and `cargo install cargo-fuzz`; TARGET is one of paths, headers, urls, decode, request
+.PHONY: test-scripts
+test-scripts: .uv ## Test the scripts in ./scripts
+	uv run --no-project --with pytest pytest scripts
+
 TARGET ?= request
 TIME ?= 60
 .PHONY: fuzz
-fuzz:
+fuzz: ## Run a fuzz target, as TARGET=headers TIME=60; one of paths, headers, urls, decode, request (needs nightly and cargo-fuzz)
 	cargo +nightly fuzz run $(TARGET) -- -max_total_time=$(TIME) $(if $(filter request,$(TARGET)),-dict=fuzz/request.dict)
 
+.PHONY: build
+build: .uv ## Build the PyPI wheel, which holds only the binary, into ./dist
+	uvx maturin build --release --locked --out dist
+
 .PHONY: all
-all: lint test deny
+all: lint test deny ## Lint, test and check the dependencies
+
+# (must stay last!)
+.PHONY: help
+help: ## Show this help (usage: make help)
+	@echo "Usage: make [recipe]"
+	@echo "Recipes:"
+	@awk '/^[a-zA-Z0-9_-]+:.*?##/ { \
+	    helpMessage = match($$0, /## (.*)/); \
+	        if (helpMessage) { \
+	            recipe = $$1; \
+	            sub(/:/, "", recipe); \
+	            printf "  \033[36mmake %-20s\033[0m %s\n", recipe, substr($$0, RSTART + 3, RLENGTH); \
+	    } \
+	}' $(MAKEFILE_LIST)
