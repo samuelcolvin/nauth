@@ -60,7 +60,8 @@ TARGET ?= request
 TIME ?= 60
 .PHONY: fuzz
 fuzz: ## Run a fuzz target, as TARGET=headers TIME=60; one of paths, headers, urls, decode, request (needs nightly and cargo-fuzz)
-	cargo +nightly fuzz run $(TARGET) -- -max_total_time=$(TIME) $(if $(filter request,$(TARGET)),-dict=fuzz/request.dict)
+	# a cargo-fuzz binary built for musl defaults to the musl target, which sanitizers do not support
+	cargo +nightly fuzz run --target=$$(rustc +nightly --print host-tuple) $(TARGET) -- -max_total_time=$(TIME) $(if $(filter request,$(TARGET)),-dict=fuzz/request.dict)
 
 .PHONY: build
 build: .uv ## Build the PyPI wheel, which holds only the binary, into ./dist
