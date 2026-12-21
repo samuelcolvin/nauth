@@ -1321,6 +1321,18 @@ url = "memory://"
     }
 
     #[test]
+    fn spans_as_text() {
+        for (secs, text) in
+            [(0, "0s"), (90, "90s"), (60, "1m"), (5400, "90m"), (3600, "1h"), (86_400, "1d"), (129_600, "36h")]
+        {
+            assert_eq!(span_text(Duration::from_secs(secs)), text);
+            if secs > 0 {
+                assert_eq!(Span::parse(text).unwrap().secs(), secs, "{text} reads back");
+            }
+        }
+    }
+
+    #[test]
     fn spans() {
         assert_eq!(Span::parse("30d").unwrap().secs(), 30 * 86_400);
         assert_eq!(Span::parse("1h").unwrap().secs(), 3600);
@@ -1751,6 +1763,7 @@ url = "memory://"
         assert!(with(&none, &[], None).unwrap().is_none());
         assert_eq!(argv(with(&none, &["uv", "run", "--port", "1"], None).unwrap()), ("uv run --port 1".into(), 1));
         assert_eq!(argv(with(&none, &["uv"], Some(4)).unwrap()), ("uv".into(), 4));
+        assert_eq!(argv(with(&none, &["uv"], Some(256)).unwrap()), ("uv".into(), 256));
         assert_eq!(url(with(&none, &["http://127.0.0.1:7000"], None).unwrap()), "http://127.0.0.1:7000/");
         // the command line replaces the file's upstream, and --processes the file's count
         assert_eq!(argv(with(MIN, &["b", "c"], None).unwrap()), ("b c".into(), 1));

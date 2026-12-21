@@ -146,7 +146,7 @@ Results go to `mutants.out/`: the survivors and timeouts that no comment account
 `unexplained-timeout.txt`.
 
 The `mutants` job in CI runs `make mutants-diff` on a pull request that changes `src`.
-`check` does not need it, so it does not block a merge, but treat a failure as a missing test:
+`check` needs it, so a survivor that no comment accounts for blocks the merge. Treat it as a missing test:
 
 1. If the survivor changes behaviour a caller could see, write a test that fails with the mutant, then rerun that
    mutant with `-F` to confirm the test catches it.
@@ -171,8 +171,9 @@ and the reason is required.
 ## CI and releases
 
 `.github/workflows/ci.yml` is the only workflow.
-The `check` job passes when `lint`, `test`, `miri`, `fuzz` and `build-sdist` pass, and is the one to
+The `check` job passes when `lint`, `test`, `miri`, `fuzz`, `mutants` and `build-sdist` pass, and is the one to
 require in branch protection.
+`mutants` runs only on a pull request, and `check` accepts it as skipped on a push.
 `lint` runs every hook in `.pre-commit-config.yaml` with prek, which includes `make lint` and zizmor on the workflow.
 Actions are pinned to a commit hash with the version in a comment; Dependabot updates both.
 
