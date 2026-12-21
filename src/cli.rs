@@ -255,23 +255,29 @@ fn other(e: impl std::fmt::Display) -> CliError {
 }
 
 /// Parses the arguments, runs the command on a new multi-threaded tokio runtime and returns the exit code.
-/// An error is printed to stderr as `nauth: <error>`.
+/// An error is printed to stderr with [`error_text`].
 pub fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
-            err(&format!("nauth: cannot start the runtime: {e}"));
+            err(&error_text(&format!("cannot start the runtime: {e}"), colour()));
             return std::process::ExitCode::FAILURE;
         }
     };
     match rt.block_on(run(cli)) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            err(&format!("nauth: {e}"));
+            err(&error_text(&e.to_string(), colour()));
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// An error as the CLI prints it: `ERROR: <message>` with a blank line before it and after it, so that it stands
+/// apart from the setup above it. With `colour` it is red, and `ERROR:` is bold.
+pub fn error_text(message: &str, colour: bool) -> String {
+    if colour { format!("\n\x1b[1;31mERROR:\x1b[0;31m {message}\x1b[0m\n") } else { format!("\nERROR: {message}\n") }
 }
 
 /// Runs one parsed command. `secret` needs no configuration; every other command first loads the env file and
@@ -904,6 +910,12 @@ mod tests {
         ] {
             assert_eq!(store_needs_credentials(url), needs, "{url}");
         }
+    }
+
+    #[test]
+    fn errors_as_text() {
+        assert_eq!(error_text("no upstream", false), "\nERROR: no upstream\n");
+        assert_eq!(error_text("no upstream", true), "\n\x1b[1;31mERROR:\x1b[0;31m no upstream\x1b[0m\n");
     }
 
     #[test]
