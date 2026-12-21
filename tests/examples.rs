@@ -11,6 +11,11 @@ fn load(name: &str, env: &[&str]) -> Config {
     Config::load(&path, &env, &nauth::config::Overrides::default()).unwrap()
 }
 
+/// The name and value of each line of the setup.
+fn pairs(c: &Config) -> Vec<(String, String)> {
+    c.setup().into_iter().map(|s| (s.name, s.value)).collect()
+}
+
 #[test]
 fn quick_start() {
     let c = load("nauth.toml", &["NAUTH_SECRET"]);
@@ -22,13 +27,13 @@ fn quick_start() {
 #[test]
 fn full() {
     let secrets = ["NAUTH_SECRET", "NAUTH_GOOGLE_CLIENT_SECRET", "NAUTH_GITHUB_CLIENT_SECRET", "NAUTH_LOGFIRE_TOKEN"];
-    let full = load("nauth.full.toml", &secrets).setup();
+    let full = pairs(&load("nauth.full.toml", &secrets));
     for (key, value) in &full {
         assert_ne!(value, NOT_SET, "{key}");
         assert_ne!(value, "(none)", "{key}");
     }
     let minimal = "[site]\nurl = \"https://app.example.com\"\n[store]\nurl = \"s3://my-bucket/nauth\"\n";
-    let defaults = Config::parse(minimal, Path::new("nauth.toml"), &Env::default()).unwrap().setup();
+    let defaults = pairs(&Config::parse(minimal, Path::new("nauth.toml"), &Env::default()).unwrap());
     let sections = ["lifetimes.", "tracing.", "limits.", "paths."];
     let mut compared = 0;
     for (key, value) in &defaults {

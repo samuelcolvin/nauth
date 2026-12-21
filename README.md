@@ -49,8 +49,10 @@ The address to bind can be given there too, with `--listen 127.0.0.1:9000` or `-
 If the `PORT` environment variable is set, as container platforms set it, it replaces the port of the file's
 address and leaves the host alone. `--listen` and `--port` come before `PORT`.
 
-`nauth serve` and `nauth check` start by printing the setup to stderr: every setting with the defaults filled in,
-and `***` in place of each secret.
+`nauth serve` and `nauth check` start by printing the setup to stderr: the settings that the file, the command line
+or the environment set, with `***` in place of each secret.
+`--show-all` prints every setting, with the ones left at their default dimmed.
+When the configuration is refused, they print what it sets and then the error.
 `check` then tries each part and exits 1 if one fails:
 
 - the store, by writing to it, which tests the `NAUTH_STORE_*` credentials and that it enforces conditional writes.

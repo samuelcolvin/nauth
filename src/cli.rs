@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::auth::Auth;
-use crate::config::{Config, Env, Overrides, Upstream};
+use crate::config::{Config, Env, Overrides, Setting, Upstream};
 use crate::crypto::Secrets;
 use crate::identity::Signer;
 use crate::model::ClientKind;
@@ -48,6 +48,9 @@ pub struct ServeArgs {
     /// The port to bind on every address (0.0.0.0), in place of site.listen or site.port
     #[arg(long)]
     pub port: Option<u16>,
+    /// Print every setting at the start, not only those that are set; the ones left at their default are dimmed
+    #[arg(long)]
+    pub show_all: bool,
     /// The upstream, in place of the configuration's upstream table: an http:// URL, or a command and its arguments
     #[arg(last = true, value_name = "URL | COMMAND")]
     pub upstream: Vec<String>,
@@ -293,14 +296,22 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         }
         _ => Overrides::default(),
     };
-    let config = Config::load(&cli.config, &env, &over)?;
+    let config = match Config::load(&cli.config, &env, &over) {
+        Ok(config) => config,
+        Err(e) => {
+            if matches!(cli.command, Command::Serve(_) | Command::Check(_)) {
+                show_refused_setup(&cli.config, &env, &over);
+            }
+            return Err(e.into());
+        }
+    };
     match cli.command {
-        Command::Serve(_) => {
-            show_setup(&cli.config, &config);
+        Command::Serve(a) => {
+            show_setup(&cli.config, &config, a.show_all);
             serve(config).await
         }
-        Command::Check(_) => {
-            show_setup(&cli.config, &config);
+        Command::Check(a) => {
+            show_setup(&cli.config, &config, a.show_all);
             // no console output from telemetry: check prints its own lines
             let telemetry = crate::telemetry::init(&config, false).map_err(other)?;
             let result = check(&config).instrument(tracing::info_span!("nauth check")).await;
@@ -346,34 +357,37 @@ fn loopback_or(local: std::net::SocketAddr) -> std::net::SocketAddr {
 /// * `path` - the configuration file, named in the title
 /// * `setup` - the settings, from [`Config::setup`]
 /// * `colour` - whether to use ANSI colours
-pub fn setup_text(path: &std::path::Path, setup: &[(String, String)], colour: bool) -> String {
+/// * `show_all` - whether to list the settings that are not set, which are dimmed, after their defaults
+pub fn setup_text(path: &std::path::Path, setup: &[Setting], colour: bool, show_all: bool) -> String {
     use std::fmt::Write as _;
     let paint = |code: &str, text: &str| if colour { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() };
     let split = |key: &str| key.split_once('.').map_or((key.to_string(), String::new()), |(s, k)| (s.into(), k.into()));
-    let width = setup.iter().map(|(k, _)| split(k).1.len()).max().unwrap_or(0);
-    let value = |v: &str| match v {
-        crate::config::MASK => paint("33", v),
-        crate::config::NOT_SET | "(none)" => paint("2", v),
-        _ => v.to_string(),
-    };
+    let shown: Vec<&Setting> = setup.iter().filter(|s| show_all || s.set).collect();
+    let width = shown.iter().map(|s| split(&s.name).1.len()).max().unwrap_or(0);
     let mut out =
         format!("{} {}  {}\n", paint("1", "nauth"), env!("CARGO_PKG_VERSION"), paint("2", &path.display().to_string()));
     let mut current = String::new();
-    for (key, v) in setup {
-        let (section, name) = split(key);
+    for s in shown {
+        let (section, name) = split(&s.name);
         if name.is_empty() {
             // a whole section with no value, such as `otel`
-            let _ = writeln!(out, "{} {}", paint("1;36", &section), value(v));
+            let _ = writeln!(out, "{} {}", paint("1", &section), paint("2", &s.value));
             current = section;
             continue;
         }
         if section != current {
-            let _ = writeln!(out, "{}", paint("1;36", &section));
+            let _ = writeln!(out, "{}", paint("1", &section));
             current = section;
         }
         // pad before painting: the colour codes would count towards the width
         let padded = format!("{name:width$}");
-        let _ = writeln!(out, "  {}  {}", paint("2", &padded), value(v));
+        if s.set {
+            // names in cyan and values in the terminal's own colour, so the two columns read apart
+            let value = if s.value == crate::config::MASK { paint("33", &s.value) } else { s.value.clone() };
+            let _ = writeln!(out, "  {}  {value}", paint("36", &padded));
+        } else {
+            let _ = writeln!(out, "  {}", paint("2", &format!("{padded}  {}", s.value)));
+        }
     }
     out
 }
@@ -384,9 +398,19 @@ fn colour() -> bool {
     std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
-/// Prints the setup to stderr.
-fn show_setup(path: &std::path::Path, config: &Config) {
-    err(setup_text(path, &config.setup(), colour()).trim_end());
+/// Prints the setup to stderr: the settings that are set, or every setting when `show_all` is true.
+fn show_setup(path: &std::path::Path, config: &Config, show_all: bool) {
+    err(setup_text(path, &config.setup(), colour(), show_all).trim_end());
+}
+
+/// Prints what a configuration that was refused sets, so that the error which follows can be read against it.
+/// Prints nothing when the file cannot be read or is not TOML: the error says so.
+fn show_refused_setup(path: &std::path::Path, env: &Env, over: &Overrides) {
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let setup = crate::config::setup_unchecked(&text, env, over);
+    if !setup.is_empty() {
+        err(setup_text(path, &setup, colour(), false).trim_end());
+    }
 }
 
 /// The file a command name runs: the name itself when it has a `/`, otherwise the first match in the
@@ -714,7 +738,7 @@ pub async fn run_server(
 ) -> Result<(), CliError> {
     let local = listener.local_addr().map_err(other)?;
     let setup: serde_json::Map<String, serde_json::Value> =
-        config.setup().into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
+        config.setup().into_iter().map(|s| (s.name, serde_json::Value::String(s.value))).collect();
     let span = tracing::info_span!(
         "nauth launch",
         version = env!("CARGO_PKG_VERSION"),
@@ -884,31 +908,46 @@ mod tests {
 
     #[test]
     fn setup_as_text() {
-        let setup: Vec<(String, String)> = [
-            ("site.url", "https://a.example"),
-            ("site.listen", "0.0.0.0:8080"),
-            ("otel", crate::config::NOT_SET),
-            ("limits.registered_clients", "10000"),
-            ("env.NAUTH_SECRET", crate::config::MASK),
+        let setup: Vec<Setting> = [
+            ("site.url", "https://a.example", true),
+            ("site.listen", "0.0.0.0:8080", false),
+            ("otel", crate::config::NOT_SET, false),
+            ("limits.registered_clients", "10000", false),
+            ("paths.login", "/in", true),
+            ("env.NAUTH_SECRET", crate::config::MASK, true),
         ]
-        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .map(|(name, value, set)| Setting { name: name.to_string(), value: value.to_string(), set })
         .into();
-        let plain = setup_text(std::path::Path::new("nauth.toml"), &setup, false);
-        let want = format!(
-            "nauth {}  nauth.toml\n\
-             site\n  url                 https://a.example\n  listen              0.0.0.0:8080\n\
-             otel (not set)\n\
-             limits\n  registered_clients  10000\n\
-             env\n  NAUTH_SECRET        ***\n",
-            env!("CARGO_PKG_VERSION")
-        );
-        assert_eq!(plain, want);
+        let path = std::path::Path::new("nauth.toml");
+        let title = format!("nauth {}  nauth.toml\n", env!("CARGO_PKG_VERSION"));
+
+        // only what is set, in columns as wide as the longest name that is shown
+        let plain = setup_text(path, &setup, false, false);
+        let want = "site\n  url           https://a.example\npaths\n  login         /in\nenv\n  NAUTH_SECRET  ***\n";
+        assert_eq!(plain, format!("{title}{want}"));
+        let coloured = setup_text(path, &setup, true, false);
+        assert!(coloured.contains("\n  \x1b[36murl         \x1b[0m  https://a.example\n"), "{coloured:?}");
+        assert!(coloured.contains("\n\x1b[1msite\x1b[0m\n"), "{coloured:?}");
+        assert!(coloured.contains("\n  \x1b[36mNAUTH_SECRET\x1b[0m  \x1b[33m***\x1b[0m\n"), "{coloured:?}");
+        assert_eq!(coloured.matches("\x1b[2m").count(), 1, "only the path in the title is dimmed: {coloured:?}");
+
+        // everything, with what is not set dimmed
+        let plain = setup_text(path, &setup, false, true);
+        let want = "site\n  url                 https://a.example\n  listen              0.0.0.0:8080\n\
+                    otel (not set)\n\
+                    limits\n  registered_clients  10000\n\
+                    paths\n  login               /in\n\
+                    env\n  NAUTH_SECRET        ***\n";
+        assert_eq!(plain, format!("{title}{want}"));
         assert!(!plain.contains('\x1b'));
-        let coloured = setup_text(std::path::Path::new("nauth.toml"), &setup, true);
-        assert!(coloured.contains("\x1b[1;36msite\x1b[0m") && coloured.contains("\x1b[33m***\x1b[0m"), "{coloured:?}");
+        let coloured = setup_text(path, &setup, true, true);
+        assert!(coloured.contains("\n  \x1b[36murl               \x1b[0m  https://a.example\n"), "{coloured:?}");
+        assert!(coloured.contains("\n  \x1b[2mlisten              0.0.0.0:8080\x1b[0m\n"), "{coloured:?}");
+        assert!(coloured.contains("\x1b[1motel\x1b[0m \x1b[2m(not set)\x1b[0m\n"), "{coloured:?}");
+        assert!(coloured.contains("\n  \x1b[2mregistered_clients  10000\x1b[0m\n"), "{coloured:?}");
         // the same text once the colour codes are taken out
         let mut stripped = coloured.clone();
-        for code in ["\x1b[0m", "\x1b[1;36m", "\x1b[33m", "\x1b[1m", "\x1b[2m"] {
+        for code in ["\x1b[0m", "\x1b[36m", "\x1b[33m", "\x1b[1m", "\x1b[2m"] {
             stripped = stripped.replace(code, "");
         }
         assert_eq!(stripped, plain);
