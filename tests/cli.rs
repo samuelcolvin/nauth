@@ -129,12 +129,15 @@ fn serve_without_a_secret(dir: &Path) -> String {
 fn serve_generates_a_secret() {
     let dir = tempfile::tempdir().unwrap();
     let secret = |seen: &str| {
-        let line = seen.lines().last().unwrap_or_default().to_string();
-        let (warning, secret) = line.split_once("NAUTH_SECRET=").unwrap_or_else(|| panic!("{seen}"));
+        // the warning, then the variable on a line of its own, indented
+        let mut lines = seen.lines().rev();
+        let secret = lines.next().and_then(|l| l.strip_prefix("    NAUTH_SECRET=")).unwrap_or_else(|| panic!("{seen}"));
         assert_eq!(
-            warning,
-            "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the following \
-             environment variable: "
+            lines.next(),
+            Some(
+                "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the \
+                 following environment variable:"
+            )
         );
         secret.to_string()
     };

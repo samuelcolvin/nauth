@@ -322,7 +322,8 @@ nauth serve -- uv run server.py              # on 0.0.0.0:8080
 
 A file named with `-c` or `NAUTH_CONFIG` must exist.
 
-`serve` also starts without `NAUTH_SECRET`: it generates one and prints it once on stderr, in a warning.
+`serve` also starts without `NAUTH_SECRET`: it generates one and prints it once on stderr, on the line after a
+warning.
 Set that value as `NAUTH_SECRET` for the next run and for the other commands, which do not generate one.
 A run with another secret cannot read the signing keys in the store and stops with an error, and no key made
 under the first secret is valid under it.

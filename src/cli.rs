@@ -460,21 +460,28 @@ pub fn find_program(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBu
 
 /// Gives `serve` a new `NAUTH_SECRET` when none is set, and prints it once on stderr so that the next run can
 /// be given it. Without it the next run gets another secret, under which no key or signing key made by this
-/// run is valid. The line does not go through [`warning`], which also logs it: the secret must not reach the
-/// telemetry.
+/// run is valid. The warning does not go through [`warning`], which also logs it: the secret must not reach
+/// the telemetry.
 fn generate_secret(config: &mut Config) -> Result<(), CliError> {
     if config.secret.is_some() {
         return Ok(());
     }
     let secret = zeroize::Zeroizing::new(crate::crypto::random_token().map_err(other)?);
-    let line = zeroize::Zeroizing::new(format!(
-        "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the following \
-         environment variable: NAUTH_SECRET={}",
-        *secret
-    ));
-    err(&if colour() { zeroize::Zeroizing::new(format!("\x1b[1;33m{}\x1b[0m", *line)) } else { line });
+    err(&secret_warning(&secret, colour()));
     config.secret = Some(secret);
     Ok(())
+}
+
+/// What `serve` prints when it has generated `NAUTH_SECRET`: the warning, then the variable on a line of its
+/// own, indented, so that it can be copied. With `colour` the warning is yellow and the variable is green.
+fn secret_warning(secret: &str, colour: bool) -> zeroize::Zeroizing<String> {
+    let warning = "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the \
+                   following environment variable:";
+    zeroize::Zeroizing::new(if colour {
+        format!("\x1b[1;33m{warning}\x1b[0m\n    \x1b[1;32mNAUTH_SECRET={secret}\x1b[0m")
+    } else {
+        format!("{warning}\n    NAUTH_SECRET={secret}")
+    })
 }
 
 /// A warning from `nauth check`: a line on stderr, yellow when it is coloured, and a `tracing` warning.
@@ -1000,6 +1007,18 @@ mod tests {
             stripped = stripped.replace(code, "");
         }
         assert_eq!(stripped, plain);
+    }
+
+    #[test]
+    fn secret_warning_text() {
+        let warning = "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the \
+                       following environment variable:";
+        assert_eq!(*secret_warning("abc", false), format!("{warning}\n    NAUTH_SECRET=abc"));
+        // the warning in yellow, the variable in green, and the indent in neither
+        assert_eq!(
+            *secret_warning("abc", true),
+            format!("\x1b[1;33m{warning}\x1b[0m\n    \x1b[1;32mNAUTH_SECRET=abc\x1b[0m")
+        );
     }
 
     #[test]
