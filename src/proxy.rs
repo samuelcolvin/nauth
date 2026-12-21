@@ -46,11 +46,12 @@ pub struct Outgoing<'a> {
     pub recheck: Option<Recheck>,
 }
 
-/// A plain-text error response from nauth itself, not from the upstream.
+/// A plain-text error response from nauth itself, not from the upstream, with `Cache-Control: no-store`.
 fn error(status: StatusCode, msg: &'static str) -> Response<Body> {
     let mut r = Response::new(Body::from(msg));
     *r.status_mut() = status;
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
 
@@ -79,6 +80,7 @@ impl Proxy {
         };
         let websocket = headers::is_websocket_upgrade(req.method(), req.headers());
         let client_upgrade = websocket.then(|| hyper::upgrade::on(&mut req));
+        let slot = req.extensions().get::<crate::server::PermitSlot>().cloned();
 
         let uri: Uri = match format!("http://{authority}{}", out.path_and_query).parse() {
             Ok(u) => u,
@@ -120,7 +122,9 @@ impl Proxy {
             if !to_websocket {
                 return error(StatusCode::BAD_GATEWAY, "the upstream switched to something other than WebSocket\n");
             }
-            return splice(resp, client_upgrade, out.recheck);
+            // the tunnel takes the request's concurrency permit, so open WebSockets count against the limit
+            let permit = slot.and_then(|s| s.take());
+            return splice(resp, client_upgrade, out.recheck, permit);
         }
 
         let (mut parts, body) = resp.into_parts();
@@ -134,16 +138,19 @@ impl Proxy {
     }
 }
 
-/// Hands the client the upstream's 101 and joins the two upgraded connections.
+/// Hands the client the upstream's 101 and joins the two upgraded connections. `permit` is held until the tunnel
+/// closes.
 fn splice(
     mut resp: Response<hyper::body::Incoming>,
     client_upgrade: hyper::upgrade::OnUpgrade,
     recheck: Option<Recheck>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Response<Body> {
     let upstream_upgrade = hyper::upgrade::on(&mut resp);
     let (mut parts, _body) = resp.into_parts();
     headers::to_client(&mut parts.headers, true);
     tokio::spawn(async move {
+        let _permit = permit;
         let (client, upstream) = match tokio::join!(client_upgrade, upstream_upgrade) {
             (Ok(c), Ok(u)) => (c, u),
             (c, u) => {
@@ -179,7 +186,8 @@ fn splice(
     Response::from_parts(parts, Body::empty())
 }
 
-/// A response body that ends early once its credential stops being valid.
+/// A response body that fails once its credential stops being valid. It fails rather than ends, so the client and
+/// any cache in between see a response that was cut short, not a complete one.
 struct Rechecked {
     inner: Body,
     cancelled: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
@@ -219,7 +227,7 @@ impl http_body::Body for Rechecked {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         // polled first, so a cancellation wakes this body as well as data arriving does
         if self.cancelled.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
+            return Poll::Ready(Some(Err(axum::Error::new("the credential is no longer valid"))));
         }
         Pin::new(&mut self.inner).poll_frame(cx)
     }

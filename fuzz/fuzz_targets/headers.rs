@@ -39,17 +39,21 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(h.get_all("x-forwarded-host").iter().collect::<Vec<_>>(), ["app.example.com"]);
     assert!(h.get(header::FORWARDED).is_none() && h.get("x-real-ip").is_none());
     for v in h.get_all(header::COOKIE) {
-        assert!(!has_nauth_cookie(v.to_str().unwrap()), "{v:?}");
+        // a forwarded cookie may hold bytes that are not ASCII
+        assert!(!has_nauth_cookie(&String::from_utf8_lossy(v.as_bytes())), "{v:?}");
     }
 
     let mut h = headers(rest);
     to_client(&mut h, false);
     for v in h.get_all(header::SET_COOKIE) {
         let s = String::from_utf8_lossy(v.as_bytes());
-        // RFC 6265bis 5.6: the name precedes the first '=' in the part before the first ';'
-        if let Some((name, _)) = s.split(';').next().unwrap_or("").split_once('=') {
-            assert!(!name.trim_matches([' ', '\t']).starts_with(COOKIE_NAME), "{s:?} reached the browser");
-        }
+        // RFC 6265bis 5.6: the name precedes the first '=' in the part before the first ';'. With no name, older
+        // browsers send the value back alone, so it is stored as the value.
+        let pair = s.split(';').next().unwrap_or("");
+        let (name, value) = pair.split_once('=').unwrap_or(("", pair));
+        let name = name.trim_matches([' ', '\t']);
+        let stored_as = if name.is_empty() { value.trim_matches([' ', '\t']) } else { name };
+        assert!(!stored_as.starts_with(COOKIE_NAME), "{s:?} reached the browser");
     }
 
     if let Ok(q) = std::str::from_utf8(first) {

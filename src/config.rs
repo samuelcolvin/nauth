@@ -907,6 +907,10 @@ fn check_public_path(p: &str, paths: &Paths) -> Result<(), ConfigError> {
     if crate::path::check(p).is_err() {
         return Err(invalid(format!("public path {p:?} is not a normalised path")));
     }
+    // a request path never holds these, so such an entry would match nothing
+    if p.contains(['?', '#']) {
+        return Err(invalid(format!("public path {p:?} must be a path, with no query or fragment")));
+    }
     // "/" is allowed: a site can be public with optional sign-in. nauth's own paths are answered first anyway.
     if paths.is_reserved(p) {
         return Err(invalid(format!("public path {p:?} overlaps nauth's own paths")));
@@ -1828,5 +1832,15 @@ url = "memory://"
         let env = Env::from_map(BTreeMap::from([("NAUTH_STORE_ACCESS_KEY_ID".into(), "AK".into())]));
         let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
         assert_eq!(c.store_options, vec![("access_key_id".to_string(), "AK".to_string())]);
+    }
+
+    #[test]
+    fn public_path_with_a_query_or_fragment_refused() {
+        for p in ["/a?x=1", "/a#b"] {
+            let text =
+                format!("[site]\nurl = \"https://a.example\"\npublic_paths = [{p:?}]\n[store]\nurl = \"memory://\"\n");
+            let e = Config::parse(&text, Path::new("nauth.toml"), &Env::from_map(BTreeMap::new())).unwrap_err();
+            assert!(e.to_string().contains("no query or fragment"), "{e}");
+        }
     }
 }

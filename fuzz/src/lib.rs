@@ -21,6 +21,7 @@ pub fn upstream_views(raw: &str) -> Vec<(&'static str, String)> {
         ("decoded (Python, Node, Go)", decode(raw)),
         ("WHATWG URL", decode(&resolve(raw))),
         ("path parameters removed (Java)", decode(&resolve(&no_params))),
+        ("decoded twice", decode(&resolve(&decode(raw)))),
     ]
 }
 

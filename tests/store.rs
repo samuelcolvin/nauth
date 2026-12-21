@@ -49,6 +49,45 @@ mod store {
         race(Store::open(&url, &[], Duration::from_secs(30)).unwrap()).await;
     }
 
+    /// The records hold email addresses, the hashes of keys and the encrypted signing key.
+    #[test]
+    fn directory_created_for_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let store = dir.path().join("a/store");
+        Store::open(&format!("file://{}", store.display()), &[], Duration::ZERO).unwrap();
+        assert_eq!(mode(&store), 0o700);
+        assert_eq!(mode(&dir.path().join("a")), 0o700);
+        // a directory that exists is left as it is
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o750)).unwrap();
+        Store::open(&format!("file://{}", shared.display()), &[], Duration::ZERO).unwrap();
+        assert_eq!(mode(&shared), 0o750);
+    }
+
+    /// On a directory, a record deleted (as a revocation does) cannot be claimed, whatever markers exist.
+    #[tokio::test]
+    async fn deleted_record_cannot_be_consumed_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&format!("file://{}", dir.path().display()), &[], Duration::ZERO).unwrap();
+        let path = "cred/refresh/x.json";
+        let unused = |c: &mut Cred| {
+            let fresh = c.used.is_none();
+            c.used = Some(1);
+            fresh
+        };
+        store.put(path, &Cred { kind: "refresh".into(), ..Cred::default() }).await.unwrap();
+        assert!(store.consume::<Cred, _>(path, unused).await.unwrap().is_some());
+        assert!(store.consume::<Cred, _>(path, unused).await.unwrap().is_none());
+        // the revocation: the record, then its marker
+        store.delete(path).await.unwrap();
+        store.delete(&format!("{path}.used")).await.unwrap();
+        assert!(store.consume::<Cred, _>(path, unused).await.unwrap().is_none());
+        assert!(store.get_fresh::<Cred>(path).await.unwrap().is_none(), "the record was not written back");
+    }
+
     #[tokio::test]
     async fn probe_passes_on_real_stores() {
         Store::memory().probe().await.unwrap();
@@ -150,6 +189,115 @@ mod ops {
             wins += usize::from(t.await.unwrap());
         }
         assert_eq!(wins, 1);
+    }
+
+    /// Each caller writes its user record and then tries for the index entry. The losers delete their records.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_creation_leaves_one_user() {
+        for _ in 0..20 {
+            let o = ops();
+            let tasks: Vec<_> = (0..8)
+                .map(|_| {
+                    let o = o.clone();
+                    tokio::spawn(async move { o.create_user(new("race@example.com")).await.ok() })
+                })
+                .collect();
+            let mut made = Vec::new();
+            for t in tasks {
+                made.extend(t.await.unwrap());
+            }
+            assert_eq!(made.len(), 1);
+            assert_eq!(o.list_users().await.unwrap().len(), 1, "a loser's record was left behind");
+            assert_eq!(o.find_user("race@example.com").await.unwrap().id, made[0].id);
+        }
+    }
+
+    /// The email index hashes the normalised address. Lowercasing it again by Unicode rules gave these pairs one
+    /// index entry, and the second user took it from the first.
+    #[tokio::test]
+    async fn addresses_that_differ_outside_ascii_are_separate_users() {
+        let o = ops();
+        for (a, b) in [("\u{e9}ric@x.com", "\u{c9}ric@x.com"), ("kate@y.com", "\u{212a}ate@y.com")] {
+            let first = o.create_user(new(a)).await.unwrap();
+            let second = o.create_user(new(b)).await.unwrap();
+            assert_ne!(first.id, second.id);
+            assert_eq!(o.find_user(a).await.unwrap().id, first.id);
+            assert_eq!(o.find_user(b).await.unwrap().id, second.id);
+            assert!(matches!(o.create_user(new(a)).await, Err(OpError::Conflict(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn index_entry_of_a_missing_user_is_taken_over() {
+        let o = ops();
+        let gone = o.create_user(new("ada@example.com")).await.unwrap();
+        // a deletion that stopped after the record: the index entry is left
+        o.store.delete(&nauth::model::User::path(&gone.id)).await.unwrap();
+        assert!(o.user_by_email("ada@example.com").await.unwrap().is_none());
+        let again = o.create_user(new("ada@example.com")).await.unwrap();
+        assert_ne!(again.id, gone.id);
+        assert_eq!(o.find_user("ada@example.com").await.unwrap().id, again.id);
+    }
+
+    /// `update_user` writes the new address's index entry before the user record. Until the record is written the
+    /// entry names a user with another address, and it is still that user's.
+    #[tokio::test]
+    async fn index_entry_of_a_user_changing_address_is_kept() {
+        let o = ops();
+        let ada = o.create_user(new("ada@example.com")).await.unwrap();
+        let entry = nauth::model::EmailIndex { user_id: ada.id.clone() };
+        let index = nauth::model::EmailIndex::path(&o.secrets.email_index("new@example.com"));
+        o.store.create(&index, &entry).await.unwrap();
+        assert!(matches!(o.create_user(new("new@example.com")).await, Err(OpError::Conflict(_))));
+        assert_eq!(o.list_users().await.unwrap().len(), 1, "the refused user's record was removed");
+        let kept = o.store.get_fresh::<nauth::model::EmailIndex>(&index).await.unwrap().unwrap().0;
+        assert_eq!(kept.user_id, ada.id);
+    }
+
+    #[tokio::test]
+    async fn revoking_sessions_takes_codes_and_leaves_tokens_and_links() {
+        let o = ops();
+        let u = o.create_user(new("ada@example.com")).await.unwrap();
+        let cred = || Cred { user_id: Some(u.id.clone()), ..Cred::default() };
+        let hour = Some(Duration::from_hours(1));
+        let mut gone = Vec::new();
+        for kind in [Kind::Session, Kind::Access, Kind::Refresh, Kind::Code] {
+            gone.push(o.issue(kind, cred(), hour).await.unwrap());
+        }
+        let kept =
+            [o.issue(Kind::Token, cred(), None).await.unwrap(), o.issue(Kind::Link, cred(), hour).await.unwrap()];
+        assert_eq!(o.revoke_sessions("ada@example.com").await.unwrap(), 4);
+        for k in &gone {
+            assert!(o.store.get_fresh::<Cred>(&k.path()).await.unwrap().is_none(), "{}", k.kind);
+        }
+        for k in &kept {
+            assert!(o.store.get_fresh::<Cred>(&k.path()).await.unwrap().is_some(), "{}", k.kind);
+        }
+        assert_eq!(o.revoke_sessions(&u.id).await.unwrap(), 0);
+        assert!(matches!(o.revoke_sessions("nobody@example.com").await, Err(OpError::NotFound(_))));
+    }
+
+    /// A key that never expires, and one whose lifetime overflows, are both valid for ever.
+    #[tokio::test]
+    async fn a_huge_lifetime_does_not_wrap_to_the_past() {
+        let o = ops();
+        let k = o.issue(Kind::Token, Cred::default(), Some(Duration::from_secs(u64::MAX))).await.unwrap();
+        let rec = o.store.get_fresh::<Cred>(&k.path()).await.unwrap().unwrap().0;
+        assert_eq!(rec.expires, Some(i64::MAX));
+        assert!(!rec.expired(nauth::model::now()));
+    }
+
+    /// A request path never holds `?` or `#`, so such a link would match nothing.
+    #[tokio::test]
+    async fn link_path_has_no_query_or_fragment() {
+        let o = ops();
+        o.create_user(new("a@b.com")).await.unwrap();
+        let (ttl, paths) = (Duration::from_mins(1), nauth::config::Paths::default());
+        for path in ["/doc?x=1", "/doc#top", "/doc?"] {
+            let made = o.create_link("a@b.com", path, false, vec![], ttl, ttl, &paths, None).await;
+            assert!(matches!(made, Err(OpError::Invalid(_))), "{path}");
+        }
+        assert!(o.create_link("a@b.com", "/doc", false, vec![], ttl, ttl, &paths, None).await.is_ok());
     }
 
     #[tokio::test]
@@ -314,6 +462,18 @@ mod sweep {
         assert!(ops.store.get::<Cred>(&forever.path()).await.unwrap().is_some());
         // the index markers went with the record
         assert_eq!(ops.store.list(&index_prefix(&u.id)).await.unwrap().len(), 1);
+    }
+
+    /// A directory store's `.used` marker outlives its record when a claim loses to a revocation.
+    #[tokio::test]
+    async fn removes_used_markers_whose_record_is_gone() {
+        let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
+        let record = "cred/refresh/kept.json";
+        ops.store.put(record, &Cred { kind: "refresh".into(), used: Some(1), ..Cred::default() }).await.unwrap();
+        ops.store.create_marker(&format!("{record}.used")).await.unwrap();
+        ops.store.create_marker("cred/refresh/gone.json.used").await.unwrap();
+        sweep(&ops, now()).await.unwrap();
+        assert_eq!(ops.store.list("cred/refresh").await.unwrap(), [record.to_string(), format!("{record}.used")]);
     }
 
     #[tokio::test]

@@ -425,7 +425,7 @@ mod crypto {
     #[test]
     fn email_index_stable_and_keyed() {
         let a = s();
-        assert_eq!(a.email_index("Ada@Example.com "), a.email_index("ada@example.com"));
+        assert_eq!(a.email_index("ada@example.com"), a.email_index("ada@example.com"));
         assert_ne!(a.email_index("ada@example.com"), a.email_index("bob@example.com"));
         assert_eq!(a.email_index("ada@example.com").len(), 43);
         let b = Secrets::new("a different secret, also long enough to use").unwrap();
@@ -497,9 +497,14 @@ mod crypto {
     }
 
     #[test]
-    fn email_index_normalises() {
+    fn email_index_hashes_the_address_as_given() {
+        // the caller normalises: two addresses that normalise differently must not share an index entry
         let s = s();
-        assert_eq!(s.email_index("Ada@Example.com "), s.email_index("ada@example.com"));
+        let norm = |e: &str| nauth::ops::normalise_email(e).unwrap();
+        assert_eq!(s.email_index(&norm("Ada@Example.com ")), s.email_index("ada@example.com"));
+        assert_ne!(s.email_index(&norm("\u{c9}ric@x.com")), s.email_index(&norm("\u{e9}ric@x.com")));
+        assert_ne!(s.email_index(&norm("\u{212a}ate@x.com")), s.email_index(&norm("kate@x.com")));
+        assert_ne!(s.email_index("Ada@example.com"), s.email_index("ada@example.com"));
     }
 
     #[test]
@@ -560,6 +565,8 @@ mod jwt {
             ("audience list", header.clone(), with("aud", json!(["other"]))),
             ("no sub", header.clone(), with("sub", Value::Null)),
             ("alg", json!({"alg": "HS256"}), good.clone()),
+            ("crit", json!({"alg": "RS256", "kid": "k1", "crit": ["x"], "x": 1}), good.clone()),
+            ("crit, empty", json!({"alg": "RS256", "kid": "k1", "crit": []}), good.clone()),
         ];
         for (why, h, c) in refused {
             assert!(check(&h, &c).is_err(), "{why}");

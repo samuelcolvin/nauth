@@ -13,7 +13,7 @@ pub enum PathError {
     EmptySegment,
     #[error("the path has a . or .. segment")]
     DotSegment,
-    #[error("the path has an encoded slash, dot or backslash")]
+    #[error("the path has an encoded slash, dot or backslash, encoded once or twice")]
     EncodedSeparator,
     #[error("the path has a backslash")]
     Backslash,
@@ -21,6 +21,8 @@ pub enum PathError {
     Control,
     #[error("the path has a malformed percent escape")]
     BadEscape,
+    #[error("the path does not decode to UTF-8")]
+    NotUtf8,
 }
 
 /// The value of one ASCII hex digit.
@@ -39,6 +41,7 @@ pub fn check(path: &str) -> Result<(), PathError> {
     if bytes.first() != Some(&b'/') {
         return Err(PathError::NotAbsolute);
     }
+    let mut escaped = false;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
@@ -57,6 +60,7 @@ pub fn check(path: &str) -> Result<(), PathError> {
                     0..=0x1f | 0x7f => return Err(PathError::Control),
                     _ => {}
                 }
+                escaped = true;
                 // mutants-timeout: `+= with -=` goes back to the same escape and never ends
                 i += 3;
                 continue;
@@ -65,6 +69,21 @@ pub fn check(path: &str) -> Result<(), PathError> {
         }
         // mutants-timeout: `+= with *=` leaves the index where it is and never ends
         i += 1;
+    }
+    if escaped {
+        let once: Vec<u8> = percent_encoding::percent_decode(bytes).collect();
+        // an upstream that decodes twice reads `%252e`, or `%25%32%65`, as `.`
+        let separator_escape = |w: &[u8]| {
+            w[0] == b'%'
+                && matches!((hex(w[1]), hex(w[2])), (Some(h), Some(l)) if matches!(h * 16 + l, b'/' | b'.' | b'\\'))
+        };
+        if once.windows(3).any(separator_escape) {
+            return Err(PathError::EncodedSeparator);
+        }
+        // an upstream that accepts overlong UTF-8 reads `%c0%ae` as `.`; no valid UTF-8 has that form
+        if std::str::from_utf8(&once).is_err() {
+            return Err(PathError::NotUtf8);
+        }
     }
     // segments: everything between slashes, the last one may be empty (a trailing slash)
     let mut segments = path[1..].split('/').peekable();
@@ -102,7 +121,28 @@ mod tests {
 
     #[test]
     fn accepted() {
-        for p in ["/", "/a", "/a/", "/a/b.c", "/a/..b", "/a/.b", "/%20x", "/a%2Bb", "/~user", "/a/b/c/"] {
+        let ok = [
+            "/",
+            "/a",
+            "/a/",
+            "/a/b.c",
+            "/a/..b",
+            "/a/.b",
+            "/%20x",
+            "/a%2Bb",
+            "/~user",
+            "/a/b/c/",
+            // an encoded percent sign that is not the start of an encoded separator
+            "/100%25",
+            "/a%2541",
+            "/a%25zz",
+            "/a%252",
+            // UTF-8, encoded and raw
+            "/caf%C3%A9",
+            "/caf\u{e9}",
+            "/%E2%82%AC/%F0%9F%98%80",
+        ];
+        for p in ok {
             assert_eq!(check(p), Ok(()), "{p}");
         }
     }
@@ -135,6 +175,20 @@ mod tests {
             ("/a%", PathError::BadEscape),
             ("/a%2", PathError::BadEscape),
             ("/a%zz", PathError::BadEscape),
+            // encoded twice: an upstream that decodes twice would read a separator
+            ("/public/%252e%252e/admin", PathError::EncodedSeparator),
+            ("/public/%252E%252E/admin", PathError::EncodedSeparator),
+            ("/a%252fb", PathError::EncodedSeparator),
+            ("/a%255cb", PathError::EncodedSeparator),
+            ("/public/%25%32%65%25%32%65/admin", PathError::EncodedSeparator),
+            ("/a%252%65", PathError::EncodedSeparator),
+            // not UTF-8 once decoded: overlong forms of `.` and `/`, a lone continuation byte, Latin-1
+            ("/public/%c0%ae%c0%ae/admin", PathError::NotUtf8),
+            ("/a%c0%afb", PathError::NotUtf8),
+            ("/a%e0%80%aeb", PathError::NotUtf8),
+            ("/a%80", PathError::NotUtf8),
+            ("/caf%E9", PathError::NotUtf8),
+            ("/a%ff", PathError::NotUtf8),
             // the bytes after an escape are still checked
             ("/abc%41x\\y", PathError::Backslash),
             ("/abc%41%42x%00", PathError::Control),

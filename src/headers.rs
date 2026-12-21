@@ -13,10 +13,11 @@ pub const JWT_HEADER: &str = "nauth-jwt-assertion";
 pub const COOKIE_NAME: &str = "__Host-nauth";
 
 /// Headers that only a proxy in front should set, which some frameworks read in place of the request's own method,
-/// path or client: IIS and Symfony (`X-Original-URL`, `X-Rewrite-URL`), nginx auth_request setups
-/// (`X-Original-URI`, `X-Original-Method`), method overrides (Express, Rails, Laravel and others), and the client
-/// address headers some servers trust. A link is limited to its methods, so a GET link must not become a POST.
-const OVERRIDES: [&str; 10] = [
+/// path, host or client: IIS and Symfony (`X-Original-URL`, `X-Rewrite-URL`), nginx auth_request setups
+/// (`X-Original-URI`, `X-Original-Method`), method overrides (Express, Rails, Laravel and others), host overrides,
+/// and the client address headers that servers and client-address libraries read when `X-Forwarded-For` holds a
+/// private address. A link is limited to its methods, so a GET link must not become a POST.
+const OVERRIDES: [&str; 22] = [
     "x-original-url",
     "x-rewrite-url",
     "x-original-uri",
@@ -27,10 +28,22 @@ const OVERRIDES: [&str; 10] = [
     "x-real-ip",
     "x-client-ip",
     "true-client-ip",
+    "x-forwarded",
+    "forwarded-for",
+    "client-ip",
+    "x-cluster-client-ip",
+    "cf-connecting-ip",
+    "fastly-client-ip",
+    "x-originating-ip",
+    "x-remote-ip",
+    "x-remote-addr",
+    "x-host",
+    "x-original-host",
+    "x-http-host-override",
 ];
 
 /// Hop-by-hop headers (RFC 9110 section 7.6.1), plus the proxy ones that have no business at an origin.
-const HOP_BY_HOP: [&str; 8] = [
+const HOP_BY_HOP: [&str; 9] = [
     "connection",
     "keep-alive",
     "proxy-connection",
@@ -39,6 +52,7 @@ const HOP_BY_HOP: [&str; 8] = [
     "transfer-encoding",
     "upgrade",
     "proxy-authorization",
+    "proxy-authenticate",
 ];
 
 /// Removes the headers in [`HOP_BY_HOP`] and every header named in `Connection`.
@@ -80,9 +94,21 @@ pub fn is_websocket_upgrade(method: &http::Method, headers: &HeaderMap) -> bool 
 
 /// Whether a cookie name is one of nauth's. Cookie names are case-sensitive and never decoded by browsers, but some
 /// application frameworks lowercase or percent-decode them (`%5F_Host-nauth`), so this errs towards nauth's.
-fn is_nauth_cookie(name: &str) -> bool {
+/// The name is bytes because a header value may hold bytes that are not ASCII, and those must not hide a name.
+fn is_nauth_cookie(name: &[u8]) -> bool {
+    let name = String::from_utf8_lossy(name);
     let decoded = percent_encoding::percent_decode_str(name.trim().trim_matches('"')).decode_utf8_lossy();
     decoded.to_ascii_lowercase().starts_with(&COOKIE_NAME.to_ascii_lowercase())
+}
+
+/// Whether a browser would store a `Set-Cookie` value under one of nauth's names. The name is what precedes the
+/// first `=` of the part before the first `;`. With an empty name (`=__Host-nauth=x`) older browsers send the
+/// value back as the whole pair, so the value is checked in its place.
+fn sets_nauth_cookie(value: &[u8]) -> bool {
+    let pair = value.split(|b| *b == b';').next().unwrap_or_default();
+    let mut parts = pair.splitn(2, |b| *b == b'=');
+    let name = parts.next().unwrap_or_default();
+    if name.trim_ascii().is_empty() { is_nauth_cookie(parts.next().unwrap_or_default()) } else { is_nauth_cookie(name) }
 }
 
 /// Removes nauth's cookies from `Cookie`, keeping every other pair as it was.
@@ -92,20 +118,22 @@ pub fn strip_session_cookie(headers: &mut HeaderMap) {
         return;
     }
     headers.remove(header::COOKIE);
-    let mut kept: Vec<String> = Vec::new();
-    for v in values {
-        let Ok(s) = v.to_str() else { continue };
-        for pair in s.split(';') {
+    let mut kept: Vec<&[u8]> = Vec::new();
+    for v in &values {
+        // split as bytes: a cookie with a byte that is not ASCII neither hides nauth's nor costs the other cookies
+        for pair in v.as_bytes().split(|b| *b == b';') {
             // the session and the sign-in state: every cookie nauth sets starts with this. Parsers that follow
             // RFC 2109 (Java's legacy one) also split on ',', so a pair is dropped if any part of it is nauth's.
-            let nauths = pair.split(',').any(|p| is_nauth_cookie(p.split('=').next().unwrap_or("")));
-            if !nauths && !pair.trim().is_empty() {
-                kept.push(pair.trim().to_string());
+            let nauths =
+                pair.split(|b| *b == b',').any(|p| is_nauth_cookie(p.split(|b| *b == b'=').next().unwrap_or_default()));
+            let pair = pair.trim_ascii();
+            if !nauths && !pair.is_empty() {
+                kept.push(pair);
             }
         }
     }
     if !kept.is_empty()
-        && let Ok(v) = HeaderValue::from_str(&kept.join("; "))
+        && let Ok(v) = HeaderValue::from_bytes(&kept.join(&b"; "[..]))
     {
         headers.insert(header::COOKIE, v);
     }
@@ -115,19 +143,25 @@ pub fn strip_session_cookie(headers: &mut HeaderMap) {
 pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
     let mut found = None;
     for v in headers.get_all(header::COOKIE) {
-        let Ok(s) = v.to_str() else { continue };
-        for pair in s.split(';') {
-            if let Some((name, value)) = pair.split_once('=')
-                && name.trim() == COOKIE_NAME
-            {
+        for (name, value) in cookie_pairs(v) {
+            if name == COOKIE_NAME.as_bytes() {
                 if found.is_some() {
                     return None;
                 }
-                found = Some(value.trim().trim_matches('"').to_string());
+                found = Some(String::from_utf8_lossy(value).trim_matches('"').to_string());
             }
         }
     }
     found
+}
+
+/// The `name=value` pairs of one `Cookie` header value, each side trimmed of ASCII whitespace. The value is split
+/// as bytes, so a cookie with a byte that is not ASCII does not hide the pairs beside it.
+pub fn cookie_pairs(value: &HeaderValue) -> impl Iterator<Item = (&[u8], &[u8])> {
+    value.as_bytes().split(|b| *b == b';').filter_map(|pair| {
+        let i = pair.iter().position(|b| *b == b'=')?;
+        Some((pair[..i].trim_ascii(), pair[i + 1..].trim_ascii()))
+    })
 }
 
 pub struct Forwarding<'a> {
@@ -210,16 +244,15 @@ pub fn to_client(headers: &mut HeaderMap, websocket: bool) {
     if !cookies.is_empty() {
         headers.remove(header::SET_COOKIE);
         for c in cookies {
-            let name = c.to_str().ok().and_then(|s| s.split('=').next());
-            if !name.is_some_and(is_nauth_cookie) {
+            if !sets_nauth_cookie(c.as_bytes()) {
                 headers.append(header::SET_COOKIE, c);
             }
         }
     }
 }
 
-/// Removes every `auth` parameter from a raw query, keeping the rest byte for byte. Returns the new query
-/// (`None` when empty) and the `auth` values found.
+/// Removes every `auth` parameter from a raw query. Each pair that is kept is unchanged, and empty pairs (`a&&b`,
+/// a trailing `&`) are dropped. Returns the new query (`None` when empty) and the `auth` values found.
 pub fn split_auth_param(query: Option<&str>) -> (Option<String>, Vec<String>) {
     let Some(q) = query else {
         return (None, Vec::new());
@@ -420,5 +453,108 @@ mod tests {
         assert_eq!(split_auth_param(Some("a=1;b=2")), (Some("a=1;b=2".into()), vec![]));
         assert_eq!(split_auth_param(Some("auth=a&auth=b")).1.len(), 2);
         assert_eq!(split_auth_param(Some("authx=1&xauth=2")), (Some("authx=1&xauth=2".to_string()), vec![]));
+    }
+
+    /// A header map with one value given as bytes, for values that are not ASCII.
+    fn hb(name: &'static str, value: &[u8]) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        m.append(name, HeaderValue::from_bytes(value).unwrap());
+        m
+    }
+
+    #[test]
+    fn set_cookie_filter_reads_bytes() {
+        let nauths: [&[u8]; 8] = [
+            b"__Host-nauth=fixated; Path=/; Secure",
+            // a byte that is not ASCII anywhere in the line must not let it through
+            b"__Host-nauth=fixated; Path=/; Secure; x=\xff",
+            b"__Host-nauth=\xc3\xa9",
+            b"__Host-nauth\xff=x",
+            b"__Host-nauth-signin=s",
+            b"__Host-nauth",
+            // no name: older browsers send the value back as the whole pair
+            b"=__Host-nauth=x",
+            b" = __Host-nauth=x; Path=/",
+        ];
+        for value in nauths {
+            let mut m = hb("set-cookie", value);
+            to_client(&mut m, false);
+            assert!(m.get("set-cookie").is_none(), "{:?}", String::from_utf8_lossy(value));
+        }
+        let kept: [&[u8]; 5] =
+            [b"app=1; x=\xff", b"=plain", b"a=__Host-nauth=x", b"x__Host-nauth=1", b"a=1; __Host-nauth=x"];
+        for value in kept {
+            let mut m = hb("set-cookie", value);
+            to_client(&mut m, false);
+            assert_eq!(m.get("set-cookie").unwrap().as_bytes(), value);
+        }
+    }
+
+    #[test]
+    fn cookies_that_are_not_ascii() {
+        // such a cookie beside nauth's neither hides the session nor costs the application its other cookies
+        let mut m = hb("cookie", b"lang=\xc3\xa9; __Host-nauth=abc; b=2");
+        assert_eq!(session_cookie(&m).as_deref(), Some("abc"));
+        strip_session_cookie(&mut m);
+        assert_eq!(m.get("cookie").unwrap().as_bytes(), b"lang=\xc3\xa9; b=2");
+        // and one in the name of nauth's cookie does not get it past the filter
+        let mut m = hb("cookie", b"__Host-nauth\xff=abc; a=\xff");
+        assert_eq!(session_cookie(&m), None);
+        strip_session_cookie(&mut m);
+        assert_eq!(m.get("cookie").unwrap().as_bytes(), b"a=\xff");
+        // two session cookies are still none, whatever is beside them
+        assert_eq!(session_cookie(&hb("cookie", b"__Host-nauth=a; x=\xff; __Host-nauth=b")), None);
+    }
+
+    #[test]
+    fn cookie_pairs_split() {
+        let v = HeaderValue::from_bytes(b" a=1 ;b = 2=3; novalue; =x; c=\xff").unwrap();
+        let pairs: Vec<(&[u8], &[u8])> = cookie_pairs(&v).collect();
+        let want: [(&[u8], &[u8]); 4] = [(b"a", b"1"), (b"b", b"2=3"), (b"", b"x"), (b"c", b"\xff")];
+        assert_eq!(pairs, want);
+    }
+
+    #[test]
+    fn host_and_client_address_headers_removed() {
+        let names = [
+            "x-forwarded",
+            "forwarded-for",
+            "client-ip",
+            "x-cluster-client-ip",
+            "cf-connecting-ip",
+            "fastly-client-ip",
+            "x-originating-ip",
+            "x-remote-ip",
+            "x-remote-addr",
+            "x-host",
+            "x-original-host",
+            "x-http-host-override",
+            "x-rewrite-url",
+            "x-original-uri",
+            "x-original-method",
+            "x-http-method",
+            "x-method-override",
+            "x-client-ip",
+            "true-client-ip",
+            "proxy-authorization",
+        ];
+        let mut m = HeaderMap::new();
+        for n in names {
+            m.insert(n, HeaderValue::from_static("6.6.6.6"));
+        }
+        m.insert("x-custom", HeaderValue::from_static("kept"));
+        to_upstream(&mut m, &fwd());
+        for n in names {
+            assert!(m.get(n).is_none(), "{n}");
+        }
+        assert_eq!(m.get("x-custom").unwrap(), "kept");
+    }
+
+    #[test]
+    fn proxy_authenticate_not_passed_to_the_client() {
+        let mut m = h(&[("proxy-authenticate", "Basic"), ("www-authenticate", "Basic")]);
+        to_client(&mut m, false);
+        assert!(m.get("proxy-authenticate").is_none());
+        assert!(m.get("www-authenticate").is_some());
     }
 }

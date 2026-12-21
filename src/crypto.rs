@@ -138,8 +138,10 @@ impl Secrets {
     }
 
     /// The email index key: an HMAC, so the store does not list email addresses in object names.
+    /// `email` is hashed as it is, so the caller passes it through `ops::normalise_email` first. Lowercasing here
+    /// would give two addresses that normalise differently (`É@x.com`, `é@x.com`) the same index entry.
     pub fn email_index(&self, email: &str) -> String {
-        let tag = hmac::sign(&self.email, email.trim().to_lowercase().as_bytes());
+        let tag = hmac::sign(&self.email, email.as_bytes());
         B64.encode(tag.as_ref())
     }
 

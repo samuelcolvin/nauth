@@ -33,7 +33,16 @@ pub async fn sweep(ops: &Ops, at: i64) -> Result<Swept, OpError> {
     let mut out = Swept::default();
     for kind in Kind::ALL {
         for p in ops.store.list(&format!("cred/{}", kind.as_str())).await? {
-            let Some(id) = p.rsplit('/').next().and_then(|f| f.strip_suffix(".json")) else { continue };
+            let Some(id) = p.rsplit('/').next().and_then(|f| f.strip_suffix(".json")) else {
+                // a directory store's `.used` marker whose record is gone, left by a claim that lost to a
+                // revocation
+                if let Some(record) = p.strip_suffix(".used")
+                    && matches!(ops.store.get_fresh::<Cred>(record).await, Ok(None))
+                {
+                    ops.store.delete(&p).await?;
+                }
+                continue;
+            };
             // read from the store itself: an expired record is still in the cache of whoever made it
             match ops.store.get_fresh::<Cred>(&p).await {
                 Ok(Some((c, _))) if c.expired(at) => {
