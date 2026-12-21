@@ -36,5 +36,12 @@ mutants-commits:
 	git diff HEAD~$(N) > target/mutants.diff
 	cargo mutants -p nauth --in-diff target/mutants.diff
 
+# needs a nightly toolchain and `cargo install cargo-fuzz`; TARGET is one of paths, headers, urls, decode, request
+TARGET ?= request
+TIME ?= 60
+.PHONY: fuzz
+fuzz:
+	cargo +nightly fuzz run $(TARGET) -- -max_total_time=$(TIME) $(if $(filter request,$(TARGET)),-dict=fuzz/request.dict)
+
 .PHONY: all
 all: lint test deny

@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f9e98108782341f5a6e29cde372bfb514b1a997d080260d0a216c1341436b2a1 # shrinks to q = "auth;"
+cc 27e2a87dd99ec8882674c8be79de726b0a60c91f5add9da770734933cdecca8f # shrinks to values = ["=,__Host-nauth"]
+cc 6837cba4f65aaaeab7461039ea25cc4e527daec8305a9f64e35e1cd20ed017c4 # shrinks to raw = "public/..?"
+cc 409d31745a5b15964d1b718be85ea8bacfc5ef4f56af018cc3a05c39a9c6e321 # shrinks to raw = "public/..;"

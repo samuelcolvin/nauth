@@ -294,7 +294,12 @@ kills any still running after 10 seconds.
 make            # fmt, pedantic clippy, nextest, cargo deny
 make cov        # coverage with cargo llvm-cov
 make mutants    # cargo-mutants over the crate
+make fuzz TARGET=request TIME=60   # cargo-fuzz; needs nightly and `cargo install cargo-fuzz`
 ```
+
+`fuzz/` holds five cargo-fuzz targets: `paths`, `headers`, `urls` and `decode` call the parsing functions, and
+`request` sends raw bytes to a running nauth in front of an echo upstream.
+`tests/properties.rs` checks the same rules with proptest on every test run.
 
 `plan.md` is the design; `spikes/` holds the phase 0 experiments and what the OAuth clients actually sent.
 
