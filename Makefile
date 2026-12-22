@@ -72,6 +72,8 @@ fuzz: ## Run the fuzzer for TIME seconds, as TIME=3600 FUZZ_ARGS=-fork=8 (needs 
 	# inputs it finds are kept in fuzz/corpus/nauth, which git ignores; fuzz/seeds is read and not written
 	cargo +nightly fuzz run --target=$$(rustc +nightly --print host-tuple) nauth fuzz/corpus/nauth fuzz/seeds -- \
 		-max_total_time=$(TIME) -dict=fuzz/nauth.dict -max_len=4096 $(FUZZ_ARGS)
+	# with -fork, libFuzzer exits 0 after a crash; the crashing input is still written here
+	@if ls fuzz/artifacts/nauth/* >/dev/null 2>&1; then echo "failing inputs in fuzz/artifacts/nauth"; exit 1; fi
 
 .PHONY: build-py
 build-py: .uv ## Build the PyPI wheel, which holds only the binary, into ./dist

@@ -305,6 +305,8 @@ fn claims(jwt: &[u8]) -> serde_json::Value {
 pub fn check(request: &[u8], reply: &[u8]) {
     let w = &*WORLD;
     let input = substitute(request, &w.keys);
+    // what the client sent and what the upstream answers with: a secret in either is one nauth may relay
+    let known = [&input, reply].concat();
     let reply = Reply::parse(reply);
     *w.up.reply.lock().unwrap() = reply.clone();
     w.up.seen.lock().unwrap().clear();
@@ -319,7 +321,7 @@ pub fn check(request: &[u8], reply: &[u8]) {
     }
 
     assert!(!out.starts_with(b"HTTP/1.1 500"), "nauth answered 500");
-    for secret in w.withheld(&input) {
+    for secret in w.withheld(&known) {
         assert!(!contains(&out, secret.as_bytes()), "a secret the client never had is in the response");
     }
     if !seen.is_empty() {
