@@ -11,7 +11,9 @@ pub enum PathError {
     NotAbsolute,
     #[error("the path has an empty segment")]
     EmptySegment,
-    #[error("the path has a . or .. segment")]
+    #[error(
+        "the path has a . or .. segment, or one followed by a character that is not a letter, a digit or one of ._-~"
+    )]
     DotSegment,
     #[error("the path has an encoded slash, dot or backslash, encoded once or twice")]
     EncodedSeparator,
@@ -33,6 +35,13 @@ fn hex(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// Whether a byte may follow the dots at the start of a segment: an ASCII letter or digit, or one of `._-~`.
+/// These are the unreserved characters of a URL (RFC 3986 section 2.3), which no parser reads as the end of a
+/// segment. A byte of a character that is not ASCII is refused too.
+fn name_character(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'~')
 }
 
 /// Checks a raw request path (no query). `Ok` means it is normal and may be used as it is.
@@ -92,15 +101,13 @@ pub fn check(path: &str) -> Result<(), PathError> {
         if seg.is_empty() && !last {
             return Err(PathError::EmptySegment);
         }
-        // Tomcat, Jetty and Spring drop `;params` before resolving dot segments, so `..;x` is `..` to them, and
-        // some decode before they do, so `..%3B` counts the same. An upstream that parses the decoded path as a URL
-        // again ends the path at `%23` (`#`) or `%3F` (`?`), so `..%23x` is `..` to it. That parser also drops
-        // spaces from the end of what it is given, so `..%20` at the end of the path is `..` to it. Trailing
-        // spaces are dropped from every segment here, which is the same rule for all of them.
-        let lower = seg.to_ascii_lowercase();
-        let end = [";", "%3b", "%23", "%3f"].iter().filter_map(|d| lower.find(d)).min().unwrap_or(lower.len());
-        let bare = lower[..end].trim_end_matches("%20");
-        if bare == "." || bare == ".." {
+        // A segment that starts with one or two dots must go on with a character of a name. Upstreams end a
+        // segment early in ways of their own: Tomcat, Jetty and Spring drop `;params`, some after decoding
+        // (`..%3B`); one that parses the decoded path as a URL again ends the path at `%23` or `%3F` and drops
+        // `%20` at its end. Each of those reads `..;x`, `..%23x` or `..%20` as `..`. Naming the characters that
+        // may follow, and not the ones that may not, also refuses the ones nobody has listed.
+        let after_dots = seg.strip_prefix("..").or_else(|| seg.strip_prefix('.'));
+        if after_dots.is_some_and(|rest| !rest.bytes().next().is_some_and(name_character)) {
             return Err(PathError::DotSegment);
         }
     }
@@ -144,11 +151,21 @@ mod tests {
             // an encoded `#` or `?` after something other than a dot segment
             "/a%23b",
             "/a/..b%3Fc",
-            // encoded spaces that are not at the end of a dot segment
+            // dots at the start of a name: each character that may follow them
+            "/.well-known/x",
+            "/a/..b/c",
+            "/a/.9",
+            "/a/..9",
+            "/a/...",
+            "/a/....",
+            "/a/.-x",
+            "/a/.._x",
+            "/a/.~x",
+            // an encoded space, or dots, anywhere but straight after the dots at the start of a segment
             "/a%20",
             "/a/%20",
             "/a/%20../b",
-            "/a/..%20b",
+            "/a/x..%20",
             "/a/...%20",
             // UTF-8, encoded and raw
             "/jos%C3%A9",
@@ -188,6 +205,20 @@ mod tests {
             ("/public/..%20/admin", PathError::DotSegment),
             ("/public/..%20%23x", PathError::DotSegment),
             ("/public/..%20;x/admin", PathError::DotSegment),
+            // dots followed by anything that is not a letter, a digit or one of `._-~`, known to be read as the
+            // end of the segment or not
+            ("/a/..%20b", PathError::DotSegment),
+            ("/a/.%41", PathError::DotSegment),
+            ("/a/..!", PathError::DotSegment),
+            ("/a/..@x/b", PathError::DotSegment),
+            ("/a/.=", PathError::DotSegment),
+            ("/a/..+", PathError::DotSegment),
+            ("/a/..:x", PathError::DotSegment),
+            ("/a/.,", PathError::DotSegment),
+            ("/a/..(1)", PathError::DotSegment),
+            ("/a/..%C3%A9", PathError::DotSegment),
+            ("/a/..\u{e9}", PathError::DotSegment),
+            ("/a/.\u{ff0e}", PathError::DotSegment),
             ("/a%2fb", PathError::EncodedSeparator),
             ("/a%2Fb", PathError::EncodedSeparator),
             ("/%2e%2e/x", PathError::EncodedSeparator),
