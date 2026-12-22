@@ -125,16 +125,13 @@ impl std::fmt::Debug for Store {
 }
 
 /// Writes a `.gitignore` that ignores everything, itself included, into a directory store, so that a store inside
-/// a repository is not committed. A `.gitignore` that is already there is left as it is.
-fn ignore_in_git(dir: &std::path::Path) -> Result<(), StoreError> {
+/// a repository is not committed. A `.gitignore` that is already there is left as it is. A failure is not
+/// reported: a directory that cannot be written fails the first write to the store, which says so.
+fn ignore_in_git(dir: &std::path::Path) {
     use std::io::Write as _;
-    let path = dir.join(".gitignore");
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut f) => f.write_all(b"# written by nauth: the store is not for a repository\n*\n"),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(".gitignore")) {
+        let _ = f.write_all(b"# written by nauth: the store is not for a repository\n*\n");
     }
-    .map_err(|e| StoreError::Config(format!("cannot write {}: {e}", path.display())))
 }
 
 impl Store {
@@ -155,7 +152,7 @@ impl Store {
                 std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
                     .create(&dir)
                     .map_err(|e| StoreError::Config(format!("cannot create {}: {e}", dir.display())))?;
-                ignore_in_git(&dir)?;
+                ignore_in_git(&dir);
                 let fs = object_store::local::LocalFileSystem::new_with_prefix(&dir).map_err(map)?;
                 (Arc::new(fs), true)
             }

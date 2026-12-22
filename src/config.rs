@@ -417,12 +417,12 @@ pub fn read(named: Option<&Path>) -> Result<Option<(PathBuf, String)>, ConfigErr
     }
 }
 
-/// A `file://` URL whose directory is relative, with the directory resolved against `base`. Any other URL is
-/// returned as it is.
+/// A `file://` URL with its directory resolved against `base`, which changes only a relative directory: joining
+/// an absolute path to `base` gives that path. Any other URL is returned as it is.
 pub fn under_dir(url: String, base: &Path) -> String {
     match url.strip_prefix("file://") {
-        Some(rest) if !rest.starts_with('/') => format!("file://{}", base.join(rest).display()),
-        _ => url,
+        Some(dir) => format!("file://{}", base.join(dir).display()),
+        None => url,
     }
 }
 

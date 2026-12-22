@@ -222,15 +222,25 @@ fn base62(mut n: u64) -> [u8; ID_TAG] {
     out
 }
 
-/// `len` random letters and digits.
+/// Appends the letter or digit of each of `bytes` that has one to `out`, and stops when `out` has `len`
+/// characters.
+fn push_alphanumeric(out: &mut String, len: usize, bytes: &[u8]) {
+    out.extend(bytes.iter().filter_map(|b| alphanumeric(*b)).take(len - out.len()));
+}
+
+/// `len` random letters and digits, for a `len` of at most 62.
 fn random_alphanumeric(len: usize) -> Result<String, CryptoError> {
     let mut out = String::with_capacity(len);
-    while out.len() < len {
-        // 64 bytes give 62 characters on average, so one round is nearly always enough
+    // 64 bytes give 62 characters on average, so the first round is nearly always enough. A source that has not
+    // given `len` usable bytes in four rounds is broken, and an error is better than waiting on it for ever.
+    for _ in 0..4 {
         let bytes = Zeroizing::new(random_bytes::<64>()?);
-        out.extend(bytes.iter().filter_map(|b| alphanumeric(*b)).take(len - out.len()));
+        push_alphanumeric(&mut out, len, bytes.as_slice());
+        if out.len() == len {
+            return Ok(out);
+        }
     }
-    Ok(out)
+    Err(CryptoError::Random)
 }
 
 /// [`TOKEN_LEN`] random letters and digits: `NAUTH_SECRET`, the secret of a key, and the `state`, `nonce` and
@@ -271,6 +281,18 @@ mod tests {
             (alphanumeric(0), alphanumeric(61), alphanumeric(62), alphanumeric(247)),
             (Some('A'), Some('9'), Some('A'), Some('9'))
         );
+    }
+
+    /// Characters are taken over several rounds of bytes, skipping the bytes with none, and never past `len`.
+    #[test]
+    fn letters_and_digits_up_to_a_length() {
+        let mut out = String::new();
+        push_alphanumeric(&mut out, 5, &[0, 255, 1, 250]);
+        assert_eq!(out, "AB");
+        push_alphanumeric(&mut out, 5, &[2, 3, 4, 5, 6]);
+        assert_eq!(out, "ABCDE");
+        push_alphanumeric(&mut out, 5, &[7]);
+        assert_eq!(out, "ABCDE");
     }
 
     #[test]
