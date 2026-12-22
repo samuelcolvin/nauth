@@ -215,10 +215,13 @@ async fn expired_token_refused() {
     let n = nauth_private(up, NO_CACHE).await;
     let u = user(&n, "ada@example.com").await;
     let cred = Cred { user_id: Some(u.id), ..Cred::default() };
-    let key = n.ops().issue(Kind::Token, cred, Some(std::time::Duration::from_secs(1))).await.unwrap();
+    // times are whole seconds, and a key expires once the clock reaches `expires`. With a lifetime of 1s the
+    // key is already expired when the second changes between issuing it and the first request; with 2s it is
+    // good for at least one whole second, and expired after three.
+    let key = n.ops().issue(Kind::Token, cred, Some(std::time::Duration::from_secs(2))).await.unwrap();
     let k = key.reveal().to_string();
     assert_eq!(get(&n, "/private", Some(&k)).await.status(), 200);
-    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
     assert_eq!(get(&n, "/private", Some(&k)).await.status(), 401);
     n.shutdown().await;
 }
