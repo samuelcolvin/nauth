@@ -70,6 +70,7 @@ TIME ?= 60
 fuzz: ## Run the fuzzer for TIME seconds, as TIME=3600 FUZZ_ARGS=-fork=8 (needs nightly and cargo-fuzz)
 	# a cargo-fuzz binary built for musl defaults to the musl target, which sanitizers do not support
 	# inputs it finds are kept in fuzz/corpus/nauth, which git ignores; fuzz/seeds is read and not written
+	@mkdir -p fuzz/corpus/nauth
 	cargo +nightly fuzz run --target=$$(rustc +nightly --print host-tuple) nauth fuzz/corpus/nauth fuzz/seeds -- \
 		-max_total_time=$(TIME) -dict=fuzz/nauth.dict -max_len=4096 $(FUZZ_ARGS)
 	# with -fork, libFuzzer exits 0 after a crash; the crashing input is still written here
