@@ -127,13 +127,16 @@ pub async fn protected_resource(State(s): State<Shared>) -> Response<Body> {
 
 /// `resource` (RFC 8707) must be the site or a URL under it. An empty path counts as `/`.
 pub fn resource_ok(origin: &str, resource: &str) -> bool {
-    let (Ok(site), Ok(r)) = (url::Url::parse(origin), url::Url::parse(resource)) else { return false };
-    r.scheme() == site.scheme()
-        && r.host_str() == site.host_str()
-        && r.port_or_known_default() == site.port_or_known_default()
-        && r.username().is_empty()
-        && r.password().is_none()
-        && r.fragment().is_none()
+    matches!(
+        (url::Url::parse(origin), url::Url::parse(resource)),
+        (Ok(site), Ok(r))
+            if r.scheme() == site.scheme()
+                && r.host_str() == site.host_str()
+                && r.port_or_known_default() == site.port_or_known_default()
+                && r.username().is_empty()
+                && r.password().is_none()
+                && r.fragment().is_none()
+    )
 }
 
 // ---- registration (RFC 7591) ----
@@ -594,11 +597,8 @@ async fn caller(s: &Shared, headers: &HeaderMap, form: &BTreeMap<String, String>
 async fn load(s: &Shared, kind: Kind, presented: &str) -> Option<(Key, Cred)> {
     let key = Key::parse(presented).filter(|k| k.kind == kind && s.auth.ops.secrets.id_issued(kind.as_str(), &k.id))?;
     let (cred, _) = s.auth.ops.store.get_fresh::<Cred>(&key.path()).await.ok()??;
-    if cred.kind != kind.as_str() || !s.auth.ops.secrets.verify_secret(kind.as_str(), &key.id, &key.secret, &cred.hash)
-    {
-        return None;
-    }
-    Some((key, cred))
+    (cred.kind == kind.as_str() && s.auth.ops.secrets.verify_secret(kind.as_str(), &key.id, &key.secret, &cred.hash))
+        .then_some((key, cred))
 }
 
 /// Marks a single-use key used. `Err` means it was already used: reuse. `Ok(false)` means the store failed.
@@ -609,10 +609,11 @@ async fn use_once(s: &Shared, key: &Key) -> Result<bool, ()> {
         .store
         .consume::<Cred, _>(&key.path(), |c| {
             if c.used.is_some() {
-                return false;
+                false
+            } else {
+                c.used = Some(now());
+                true
             }
-            c.used = Some(now());
-            true
         })
         .await;
     match r {

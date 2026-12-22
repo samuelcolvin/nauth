@@ -187,6 +187,32 @@ There is no Windows wheel: `src/upstream.rs` uses Unix process groups and signal
 Pushing a tag that matches the version in `Cargo.toml` runs `release-pypi` and then `release-crates`.
 Both use trusted publishing through the GitHub environments of the same names, so the repository holds no token.
 
+## Code style
+
+STRONGLY prefer expression-oriented style: use `if`/`match` as expressions with a trailing (tail) expression rather
+than early `return` with a guard clause.
+E.g. prefer
+
+```rust
+if cond { a } else { b }
+```
+
+over
+
+```rust
+if cond {
+    return a;
+}
+b
+```
+
+This applies to function bodies and block expressions alike.
+Only use early `return` when it genuinely simplifies control flow (e.g. several guard clauses at the top of a
+function).
+
+This applies even more strongly to long `if cond { ... } else if cond2 { ... } ... else { ... }` chains — keep them as
+a single expression yielding a value, rather than scattering `return` statements through each branch.
+
 ## Writing
 
 Use the `/writing-style` skill, if it exists, before writing docstrings, comments, README text, commit messages or

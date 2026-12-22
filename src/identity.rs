@@ -280,7 +280,10 @@ impl Signer {
             .filter(|k| k.record.retire_after.is_none_or(|t| t > now()))
             .map(|k| {
                 let public: PublicKeyComponents<Vec<u8>> = k.pair.public_key().into();
-                serde_json::json!({"kty": "RSA", "use": "sig", "alg": "RS256", "kid": k.record.kid, "n": B64.encode(&public.n), "e": B64.encode(&public.e)})
+                serde_json::json!({
+                    "kty": "RSA", "use": "sig", "alg": "RS256", "kid": k.record.kid,
+                    "n": B64.encode(&public.n), "e": B64.encode(&public.e),
+                })
             })
             .collect();
         serde_json::json!({ "keys": keys })

@@ -345,6 +345,30 @@ mod ops {
         o.create_user(new("a@example.com")).await.unwrap();
     }
 
+    /// A change of address that loses to another change of the same user removes the index entry it made for the
+    /// new address. Left there, the entry would name a user with another address, and nobody could take the address.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn index_entry_of_a_refused_address_change_is_removed() {
+        let o = ops();
+        let a = o.create_user(new("a@example.com")).await.unwrap();
+        let (other, id) = (o.clone(), a.id.clone());
+        let lost = o
+            .update_user(&a.id, move |u| {
+                // `change` runs between the read and the write, which is where another caller's change must come
+                let rename = other.update_user(&id, |u| {
+                    u.name = Some("A".into());
+                    Ok(())
+                });
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(rename))?;
+                u.email = "b@example.com".into();
+                Ok(())
+            })
+            .await;
+        assert!(matches!(lost, Err(OpError::Conflict(_))), "{lost:?}");
+        assert_eq!(o.find_user("a@example.com").await.unwrap().name.as_deref(), Some("A"));
+        o.create_user(new("b@example.com")).await.unwrap();
+    }
+
     #[tokio::test]
     async fn deactivating_revokes_tokens() {
         let o = ops();

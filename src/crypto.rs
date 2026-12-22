@@ -100,10 +100,8 @@ impl Secrets {
 
     /// Constant-time check of a presented secret against a stored hash.
     pub fn verify_secret(&self, kind: &str, id: &str, secret: &str, stored: &str) -> bool {
-        let Ok(stored) = B64.decode(stored) else {
-            return false;
-        };
-        hmac::verify(&self.hash, format!("{kind}:{id}:{secret}").as_bytes(), &stored).is_ok()
+        B64.decode(stored)
+            .is_ok_and(|stored| hmac::verify(&self.hash, format!("{kind}:{id}:{secret}").as_bytes(), &stored).is_ok())
     }
 
     /// The first 8 bytes of `HMAC-SHA-256(id_tag_key, kind || 0 || random)`, as 11 letters and digits

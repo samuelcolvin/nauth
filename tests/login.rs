@@ -614,3 +614,32 @@ async fn sign_in_fills_in_only_what_is_missing() {
     assert_eq!(n.ops().user(&u.id).await.unwrap().unwrap().name.as_deref(), Some("Countess"));
     n.shutdown().await;
 }
+
+/// An instance remembers an address it found unknown for 5 seconds. A user added elsewhere in that time is found
+/// only when creating them is refused, and an inactive one must still be refused there.
+#[tokio::test]
+async fn user_found_after_a_refused_creation_must_be_active() {
+    use nauth::login::{Method, Refused, Verified, admit};
+    let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n[signup]\nmode = \"open\"\n";
+    let env = nauth::config::Env::from_map(BTreeMap::new());
+    let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
+    let v = Verified { email: "ada@example.com".into(), email_verified: true, ..Verified::default() };
+    for active in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        // two stores on one directory, as two instances have: each has its own cache
+        let ops = |cache: u64| {
+            let store = nauth::store::Store::open(&url, &[], std::time::Duration::from_secs(cache)).unwrap();
+            nauth::ops::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()))
+        };
+        let (serving, other) = (ops(30), ops(0));
+        assert!(serving.user_by_email(&v.email).await.unwrap().is_none());
+        let new = nauth::ops::NewUser { email: v.email.clone(), active, ..Default::default() };
+        let added = other.create_user(new).await.unwrap();
+        match admit(&serving, &config, Method::Github, &v).await {
+            Ok(user) => assert!(active && user.id == added.id, "{user:?}"),
+            Err(e) => assert!(!active && matches!(e, Refused::Inactive), "{e:?}"),
+        }
+        assert_eq!(other.list_users().await.unwrap().len(), 1);
+    }
+}

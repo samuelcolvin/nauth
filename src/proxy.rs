@@ -227,9 +227,10 @@ impl http_body::Body for Rechecked {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         // polled first, so a cancellation wakes this body as well as data arriving does
         if self.cancelled.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Some(Err(axum::Error::new("the credential is no longer valid"))));
+            Poll::Ready(Some(Err(axum::Error::new("the credential is no longer valid"))))
+        } else {
+            Pin::new(&mut self.inner).poll_frame(cx)
         }
-        Pin::new(&mut self.inner).poll_frame(cx)
     }
 
     fn is_end_stream(&self) -> bool {

@@ -131,19 +131,18 @@ fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Bo
     // closes the connection. HTTP/2 refuses Transfer-Encoding. So hyper 1 never passes the pair on, and this
     // refusal is for a version that does.
     let h = req.headers();
-    if h.contains_key(header::TRANSFER_ENCODING) && h.contains_key(header::CONTENT_LENGTH) {
-        return Some(plain(StatusCode::BAD_REQUEST, "bad request: both Content-Length and Transfer-Encoding"));
-    }
-    // RFC 9112 section 3.2: a proxy in front could route by the other one
-    if h.get_all(header::HOST).iter().nth(1).is_some() {
-        return Some(plain(StatusCode::BAD_REQUEST, "bad request: more than one Host header"));
-    }
     let size: usize = h.iter().map(|(k, v)| k.as_str().len() + v.len() + 4).sum::<usize>()
         + req.uri().path_and_query().map_or(0, |p| p.as_str().len());
-    if size > header_bytes {
-        return Some(plain(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, "request headers too large"));
+    if h.contains_key(header::TRANSFER_ENCODING) && h.contains_key(header::CONTENT_LENGTH) {
+        Some(plain(StatusCode::BAD_REQUEST, "bad request: both Content-Length and Transfer-Encoding"))
+    } else if h.get_all(header::HOST).iter().nth(1).is_some() {
+        // RFC 9112 section 3.2: a proxy in front could route by the other one
+        Some(plain(StatusCode::BAD_REQUEST, "bad request: more than one Host header"))
+    } else if size > header_bytes {
+        Some(plain(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, "request headers too large"))
+    } else {
+        None
     }
-    None
 }
 
 /// Checks the path and the host, then sends a reserved path to nauth's router and any other path to
@@ -165,12 +164,13 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
         // credential, so the whole body must arrive within the header timeout
         let deadline = Box::pin(tokio::time::sleep(app.config.limits.header_timeout));
         let req = req.map(|b| Body::new(Deadline { inner: b, timer: deadline }));
-        return match app.router.clone().oneshot(req).await {
+        match app.router.clone().oneshot(req).await {
             Ok(r) => r,
             Err(e) => match e {},
-        };
+        }
+    } else {
+        app.auth.clone().proxy(app, req, peer).await
     }
-    app.auth.clone().proxy(app, req, peer).await
 }
 
 /// Forwards a request that has passed the checks, with the site's scheme and host and the current span's
@@ -251,9 +251,10 @@ impl http_body::Body for Deadline {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         // the timer is polled first: a body that always has a frame ready must still meet it
         if self.timer.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Some(Err(axum::Error::new("the request body took too long to arrive"))));
+            Poll::Ready(Some(Err(axum::Error::new("the request body took too long to arrive"))))
+        } else {
+            Pin::new(&mut self.inner).poll_frame(cx)
         }
-        Pin::new(&mut self.inner).poll_frame(cx)
     }
     fn is_end_stream(&self) -> bool {
         self.inner.is_end_stream()
@@ -276,14 +277,17 @@ impl http_body::Body for Idle {
     type Error = axum::Error;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        if let Poll::Ready(frame) = Pin::new(&mut self.inner).poll_frame(cx) {
-            let deadline = tokio::time::Instant::now() + self.limit;
-            self.timer.as_mut().reset(deadline);
-            return Poll::Ready(frame);
-        }
-        match self.timer.as_mut().poll(cx) {
-            Poll::Ready(()) => Poll::Ready(Some(Err(axum::Error::new("the client stopped sending the request body")))),
-            Poll::Pending => Poll::Pending,
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(frame) => {
+                let deadline = tokio::time::Instant::now() + self.limit;
+                self.timer.as_mut().reset(deadline);
+                Poll::Ready(frame)
+            }
+            Poll::Pending => self
+                .timer
+                .as_mut()
+                .poll(cx)
+                .map(|()| Some(Err(axum::Error::new("the client stopped sending the request body")))),
         }
     }
     fn is_end_stream(&self) -> bool {

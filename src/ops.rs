@@ -121,10 +121,7 @@ impl Ops {
 
     /// The user with that id. `None` if there is none, or if `id` is not a UUID.
     pub async fn user(&self, id: &str) -> Result<Option<User>, OpError> {
-        if uuid::Uuid::parse_str(id).is_err() {
-            return Ok(None);
-        }
-        Ok(self.store.get(&User::path(id)).await?)
+        if uuid::Uuid::parse_str(id).is_ok() { Ok(self.store.get(&User::path(id)).await?) } else { Ok(None) }
     }
 
     /// The user with that email, found through the email index. `None` if there is none, or the address is not valid.
@@ -228,22 +225,29 @@ impl Ops {
         user.id = before.id.clone();
         user.email = normalise_email(&user.email)?;
         user.updated = now();
-        if user.email != before.email {
-            let ix = EmailIndex::path(&self.secrets.email_index(&user.email));
-            match self.store.create(&ix, &EmailIndex { user_id: user.id.clone() }).await {
-                Ok(()) => {}
-                Err(StoreError::AlreadyExists) => {
-                    return Err(OpError::Conflict(format!("a user with email {} already exists", user.email)));
+        let new_ix = (user.email != before.email).then(|| EmailIndex::path(&self.secrets.email_index(&user.email)));
+        if let Some(ix) = &new_ix {
+            self.store.create(ix, &EmailIndex { user_id: user.id.clone() }).await.map_err(|e| match e {
+                StoreError::AlreadyExists => {
+                    OpError::Conflict(format!("a user with email {} already exists", user.email))
                 }
-                Err(e) => return Err(e.into()),
-            }
+                e => e.into(),
+            })?;
         }
         match self.store.update(&path, &user, version).await {
             Ok(()) => {}
-            Err(StoreError::Precondition) => return Err(OpError::Conflict("the user changed; try again".into())),
+            Err(StoreError::Precondition) => {
+                // The record was not written, so the entry made above names a user with another address, and
+                // `take_over_index` would keep that address from everyone. After any other error the record may
+                // have been written, and the entry stays.
+                if let Some(ix) = &new_ix {
+                    self.store.delete(ix).await?;
+                }
+                return Err(OpError::Conflict("the user changed; try again".into()));
+            }
             Err(e) => return Err(e.into()),
         }
-        if user.email != before.email {
+        if new_ix.is_some() {
             self.store.delete(&EmailIndex::path(&self.secrets.email_index(&before.email))).await?;
         }
         if before.active && !user.active {
@@ -485,10 +489,11 @@ impl Ops {
 
     /// The client with that id. `None` if there is none, or if the id was not issued under this `NAUTH_SECRET`.
     pub async fn client(&self, client_id: &str) -> Result<Option<Client>, OpError> {
-        if !Client::id_part(client_id).is_some_and(|id| self.secrets.id_issued(CLIENT_KIND, id)) {
-            return Ok(None);
+        if Client::id_part(client_id).is_some_and(|id| self.secrets.id_issued(CLIENT_KIND, id)) {
+            Ok(self.store.get(&Client::path(client_id)).await?)
+        } else {
+            Ok(None)
         }
-        Ok(self.store.get(&Client::path(client_id)).await?)
     }
 
     /// Creates a confidential client with a secret, shown once. `scopes` may hold only `nauth:admin` and

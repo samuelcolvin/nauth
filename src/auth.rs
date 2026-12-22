@@ -54,12 +54,10 @@ pub fn bearer(h: &HeaderMap) -> Option<&str> {
 /// Whether a link covers this request. The path must equal the link's path, or be under it when `prefix` is set.
 /// The method must be one of the link's `methods`, or GET or HEAD when the link lists none.
 pub fn link_matches(cred: &Cred, path: &str, method: &Method) -> bool {
-    let Some(p) = cred.path.as_deref() else { return false };
-    let path_ok = path == p
-        || (cred.prefix && {
-            let base = p.trim_end_matches('/');
-            path.strip_prefix(base).is_some_and(|rest| rest.starts_with('/'))
-        });
+    let path_ok = cred.path.as_deref().is_some_and(|p| {
+        path == p
+            || (cred.prefix && path.strip_prefix(p.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/')))
+    });
     let method_ok = if cred.methods.is_empty() {
         *method == Method::GET || *method == Method::HEAD
     } else {
@@ -137,18 +135,13 @@ impl Auth {
                 link: None,
                 scopes: vec![],
             }),
-            Kind::Link => {
-                if !link_matches(&cred, path, method) {
-                    return None;
-                }
-                Some(Identity {
-                    user: Some(user?),
-                    client_id: "nauth-link".into(),
-                    via: Via::Link,
-                    link: cred.data.clone(),
-                    scopes: vec![],
-                })
-            }
+            Kind::Link if link_matches(&cred, path, method) => Some(Identity {
+                user: Some(user?),
+                client_id: "nauth-link".into(),
+                via: Via::Link,
+                link: cred.data.clone(),
+                scopes: vec![],
+            }),
             Kind::Access => {
                 let client_id = cred.client_id.clone()?;
                 // the client must still exist: deleting it ends its tokens
@@ -208,13 +201,13 @@ impl Auth {
                 Some(id) if !id.scopes.is_empty() => {
                     // a scoped token is for nauth's own API, never for the upstream
                     tracing::info!(client = %id.client_id, "a scoped token was refused by the proxy");
-                    return unauthorized(app, &path, Some("invalid_token"));
+                    return unauthorized(app, Some("invalid_token"));
                 }
                 Some(id) => return self.forward(app, req, peer, path_and_query, &path, key, source, id).await,
                 // a stale session is treated as no session (and cleared), so an old cookie does not break
                 // public pages or stop a browser being sent to sign in
                 None if source == Source::Cookie => clear_cookie = true,
-                None => return unauthorized(app, &path, Some("invalid_token")),
+                None => return unauthorized(app, Some("invalid_token")),
             }
         }
         let mut resp = if app.config.is_public(&path) {
@@ -222,7 +215,7 @@ impl Auth {
         } else if is_navigation(&req) {
             redirect_to_login(app, &path_and_query)
         } else {
-            unauthorized(app, &path, None)
+            unauthorized(app, None)
         };
         if clear_cookie {
             resp.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static(CLEAR_COOKIE));
@@ -339,8 +332,7 @@ pub fn redirect_to_login(app: &App, next: &str) -> Response<Body> {
 
 /// 401 with the pointer to the protected resource metadata (RFC 9728 section 5.1) that starts an OAuth flow.
 /// `error` is added to the challenge as its `error` parameter, such as `invalid_token`.
-pub fn unauthorized(app: &App, path: &str, error: Option<&str>) -> Response<Body> {
-    let _ = path;
+pub fn unauthorized(app: &App, error: Option<&str>) -> Response<Body> {
     let mut r = plain(StatusCode::UNAUTHORIZED, "unauthorized");
     let metadata = app.config.site.url("/.well-known/oauth-protected-resource");
     let mut challenge = format!("Bearer resource_metadata=\"{metadata}\"");

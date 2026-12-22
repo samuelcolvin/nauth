@@ -96,13 +96,12 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
     }
     let email = crate::ops::normalise_email(&v.email)?;
     if let Some(user) = ops.user_by_email(&email).await? {
-        if !user.active {
-            return Err(Refused::Inactive);
-        }
-        // fill in what the user record lacks; never overwrite what an admin set
-        if (user.name.is_none() && v.name.is_some()) || (user.picture.is_none() && v.picture.is_some()) {
+        return if !user.active {
+            Err(Refused::Inactive)
+        } else if (user.name.is_none() && v.name.is_some()) || (user.picture.is_none() && v.picture.is_some()) {
+            // fill in what the user record lacks; never overwrite what an admin set
             let v = v.clone();
-            return Ok(ops
+            let filled = ops
                 .update_user(&user.id, move |u| {
                     u.name = u.name.take().or(v.name);
                     u.given_name = u.given_name.take().or(v.given_name);
@@ -110,10 +109,11 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
                     u.picture = u.picture.take().or(v.picture);
                     Ok(())
                 })
-                .await
-                .unwrap_or(user));
-        }
-        return Ok(user);
+                .await;
+            Ok(filled.unwrap_or(user))
+        } else {
+            Ok(user)
+        };
     }
     let domain_ok = method == Method::Google
         && v.hd.as_deref().is_some_and(|hd| {
@@ -139,8 +139,9 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
     };
     match ops.create_user(new).await {
         Ok(u) => Ok(u),
-        // two first sign-ins at once: the other one created the user
-        Err(OpError::Conflict(_)) => ops.user_by_email(&email).await?.ok_or(Refused::Inactive),
+        // Two first sign-ins at once: the other one created the user. Or the user was added elsewhere while this
+        // instance still remembered the address as unknown, and that user may be inactive.
+        Err(OpError::Conflict(_)) => ops.user_by_email(&email).await?.filter(|u| u.active).ok_or(Refused::Inactive),
         Err(e) => Err(e.into()),
     }
 }
@@ -149,16 +150,17 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
 /// Such a path has no scheme, no host, and no `//` or `/\` (which browsers read as another host), and is not one
 /// of nauth's own pages, apart from the OAuth consent step.
 pub fn safe_next(next: Option<&str>, paths: &crate::config::Paths) -> String {
-    let Some(n) = next else { return "/".into() };
-    let path = n.split(['?', '#']).next().unwrap_or("");
-    let ok = n.starts_with('/')
-        && !n.starts_with("//")
-        && !n.starts_with("/\\")
-        && !n.chars().any(|c| c.is_control() || c == '\\')
-        && crate::path::check(path).is_ok()
-        // nauth's own pages are not somewhere to come back to, except the OAuth consent step
-        && (!paths.is_reserved(path) || path.strip_prefix(paths.oauth().as_str()) == Some("/authorize"));
-    if ok { n.to_string() } else { "/".into() }
+    let ok = |n: &str| {
+        let path = n.split(['?', '#']).next().unwrap_or("");
+        n.starts_with('/')
+            && !n.starts_with("//")
+            && !n.starts_with("/\\")
+            && !n.chars().any(|c| c.is_control() || c == '\\')
+            && crate::path::check(path).is_ok()
+            // nauth's own pages are not somewhere to come back to, except the OAuth consent step
+            && (!paths.is_reserved(path) || path.strip_prefix(paths.oauth().as_str()) == Some("/authorize"))
+    };
+    next.filter(|n| ok(n)).unwrap_or("/").to_string()
 }
 
 /// A request from this site's own pages: `Sec-Fetch-Site`, or `Origin` where a browser sends no fetch metadata.
@@ -282,9 +284,10 @@ pub async fn page(State(s): State<Shared>, Query(q): Query<NextQuery>, headers: 
     if let Some(k) = crate::headers::session_cookie(&headers)
         && s.auth.check(&k, crate::auth::Source::Cookie, "/", &http::Method::GET).await.is_some()
     {
-        return redirect(&next);
+        redirect(&next)
+    } else {
+        login_page(&s, &next, None, StatusCode::OK)
     }
-    login_page(&s, &next, None, StatusCode::OK)
 }
 
 /// The sign-in page, with a link for each configured provider and an optional message.
@@ -297,7 +300,8 @@ fn login_page(s: &Shared, next: &str, message: Option<&str>, status: StatusCode)
             url: form_url(&format!("{}/{}", s.config.paths.login, m.slug()), &[("next", next)]),
         })
         .collect();
-    s.pages.page(status, "login.html", minijinja::context! { providers => minijinja::Value::from(minijinja::value::Serde(providers)), message => message.unwrap_or("") })
+    let providers = minijinja::Value::from(minijinja::value::Serde(providers));
+    s.pages.page(status, "login.html", minijinja::context! { providers, message => message.unwrap_or("") })
 }
 
 /// `GET {paths.login}/{google,github}`: redirects to the provider's authorization page.
@@ -484,10 +488,10 @@ async fn exchange(
         .map_err(|e| e.to_string())?;
     let status = r.status();
     let t: TokenResponse = r.json().await.map_err(|e| format!("token response ({status}): {e}"))?;
-    if let Some(e) = &t.error {
-        return Err(format!("token endpoint: {e}"));
+    match &t.error {
+        Some(e) => Err(format!("token endpoint: {e}")),
+        None => Ok(t),
     }
-    Ok(t)
 }
 
 #[derive(Deserialize)]

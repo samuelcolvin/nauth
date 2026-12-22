@@ -51,11 +51,6 @@ pub struct Provider {
     pub url: String,
 }
 
-/// Whether `a` is a hex colour: `#` followed by 3, 6 or 8 hex digits.
-fn accent_ok(a: &str) -> bool {
-    a.strip_prefix('#').is_some_and(|h| matches!(h.len(), 3 | 6 | 8) && h.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
 impl Pages {
     /// Loads the built-in templates, taking any with a file of the same name in `pages.dir` from that file instead.
     /// Renders each page once, so a template that does not parse or render fails here and not during a request.
@@ -81,7 +76,7 @@ impl Pages {
                 css = std::fs::read_to_string(&p).map_err(|e| PagesError(format!("{}: {e}", p.display())))?;
             }
         }
-        if !accent_ok(&config.accent) {
+        if !crate::config::is_css_colour(&config.accent) {
             return Err(PagesError(format!("pages.accent must be a hex colour like #4f46e5, not {:?}", config.accent)));
         }
         // render every page once now, so a broken override fails at start, not in front of a person
@@ -95,7 +90,8 @@ impl Pages {
             css,
             theme: format!(":root {{ --accent: {}; }}\n", config.accent),
         };
-        pages.render("login.html", minijinja::context! { providers => minijinja::Value::from(minijinja::value::Serde(Vec::<Provider>::new())), message => "" })?;
+        let providers = minijinja::Value::from(minijinja::value::Serde(Vec::<Provider>::new()));
+        pages.render("login.html", minijinja::context! { providers, message => "" })?;
         pages.render(
             "consent.html",
             minijinja::context! { client_name => "x", email => "x", redirect_host => "x", request => "x" },
@@ -137,18 +133,20 @@ impl Pages {
 
     /// A file under `paths.static`: the two stylesheets and the script.
     pub fn stylesheet(&self, name: &str) -> Option<Response<Body>> {
-        let (body, kind) = match name {
-            "nauth.css" => (self.css.clone(), "text/css; charset=utf-8"),
-            "theme.css" => (self.theme.clone(), "text/css; charset=utf-8"),
-            "nauth.js" => (SCRIPT.to_string(), "text/javascript; charset=utf-8"),
-            _ => return None,
+        let found = match name {
+            "nauth.css" => Some((self.css.clone(), "text/css; charset=utf-8")),
+            "theme.css" => Some((self.theme.clone(), "text/css; charset=utf-8")),
+            "nauth.js" => Some((SCRIPT.to_string(), "text/javascript; charset=utf-8")),
+            _ => None,
         };
-        let mut r = Response::new(Body::from(body));
-        let h = r.headers_mut();
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
-        h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-        Some(r)
+        found.map(|(body, kind)| {
+            let mut r = Response::new(Body::from(body));
+            let h = r.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+            h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            r
+        })
     }
 }
 
@@ -217,6 +215,11 @@ mod tests {
         for bad in ["red", "#12", "#gggggg", "#123456; } body { display: none", ""] {
             c.accent = bad.into();
             assert!(Pages::load(&c, &Paths::default()).is_err(), "{bad}");
+        }
+        // every form the configuration accepts loads: `nauth check` must not pass what `serve` then refuses
+        for good in ["#abc", "#abcd", "#4f46e5", "#4f46e5ff"] {
+            c.accent = good.into();
+            assert!(Pages::load(&c, &Paths::default()).is_ok(), "{good}");
         }
     }
 
