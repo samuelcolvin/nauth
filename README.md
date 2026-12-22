@@ -28,10 +28,12 @@ nauth -c examples/nauth.toml check
 nauth -c examples/nauth.toml users add ada@example.com
 nauth -c examples/nauth.toml tokens create ada@example.com --name laptop
 nauth -c examples/nauth.toml serve
-curl -H "Authorization: Bearer nauth_token_..." http://localhost:8080/
+curl -H "Authorization: Bearer nauth_token_..." http://localhost:8080/api/whoami
 ```
 
-`examples/nauth.toml` runs `examples/python/app.py` as the upstream, which prints the identity it was given.
+`examples/nauth.toml` runs [`examples/server.py`](examples/server.py) as the upstream.
+It has a page that shows who is signed in, a public page, a JSON API and an MCP server, and `/api/whoami` returns
+the identity it was given.
 The upstream can be given on the command line instead, after `--`:
 
 ```bash
@@ -57,6 +59,7 @@ When the configuration is refused, they print what it sets and then the error.
 
 - the store, by writing to it, which tests the `NAUTH_STORE_*` credentials and that it enforces conditional writes.
   An `s3://`, `gs://` or `az://` store with no `NAUTH_STORE_*` variable is not tried, which is a warning;
+- `pages.favicon`, when it is a URL, by fetching it;
 - the upstream, given the same way as to `serve`: a URL must answer a request, with any status, and a command's
   program must exist and be executable. No upstream at all is a warning.
 
@@ -89,8 +92,8 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 The application must verify the JWT: RS256 only, the key from `https://<site>/.well-known/jwks.json` matching the
 header's `kid`, `iss` and `aud` equal to the site URL, and `exp` in the future.
 When nauth runs the application, it sets `NAUTH_JWKS_URL` (on loopback) and `NAUTH_ISSUER`.
-[`examples/python/app.py`](examples/python/app.py) and [`examples/typescript/app.ts`](examples/typescript/app.ts) do
-this in about twenty lines each.
+`verify` in [`examples/server.py`](examples/server.py) and [`examples/typescript/app.ts`](examples/typescript/app.ts)
+do this.
 The application should listen on loopback only (the examples bind `127.0.0.1`), and treat a request with no JWT as
 anonymous: anything that reaches it some other way carries no identity.
 A response to a request with a credential gets `Cache-Control: private` unless the application set `Cache-Control`
@@ -180,10 +183,48 @@ nauth rechecks the credential once a minute on connections that stay open, and c
 Both methods sign in the user with that email, and only verified emails count.
 The user is matched by email alone, not by Google or GitHub account, so whoever controls a verified address at either
 provider signs in as that user. With only one provider configured, only that provider's accounts count.
+Every Google sign-in shows Google's account chooser, because nauth sends `prompt=select_account`.
+With `select_account = false` in `[login.google]`, Google asks nothing of a person who has one Google account in
+the browser and has signed in to the site before.
+The chooser is how a person who was refused picks another account, and how sign-out on a shared computer stops the
+next click from signing the same person in.
 Sessions last 30 days by default and end at `POST /auth/logout`, sent from one of the site's own pages.
+nauth answers that request with a redirect to the sign-in page, which says that the person has signed out.
 
-Register a Google OAuth client with the redirect URI `https://<site>/auth/login/google/callback` and a GitHub
-OAuth app with `https://<site>/auth/login/github/callback`.
+### Google and GitHub credentials
+
+Each provider needs an OAuth client that you register in its web console.
+Neither `gcloud` nor `gh` can create one: `gcloud iam oauth-clients` makes Workforce Identity Federation clients,
+which cannot sign in a Google account.
+
+For Google:
+
+1. Open <https://console.cloud.google.com/auth/clients> in the project that will own the client, and configure the
+   consent screen if the console asks.
+   The "Internal" audience admits only accounts of your Workspace organisation.
+2. Create a client of type "Web application".
+3. Add the authorised redirect URI `https://<site>/auth/login/google/callback`.
+4. Copy the client ID and the client secret.
+
+nauth requests the scopes `openid email profile`, which need no verification by Google.
+
+For GitHub:
+
+1. Open <https://github.com/settings/developers>, or "Developer settings" then "OAuth Apps" in an organisation's
+   settings, and choose "New OAuth App".
+2. Set the homepage URL to the site and the authorisation callback URL to
+   `https://<site>/auth/login/github/callback`.
+3. Register the app, then choose "Generate a new client secret". GitHub shows the secret once.
+
+Create an OAuth App and not a GitHub App: nauth requests the scopes `read:user user:email`, and a GitHub App
+ignores scopes.
+
+Both providers accept `http://localhost` in a redirect URI, for a site that runs on your own machine.
+A GitHub OAuth App has one callback URL, so each site needs its own app; a Google client can list several
+redirect URIs.
+
+The client IDs go in `[login.google]` and `[login.github]` in `nauth.toml`, and the secrets in
+`NAUTH_GOOGLE_CLIENT_SECRET` and `NAUTH_GITHUB_CLIENT_SECRET`: see [Configuration](#configuration).
 
 ## OAuth and MCP
 
@@ -276,6 +317,7 @@ domains = ["example.com"]
 
 [login.google]
 client_id = "..."
+# select_account = false                # skip Google's account chooser when it has one account to offer
 
 [login.github]
 client_id = "..."
@@ -289,24 +331,39 @@ cache = "30s"                           # how long a change takes to reach other
 link_max = "7d"
 
 [pages]
-name = "Example"
+name = "Example"                        # the site's name on nauth's pages; the default is the site's host
+# heading = "Sign in to Example"        # the first line of the sign-in page; by default "Sign in to" and the name,
+                                        # or "Sign in" when no name is set
+# subheading = "Use your work account." # the line under the heading; without one, there is none
 accent = "#4f46e5"                      # the focus ring and notices; the pages are otherwise grey
-# logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, the name's first letter
+theme = "auto"                          # "light", "dark", or "auto" to follow the browser's setting
+# logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, no logo is shown
+# favicon = "https://example.com/favicon.png" # a URL nauth fetches once at start, or a public path; see below
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 
 [paths]                                 # the defaults
 login = "/auth/login"                   # the sign-in page; the provider callbacks and OAuth endpoints are under it
 admin = "/auth/admin"                   # the prefix of the admin API
 logout = "/auth/logout"
-static = "/auth/static"                 # the prefix of the stylesheets and script of nauth's pages
+static = "/auth/static"                 # the prefix of the stylesheet of nauth's pages
 ```
 
 nauth answers requests to the `[paths]` itself, signed in or not, so the application never receives them.
 If the application has a route at one of them, set another path, made of letters, digits and `-._~`.
 Changing `paths.login` changes the redirect URIs registered with Google and GitHub, and moves the OAuth endpoints,
 which are under `{login}/oauth/`.
-A template in `pages.dir` gets `paths.static` as `{{ static_path }}`, `paths.login` as `{{ login_path }}` and the
-OAuth prefix as `{{ oauth_path }}`.
+`pages.favicon` is a URL or a path on the site.
+nauth fetches a URL once at start, and its pages link the copy it serves at `{static}/favicon.ico`, `favicon.png`
+or `favicon.svg`, named after the `Content-Type` of the response.
+The URL must be `https`, or `http` on loopback, and must answer 200 with an ICO, PNG or SVG image of at most 1 MiB;
+nauth follows no redirect.
+If the fetch fails, `serve` logs a warning and starts with no favicon, and `check` exits 1.
+A path, such as `/favicon.svg`, is an image the application serves: nauth's pages link it and nauth fetches nothing.
+It must be under one of `site.public_paths`, because the sign-in page is shown to people who are not signed in.
+Use a path for an icon from the application itself, which is not running yet when nauth fetches a URL.
+The application's own pages are not changed: `/favicon.ico` still goes to the application.
+A template in `pages.dir` gets the favicon's address as `{{ favicon }}`, `paths.static` as `{{ static_path }}`,
+`paths.login` as `{{ login_path }}` and the OAuth prefix as `{{ oauth_path }}`.
 The only other endpoints are under `/.well-known/`, and those are fixed: `jwks.json` and the two OAuth discovery
 documents.
 

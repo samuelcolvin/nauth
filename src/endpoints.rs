@@ -35,9 +35,9 @@ async fn not_found() -> Response {
     crate::server::plain(StatusCode::NOT_FOUND, "not found")
 }
 
-/// Serves `nauth.css`, `theme.css` or `nauth.js` from under `paths.static`; 404 for any other name.
-async fn stylesheet(State(s): State<Shared>, Path(name): Path<String>) -> Response {
-    s.pages.stylesheet(&name).unwrap_or_else(|| crate::server::plain(StatusCode::NOT_FOUND, "not found"))
+/// Serves `nauth.css` or the fetched favicon from under `paths.static`; 404 for any other name.
+async fn static_file(State(s): State<Shared>, Path(name): Path<String>) -> Response {
+    s.pages.static_file(&name).unwrap_or_else(|| crate::server::plain(StatusCode::NOT_FOUND, "not found"))
 }
 
 #[derive(serde::Deserialize)]
@@ -101,7 +101,7 @@ pub fn router(shared: Shared) -> Router {
         .route_layer(axum::middleware::from_fn_with_state(shared.clone(), admin::authenticate));
     Router::new()
         .route(crate::path::JWKS, get(jwks))
-        .route(&format!("{static_files}/{{name}}"), get(stylesheet))
+        .route(&format!("{static_files}/{{name}}"), get(static_file))
         .route(&login, get(crate::login::page))
         .route(&format!("{login}/{{method}}"), get(login_start))
         .route(&format!("{login}/{{method}}/callback"), get(login_callback))

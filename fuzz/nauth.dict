@@ -18,6 +18,7 @@
 "/doc"
 "/auth/login"
 "/auth/logout"
+"?signed_out"
 "/auth/admin/"
 "/auth/static/"
 "/auth/login/oauth/"

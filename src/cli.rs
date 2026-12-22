@@ -19,6 +19,7 @@ use crate::crypto::Secrets;
 use crate::identity::Signer;
 use crate::model::ClientKind;
 use crate::ops::{NewUser, Ops};
+use crate::pages::Favicon;
 use crate::proxy::Proxy;
 use crate::server::App;
 use crate::store::Store;
@@ -553,13 +554,27 @@ fn json(v: &impl serde::Serialize) {
     out(&serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
+/// The favicon part of `nauth check`: fetches a `pages.favicon` URL as `serve` does. A path is not fetched, since
+/// the upstream serves it, and without the setting it prints nothing.
+async fn check_favicon(config: &Config) -> Result<(), CliError> {
+    let Some(url) = config.pages.favicon.as_ref().filter(|f| !f.starts_with('/')) else {
+        return Ok(());
+    };
+    let http = crate::tls::http_client().map_err(other)?;
+    let f = Favicon::fetch(&http, url).await.map_err(|e| other(format!("favicon: {e}")))?;
+    out(&format!("favicon: ok ({url}, served as {}, {} bytes)", f.name, f.size()));
+    Ok(())
+}
+
 /// `nauth check`: reports the site's origin, checks that the system certificate store is not empty, then checks
-/// the object store with [`check_store`] and the upstream with [`check_upstream`].
+/// the object store with [`check_store`], the favicon with [`check_favicon`] and the upstream with
+/// [`check_upstream`].
 async fn check(config: &Config) -> Result<(), CliError> {
     let certs = crate::tls::check_system_store().map_err(CliError::Other)?;
     out(&format!("configuration: ok ({})", config.site.origin));
     out(&format!("certificates: {certs}"));
     check_store(config).await?;
+    check_favicon(config).await?;
     check_upstream(config).await
 }
 
@@ -845,8 +860,15 @@ async fn launch(
     };
     let proxy = Proxy::new(upstreams, config.limits.upstream_timeout);
     let config = Arc::new(config);
-    let pages = crate::pages::Pages::load(&config.pages, &config.paths).map_err(other)?;
-    let login = crate::login::shared_login(crate::tls::http_client().map_err(other)?);
+    let http = crate::tls::http_client().map_err(other)?;
+    // a favicon that cannot be fetched is a warning: nauth still starts, and its pages have no favicon.
+    // A path is the upstream's to serve, so nothing is fetched for it.
+    let favicon = match config.pages.favicon.as_ref().filter(|f| !f.starts_with('/')) {
+        Some(url) => Favicon::fetch(&http, url).await.map_err(|e| warning(&format!("pages.favicon: {e}"))).ok(),
+        None => None,
+    };
+    let pages = crate::pages::Pages::load(&config.pages, &config.paths, favicon).map_err(other)?;
+    let login = crate::login::shared_login(http);
     let router = crate::endpoints::router(crate::endpoints::Shared {
         auth: auth.clone(),
         config: config.clone(),

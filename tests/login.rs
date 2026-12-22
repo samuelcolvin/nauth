@@ -141,11 +141,16 @@ async fn idp() -> Idp {
 }
 
 async fn site(idp: &Idp, signup: &str) -> Nauth {
+    site_with(idp, signup, "").await
+}
+
+/// As [`site`], with `google` as further lines of `[login.google]`.
+async fn site_with(idp: &Idp, signup: &str, google: &str) -> Nauth {
     let up = upstream().await;
     let a = idp.addr;
     let extra = format!(
         "{signup}\n[login.google]\nclient_id = \"google-id\"\nauthorize_url = \"http://{a}/google/auth\"\n\
-         token_url = \"http://{a}/token\"\nkeys_url = \"http://{a}/google/certs\"\n\
+         token_url = \"http://{a}/token\"\nkeys_url = \"http://{a}/google/certs\"\n{google}\n\
          [login.github]\nclient_id = \"github-id\"\nauthorize_url = \"http://{a}/github/auth\"\n\
          token_url = \"http://{a}/token\"\napi_url = \"http://{a}/github\"\n"
     );
@@ -385,9 +390,21 @@ async fn logout() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
+    // and the browser is sent to the sign-in page, which says so
+    assert_eq!(r.status(), 303);
+    assert_eq!(r.headers()["location"], "/auth/login?signed_out");
+    assert_eq!(r.headers()["cache-control"], "no-store");
     assert!(r.headers()["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
-    assert!(r.text().await.unwrap().contains("Signed out"));
+    let notice = "<p class=\"notice done\" role=\"status\">You have signed out.</p>";
+    let html = client().get(n.url("/auth/login?signed_out")).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains(notice) && html.contains("Continue with Google"), "{html}");
+    // the parameter's value is not read, and the page has no notice without the parameter
+    let html = client().get(n.url("/auth/login?signed_out=%3Cb%3Ezzqq")).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains(notice) && !html.contains("zzqq"), "{html}");
+    for other in ["/auth/login", "/auth/login?next=%2Fsigned_out"] {
+        let html = client().get(n.url(other)).send().await.unwrap().text().await.unwrap();
+        assert!(!html.contains("class=\"notice"), "{other}: {html}");
+    }
     let r = client().get(n.url("/x")).header("cookie", &cookie).send().await.unwrap();
     assert_eq!(r.status(), 401);
     n.shutdown().await;
@@ -407,15 +424,11 @@ async fn configured_paths() {
     let token = ops.create_token("ada@example.com", "t", None).await.unwrap().key;
 
     let html = client().get(n.url("/signin?next=%2Fdocs")).send().await.unwrap().text().await.unwrap();
-    let html = html.replace("&#x2f;", "/");
     assert!(html.contains("href=\"/signin/google?next=%2Fdocs\""), "{html}");
     // the page's files are at the configured path, and the OAuth endpoints are under paths.login
-    assert!(html.contains("<script src=\"/assets/nauth/nauth.js\"></script>"), "{html}");
-    assert!(html.contains("href=\"/assets/nauth/nauth.css\"") && html.contains("href=\"/assets/nauth/theme.css\""));
-    for file in ["nauth.js", "nauth.css", "theme.css"] {
-        let r = client().get(n.url(&format!("/assets/nauth/{file}"))).send().await.unwrap();
-        assert_eq!(r.status(), 200, "{file}");
-    }
+    assert!(html.contains("href=\"/assets/nauth/nauth.css\""), "{html}");
+    assert_eq!(client().get(n.url("/assets/nauth/nauth.css")).send().await.unwrap().status(), 200);
+    assert_eq!(client().get(n.url("/assets/nauth/theme.css")).send().await.unwrap().status(), 404);
     assert_eq!(client().get(n.url("/assets/nauth/other.css")).send().await.unwrap().status(), 404);
     let meta: Value =
         client().get(n.url("/.well-known/oauth-authorization-server")).send().await.unwrap().json().await.unwrap();
@@ -444,8 +457,8 @@ async fn configured_paths() {
     assert_eq!(r.status(), 302);
 
     let r = client().post(n.url("/signout")).header("sec-fetch-site", "same-origin").send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    assert!(r.text().await.unwrap().replace("&#x2f;", "/").contains("href=\"/signin\""));
+    assert_eq!(r.status(), 303);
+    assert_eq!(r.headers()["location"], "/signin?signed_out");
     let r = client().get(n.url("/api/nauth-admin/tokens")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(r.status(), 401, "a user's token is no admin token");
     assert!(r.text().await.unwrap().contains("nauth:admin"));
@@ -468,34 +481,156 @@ async fn configured_paths() {
     n.shutdown().await;
 }
 
+/// A server for `pages.favicon`: a PNG, an HTML page, a PNG of exactly nauth's limit and one a byte over it.
+async fn icons() -> std::net::SocketAddr {
+    async fn png() -> impl IntoResponse {
+        ([("content-type", "image/png")], b"\x89PNG-icon".to_vec())
+    }
+    async fn page() -> impl IntoResponse {
+        ([("content-type", "text/html")], "<script>alert(1)</script>")
+    }
+    async fn big() -> impl IntoResponse {
+        ([("content-type", "image/png")], vec![0u8; (1 << 20) + 1])
+    }
+    async fn full() -> impl IntoResponse {
+        ([("content-type", "image/png")], vec![7u8; 1 << 20])
+    }
+    let app = axum::Router::new()
+        .route("/icon.png", axum::routing::get(png))
+        .route("/full.png", axum::routing::get(full))
+        .route("/page", axum::routing::get(page))
+        .route("/big.png", axum::routing::get(big));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    addr
+}
+
+/// nauth fetches `pages.favicon` at start, links it from its pages and serves it under `paths.static` with
+/// the type it was fetched with, to a request with no credential.
+#[tokio::test]
+async fn favicon() {
+    let idp = idp().await;
+    let icons = icons().await;
+    let n = site(&idp, &format!("[pages]\nfavicon = \"http://{icons}/icon.png\"\n")).await;
+    let html = client().get(n.url("/auth/login")).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains("<link rel=\"icon\" href=\"/auth/static/favicon.png\">"), "{html}");
+    let r = client().get(n.url("/auth/static/favicon.png")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+    // opened as a page of its own, the file can run no script
+    let csp = r.headers()["content-security-policy"].to_str().unwrap().to_string();
+    assert!(csp.contains("default-src 'none'") && csp.contains("sandbox"), "{csp}");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), b"\x89PNG-icon");
+    // only the name its type gave it
+    for other in ["favicon.ico", "favicon.svg", "favicon", "icon.png"] {
+        assert_eq!(client().get(n.url(&format!("/auth/static/{other}"))).send().await.unwrap().status(), 404);
+    }
+}
+
+/// A favicon of exactly 1 MiB, which arrives in several chunks, is the largest nauth takes.
+#[tokio::test]
+async fn favicon_at_the_limit() {
+    let idp = idp().await;
+    let icons = icons().await;
+    let n = site(&idp, &format!("[pages]\nfavicon = \"http://{icons}/full.png\"\n")).await;
+    let r = client().get(n.url("/auth/static/favicon.png")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let body = r.bytes().await.unwrap();
+    assert_eq!(body.len(), 1 << 20);
+    assert!(body.iter().all(|b| *b == 7));
+}
+
+/// The request to Google asks for the account chooser unless `login.google.select_account` is false, and the
+/// request to GitHub never has a `prompt`.
+#[tokio::test]
+async fn google_select_account() {
+    let idp = idp().await;
+    for (google, prompt) in [
+        ("", Some("select_account")),
+        ("select_account = true", Some("select_account")),
+        ("select_account = false", None),
+    ] {
+        let n = site_with(&idp, "", google).await;
+        let r = client().get(n.url("/auth/login/google?next=%2F")).send().await.unwrap();
+        assert_eq!(r.status(), 302);
+        let q = query(r.headers()["location"].to_str().unwrap());
+        assert_eq!(q.get("prompt").map(String::as_str), prompt, "{google:?}");
+        assert_eq!(q["scope"], "openid email profile");
+        let r = client().get(n.url("/auth/login/github?next=%2F")).send().await.unwrap();
+        assert!(!query(r.headers()["location"].to_str().unwrap()).contains_key("prompt"));
+        n.shutdown().await;
+    }
+}
+
+/// A `pages.favicon` that is a public path is linked as it is: nauth fetches nothing and serves nothing for it.
+#[tokio::test]
+async fn favicon_path() {
+    let idp = idp().await;
+    let n = site(&idp, "[pages]\nfavicon = \"/public/icon.svg\"\n").await;
+    let html = client().get(n.url("/auth/login")).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains("<link rel=\"icon\" href=\"/public/icon.svg\">"), "{html}");
+    for name in ["icon.svg", "favicon.svg"] {
+        assert_eq!(client().get(n.url(&format!("/auth/static/{name}"))).send().await.unwrap().status(), 404);
+    }
+}
+
+/// A favicon nauth cannot use does not stop it from starting: its pages have no favicon and it serves none.
+#[tokio::test]
+async fn favicon_refused() {
+    let idp = idp().await;
+    let icons = icons().await;
+    // not an image, larger than 1 MiB, a 404, and a port nothing listens on
+    for url in [
+        format!("http://{icons}/page"),
+        format!("http://{icons}/big.png"),
+        format!("http://{icons}/missing.png"),
+        "http://127.0.0.1:1/icon.png".to_string(),
+    ] {
+        let n = site(&idp, &format!("[pages]\nfavicon = \"{url}\"\n")).await;
+        let r = client().get(n.url("/auth/login")).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{url}");
+        assert!(!r.text().await.unwrap().contains("rel=\"icon\""), "{url}");
+        for name in ["favicon.png", "favicon.ico", "favicon.svg"] {
+            let status = client().get(n.url(&format!("/auth/static/{name}"))).send().await.unwrap().status();
+            assert_eq!(status, 404, "{url} {name}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn login_page() {
     let idp = idp().await;
-    let n = site(&idp, "[pages]\nname = \"Example <Co>\"\naccent = \"#ff0000\"\n").await;
+    let n = site(
+        &idp,
+        "[pages]\nname = \"Example <Co>\"\naccent = \"#ff0000\"\ntheme = \"dark\"\nsubheading = \"Staff only\"\n",
+    )
+    .await;
     let r = client().get(n.url("/auth/login?next=%2Fdocs")).send().await.unwrap();
     assert_eq!(r.status(), 200);
     let csp = r.headers()["content-security-policy"].to_str().unwrap().to_string();
     assert!(csp.contains("default-src 'none'"));
     let html = r.text().await.unwrap();
-    assert!(html.contains("Example &lt;Co&gt;"));
-    // minijinja escapes `/` as `&#x2f;` inside attributes, which browsers decode
-    let html_decoded = html.replace("&#x2f;", "/");
-    assert!(html_decoded.contains("href=\"/auth/login/google?next=%2Fdocs\""), "{html}");
-    assert!(html_decoded.contains("href=\"/auth/login/github?next=%2Fdocs\""));
-    // the one script is nauth's own file; nothing inline
-    assert_eq!(html.matches("<script").count(), 1);
-    assert!(
-        html.contains("<script src=\"/auth/static/nauth.js\"></script>")
-            || html_decoded.contains("<script src=\"/auth/static/nauth.js\"></script>")
-    );
-    assert!(csp.contains("script-src 'self'") && !csp.contains("unsafe-inline"));
-    let js = client().get(n.url("/auth/static/nauth.js")).send().await.unwrap();
-    assert_eq!(js.headers()["content-type"], "text/javascript; charset=utf-8");
-    assert_eq!(js.headers()["x-content-type-options"], "nosniff");
+    assert!(html.contains("<h1>Sign in to Example &lt;Co&gt;</h1>\n<p>Staff only</p>\n<hr>"), "{html}");
+    // a `/` in an attribute is written as it is
+    assert!(html.contains("href=\"/auth/login/google?next=%2Fdocs\""), "{html}");
+    assert!(html.contains("href=\"/auth/login/github?next=%2Fdocs\""));
+    assert!(!html.contains("&#x2f;"), "{html}");
+    // one stylesheet, which ends with the accent colour
+    assert_eq!(html.matches("rel=\"stylesheet\"").count(), 1, "{html}");
+    // the page loads no script and the CSP allows none; nauth serves none either
+    assert!(!html.contains("<script"), "{html}");
+    assert!(!csp.contains("script-src") && !csp.contains("unsafe-inline"));
+    assert_eq!(client().get(n.url("/auth/static/nauth.js")).send().await.unwrap().status(), 404);
+    assert!(html.contains("<html lang=\"en\" data-theme=\"dark\">"), "{html}");
+    let css = client().get(n.url("/auth/static/nauth.css")).send().await.unwrap();
+    assert_eq!(css.headers()["content-type"], "text/css; charset=utf-8");
+    assert_eq!(css.headers()["x-content-type-options"], "nosniff");
     assert!(html.contains("Continue with Google") && html.contains("Continue with GitHub"), "{html}");
-    let css = client().get(n.url("/auth/static/theme.css")).send().await.unwrap().text().await.unwrap();
-    assert!(css.contains("#ff0000"));
-    assert_eq!(client().get(n.url("/auth/static/nauth.css")).send().await.unwrap().status(), 200);
+    let css = css.text().await.unwrap();
+    assert!(css.ends_with(":root { --accent: #ff0000; }\n"), "{}", &css[css.len().saturating_sub(80)..]);
+    assert_eq!(client().get(n.url("/auth/static/theme.css")).send().await.unwrap().status(), 404);
     assert_eq!(client().get(n.url("/auth/static/other.css")).send().await.unwrap().status(), 404);
 
     // already signed in: straight on

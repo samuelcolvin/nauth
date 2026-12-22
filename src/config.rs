@@ -165,6 +165,8 @@ struct ProviderFile {
     keys_url: Option<String>,
     api_url: Option<String>,
     issuer: Option<String>,
+    /// only in `[login.google]`
+    select_account: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -260,12 +262,27 @@ struct OtelFile {
     headers: BTreeMap<String, String>,
 }
 
+/// The colours of nauth's pages: `auto` follows the browser's `prefers-color-scheme`.
+#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    Light,
+    Dark,
+    #[default]
+    Auto,
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct PagesFile {
     name: Option<String>,
+    heading: Option<String>,
+    subheading: Option<String>,
     accent: Option<String>,
+    #[serde(default)]
+    theme: Theme,
     logo: Option<String>,
+    favicon: Option<String>,
     dir: Option<PathBuf>,
 }
 
@@ -591,7 +608,7 @@ fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 36] = [
+const ORDER: [&str; 40] = [
     "site.url",
     "site.listen",
     "site.port",
@@ -615,8 +632,12 @@ const ORDER: [&str; 36] = [
     "otel.endpoint",
     "otel.headers",
     "pages.name",
+    "pages.heading",
+    "pages.subheading",
     "pages.accent",
+    "pages.theme",
     "pages.logo",
+    "pages.favicon",
     "pages.dir",
     "limits.header_bytes",
     "limits.header_timeout",
@@ -724,6 +745,8 @@ pub struct Provider {
     pub api_url: String,
     /// Google: the ID token issuer.
     pub issuer: String,
+    /// Google: whether every sign-in shows Google's account chooser (`prompt=select_account`). GitHub: unused.
+    pub select_account: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -745,8 +768,15 @@ pub struct Otel {
 #[derive(Debug, Clone)]
 pub struct Pages {
     pub name: String,
+    /// the first line of the sign-in page: by default "Sign in to" and `pages.name`, or "Sign in" with no name set
+    pub heading: String,
+    /// the line under the heading of the sign-in page
+    pub subheading: Option<String>,
     pub accent: String,
+    pub theme: Theme,
     pub logo: Option<String>,
+    /// a URL, fetched once at start and served under `paths.static`, or a public path on the site, only linked
+    pub favicon: Option<String>,
     pub dir: Option<PathBuf>,
 }
 
@@ -760,7 +790,7 @@ pub struct Paths {
     pub admin: String,
     /// `POST` here ends the session
     pub logout: String,
-    /// the prefix of the stylesheets and the script of nauth's pages; `static` in the file
+    /// the prefix of the stylesheet of nauth's pages; `static` in the file
     pub static_files: String,
 }
 
@@ -1041,6 +1071,7 @@ impl Config {
                     keys_url: p.keys_url.unwrap_or_else(|| "https://www.googleapis.com/oauth2/v3/certs".into()),
                     api_url: String::new(),
                     issuer: p.issuer.unwrap_or_else(|| "https://accounts.google.com".into()),
+                    select_account: p.select_account.unwrap_or(true),
                 })
             }
             None => None,
@@ -1050,6 +1081,9 @@ impl Config {
                 let client_secret = env
                     .get("NAUTH_GITHUB_CLIENT_SECRET")
                     .ok_or_else(|| invalid("login.github needs NAUTH_GITHUB_CLIENT_SECRET"))?;
+                if p.select_account.is_some() {
+                    return Err(invalid("login.github has no select_account: only login.google does"));
+                }
                 Some(Provider {
                     client_id: p.client_id,
                     client_secret: client_secret.to_string(),
@@ -1058,6 +1092,7 @@ impl Config {
                     keys_url: String::new(),
                     api_url: p.api_url.unwrap_or_else(|| "https://api.github.com".into()),
                     issuer: String::new(),
+                    select_account: false,
                 })
             }
             None => None,
@@ -1093,10 +1128,35 @@ impl Config {
         {
             return Err(invalid("pages.logo must be an https:// URL or a path on the site"));
         }
+        if let Some(favicon) = &file.pages.favicon {
+            if favicon.starts_with('/') {
+                // the sign-in page is shown to people with no credential, so only a public path loads there
+                if crate::path::check(favicon).is_err() || favicon.contains(['?', '#']) {
+                    return Err(invalid(format!("pages.favicon {favicon:?} is not a normalised path")));
+                }
+                if !file.site.public_paths.iter().any(|p| public_match(p, favicon)) {
+                    return Err(invalid(format!("pages.favicon {favicon:?} must be under one of site.public_paths")));
+                }
+            } else if !is_fetchable(favicon) {
+                return Err(invalid(
+                    "pages.favicon must be an https:// URL, an http:// URL on loopback, or a public path on the site",
+                ));
+            }
+        }
+        // without a name the heading does not show the site's host in its place
+        let heading = match (file.pages.heading, &file.pages.name) {
+            (Some(heading), _) => heading,
+            (None, Some(name)) => format!("Sign in to {name}"),
+            (None, None) => "Sign in".to_string(),
+        };
         let pages = Pages {
             name: file.pages.name.unwrap_or_else(|| site.host.clone()),
+            heading,
+            subheading: file.pages.subheading,
             accent,
+            theme: file.pages.theme,
             logo: file.pages.logo,
+            favicon: file.pages.favicon,
             dir: file.pages.dir.map(|d| base.join(d)),
         };
 
@@ -1195,7 +1255,12 @@ impl Config {
         }
         for (name, p) in [("google", &self.google), ("github", &self.github)] {
             match p {
-                Some(p) => add(&format!("login.{name}.client_id"), p.client_id.clone()),
+                Some(p) => {
+                    add(&format!("login.{name}.client_id"), p.client_id.clone());
+                    if name == "google" {
+                        add("login.google.select_account", p.select_account.to_string());
+                    }
+                }
                 None => add(&format!("login.{name}"), NOT_SET.to_string()),
             }
         }
@@ -1218,8 +1283,12 @@ impl Config {
             None => add("otel", NOT_SET.to_string()),
         }
         add("pages.name", self.pages.name.clone());
+        add("pages.heading", self.pages.heading.clone());
+        add("pages.subheading", self.pages.subheading.clone().unwrap_or_else(|| NOT_SET.to_string()));
         add("pages.accent", self.pages.accent.clone());
+        add("pages.theme", format!("{:?}", self.pages.theme).to_lowercase());
         add("pages.logo", self.pages.logo.clone().unwrap_or_else(|| NOT_SET.to_string()));
+        add("pages.favicon", self.pages.favicon.clone().unwrap_or_else(|| NOT_SET.to_string()));
         add("pages.dir", self.pages.dir.as_ref().map_or_else(|| NOT_SET.to_string(), |d| d.display().to_string()));
         let m = &self.limits;
         add("limits.header_bytes", m.header_bytes.to_string());
@@ -1324,6 +1393,15 @@ fn trailing(after: &str, n: usize) -> Result<(), String> {
     if after.is_empty() || after.starts_with('#') { Ok(()) } else { Err(format!("line {n}: text after the quote")) }
 }
 
+/// Whether nauth may fetch `url` at start: `https`, or `http` when the host is `localhost`, `127.0.0.1` or `[::1]`.
+fn is_fetchable(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| match u.scheme() {
+        "https" => u.host_str().is_some(),
+        "http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    })
+}
+
 /// Whether `s` is `#` followed by 3, 4, 6 or 8 hex digits. `pages::Pages::load` checks the accent with it again,
 /// because the accent is written into a stylesheet.
 pub fn is_css_colour(s: &str) -> bool {
@@ -1361,6 +1439,81 @@ url = "memory://"
         assert_eq!(c.lifetimes.identity_jwt, Duration::from_secs(60));
         assert_eq!(c.listen.port(), 8080);
         assert_eq!(c.signup_mode, SignupMode::Invite);
+    }
+
+    /// `pages.theme` is `auto` unless the file says `light` or `dark`, and any other value is refused.
+    #[test]
+    fn pages_theme() {
+        assert_eq!(parse(MIN).unwrap().pages.theme, Theme::Auto);
+        for (text, theme) in [("auto", Theme::Auto), ("light", Theme::Light), ("dark", Theme::Dark)] {
+            let c = parse(&format!("{MIN}\n[pages]\ntheme = \"{text}\"\n")).unwrap();
+            assert_eq!(c.pages.theme, theme);
+            assert!(c.setup().iter().any(|s| s.name == "pages.theme" && s.value == text && s.set), "{text}");
+        }
+        for bad in ["Dark", "black", ""] {
+            assert!(parse(&format!("{MIN}\n[pages]\ntheme = \"{bad}\"\n")).is_err(), "{bad}");
+        }
+    }
+
+    /// `login.google.select_account` is true unless the file says otherwise, and GitHub has no such setting.
+    #[test]
+    fn google_select_account() {
+        let env = Env::from_map(BTreeMap::from([
+            ("NAUTH_GOOGLE_CLIENT_SECRET".to_string(), "g".repeat(8)),
+            ("NAUTH_GITHUB_CLIENT_SECRET".to_string(), "h".repeat(8)),
+        ]));
+        let parse = |text: &str| Config::parse(text, Path::new("nauth.toml"), &env);
+        let google = format!("{MIN}\n[login.google]\nclient_id = \"abc\"\n");
+        let c = parse(&google).unwrap();
+        assert!(c.google.as_ref().unwrap().select_account);
+        let shown = |c: &Config| c.setup().into_iter().find(|s| s.name == "login.google.select_account").unwrap().value;
+        assert_eq!(shown(&c), "true");
+        let c = parse(&format!("{google}select_account = false\n")).unwrap();
+        assert!(!c.google.as_ref().unwrap().select_account);
+        assert_eq!(shown(&c), "false");
+        assert!(parse(&format!("{google}select_account = \"no\"\n")).is_err());
+        let github = format!("{MIN}\n[login.github]\nclient_id = \"gh\"\n");
+        assert!(parse(&github).is_ok());
+        assert!(parse(&format!("{github}select_account = false\n")).is_err());
+    }
+
+    /// A `pages.favicon` URL is fetched by nauth, so it is `https`, or `http` on loopback for a local run. A path
+    /// is linked from pages shown to people who are not signed in, so it is one of `site.public_paths`.
+    #[test]
+    fn pages_favicon() {
+        assert_eq!(parse(MIN).unwrap().pages.favicon, None);
+        for ok in ["https://example.com/favicon.ico", "http://127.0.0.1:9000/icon.png", "http://localhost/i.svg"] {
+            let c = parse(&format!("{MIN}\n[pages]\nfavicon = \"{ok}\"\n")).unwrap();
+            assert_eq!(c.pages.favicon.as_deref(), Some(ok));
+        }
+        for bad in ["http://example.com/favicon.ico", "/favicon.ico", "file:///etc/passwd", "data:image/png,x", ""] {
+            assert!(parse(&format!("{MIN}\n[pages]\nfavicon = \"{bad}\"\n")).is_err(), "{bad}");
+        }
+        let public = MIN.replace("[upstream]", "public_paths = [\"/public/\", \"/favicon.svg\"]\n[upstream]");
+        for ok in ["/favicon.svg", "/public/icon.png"] {
+            let c = parse(&format!("{public}\n[pages]\nfavicon = \"{ok}\"\n")).unwrap();
+            assert_eq!(c.pages.favicon.as_deref(), Some(ok));
+        }
+        for bad in ["/favicon.ico", "/private/icon.png", "/public/../x.png", "/public/i.png?v=1", "//example.com/i.png"]
+        {
+            assert!(parse(&format!("{public}\n[pages]\nfavicon = \"{bad}\"\n")).is_err(), "{bad}");
+        }
+    }
+
+    /// `pages.heading` is "Sign in to" and `pages.name` when only the name is set, "Sign in" when neither is, and
+    /// the file's line otherwise. There is no `pages.subheading` unless the file sets one.
+    #[test]
+    fn pages_heading() {
+        let c = parse(MIN).unwrap();
+        assert_eq!((c.pages.name.as_str(), c.pages.heading.as_str()), ("app.example.com", "Sign in"));
+        assert_eq!(c.pages.subheading, None);
+        let c = parse(&format!("{MIN}\n[pages]\nname = \"Foobar\"\n")).unwrap();
+        assert_eq!(c.pages.heading, "Sign in to Foobar");
+        let text =
+            format!("{MIN}\n[pages]\nname = \"Foobar\"\nheading = \"Welcome back\"\nsubheading = \"Staff only\"\n");
+        let c = parse(&text).unwrap();
+        assert_eq!((c.pages.name.as_str(), c.pages.heading.as_str()), ("Foobar", "Welcome back"));
+        assert_eq!(c.pages.subheading.as_deref(), Some("Staff only"));
     }
 
     #[test]
@@ -1569,7 +1722,11 @@ url = "memory://"
             ("otel.endpoint", "http://otel:4318"),
             ("otel.headers.Authorization", MASK),
             ("pages.name", "app.example.com"),
+            ("pages.heading", "Sign in"),
+            ("pages.subheading", NOT_SET),
+            ("pages.theme", "auto"),
             ("pages.logo", NOT_SET),
+            ("pages.favicon", NOT_SET),
             ("limits.header_bytes", "32768"),
             ("limits.header_timeout", "10s"),
             ("paths.static", "/auth/static"),

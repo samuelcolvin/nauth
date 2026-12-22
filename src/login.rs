@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Query, State};
+use axum::extract::{Query, RawQuery, State};
 use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -285,20 +285,42 @@ pub struct NextQuery {
     next: Option<String>,
 }
 
-/// `GET {paths.login}`: the sign-in page, or straight on when already signed in.
-pub async fn page(State(s): State<Shared>, Query(q): Query<NextQuery>, headers: HeaderMap) -> Response<Body> {
+/// The parameter [`logout`] adds to the sign-in page's address, and what the page says when it is there.
+const SIGNED_OUT: &str = "signed_out";
+const SIGNED_OUT_NOTICE: &str = "You have signed out.";
+
+/// What the sign-in page says for the query of its request: `SIGNED_OUT_NOTICE` when one of the parameters is
+/// named `signed_out`, whatever its value. Nothing from the query is ever in the text.
+pub fn notice(query: Option<&str>) -> Option<&'static str> {
+    let named = url::form_urlencoded::parse(query.unwrap_or("").as_bytes()).any(|(name, _)| name == SIGNED_OUT);
+    named.then_some(SIGNED_OUT_NOTICE)
+}
+
+/// `GET {paths.login}`: the sign-in page, or straight on when already signed in. After [`logout`] the page says
+/// that the person has signed out.
+pub async fn page(
+    State(s): State<Shared>,
+    Query(q): Query<NextQuery>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> Response<Body> {
     let next = safe_next(q.next.as_deref(), &s.config.paths);
     if let Some(k) = crate::headers::session_cookie(&headers)
         && s.auth.check(&k, crate::auth::Source::Cookie, "/", &http::Method::GET).await.is_some()
     {
         redirect(next)
     } else {
-        login_page(&s, next, None, StatusCode::OK)
+        let done = notice(raw.as_deref());
+        login_page(&s, next, done, done.is_some(), StatusCode::OK)
     }
 }
 
 /// The sign-in page, with a link for each configured provider and an optional message.
-fn login_page(s: &Shared, next: &str, message: Option<&str>, status: StatusCode) -> Response<Body> {
+///
+/// # Arguments
+/// * `message` - the notice above the buttons
+/// * `done` - whether the message reports something that worked (`role="status"`) and not a refusal (`alert`)
+fn login_page(s: &Shared, next: &str, message: Option<&str>, done: bool, status: StatusCode) -> Response<Body> {
     let providers: Vec<_> = [Method::Google, Method::Github]
         .into_iter()
         .filter(|m| provider(&s.config, *m).is_some())
@@ -308,7 +330,7 @@ fn login_page(s: &Shared, next: &str, message: Option<&str>, status: StatusCode)
         })
         .collect();
     let providers = minijinja::Value::from(minijinja::value::Serde(providers));
-    s.pages.page(status, "login.html", minijinja::context! { providers, message => message.unwrap_or("") })
+    s.pages.page(status, "login.html", minijinja::context! { providers, message => message.unwrap_or(""), done })
 }
 
 /// `GET {paths.login}/{google,github}`: redirects to the provider's authorization page.
@@ -336,20 +358,23 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
     let redirect_uri = s.config.site.url(&format!("{}/{}/callback", s.config.paths.login, method.slug()));
     let challenge = pkce_challenge(&st.verifier);
     let url = match method {
-        Method::Google => form_url(
-            &p.authorize_url,
-            &[
-                ("client_id", &p.client_id),
-                ("redirect_uri", &redirect_uri),
+        Method::Google => {
+            let mut params = vec![
+                ("client_id", p.client_id.as_str()),
+                ("redirect_uri", redirect_uri.as_str()),
                 ("response_type", "code"),
                 ("scope", "openid email profile"),
-                ("state", &st.state),
-                ("nonce", &st.nonce),
-                ("code_challenge", &challenge),
+                ("state", st.state.as_str()),
+                ("nonce", st.nonce.as_str()),
+                ("code_challenge", challenge.as_str()),
                 ("code_challenge_method", "S256"),
-                ("prompt", "select_account"),
-            ],
-        ),
+            ];
+            // without `prompt`, Google asks nothing of a person with one account who has signed in here before
+            if p.select_account {
+                params.push(("prompt", "select_account"));
+            }
+            form_url(&p.authorize_url, &params)
+        }
         Method::Github => form_url(
             &p.authorize_url,
             &[
@@ -407,7 +432,7 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
     }
     if let Some(e) = q.error {
         tracing::info!(provider = method.slug(), error = %e, "the provider refused the sign-in");
-        return login_page(s, &st.next, Some("Sign-in was cancelled."), StatusCode::OK);
+        return login_page(s, &st.next, Some("Sign-in was cancelled."), false, StatusCode::OK);
     }
     let Some(code) = q.code else { return bad("The provider sent no code.") };
     let redirect_uri = s.config.site.url(&format!("{}/{}/callback", s.config.paths.login, method.slug()));
@@ -617,7 +642,8 @@ async fn github(
     })
 }
 
-/// `POST {paths.logout}`: revokes the session in the cookie, deletes the cookie and shows the signed-out page.
+/// `POST {paths.logout}`: revokes the session in the cookie, deletes the cookie and redirects (303) to the sign-in
+/// page, which then says that the person has signed out.
 /// 403 unless the request comes from one of this site's own pages.
 pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Body> {
     if !same_origin(&headers, &s.config.site.origin) {
@@ -633,7 +659,9 @@ pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Bod
         }
         tracing::info!(user = %id.sub(), "signed out");
     }
-    let mut r = s.pages.page(StatusCode::OK, "signed_out.html", minijinja::context! {});
+    let mut r = redirect(&format!("{}?{SIGNED_OUT}", s.config.paths.login));
+    // 303, so that the browser follows the POST with a GET
+    *r.status_mut() = StatusCode::SEE_OTHER;
     r.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static(crate::auth::CLEAR_COOKIE));
     r
 }
@@ -646,6 +674,18 @@ pub fn shared_login(http: reqwest::Client) -> Arc<Login> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The notice needs a parameter named `signed_out`; the name in a value or in part of a name is not one.
+    #[test]
+    fn signed_out_notice() {
+        for yes in ["signed_out", "signed_out=", "signed_out=<script>", "next=%2F&signed_out", "signed%5Fout=1"] {
+            assert_eq!(notice(Some(yes)), Some("You have signed out."), "{yes}");
+        }
+        assert_eq!(notice(None), None);
+        for no in ["", "next=signed_out", "next=%2Fx%3Fsigned_out", "signed_out2", "xsigned_out=1", "Signed_Out"] {
+            assert_eq!(notice(Some(no)), None, "{no}");
+        }
+    }
 
     #[test]
     fn next_only_local_paths() {
