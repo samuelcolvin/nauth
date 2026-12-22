@@ -462,4 +462,15 @@ mod tests {
         assert!(!http_body::Body::is_end_stream(&full));
         assert_eq!(http_body::Body::size_hint(&full).exact(), Some(13));
     }
+
+    /// The size is each header's name and value plus 4 bytes, plus the path and query, and a request of exactly
+    /// `header_bytes` passes.
+    #[test]
+    fn header_size_limit_is_exact() {
+        let req = Request::builder().uri("/a?b=1").header("host", "x").header("x-pad", "abc").body(()).unwrap();
+        // host: 4 + 1 + 4, x-pad: 5 + 3 + 4, target: 6
+        assert!(check_framing(&req, 27).is_none());
+        let refused = check_framing(&req, 26).unwrap();
+        assert_eq!(refused.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+    }
 }

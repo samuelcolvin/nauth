@@ -36,6 +36,14 @@ fn runs_without_a_configuration_file() {
     assert!(err.contains("no configuration file"), "{err}");
     assert!(err.contains("http://localhost:8080"), "{err}");
     assert!(out.contains("configuration: ok (http://localhost:8080)"), "{out}");
+    // where nauth loads the system store itself it reports how many certificates it found
+    let certs = out.lines().find_map(|l| l.strip_prefix("certificates: ")).unwrap_or_else(|| panic!("{out}"));
+    if cfg!(all(unix, not(target_vendor = "apple"))) {
+        let count = certs.strip_suffix(" system certificates").unwrap_or_else(|| panic!("{out}"));
+        assert!(count.parse::<usize>().unwrap() > 0, "{out}");
+    } else {
+        assert_eq!(certs, "the operating system's certificate verifier");
+    }
     assert!(dir.path().join("nauth-store").is_dir());
     assert!(dir.path().join("nauth-store/.gitignore").is_file());
 

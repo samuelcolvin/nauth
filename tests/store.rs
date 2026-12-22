@@ -579,4 +579,35 @@ mod sweep {
         assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT + 1).await.unwrap().clients, 1);
         assert!(ops.client(&admin.record.client_id).await.unwrap().is_some(), "only registered clients");
     }
+
+    /// `run` first sweeps between 60 and 315 seconds after it starts, and returns when `stop` is cancelled.
+    /// The clock is paused, so the sleeps take no real time.
+    #[tokio::test(start_paused = true)]
+    async fn run_sweeps_on_a_timer_until_stopped() {
+        let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
+        let stale = Client {
+            client_id: format!(
+                "{}{}",
+                nauth::model::CLIENT_PREFIX,
+                ops.secrets.new_id(nauth::model::CLIENT_KIND).unwrap()
+            ),
+            kind: ClientKind::Dynamic,
+            name: "x".into(),
+            redirect_uris: vec![],
+            scopes: vec![],
+            secret_hash: None,
+            created: now() - UNUSED_CLIENT - 10,
+            last_token_expires: None,
+        };
+        let path = Client::path(&stale.client_id);
+        ops.store.create(&path, &stale).await.unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(run(ops.clone(), stop.clone()));
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        assert!(ops.store.get_fresh::<Client>(&path).await.unwrap().is_some(), "swept before the first minute");
+        tokio::time::sleep(Duration::from_secs(257)).await;
+        assert!(ops.store.get_fresh::<Client>(&path).await.unwrap().is_none(), "not swept");
+        stop.cancel();
+        task.await.unwrap();
+    }
 }
