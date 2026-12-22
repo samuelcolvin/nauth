@@ -119,7 +119,8 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
         && v.hd.as_deref().is_some_and(|hd| {
             // hd is Google's assertion of the Workspace; the email must also be in it
             let hd = hd.to_ascii_lowercase();
-            config.signup_domains.iter().any(|d| d.eq_ignore_ascii_case(&hd)) && email.ends_with(&format!("@{hd}"))
+            config.signup_domains.iter().any(|d| d.eq_ignore_ascii_case(&hd))
+                && email.strip_suffix(hd.as_str()).is_some_and(|local| local.ends_with('@'))
         });
     let may_create = match config.signup_mode {
         SignupMode::Invite => false,
@@ -149,7 +150,7 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
 /// Where to go after sign-in: `next` if it is a path on this site, otherwise `/`.
 /// Such a path has no scheme, no host, and no `//` or `/\` (which browsers read as another host), and is not one
 /// of nauth's own pages, apart from the OAuth consent step.
-pub fn safe_next(next: Option<&str>, paths: &crate::config::Paths) -> String {
+pub fn safe_next<'a>(next: Option<&'a str>, paths: &crate::config::Paths) -> &'a str {
     let ok = |n: &str| {
         let path = n.split(['?', '#']).next().unwrap_or("");
         n.starts_with('/')
@@ -160,7 +161,7 @@ pub fn safe_next(next: Option<&str>, paths: &crate::config::Paths) -> String {
             // nauth's own pages are not somewhere to come back to, except the OAuth consent step
             && (!paths.is_reserved(path) || path.strip_prefix(paths.oauth().as_str()) == Some("/authorize"))
     };
-    next.filter(|n| ok(n)).unwrap_or("/").to_string()
+    next.filter(|n| ok(n)).unwrap_or("/")
 }
 
 /// A request from this site's own pages: `Sec-Fetch-Site`, or `Origin` where a browser sends no fetch metadata.
@@ -179,11 +180,11 @@ pub fn cookie(name: &str, value: &str, max_age: i64) -> HeaderValue {
 }
 
 /// The value of the first cookie called `name`.
-fn read_cookie(h: &HeaderMap, name: &str) -> Option<String> {
+fn read_cookie<'a>(h: &'a HeaderMap, name: &str) -> Option<std::borrow::Cow<'a, str>> {
     h.get_all(header::COOKIE)
         .iter()
         .flat_map(crate::headers::cookie_pairs)
-        .find_map(|(k, v)| (k == name.as_bytes()).then(|| String::from_utf8_lossy(v).into_owned()))
+        .find_map(|(k, v)| (k == name.as_bytes()).then(|| String::from_utf8_lossy(v)))
 }
 
 /// A 302 to `to` with `Cache-Control: no-store`.
@@ -284,9 +285,9 @@ pub async fn page(State(s): State<Shared>, Query(q): Query<NextQuery>, headers: 
     if let Some(k) = crate::headers::session_cookie(&headers)
         && s.auth.check(&k, crate::auth::Source::Cookie, "/", &http::Method::GET).await.is_some()
     {
-        redirect(&next)
+        redirect(next)
     } else {
-        login_page(&s, &next, None, StatusCode::OK)
+        login_page(&s, next, None, StatusCode::OK)
     }
 }
 
@@ -313,8 +314,14 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
     let (Ok(state), Ok(nonce), Ok(verifier)) = (random_token(), random_token(), random_token()) else {
         return crate::server::plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
     };
-    let st =
-        SignInState { method, state, nonce, verifier, next: safe_next(next, &s.config.paths), exp: now() + SIGNIN_TTL };
+    let st = SignInState {
+        method,
+        state,
+        nonce,
+        verifier,
+        next: safe_next(next, &s.config.paths).to_string(),
+        exp: now() + SIGNIN_TTL,
+    };
     let Ok(sealed) =
         s.auth.ops.secrets.encrypt(Purpose::SignInState, SIGNIN_COOKIE, &serde_json::to_vec(&st).unwrap_or_default())
     else {

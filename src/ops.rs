@@ -284,11 +284,9 @@ impl Ops {
         cred.hash = self.secrets.hash_secret(kind.as_str(), &key.id, key.secret.as_str());
         cred.created = now();
         cred.expires = ttl.map(|t| cred.created.saturating_add(secs(t)));
-        // indexed under the user, the client and the refresh chain, so any of them can revoke it
-        let owners: Vec<String> =
-            cred.user_id.iter().chain(cred.client_id.iter()).chain(cred.family.iter()).cloned().collect();
         self.store.create(&key.path(), &cred).await?;
-        for o in &owners {
+        // indexed under the user, the client and the refresh chain, so any of them can revoke it
+        for o in cred.user_id.iter().chain(cred.client_id.iter()).chain(cred.family.iter()) {
             self.store.create_marker(&index_path(o, kind, &key.id)).await?;
         }
         Ok(key)

@@ -5,6 +5,7 @@
 //! is forwarded with an identity JWT. Without one, a public path is forwarded anonymously, a browser navigation
 //! is redirected to the login page, and anything else gets a 401.
 
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -146,7 +147,13 @@ impl Auth {
                 let client_id = cred.client_id.clone()?;
                 // the client must still exist: deleting it ends its tokens
                 self.ops.client(&client_id).await.ok()??;
-                Some(Identity { user, client_id, via: Via::Oauth, link: None, scopes: cred.scopes.clone() })
+                Some(Identity {
+                    user,
+                    client_id: client_id.into(),
+                    via: Via::Oauth,
+                    link: None,
+                    scopes: cred.scopes.clone(),
+                })
             }
             _ => None,
         }
@@ -176,8 +183,8 @@ impl Auth {
         let path = req.uri().path().to_string();
         let (query, auth_params) = headers::split_auth_param(req.uri().query());
         let path_and_query = match &query {
-            Some(q) => format!("{path}?{q}"),
-            None => path.clone(),
+            Some(q) => Cow::Owned(format!("{path}?{q}")),
+            None => Cow::Borrowed(path.as_str()),
         };
         let bearer = bearer(req.headers()).map(str::to_string);
         if auth_params.len() > 1 {
@@ -187,7 +194,7 @@ impl Auth {
             // RFC 6750 section 2: one method per request
             return plain(StatusCode::BAD_REQUEST, "bad request: both an Authorization header and an auth parameter");
         }
-        let cookie = headers::session_cookie(req.headers());
+        let cookie = headers::session_cookie(req.headers()).map(Cow::into_owned);
         let presented = match (bearer, auth_params.into_iter().next(), cookie) {
             (Some(b), _, _) => Some((b, Source::Bearer)),
             (None, Some(a), _) => Some((a, Source::Query)),
@@ -203,7 +210,7 @@ impl Auth {
                     tracing::info!(client = %id.client_id, "a scoped token was refused by the proxy");
                     return unauthorized(app, Some("invalid_token"));
                 }
-                Some(id) => return self.forward(app, req, peer, path_and_query, &path, key, source, id).await,
+                Some(id) => return self.forward(app, req, peer, &path_and_query, &path, key, source, id).await,
                 // a stale session is treated as no session (and cleared), so an old cookie does not break
                 // public pages or stop a browser being sent to sign in
                 None if source == Source::Cookie => clear_cookie = true,
@@ -211,7 +218,7 @@ impl Auth {
             }
         }
         let mut resp = if app.config.is_public(&path) {
-            crate::server::forward(app, req, peer, path_and_query, None, None).await
+            crate::server::forward(app, req, peer, &path_and_query, None, None).await
         } else if is_navigation(&req) {
             redirect_to_login(app, &path_and_query)
         } else {
@@ -243,7 +250,7 @@ impl Auth {
         app: &App,
         req: Request<Body>,
         peer: SocketAddr,
-        path_and_query: String,
+        path_and_query: &str,
         path: &str,
         key: String,
         source: Source,
@@ -297,8 +304,10 @@ impl Auth {
 /// Whether `Cache-Control` lets a shared cache store the response: it has neither `private` nor `no-store`.
 fn shared_cacheable(h: &HeaderMap) -> bool {
     !h.get_all(header::CACHE_CONTROL).iter().flat_map(|v| v.as_bytes().split(|b| *b == b',')).any(|d| {
-        let d = d.trim_ascii().to_ascii_lowercase();
-        d == b"no-store" || d == b"private" || d.starts_with(b"private=")
+        let d = d.trim_ascii();
+        d.eq_ignore_ascii_case(b"no-store")
+            || d.eq_ignore_ascii_case(b"private")
+            || d.get(..8).is_some_and(|start| start.eq_ignore_ascii_case(b"private="))
     })
 }
 
@@ -335,10 +344,10 @@ pub fn redirect_to_login(app: &App, next: &str) -> Response<Body> {
 pub fn unauthorized(app: &App, error: Option<&str>) -> Response<Body> {
     let mut r = plain(StatusCode::UNAUTHORIZED, "unauthorized");
     let metadata = app.config.site.url("/.well-known/oauth-protected-resource");
-    let mut challenge = format!("Bearer resource_metadata=\"{metadata}\"");
-    if let Some(e) = error {
-        challenge = format!("{challenge}, error=\"{e}\"");
-    }
+    let challenge = match error {
+        Some(e) => format!("Bearer resource_metadata=\"{metadata}\", error=\"{e}\""),
+        None => format!("Bearer resource_metadata=\"{metadata}\""),
+    };
     if let Ok(v) = HeaderValue::from_str(&challenge) {
         r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
     }

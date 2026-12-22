@@ -40,7 +40,7 @@ pub struct Outgoing<'a> {
     pub proto: &'a str,
     pub host: &'a str,
     /// the path and query to send: normalised, `auth` removed
-    pub path_and_query: String,
+    pub path_and_query: &'a str,
     pub jwt: Option<String>,
     pub traceparent: Option<String>,
     pub recheck: Option<Recheck>,
@@ -75,14 +75,14 @@ impl Proxy {
     /// Returns 503 when no target is healthy, 504 when the upstream does not answer in time and 502 when the
     /// request fails.
     pub async fn forward(&self, mut req: Request<Body>, out: Outgoing<'_>) -> Response<Body> {
-        let Some(authority) = self.upstreams.pick() else {
+        let Some((host, port)) = self.upstreams.pick() else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "no upstream is available\n");
         };
         let websocket = headers::is_websocket_upgrade(req.method(), req.headers());
         let client_upgrade = websocket.then(|| hyper::upgrade::on(&mut req));
         let slot = req.extensions().get::<crate::server::PermitSlot>().cloned();
 
-        let uri: Uri = match format!("http://{authority}{}", out.path_and_query).parse() {
+        let uri: Uri = match format!("http://{host}:{port}{}", out.path_and_query).parse() {
             Ok(u) => u,
             Err(_) => return error(StatusCode::BAD_REQUEST, "bad request target\n"),
         };

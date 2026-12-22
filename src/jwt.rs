@@ -67,7 +67,8 @@ pub fn verify(token: &str, n: &str, e: &str, expect: &Expect<'_>, now: i64) -> R
     let key = |v: &str| B64.decode(v).map_err(|_| "the key is not base64url".to_string());
     let sig = B64.decode(s).map_err(|_| "the signature is not base64url")?;
     RsaPublicKeyComponents { n: key(n)?, e: key(e)? }
-        .verify(&RSA_PKCS1_2048_8192_SHA256, format!("{h}.{p}").as_bytes(), &sig)
+        // what was signed is the token up to its second dot
+        .verify(&RSA_PKCS1_2048_8192_SHA256, &token.as_bytes()[..h.len() + 1 + p.len()], &sig)
         .map_err(|_| "the signature does not verify")?;
     let claims: Value = json(p, "payload")?;
     let exp = claims["exp"].as_i64().ok_or("no exp")?;

@@ -149,8 +149,8 @@ fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Bo
 /// [`crate::auth::Auth::proxy`]. The JWKS is served whatever the host, because a subprocess fetches it from
 /// nauth's loopback address.
 async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response<Body> {
-    let path = req.uri().path().to_string();
-    if let Err(e) = crate::path::check(&path) {
+    let path = req.uri().path();
+    if let Err(e) = crate::path::check(path) {
         return plain(StatusCode::BAD_REQUEST, &format!("bad request: {e}"));
     }
     let host_ok = requested_host(&req).is_some_and(|h| h.eq_ignore_ascii_case(&app.config.site.host));
@@ -159,7 +159,7 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
     if !host_ok && !jwks {
         return plain(StatusCode::BAD_REQUEST, "bad request: unknown host");
     }
-    if app.config.paths.is_reserved(&path) {
+    if app.config.paths.is_reserved(path) {
         // nauth's own endpoints take small bodies (`endpoints::BODY_LIMIT`), most of them from callers with no
         // credential, so the whole body must arrive within the header timeout
         let deadline = Box::pin(tokio::time::sleep(app.config.limits.header_timeout));
@@ -185,7 +185,7 @@ pub async fn forward(
     app: &App,
     req: Request<Body>,
     peer: SocketAddr,
-    path_and_query: String,
+    path_and_query: &str,
     jwt: Option<String>,
     recheck: Option<crate::proxy::Recheck>,
 ) -> Response<Body> {

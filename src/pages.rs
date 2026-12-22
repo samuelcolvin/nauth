@@ -41,8 +41,8 @@ pub struct Pages {
     login_path: String,
     static_path: String,
     oauth_path: String,
-    css: String,
-    theme: String,
+    css: bytes::Bytes,
+    theme: bytes::Bytes,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,8 +87,8 @@ impl Pages {
             login_path: paths.login.clone(),
             static_path: paths.static_files.clone(),
             oauth_path: paths.oauth(),
-            css,
-            theme: format!(":root {{ --accent: {}; }}\n", config.accent),
+            css: css.into(),
+            theme: format!(":root {{ --accent: {}; }}\n", config.accent).into(),
         };
         let providers = minijinja::Value::from(minijinja::value::Serde(Vec::<Provider>::new()));
         pages.render("login.html", minijinja::context! { providers, message => "" })?;
@@ -105,11 +105,11 @@ impl Pages {
     /// login, static and OAuth paths.
     fn render(&self, name: &str, ctx: minijinja::Value) -> Result<String, PagesError> {
         let base = minijinja::context! {
-            site_name => self.site_name.clone(),
-            logo => self.logo.clone(),
-            login_path => self.login_path.clone(),
-            static_path => self.static_path.clone(),
-            oauth_path => self.oauth_path.clone(),
+            site_name => self.site_name.as_str(),
+            logo => self.logo.as_deref(),
+            login_path => self.login_path.as_str(),
+            static_path => self.static_path.as_str(),
+            oauth_path => self.oauth_path.as_str(),
         };
         let t = self.env.get_template(name).map_err(|e| PagesError(e.to_string()))?;
         t.render(minijinja::context! { ..base, ..ctx }).map_err(|e| PagesError(format!("{name}: {e}")))
@@ -134,13 +134,14 @@ impl Pages {
     /// A file under `paths.static`: the two stylesheets and the script.
     pub fn stylesheet(&self, name: &str) -> Option<Response<Body>> {
         let found = match name {
-            "nauth.css" => Some((self.css.clone(), "text/css; charset=utf-8")),
-            "theme.css" => Some((self.theme.clone(), "text/css; charset=utf-8")),
-            "nauth.js" => Some((SCRIPT.to_string(), "text/javascript; charset=utf-8")),
+            // cloning the stored bytes copies a pointer, not the text
+            "nauth.css" => Some((Body::from(self.css.clone()), "text/css; charset=utf-8")),
+            "theme.css" => Some((Body::from(self.theme.clone()), "text/css; charset=utf-8")),
+            "nauth.js" => Some((Body::from(SCRIPT), "text/javascript; charset=utf-8")),
             _ => None,
         };
         found.map(|(body, kind)| {
-            let mut r = Response::new(Body::from(body));
+            let mut r = Response::new(body);
             let h = r.headers_mut();
             h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));

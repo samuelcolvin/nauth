@@ -213,6 +213,12 @@ function).
 This applies even more strongly to long `if cond { ... } else if cond2 { ... } ... else { ... }` chains — keep them as
 a single expression yielding a value, rather than scattering `return` statements through each branch.
 
+Avoid unnecessary allocations: return `&str` or `Cow<str>` where the caller does not need a `String`, and do not
+`clone`, `to_string` or `format!` a value only to read it.
+Never do this at the expense of safety or readability.
+Keep the copy when avoiding it would weaken a security rule above, or would need lifetimes and types that make the
+code harder to follow.
+
 ## Writing
 
 Use the `/writing-style` skill, if it exists, before writing docstrings, comments, README text, commit messages or
