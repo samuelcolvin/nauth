@@ -74,7 +74,7 @@ async fn keys_never_logged() {
     let logs = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("request"), "nothing was captured: {logs}");
     for k in [&token, &link, &session, &bad] {
-        let secret = k.rsplit('.').next().unwrap();
+        let secret = &k[k.len() - nauth::keys::SECRET_LEN..];
         assert!(!logs.contains(secret), "a key's secret was logged");
     }
     assert!(!logs.contains("auth=nauth_link_"), "a link URL was logged");

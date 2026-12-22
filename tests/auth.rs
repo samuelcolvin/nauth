@@ -112,18 +112,18 @@ async fn bad_credentials_refused_everywhere() {
     let n = nauth_private(up, "").await;
     user(&n, "ada@example.com").await;
     let good = token(&n, "ada@example.com").await;
-    let (id, secret) = good.strip_prefix("nauth_token_").unwrap().split_once('.').unwrap();
+    let (id, secret) = good.strip_prefix("nauth_token_").unwrap().split_at(nauth::keys::ID_LEN);
     let mut flipped = secret.to_string();
     let last = if flipped.ends_with('A') { "Q" } else { "A" };
     flipped.replace_range(flipped.len() - 1.., last);
-    let wrong_secret = format!("nauth_token_{id}.{}", "B".repeat(42) + "A");
+    let wrong_secret = format!("nauth_token_{id}{}", "B".repeat(42) + "A");
     // issued by this secret but never stored, and one this secret did not issue
     let unknown = nauth::keys::Key::generate(Kind::Token, &n.ops().secrets).unwrap().reveal().to_string();
     let forged = nauth::keys::Key::generate(Kind::Token, &nauth::crypto::Secrets::new(&"x".repeat(40)).unwrap())
         .unwrap()
         .reveal()
         .to_string();
-    let as_session = format!("nauth_session_{id}.{secret}");
+    let as_session = format!("nauth_session_{id}{secret}");
     for bad in ["garbage", "nauth_token_x.y", &wrong_secret, &unknown, &forged, &as_session, &format!("{good}x")] {
         for path in ["/private", "/public/x"] {
             let r = get(&n, path, Some(bad)).await;
@@ -304,9 +304,7 @@ async fn store_shared_by_two_instances() {
 
 /// `nauth::keys`: credential ids and parsing.
 mod keys {
-    use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-    use nauth::crypto::{ID_BYTES, Secrets};
+    use nauth::crypto::Secrets;
     use nauth::keys::*;
 
     fn secrets() -> Secrets {
@@ -317,12 +315,25 @@ mod keys {
     fn ids() {
         let s = secrets();
         let id = s.new_id("token").unwrap();
-        assert_eq!(id.len(), ID_LEN);
+        assert_eq!((id.len(), ID_LEN), (32, 32));
         assert!(valid_id(&id));
         assert_ne!(id, s.new_id("token").unwrap());
+        // letters and digits only, in the random part and in the tag
+        for _ in 0..50 {
+            let id = s.new_id("token").unwrap();
+            assert!(id.bytes().all(|b| b.is_ascii_alphanumeric()), "{id}");
+        }
+        let punctuated = [format!("{}-", &id[1..]), format!("_{}", &id[1..]), format!("{}.{}", &id[..15], &id[16..])];
         for bad in ["", "abc", &id[1..], &format!("{id}A"), &id.replace(|_| true, "/"), "../../../../etc/passwd.."] {
             assert!(!valid_id(bad), "{bad}");
         }
+        for bad in &punctuated {
+            assert!(!valid_id(bad) && !s.id_issued("token", bad), "{bad}");
+        }
+        // a character that is not ASCII, at the place where the id is split
+        let wide = format!("{}é{}", &id[..20], &id[22..]);
+        assert_eq!(wide.len(), ID_LEN);
+        assert!(!valid_id(&wide) && !s.id_issued("token", &wide));
         assert_eq!(random_id().unwrap().len(), 22);
     }
 
@@ -340,12 +351,10 @@ mod keys {
             assert!(!s.id_issued("token", std::str::from_utf8(&b).unwrap()), "changed at {i}");
         }
         assert!(!s.id_issued("token", &random_id().unwrap()), "an untagged id");
-        // two tag bytes changed by the same bits, which an XOR of the differences would miss
-        let mut raw = B64.decode(&id).unwrap();
-        raw[ID_BYTES - 1] ^= 1;
-        raw[ID_BYTES - 2] ^= 1;
-        assert!(!s.id_issued("token", &B64.encode(&raw)));
-        assert!(!s.id_issued("token", "not base64!"));
+        // the random part and the tag of two ids, exchanged
+        let other = s.new_id("token").unwrap();
+        assert!(!s.id_issued("token", &format!("{}{}", &id[..21], &other[21..])));
+        assert!(!s.id_issued("token", "not an id!"));
     }
 
     #[test]
@@ -363,7 +372,11 @@ mod keys {
         for kind in Kind::ALL {
             let k = Key::generate(kind, &s).unwrap();
             let shown = k.reveal();
-            assert!(shown.starts_with(&format!("nauth_{kind}_")));
+            assert_eq!(shown.as_str(), format!("nauth_{kind}_{}{}", k.id, k.secret.as_str()));
+            // the kind's separators are the only characters that are not letters or digits
+            let rest = &shown[format!("nauth_{kind}_").len()..];
+            assert_eq!(rest.len(), ID_LEN + SECRET_LEN);
+            assert!(rest.bytes().all(|b| b.is_ascii_alphanumeric()), "{rest}");
             let p = Key::parse(&shown).unwrap();
             assert_eq!(p, k);
             assert!(s.id_issued(kind.as_str(), &p.id));
@@ -380,7 +393,9 @@ mod keys {
             "nauth_".into(),
             good.replace("nauth_token_", "nauth_bogus_"),
             good.replace("nauth_", "nouth_"),
-            good.replace('.', "_"),
+            // nothing separates the id from the secret
+            format!("{}.{}", &good[..good.len() - SECRET_LEN], &good[good.len() - SECRET_LEN..]),
+            format!("{}.{}", &good[..good.len() - SECRET_LEN], &good[good.len() - SECRET_LEN + 1..]),
             format!("{good}x"),
             good[..good.len() - 1].to_string(),
             format!(" {good}"),
@@ -401,7 +416,7 @@ mod keys {
             assert!(k.secret.bytes().all(|b| b.is_ascii_alphanumeric()), "{}", k.secret.as_str());
         }
         let k = Key::generate(Kind::Token, &s).unwrap();
-        let with = |c: &str| format!("nauth_token_{}.{c}{}", k.id, &k.secret[1..]);
+        let with = |c: &str| format!("nauth_token_{}{c}{}", k.id, &k.secret[1..]);
         assert!(Key::parse(&with("a")).is_some());
         for bad in ["-", "_", "=", ".", "+", "/", " ", "é", "%"] {
             assert!(Key::parse(&with(bad)).is_none(), "{bad:?}");
