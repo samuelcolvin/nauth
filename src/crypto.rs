@@ -28,10 +28,11 @@ pub struct Secrets {
     id_tag: hmac::Key,
 }
 
-/// An id nauth issues for something it later looks up from a request: 16 random bytes, then 8 bytes of tag.
-const ID_RANDOM: usize = 16;
-const ID_TAG: usize = 8;
-pub const ID_BYTES: usize = ID_RANDOM + ID_TAG;
+/// An id nauth issues for something it later looks up from a request: 21 random letters and digits, which is
+/// 125 bits, then 11 letters and digits of tag.
+const ID_RANDOM: usize = 21;
+const ID_TAG: usize = 11;
+pub const ID_LEN: usize = ID_RANDOM + ID_TAG;
 
 impl std::fmt::Debug for Secrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -105,36 +106,37 @@ impl Secrets {
         hmac::verify(&self.hash, format!("{kind}:{id}:{secret}").as_bytes(), &stored).is_ok()
     }
 
-    /// The first 8 bytes of `HMAC-SHA-256(id_tag_key, kind || 0 || random)`.
-    fn tag(&self, kind: &str, random: &[u8]) -> [u8; ID_TAG] {
+    /// The first 8 bytes of `HMAC-SHA-256(id_tag_key, kind || 0 || random)`, as 11 letters and digits
+    /// ([`base62`]).
+    fn tag(&self, kind: &str, random: &str) -> [u8; ID_TAG] {
         let mut msg = Vec::with_capacity(kind.len() + 1 + random.len());
         msg.extend_from_slice(kind.as_bytes());
         msg.push(0);
-        msg.extend_from_slice(random);
+        msg.extend_from_slice(random.as_bytes());
         let full = hmac::sign(&self.id_tag, &msg);
-        let mut tag = [0u8; ID_TAG];
-        tag.copy_from_slice(&full.as_ref()[..ID_TAG]);
-        tag
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&full.as_ref()[..8]);
+        base62(u64::from_be_bytes(first))
     }
 
-    /// A new id for a `kind` of record: random bytes and a tag only this secret can make, base64url.
+    /// A new id for a `kind` of record: random letters and digits, then a tag only this secret can make.
     pub fn new_id(&self, kind: &str) -> Result<String, CryptoError> {
-        let random = random_bytes::<ID_RANDOM>()?;
-        let mut id = random.to_vec();
-        id.extend_from_slice(&self.tag(kind, &random));
-        Ok(B64.encode(id))
+        let mut id = random_alphanumeric(ID_RANDOM)?;
+        let tag = self.tag(kind, &id);
+        id.extend(tag.iter().map(|b| char::from(*b)));
+        Ok(id)
     }
 
     /// Whether this secret issued `id` for `kind`. Checked before the store is read, so an id nauth did not
     /// issue costs no request to the store.
     pub fn id_issued(&self, kind: &str, id: &str) -> bool {
-        let Ok(raw) = B64.decode(id) else { return false };
-        if raw.len() != ID_BYTES || B64.encode(&raw) != id {
+        // all ASCII, so the split below is between characters
+        if id.len() != ID_LEN || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return false;
         }
-        let (random, tag) = raw.split_at(ID_RANDOM);
+        let (random, tag) = id.split_at(ID_RANDOM);
         // constant time, like every other comparison against a secret
-        self.tag(kind, random).iter().zip(tag).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+        constant_time::verify_slices_are_equal(&self.tag(kind, random), tag.as_bytes()).is_ok()
     }
 
     /// The email index key: an HMAC, so the store does not list email addresses in object names.
@@ -197,9 +199,54 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N], CryptoError> {
     Ok(b)
 }
 
-/// 32 random bytes, base64url: for `state`, `nonce` and PKCE verifiers.
+/// The length of [`random_token`]. 43 letters and digits hold 256 bits, as 43 base64url characters do.
+pub const TOKEN_LEN: usize = 43;
+
+const ALPHANUMERIC: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// The letter or digit for one random byte, or `None` for a byte to skip. 248 is the largest multiple of 62
+/// that a byte can hold, so each of the 62 characters has four bytes below it; a byte from 248 up would make
+/// the first eight characters more likely than the rest.
+fn alphanumeric(byte: u8) -> Option<char> {
+    (byte < 248).then(|| char::from(ALPHANUMERIC[usize::from(byte % 62)]))
+}
+
+/// `n` as 11 letters and digits, the most significant first. 62^11 is more than 2^64, so every `n` fits and
+/// two different `n` give different text.
+fn base62(mut n: u64) -> [u8; ID_TAG] {
+    let mut out = [b'A'; ID_TAG];
+    for c in out.iter_mut().rev() {
+        *c = ALPHANUMERIC[usize::try_from(n % 62).unwrap_or(0)];
+        n /= 62;
+    }
+    out
+}
+
+/// Appends the letter or digit of each of `bytes` that has one to `out`, and stops when `out` has `len`
+/// characters.
+fn push_alphanumeric(out: &mut String, len: usize, bytes: &[u8]) {
+    out.extend(bytes.iter().filter_map(|b| alphanumeric(*b)).take(len - out.len()));
+}
+
+/// `len` random letters and digits, for a `len` of at most 62.
+fn random_alphanumeric(len: usize) -> Result<String, CryptoError> {
+    let mut out = String::with_capacity(len);
+    // 64 bytes give 62 characters on average, so the first round is nearly always enough. A source that has not
+    // given `len` usable bytes in four rounds is broken, and an error is better than waiting on it for ever.
+    for _ in 0..4 {
+        let bytes = Zeroizing::new(random_bytes::<64>()?);
+        push_alphanumeric(&mut out, len, bytes.as_slice());
+        if out.len() == len {
+            return Ok(out);
+        }
+    }
+    Err(CryptoError::Random)
+}
+
+/// [`TOKEN_LEN`] random letters and digits: `NAUTH_SECRET`, the secret of a key, and the `state`, `nonce` and
+/// PKCE verifier of a sign-in. No other character, so that a terminal selects the whole of it as one word.
 pub fn random_token() -> Result<String, CryptoError> {
-    Ok(B64.encode(random_bytes::<32>()?))
+    random_alphanumeric(TOKEN_LEN)
 }
 
 /// The PKCE `S256` challenge for a verifier (RFC 7636 section 4.2).
@@ -211,4 +258,53 @@ pub fn pkce_challenge(verifier: &str) -> String {
 /// Constant-time equality for two strings of public length.
 pub fn eq(a: &str, b: &str) -> bool {
     constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every character is as likely as the others: each has exactly four of the 256 bytes.
+    #[test]
+    fn bytes_to_letters_and_digits() {
+        let mut bytes_of = std::collections::BTreeMap::new();
+        for byte in 0..=u8::MAX {
+            match alphanumeric(byte) {
+                Some(c) => *bytes_of.entry(c).or_insert(0) += 1,
+                None => assert!(byte >= 248, "{byte}"),
+            }
+        }
+        assert_eq!(bytes_of.len(), 62);
+        assert!(bytes_of.keys().all(char::is_ascii_alphanumeric));
+        assert!(bytes_of.values().all(|n| *n == 4), "{bytes_of:?}");
+        assert_eq!(
+            (alphanumeric(0), alphanumeric(61), alphanumeric(62), alphanumeric(247)),
+            (Some('A'), Some('9'), Some('A'), Some('9'))
+        );
+    }
+
+    /// Characters are taken over several rounds of bytes, skipping the bytes with none, and never past `len`.
+    #[test]
+    fn letters_and_digits_up_to_a_length() {
+        let mut out = String::new();
+        push_alphanumeric(&mut out, 5, &[0, 255, 1, 250]);
+        assert_eq!(out, "AB");
+        push_alphanumeric(&mut out, 5, &[2, 3, 4, 5, 6]);
+        assert_eq!(out, "ABCDE");
+        push_alphanumeric(&mut out, 5, &[7]);
+        assert_eq!(out, "ABCDE");
+    }
+
+    #[test]
+    fn numbers_as_letters_and_digits() {
+        for (n, want) in [
+            (0, "AAAAAAAAAAA"),
+            (61, "AAAAAAAAAA9"),
+            (62, "AAAAAAAAABA"),
+            (62 * 62 + 5, "AAAAAAAABAF"),
+            (u64::MAX, "V8qRkBGKRiP"),
+        ] {
+            assert_eq!(std::str::from_utf8(&base62(n)), Ok(want), "{n}");
+        }
+    }
 }

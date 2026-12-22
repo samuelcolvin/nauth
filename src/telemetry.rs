@@ -2,8 +2,9 @@
 //!
 //! A `tracing` event such as `tracing::info!` is exported as a zero-duration span, a child of the current span
 //! when there is one. That is how the `logfire` crate handles events.
-//! [`init`] prints spans and events to the console, sends them to Logfire when a token is configured, and
-//! exports them to an OTLP collector when `[otel]` or `OTEL_EXPORTER_OTLP_ENDPOINT` names one.
+//! [`init`] sends spans and events to Logfire when a token is configured, and exports them to an OTLP collector
+//! when `[otel]` or `OTEL_EXPORTER_OTLP_ENDPOINT` names one. With neither they go nowhere: nothing is printed
+//! to the terminal.
 //! [`continue_trace`] and [`traceparent`] read and write the W3C `traceparent` header.
 
 use std::collections::HashMap;
@@ -32,9 +33,9 @@ impl Telemetry {
     }
 }
 
-/// Sets up the span exporters, and the console output when `console` is set. Called once: `nauth serve` prints
-/// spans and events to the console, and `nauth check` does not, because it prints its own report.
-pub fn init(config: &Config, console: bool) -> Result<Telemetry, TelemetryError> {
+/// Sets up the span exporters: Logfire with a token, an OTLP collector with an endpoint, and neither otherwise.
+/// Called once. The spans are recorded in every case, because the `traceparent` sent to the upstream names one.
+pub fn init(config: &Config) -> Result<Telemetry, TelemetryError> {
     // The endpoint comes from [otel] or OTEL_EXPORTER_OTLP_ENDPOINT: the crate does not read the latter.
     let otel_endpoint = config
         .otel
@@ -48,9 +49,7 @@ pub fn init(config: &Config, console: bool) -> Result<Telemetry, TelemetryError>
         .with_service_name("nauth")
         .with_service_version(env!("CARGO_PKG_VERSION"))
         .with_install_panic_handler(true)
-        .with_console(
-            console.then(|| logfire::config::ConsoleOptions::default().with_min_log_level(tracing::Level::INFO)),
-        )
+        .with_console(None)
         // explicit, so no LOGFIRE_* variable decides it
         .send_to_logfire(config.logfire_token.is_some());
     if let Some(token) = &config.logfire_token {

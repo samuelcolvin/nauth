@@ -759,8 +759,8 @@ async fn token_endpoint_client_authentication() {
     let refresh = refresh_token_for(&n, &public).await;
 
     // a refresh token with the right id and a wrong secret is not one
-    let (id, _) = refresh.rsplit_once('.').unwrap();
-    let wrong = format!("{id}.{}", B64.encode([7u8; 32]));
+    let (id, _) = refresh.split_at(refresh.len() - nauth::keys::SECRET_LEN);
+    let wrong = format!("{id}{}", "B".repeat(nauth::keys::SECRET_LEN));
     let (status, v) =
         token(&n, &[("grant_type", "refresh_token"), ("client_id", &public), ("refresh_token", &wrong)]).await;
     assert_eq!((status, v["error"].as_str()), (400, Some("invalid_grant")));

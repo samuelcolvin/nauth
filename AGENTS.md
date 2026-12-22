@@ -94,7 +94,7 @@ writes (`Store::create`, `Store::update`, `Store::consume`), and `Store::get` ma
 `lifetimes.cache` old.
 Code that must see the current record uses `Store::get_fresh`.
 
-Every credential has the form `nauth_<kind>_<id>.<secret>` (`keys`).
+Every credential has the form `nauth_<kind>_<id><secret>` (`keys`): 32 letters and digits of id, then 43 of secret.
 The store holds an HMAC of the secret, never the secret, and every key in `crypto::Secrets` is derived from
 `NAUTH_SECRET`.
 An id carries a tag that only this `NAUTH_SECRET` can make, so an id nauth did not issue is refused without reading
@@ -105,6 +105,7 @@ The CLI and the admin API both call it, so a new operation goes there and not in
 
 Configuration is `nauth.toml` for settings and `NAUTH_*` environment variables for secrets (`config`).
 The TOML structs refuse unknown keys.
+The file is optional: every setting has a default, and `--site-url` and `--store` replace `site.url` and `store.url`.
 
 ## Tests
 

@@ -124,7 +124,10 @@ The upstream cannot set a cookie named `__Host-nauth*`, nor one with no name who
 | `Authorization: Bearer`  | OAuth access token | the OAuth flow (MCP clients)            |
 | `?auth=` query parameter | temporary link     | `nauth links create`, or the admin API  |
 
-Every key has the form `nauth_<kind>_<id>.<secret>`.
+Every key has the form `nauth_<kind>_<id><secret>`.
+After the kind a key is 75 letters and digits: the id is the first 32, and the secret is the other 43, which is 256
+random bits.
+`nauth secret` prints a value of the same form as the secret.
 The store holds the record at `cred/<kind>/<id>.json` with an HMAC of the secret, keyed from `NAUTH_SECRET`.
 Someone who can read the store gets no usable key.
 Someone who can write it cannot make a key, nor publish a signing key (the JWKS is made from the private keys, which
@@ -250,6 +253,7 @@ nauth removes the parameter before forwarding, and its responses carry `Referrer
 ## Configuration
 
 Settings go in `nauth.toml`, which holds no secret and can be committed.
+The file is optional: see [Running without a file](#running-without-a-file).
 [`examples/nauth.full.toml`](examples/nauth.full.toml) has every setting with a comment on each.
 The main ones:
 
@@ -305,6 +309,50 @@ A template in `pages.dir` gets `paths.static` as `{{ static_path }}`, `paths.log
 OAuth prefix as `{{ oauth_path }}`.
 The only other endpoints are under `/.well-known/`, and those are fixed: `jwks.json` and the two OAuth discovery
 documents.
+
+### Running without a file
+
+`nauth.toml` is optional.
+Without `-c` or `NAUTH_CONFIG`, nauth reads `nauth.toml` from the working directory if there is one.
+If there is none, every setting has its default, and `serve` takes the upstream from the command line:
+
+```bash
+export NAUTH_SECRET=$(nauth secret)
+nauth users add ada@example.com
+nauth tokens create ada@example.com --name laptop
+nauth serve -- uv run server.py              # on 0.0.0.0:8080
+```
+
+A file named with `-c` or `NAUTH_CONFIG` must exist.
+
+`serve` also starts without `NAUTH_SECRET`: it generates one and prints it once on stderr, on the line after a
+warning.
+Set that value as `NAUTH_SECRET` for the next run and for the other commands, which do not generate one.
+A run with another secret cannot read the signing keys in the store and stops with an error, and no key made
+under the first secret is valid under it.
+The warning is not sent to the traces, but anything that collects nauth's stderr gets the secret, so set
+`NAUTH_SECRET` yourself in a deployment.
+
+Two of the defaults suit only a single machine:
+
+- `site.url` is `http://localhost:<port>`, with the port nauth listens on.
+  nauth answers no request whose `Host` is anything else, so a site with another name must set it.
+- `store.url` is the directory `nauth-store` beside the configuration file, or in the working directory when
+  there is no file.
+  It is a `file://` store, for one instance, and the commands must run in the same directory to read it.
+  nauth writes a `.gitignore` into every `file://` store that ignores the whole directory, so a store inside a
+  repository is not committed.
+
+`--site-url` and `--store` set the two on the command line, for every command, in place of the file's values:
+
+```bash
+nauth --site-url https://app.example.com --store s3://my-bucket/nauth serve -- uv run server.py
+```
+
+A relative directory in `--store`, such as `file://data`, is under the working directory.
+`serve` and `check` print `site.url` and `store.url` at the start, whether or not anything set them.
+The commands other than `serve` do not see `serve`'s `--port` or `--listen`, so after `serve --port 9000` with no
+`site.url`, give `links create` the `--site-url` for its link to have the right port.
 
 Secrets come from `NAUTH_*` environment variables, or from `--env-file`, which may hold only `NAUTH_*` keys.
 The env file has `KEY=value` lines and `#` comments.

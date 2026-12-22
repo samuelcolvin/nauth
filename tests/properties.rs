@@ -276,10 +276,17 @@ proptest! {
     }
 
     #[test]
-    fn keys_parse_only_their_own_format(s in "nauth_(token|session|access|refresh|link|secret|x)_[A-Za-z0-9_=.-]{20,50}") {
+    fn keys_parse_only_their_own_format(
+        s in "nauth_(token|session|access|refresh|link|secret|x)_[A-Za-z0-9]{72,76}[A-Za-z0-9_=.-]{0,2}",
+    ) {
         if let Some(k) = nauth::keys::Key::parse(&s) {
             let shown = k.reveal();
             prop_assert_eq!(shown.as_str(), s.as_str());
+            // the id and the secret are letters and digits of fixed length, so the split has one reading
+            let rest = format!("{}{}", k.id, k.secret.as_str());
+            prop_assert_eq!(rest.len(), 75);
+            prop_assert!(rest.bytes().all(|b| b.is_ascii_alphanumeric()));
+            prop_assert!(s.ends_with(&rest));
         }
     }
 

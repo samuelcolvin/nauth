@@ -27,9 +27,15 @@ use crate::upstream::{ChildEnv, Upstreams};
 #[derive(Debug, Parser)]
 #[command(name = "nauth", version, about = "An identity-aware reverse proxy")]
 pub struct Cli {
-    /// The configuration file
-    #[arg(long, short, global = true, default_value = "nauth.toml", env = "NAUTH_CONFIG")]
-    pub config: PathBuf,
+    /// The configuration file; without this, nauth.toml in the working directory when there is one
+    #[arg(long, short, global = true, env = "NAUTH_CONFIG")]
+    pub config: Option<PathBuf>,
+    /// The site's URL, in place of site.url; without either, http://localhost on the port nauth listens on
+    #[arg(long, global = true, value_name = "URL")]
+    pub site_url: Option<String>,
+    /// The object store's URL, in place of store.url; without either, the directory ./nauth-store
+    #[arg(long, global = true, value_name = "URL")]
+    pub store: Option<String>,
     /// A .env file of NAUTH_* variables, read into nauth's configuration (not its environment)
     #[arg(long, global = true)]
     pub env_file: Option<PathBuf>,
@@ -281,7 +287,7 @@ pub fn error_text(message: &str, colour: bool) -> String {
 }
 
 /// Runs one parsed command. `secret` needs no configuration; every other command first loads the env file and
-/// `nauth.toml`.
+/// the configuration file, if there is one ([`crate::config::read`]).
 pub async fn run(cli: Cli) -> Result<(), CliError> {
     if let Command::Secret = cli.command {
         let s = crate::crypto::random_token().map_err(other)?;
@@ -289,37 +295,45 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         return Ok(());
     }
     let env = Env::load(cli.env_file.as_deref())?;
-    let over = match &cli.command {
-        Command::Serve(a) | Command::Check(a) => {
-            Overrides {
-                upstream: (!a.upstream.is_empty()).then(|| a.upstream.clone()),
-                processes: a.processes,
-                listen: a.listen,
-                port: a.port,
-                // not a NAUTH_* variable: the platform sets it, as it does for any server
-                env_port: std::env::var("PORT").ok(),
-            }
-        }
-        _ => Overrides::default(),
+    let serve_args = match &cli.command {
+        Command::Serve(a) | Command::Check(a) => Some(a),
+        _ => None,
     };
-    let config = match Config::load(&cli.config, &env, &over) {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let over = Overrides {
+        site_url: cli.site_url.clone(),
+        // a relative directory given on the command line is relative to the working directory
+        store: cli.store.clone().map(|url| crate::config::under_dir(url, &cwd)),
+        upstream: serve_args.and_then(|a| (!a.upstream.is_empty()).then(|| a.upstream.clone())),
+        processes: serve_args.and_then(|a| a.processes),
+        listen: serve_args.and_then(|a| a.listen),
+        port: serve_args.and_then(|a| a.port),
+        // not a NAUTH_* variable: the platform sets it, as it does for any server. Every command reads it,
+        // because the default site.url has the port in it.
+        env_port: std::env::var("PORT").ok(),
+    };
+    let file = crate::config::read(cli.config.as_deref())?;
+    let source = file.as_ref().map_or_else(|| NO_FILE.to_string(), |(path, _)| path.display().to_string());
+    let (path, text) = file.unwrap_or_else(|| (crate::config::DEFAULT_FILE.into(), String::new()));
+    // absolute, so that a relative store.url gives a file:// URL with an absolute path
+    let path = std::path::absolute(&path).unwrap_or(path);
+    let config = match Config::parse_with(&text, &path, &env, &over) {
         Ok(config) => config,
         Err(e) => {
-            if matches!(cli.command, Command::Serve(_) | Command::Check(_)) {
-                show_refused_setup(&cli.config, &env, &over);
+            if serve_args.is_some() {
+                show_refused_setup(&source, &text, &env, &over);
             }
             return Err(e.into());
         }
     };
     match cli.command {
         Command::Serve(a) => {
-            show_setup(&cli.config, &config, a.show_all);
+            show_setup(&source, &config, a.show_all);
             serve(config).await
         }
         Command::Check(a) => {
-            show_setup(&cli.config, &config, a.show_all);
-            // no console output from telemetry: check prints its own lines
-            let telemetry = crate::telemetry::init(&config, false).map_err(other)?;
+            show_setup(&source, &config, a.show_all);
+            let telemetry = crate::telemetry::init(&config).map_err(other)?;
             let result = check(&config).instrument(tracing::info_span!("nauth check")).await;
             telemetry.shutdown();
             result
@@ -357,21 +371,26 @@ fn loopback_or(local: std::net::SocketAddr) -> std::net::SocketAddr {
     std::net::SocketAddr::new(ip, local.port())
 }
 
+/// What the title of the setup shows in place of a path when there is no configuration file.
+pub const NO_FILE: &str = "no configuration file";
+
 /// The setup as text: a title, then each section of [`Config::setup`] with its settings in two columns.
 ///
 /// # Arguments
-/// * `path` - the configuration file, named in the title
+/// * `source` - the configuration file's path, or [`NO_FILE`], for the title
 /// * `setup` - the settings, from [`Config::setup`]
 /// * `colour` - whether to use ANSI colours
-/// * `show_all` - whether to list the settings that are not set, which are dimmed, after their defaults
-pub fn setup_text(path: &std::path::Path, setup: &[Setting], colour: bool, show_all: bool) -> String {
+/// * `show_all` - whether to list the settings that are not set, which are dimmed, after their defaults.
+///   `site.url` and `store.url` are listed either way: their defaults decide which requests nauth answers and
+///   where the credentials are kept.
+pub fn setup_text(source: &str, setup: &[Setting], colour: bool, show_all: bool) -> String {
     use std::fmt::Write as _;
     let paint = |code: &str, text: &str| if colour { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() };
     let split = |key: &str| key.split_once('.').map_or((key.to_string(), String::new()), |(s, k)| (s.into(), k.into()));
-    let shown: Vec<&Setting> = setup.iter().filter(|s| show_all || s.set).collect();
+    let always = |s: &Setting| s.name == "site.url" || s.name == "store.url";
+    let shown: Vec<&Setting> = setup.iter().filter(|s| show_all || s.set || always(s)).collect();
     let width = shown.iter().map(|s| split(&s.name).1.len()).max().unwrap_or(0);
-    let mut out =
-        format!("{} {}  {}\n", paint("1", "nauth"), env!("CARGO_PKG_VERSION"), paint("2", &path.display().to_string()));
+    let mut out = format!("{} {}  {}\n", paint("1", "nauth"), env!("CARGO_PKG_VERSION"), paint("2", source));
     let mut current = String::new();
     for s in shown {
         let (section, name) = split(&s.name);
@@ -405,17 +424,16 @@ fn colour() -> bool {
 }
 
 /// Prints the setup to stderr: the settings that are set, or every setting when `show_all` is true.
-fn show_setup(path: &std::path::Path, config: &Config, show_all: bool) {
-    err(setup_text(path, &config.setup(), colour(), show_all).trim_end());
+fn show_setup(source: &str, config: &Config, show_all: bool) {
+    err(setup_text(source, &config.setup(), colour(), show_all).trim_end());
 }
 
 /// Prints what a configuration that was refused sets, so that the error which follows can be read against it.
-/// Prints nothing when the file cannot be read or is not TOML: the error says so.
-fn show_refused_setup(path: &std::path::Path, env: &Env, over: &Overrides) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
-    let setup = crate::config::setup_unchecked(&text, env, over);
+/// Prints nothing when `text` is not TOML: the error says so.
+fn show_refused_setup(source: &str, text: &str, env: &Env, over: &Overrides) {
+    let setup = crate::config::setup_unchecked(text, env, over);
     if !setup.is_empty() {
-        err(setup_text(path, &setup, colour(), false).trim_end());
+        err(setup_text(source, &setup, colour(), false).trim_end());
     }
 }
 
@@ -438,6 +456,33 @@ pub fn find_program(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBu
         return executable(std::path::Path::new(name)).then(|| PathBuf::from(name));
     }
     std::env::split_paths(path?).map(|dir| dir.join(name)).find(|p| executable(p))
+}
+
+/// Gives `serve` a new `NAUTH_SECRET` when none is set, and prints it once on stderr so that the next run can
+/// be given it. Without it the next run gets another secret, under which no key or signing key made by this
+/// run is valid. The warning does not go through [`warning`], which also logs it: the secret must not reach
+/// the telemetry.
+fn generate_secret(config: &mut Config) -> Result<(), CliError> {
+    if config.secret.is_some() {
+        return Ok(());
+    }
+    let secret = zeroize::Zeroizing::new(crate::crypto::random_token().map_err(other)?);
+    err(&secret_warning(&secret, colour()));
+    config.secret = Some(secret);
+    Ok(())
+}
+
+/// What `serve` prints when it has generated `NAUTH_SECRET`: the warning, then a shell `export` of the variable
+/// on a line of its own, indented, so that it can be copied, with a blank line before and after. With `colour`
+/// both are yellow.
+fn secret_warning(secret: &str, colour: bool) -> zeroize::Zeroizing<String> {
+    let warning = "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the \
+                   following environment variable:";
+    zeroize::Zeroizing::new(if colour {
+        format!("\n\x1b[1;33m{warning}\n    export NAUTH_SECRET={secret}\x1b[0m\n")
+    } else {
+        format!("\n{warning}\n    export NAUTH_SECRET={secret}\n")
+    })
 }
 
 /// A warning from `nauth check`: a line on stderr, yellow when it is coloured, and a `tracing` warning.
@@ -712,10 +757,12 @@ async fn keys(config: &Config, c: KeysCmd) -> Result<(), CliError> {
 /// Ctrl-C.
 pub async fn serve(config: Config) -> Result<(), CliError> {
     crate::tls::check_system_store().map_err(CliError::Other)?;
-    let telemetry = crate::telemetry::init(&config, true).map_err(other)?;
+    let telemetry = crate::telemetry::init(&config).map_err(other)?;
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| other(format!("cannot listen on {}: {e}", config.listen)))?;
+    // spans and events are not printed, so this line is how the terminal shows the address, which may be a default
+    err(&format!("listening on {}", listener.local_addr().unwrap_or(config.listen)));
     let stop = CancellationToken::new();
     let s = stop.clone();
     tokio::spawn(async move {
@@ -760,12 +807,17 @@ pub async fn run_server(
 type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<()>>);
 
 /// Opens the store, loads the signing keys, starts the upstream's processes and builds the app.
-async fn launch(config: Config, local: std::net::SocketAddr, stop: &CancellationToken) -> Result<Launched, CliError> {
+async fn launch(
+    mut config: Config,
+    local: std::net::SocketAddr,
+    stop: &CancellationToken,
+) -> Result<Launched, CliError> {
     let Some(upstream) = config.upstream.clone() else {
         return Err(other(
             "no upstream: set [upstream] in the configuration, or give it after -- (serve -- <command>)",
         ));
     };
+    generate_secret(&mut config)?;
     let secrets = Arc::new(Secrets::new(config.secret()?).map_err(other)?);
     let store = Store::open(&config.store_url, &config.store_options, config.lifetimes.cache).map_err(other)?;
     store.probe().await.map_err(other)?;
@@ -923,7 +975,7 @@ mod tests {
         ]
         .map(|(name, value, set)| Setting { name: name.to_string(), value: value.to_string(), set })
         .into();
-        let path = std::path::Path::new("nauth.toml");
+        let path = "nauth.toml";
         let title = format!("nauth {}  nauth.toml\n", env!("CARGO_PKG_VERSION"));
 
         // only what is set, in columns as wide as the longest name that is shown
@@ -956,5 +1008,62 @@ mod tests {
             stripped = stripped.replace(code, "");
         }
         assert_eq!(stripped, plain);
+    }
+
+    #[test]
+    fn secret_warning_text() {
+        let warning = "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the \
+                       following environment variable:";
+        // `err` ends what it prints with a newline, so the one at the end here leaves a blank line
+        assert_eq!(*secret_warning("abc", false), format!("\n{warning}\n    export NAUTH_SECRET=abc\n"));
+        // both lines in the yellow of a warning
+        assert_eq!(
+            *secret_warning("abc", true),
+            format!("\n\x1b[1;33m{warning}\n    export NAUTH_SECRET=abc\x1b[0m\n")
+        );
+    }
+
+    #[test]
+    fn configuration_options() {
+        // no file is named by default: nauth.toml is read only if it is there
+        let c = Cli::try_parse_from(["nauth", "users", "list"]).unwrap();
+        assert_eq!((c.config, c.site_url, c.store), (None, None, None));
+        // before or after the command
+        let c =
+            Cli::try_parse_from(["nauth", "--store", "memory://", "users", "list", "--site-url", "https://a.example"])
+                .unwrap();
+        assert_eq!((c.site_url.as_deref(), c.store.as_deref()), (Some("https://a.example"), Some("memory://")));
+        let c = Cli::try_parse_from([
+            "nauth",
+            "serve",
+            "-c",
+            "x.toml",
+            "--site-url",
+            "http://h",
+            "--",
+            "sh",
+            "--store",
+            "y",
+        ])
+        .unwrap();
+        assert_eq!((c.config, c.site_url.as_deref(), c.store), (Some("x.toml".into()), Some("http://h"), None));
+    }
+
+    /// `site.url` and `store.url` are listed when they are defaults too, dimmed like any other default.
+    #[test]
+    fn setup_always_names_the_site_and_the_store() {
+        let setup: Vec<Setting> = [
+            ("site.url", "http://localhost:8080", false),
+            ("site.listen", "0.0.0.0:8080", false),
+            ("store.url", "file:///srv/nauth-store", false),
+            ("signup.mode", "invite", false),
+        ]
+        .map(|(name, value, set)| Setting { name: name.to_string(), value: value.to_string(), set })
+        .into();
+        let title = format!("nauth {}  {NO_FILE}\n", env!("CARGO_PKG_VERSION"));
+        let want = "site\n  url  http://localhost:8080\nstore\n  url  file:///srv/nauth-store\n";
+        assert_eq!(setup_text(NO_FILE, &setup, false, false), format!("{title}{want}"));
+        let coloured = setup_text(NO_FILE, &setup, true, false);
+        assert!(coloured.contains("\n  \x1b[2murl  http://localhost:8080\x1b[0m\n"), "{coloured:?}");
     }
 }
