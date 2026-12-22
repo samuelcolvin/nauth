@@ -732,3 +732,109 @@ async fn sign_in_fills_in_only_what_is_missing() {
     assert_eq!(n.ops().user(&u.id).await.unwrap().unwrap().name.as_deref(), Some("Countess"));
     n.shutdown().await;
 }
+
+/// An instance remembers an address it found unknown for 5 seconds. A user added elsewhere in that time is found
+/// only when creating them is refused, and an inactive one must still be refused there.
+#[tokio::test]
+async fn user_found_after_a_refused_creation_must_be_active() {
+    use nauth::login::{Method, Refused, Verified, admit};
+    let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n[signup]\nmode = \"open\"\n";
+    let env = nauth::config::Env::from_map(BTreeMap::new());
+    let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
+    let v = Verified { email: "ada@example.com".into(), email_verified: true, ..Verified::default() };
+    for active in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        // two stores on one directory, as two instances have: each has its own cache
+        let ops = |cache: u64| {
+            let store = nauth::store::Store::open(&url, &[], std::time::Duration::from_secs(cache)).unwrap();
+            nauth::ops::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()))
+        };
+        let (serving, other) = (ops(30), ops(0));
+        assert!(serving.user_by_email(&v.email).await.unwrap().is_none());
+        let new = nauth::ops::NewUser { email: v.email.clone(), active, ..Default::default() };
+        let added = other.create_user(new).await.unwrap();
+        match admit(&serving, &config, Method::Github, &v).await {
+            Ok(user) => assert!(active && user.id == added.id, "{user:?}"),
+            Err(e) => assert!(!active && matches!(e, Refused::Inactive), "{e:?}"),
+        }
+        assert_eq!(other.list_users().await.unwrap().len(), 1);
+    }
+}
+
+/// An instance caches a user for `lifetimes.cache`. One deactivated elsewhere in that time is found inactive only
+/// when their name is filled in, which reads the record from the store, and must be refused there.
+#[tokio::test]
+async fn user_deactivated_while_cached_is_refused_when_their_name_is_filled_in() {
+    use nauth::login::{Method, Refused, Verified, admit};
+    let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n";
+    let env = nauth::config::Env::from_map(BTreeMap::new());
+    let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
+    let v = Verified {
+        email: "ada@example.com".into(),
+        email_verified: true,
+        name: Some("Ada Lovelace".into()),
+        ..Verified::default()
+    };
+    for deactivate in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        // two stores on one directory, as two instances have: each has its own cache
+        let ops = |cache: u64| {
+            let store = nauth::store::Store::open(&url, &[], std::time::Duration::from_secs(cache)).unwrap();
+            nauth::ops::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()))
+        };
+        let (serving, other) = (ops(30), ops(0));
+        let new = nauth::ops::NewUser { email: v.email.clone(), active: true, ..Default::default() };
+        let added = other.create_user(new).await.unwrap();
+        // the serving instance caches the user, active and with no name
+        assert!(serving.user_by_email(&v.email).await.unwrap().is_some_and(|u| u.active && u.name.is_none()));
+        if deactivate {
+            let off = other.update_user(&added.id, |u| {
+                u.active = false;
+                Ok(())
+            });
+            off.await.unwrap();
+            assert!(serving.user_by_email(&v.email).await.unwrap().is_some_and(|u| u.active), "still cached");
+        }
+        match admit(&serving, &config, Method::Github, &v).await {
+            Ok(user) => {
+                assert!(!deactivate && user.active && user.name.as_deref() == Some("Ada Lovelace"), "{user:?}");
+            }
+            Err(e) => assert!(deactivate && matches!(e, Refused::Inactive), "{e:?}"),
+        }
+    }
+}
+
+/// A sign-in with nothing to fill in does not write the user record, so `updated` stays the time of the last change.
+#[tokio::test]
+async fn sign_in_with_nothing_to_fill_in_does_not_write_the_user() {
+    use nauth::login::{Method, Verified, admit};
+    use nauth::model::User;
+    let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n";
+    let env = nauth::config::Env::from_map(BTreeMap::new());
+    let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
+    let store = nauth::store::Store::memory();
+    let ops = nauth::ops::Ops::new(store.clone(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+    let new = nauth::ops::NewUser {
+        email: "ada@example.com".into(),
+        name: Some("Countess".into()),
+        picture: Some("https://a.example/mine.png".into()),
+        active: true,
+        ..Default::default()
+    };
+    let user = ops.create_user(new).await.unwrap();
+    let path = User::path(&user.id);
+    let (mut stored, version) = store.get_fresh::<User>(&path).await.unwrap().unwrap();
+    stored.updated = 1;
+    store.update(&path, &stored, version).await.unwrap();
+    let v = Verified {
+        email: "ada@example.com".into(),
+        email_verified: true,
+        name: Some("Ada Lovelace".into()),
+        picture: Some("https://idp.example/ada.png".into()),
+        ..Verified::default()
+    };
+    assert_eq!(admit(&ops, &config, Method::Github, &v).await.unwrap().id, user.id);
+    assert_eq!(store.get_fresh::<User>(&path).await.unwrap().unwrap().0, stored);
+}

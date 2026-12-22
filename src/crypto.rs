@@ -94,26 +94,34 @@ impl Secrets {
     ///
     /// Binding the kind and id means a hash copied from one record to another is useless.
     pub fn hash_secret(&self, kind: &str, id: &str, secret: &str) -> String {
-        let tag = hmac::sign(&self.hash, format!("{kind}:{id}:{secret}").as_bytes());
-        B64.encode(tag.as_ref())
+        B64.encode(self.secret_tag(kind, id, secret).as_ref())
+    }
+
+    /// `HMAC-SHA-256(hash_key, kind:id:secret)`. The parts are hashed one after another, so no string holding
+    /// the secret is built.
+    fn secret_tag(&self, kind: &str, id: &str, secret: &str) -> hmac::Tag {
+        let mut ctx = hmac::Context::with_key(&self.hash);
+        for part in [kind, ":", id, ":", secret] {
+            ctx.update(part.as_bytes());
+        }
+        ctx.sign()
     }
 
     /// Constant-time check of a presented secret against a stored hash.
     pub fn verify_secret(&self, kind: &str, id: &str, secret: &str, stored: &str) -> bool {
-        let Ok(stored) = B64.decode(stored) else {
-            return false;
-        };
-        hmac::verify(&self.hash, format!("{kind}:{id}:{secret}").as_bytes(), &stored).is_ok()
+        B64.decode(stored).is_ok_and(|stored| {
+            constant_time::verify_slices_are_equal(self.secret_tag(kind, id, secret).as_ref(), &stored).is_ok()
+        })
     }
 
     /// The first 8 bytes of `HMAC-SHA-256(id_tag_key, kind || 0 || random)`, as 11 letters and digits
     /// ([`base62`]).
     fn tag(&self, kind: &str, random: &str) -> [u8; ID_TAG] {
-        let mut msg = Vec::with_capacity(kind.len() + 1 + random.len());
-        msg.extend_from_slice(kind.as_bytes());
-        msg.push(0);
-        msg.extend_from_slice(random.as_bytes());
-        let full = hmac::sign(&self.id_tag, &msg);
+        let mut ctx = hmac::Context::with_key(&self.id_tag);
+        ctx.update(kind.as_bytes());
+        ctx.update(&[0]);
+        ctx.update(random.as_bytes());
+        let full = ctx.sign();
         let mut first = [0u8; 8];
         first.copy_from_slice(&full.as_ref()[..8]);
         base62(u64::from_be_bytes(first))

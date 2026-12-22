@@ -121,10 +121,7 @@ impl Ops {
 
     /// The user with that id. `None` if there is none, or if `id` is not a UUID.
     pub async fn user(&self, id: &str) -> Result<Option<User>, OpError> {
-        if uuid::Uuid::parse_str(id).is_err() {
-            return Ok(None);
-        }
-        Ok(self.store.get(&User::path(id)).await?)
+        if uuid::Uuid::parse_str(id).is_ok() { Ok(self.store.get(&User::path(id)).await?) } else { Ok(None) }
     }
 
     /// The user with that email, found through the email index. `None` if there is none, or the address is not valid.
@@ -205,6 +202,24 @@ impl Ops {
         }
     }
 
+    /// Gives up an email index entry that `user_id` reserved, if it still names them. When the user was deleted
+    /// after reserving it, another user may have taken the entry over, and theirs must stay.
+    ///
+    /// The entry is not deleted, because the store cannot delete only if unchanged. It is pointed at no user, and
+    /// written only if it has not changed since it was read; [`Ops::take_over_index`] gives such an entry to
+    /// the next user who wants the address.
+    async fn release_index(&self, ix_path: &str, user_id: &str) -> Result<(), OpError> {
+        let Some((entry, version)) = self.store.get_fresh::<EmailIndex>(ix_path).await? else { return Ok(()) };
+        if entry.user_id != user_id {
+            return Ok(());
+        }
+        match self.store.update(ix_path, &EmailIndex { user_id: String::new() }, version).await {
+            // changed since it was read: it is someone else's now
+            Ok(()) | Err(StoreError::Precondition) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Every user, sorted by email.
     pub async fn list_users(&self) -> Result<Vec<User>, OpError> {
         let mut users: Vec<User> = self.store.list_records("users").await?;
@@ -228,22 +243,33 @@ impl Ops {
         user.id = before.id.clone();
         user.email = normalise_email(&user.email)?;
         user.updated = now();
-        if user.email != before.email {
-            let ix = EmailIndex::path(&self.secrets.email_index(&user.email));
-            match self.store.create(&ix, &EmailIndex { user_id: user.id.clone() }).await {
-                Ok(()) => {}
-                Err(StoreError::AlreadyExists) => {
-                    return Err(OpError::Conflict(format!("a user with email {} already exists", user.email)));
-                }
+        let new_ix = (user.email != before.email).then(|| EmailIndex::path(&self.secrets.email_index(&user.email)));
+        if let Some(ix) = &new_ix {
+            let entry = EmailIndex { user_id: user.id.clone() };
+            let claimed = match self.store.create(ix, &entry).await {
+                Ok(()) => true,
+                // an entry that names no user is free: a deleted user's, or one released below
+                Err(StoreError::AlreadyExists) => self.take_over_index(ix, &entry).await?,
                 Err(e) => return Err(e.into()),
+            };
+            if !claimed {
+                return Err(OpError::Conflict(format!("a user with email {} already exists", user.email)));
             }
         }
         match self.store.update(&path, &user, version).await {
             Ok(()) => {}
-            Err(StoreError::Precondition) => return Err(OpError::Conflict("the user changed; try again".into())),
+            Err(StoreError::Precondition) => {
+                // The record was not written, so the entry made above names a user with another address, and
+                // `take_over_index` would keep that address from everyone. After any other error the record may
+                // have been written, and the entry stays.
+                if let Some(ix) = &new_ix {
+                    self.release_index(ix, &user.id).await?;
+                }
+                return Err(OpError::Conflict("the user changed; try again".into()));
+            }
             Err(e) => return Err(e.into()),
         }
-        if user.email != before.email {
+        if new_ix.is_some() {
             self.store.delete(&EmailIndex::path(&self.secrets.email_index(&before.email))).await?;
         }
         if before.active && !user.active {
@@ -280,11 +306,9 @@ impl Ops {
         cred.hash = self.secrets.hash_secret(kind.as_str(), &key.id, key.secret.as_str());
         cred.created = now();
         cred.expires = ttl.map(|t| cred.created.saturating_add(secs(t)));
-        // indexed under the user, the client and the refresh chain, so any of them can revoke it
-        let owners: Vec<String> =
-            cred.user_id.iter().chain(cred.client_id.iter()).chain(cred.family.iter()).cloned().collect();
         self.store.create(&key.path(), &cred).await?;
-        for o in &owners {
+        // indexed under the user, the client and the refresh chain, so any of them can revoke it
+        for o in cred.user_id.iter().chain(cred.client_id.iter()).chain(cred.family.iter()) {
             self.store.create_marker(&index_path(o, kind, &key.id)).await?;
         }
         Ok(key)
@@ -485,10 +509,11 @@ impl Ops {
 
     /// The client with that id. `None` if there is none, or if the id was not issued under this `NAUTH_SECRET`.
     pub async fn client(&self, client_id: &str) -> Result<Option<Client>, OpError> {
-        if !Client::id_part(client_id).is_some_and(|id| self.secrets.id_issued(CLIENT_KIND, id)) {
-            return Ok(None);
+        if Client::id_part(client_id).is_some_and(|id| self.secrets.id_issued(CLIENT_KIND, id)) {
+            Ok(self.store.get(&Client::path(client_id)).await?)
+        } else {
+            Ok(None)
         }
-        Ok(self.store.get(&Client::path(client_id)).await?)
     }
 
     /// Creates a confidential client with a secret, shown once. `scopes` may hold only `nauth:admin` and
@@ -569,6 +594,41 @@ impl Ops {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A user reserves an address, is deleted, and another user registers the address before the first one's
+    /// change fails. Releasing the reservation must leave the entry with its new owner.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    async fn releasing_a_reservation_leaves_another_users_entry() {
+        let store = crate::store::Store::memory();
+        let ops = Ops::new(store.clone(), std::sync::Arc::new(Secrets::new(crate::cli::TEST_SECRET).unwrap()));
+        let new = |email: &str| NewUser { email: email.into(), active: true, ..NewUser::default() };
+        let ix = EmailIndex::path(&ops.secrets.email_index("b@example.com"));
+
+        // what `update_user` has done when it is about to write a's record with the new address
+        let a = ops.create_user(new("a@example.com")).await.unwrap();
+        store.create(&ix, &EmailIndex { user_id: a.id.clone() }).await.unwrap();
+        // meanwhile a is deleted, and b registers the address, taking over the entry
+        ops.delete_user(&a.id).await.unwrap();
+        let b = ops.create_user(new("b@example.com")).await.unwrap();
+        // a's write fails, and its reservation is released
+        ops.release_index(&ix, &a.id).await.unwrap();
+        assert_eq!(store.get_fresh::<EmailIndex>(&ix).await.unwrap().unwrap().0.user_id, b.id);
+        assert_eq!(ops.user_by_email("b@example.com").await.unwrap().unwrap().id, b.id);
+        let again = ops.create_user(new("b@example.com")).await;
+        assert!(matches!(again, Err(OpError::Conflict(_))), "{again:?}");
+
+        // a reservation that is still its user's own is released: the address is free and found for nobody
+        let c = ops.create_user(new("c@example.com")).await.unwrap();
+        let ix = EmailIndex::path(&ops.secrets.email_index("d@example.com"));
+        store.create(&ix, &EmailIndex { user_id: c.id.clone() }).await.unwrap();
+        ops.release_index(&ix, &c.id).await.unwrap();
+        assert!(ops.user_by_email("d@example.com").await.unwrap().is_none());
+        let d = ops.create_user(new("d@example.com")).await.unwrap();
+        assert_eq!(ops.user_by_email("d@example.com").await.unwrap().unwrap().id, d.id);
+        // and releasing an entry that is not there is not an error
+        ops.release_index(&EmailIndex::path("none"), &c.id).await.unwrap();
+    }
 
     #[test]
     fn email_characters() {

@@ -52,13 +52,13 @@ impl Upstreams {
         })
     }
 
-    /// The `host:port` of the next healthy target, if any.
-    pub fn pick(&self) -> Option<String> {
+    /// The host and port of the next healthy target, if any.
+    pub fn pick(&self) -> Option<(&str, u16)> {
         let n = self.targets.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed);
         (0..n).find_map(|i| {
             let t = &self.targets[(start + i) % n];
-            t.healthy.load(Ordering::Acquire).then(|| format!("{}:{}", t.host, t.port.load(Ordering::Acquire)))
+            t.healthy.load(Ordering::Acquire).then(|| (t.host.as_str(), t.port.load(Ordering::Acquire)))
         })
     }
 
@@ -227,9 +227,9 @@ mod tests {
         u.targets[0].healthy.store(true, Ordering::Release);
         u.targets[2].healthy.store(true, Ordering::Release);
         let picks: Vec<_> = (0..4).filter_map(|_| u.pick()).collect();
-        assert!(picks.iter().all(|p| p != "127.0.0.1:1001"));
-        assert!(picks.contains(&"127.0.0.1:1000".to_string()));
-        assert!(picks.contains(&"127.0.0.1:1002".to_string()));
+        assert!(picks.iter().all(|p| *p != ("127.0.0.1", 1001)));
+        assert!(picks.contains(&("127.0.0.1", 1000)));
+        assert!(picks.contains(&("127.0.0.1", 1002)));
         assert_eq!(u.healthy(), 2);
     }
 }

@@ -224,26 +224,26 @@ impl Store {
     /// Reads a record, through the cache. The record may be up to `cache_ttl` old, and a path found missing is
     /// reported missing for the next 5 seconds.
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>, StoreError> {
-        if self.cache {
-            if let Some(b) = self.found.get(path) {
-                return Self::decode(path, &b).map(Some);
-            }
-            if self.missing.get(path).is_some() {
-                return Ok(None);
-            }
-        }
-        match self.fetch(path).await? {
-            Some((b, _)) => {
-                if self.cache {
-                    self.found.insert(path, b.clone());
+        if self.cache
+            && let Some(b) = self.found.get(path)
+        {
+            Self::decode(path, &b).map(Some)
+        } else if self.cache && self.missing.get(path).is_some() {
+            Ok(None)
+        } else {
+            match self.fetch(path).await? {
+                Some((b, _)) => {
+                    if self.cache {
+                        self.found.insert(path, b.clone());
+                    }
+                    Self::decode(path, &b).map(Some)
                 }
-                Self::decode(path, &b).map(Some)
-            }
-            None => {
-                if self.cache {
-                    self.missing.insert(path, ());
+                None => {
+                    if self.cache {
+                        self.missing.insert(path, ());
+                    }
+                    Ok(None)
                 }
-                Ok(None)
             }
         }
     }

@@ -80,7 +80,9 @@ pub async fn run(ops: Ops, stop: tokio_util::sync::CancellationToken) {
     loop {
         tokio::select! {
             _ = tick.tick() => match sweep(&ops, now()).await {
-                Ok(s) if s != Swept::default() => tracing::info!(keys = s.keys, clients = s.clients, signing_keys = s.signing_keys, "swept"),
+                Ok(s) if s != Swept::default() => {
+                    tracing::info!(keys = s.keys, clients = s.clients, signing_keys = s.signing_keys, "swept");
+                }
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "the sweep failed"),
             },

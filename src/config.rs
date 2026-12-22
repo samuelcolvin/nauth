@@ -47,10 +47,7 @@ impl Span {
             _ => return Err(format!("{s:?}: unknown unit {unit:?}, use s, m, h or d")),
         };
         let secs = n.checked_mul(mult).ok_or_else(|| format!("{s:?} is too long"))?;
-        if secs == 0 {
-            return Err(format!("{s:?} must be more than zero"));
-        }
-        Ok(Self(Duration::from_secs(secs)))
+        if secs == 0 { Err(format!("{s:?} must be more than zero")) } else { Ok(Self(Duration::from_secs(secs))) }
     }
 
     /// The duration in whole seconds.
@@ -215,9 +212,10 @@ impl<'de> Deserialize<'de> for CacheSpan {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
         if s.trim() == "0s" || s.trim() == "0" {
-            return Ok(CacheSpan(Duration::ZERO));
+            Ok(CacheSpan(Duration::ZERO))
+        } else {
+            Span::parse(&s).map(|s| CacheSpan(s.0)).map_err(serde::de::Error::custom)
         }
-        Span::parse(&s).map(|s| CacheSpan(s.0)).map_err(serde::de::Error::custom)
     }
 }
 
@@ -505,37 +503,37 @@ fn resolve_upstream(file: UpstreamFile, over: &Overrides) -> Result<Option<Upstr
         },
     };
     let count = if over.processes.is_some() { "--processes" } else { "upstream.processes" };
-    if let Some(u) = url {
-        if processes.is_some() {
-            return Err(invalid(format!("{count} only applies to a command")));
+    match (url, command) {
+        (Some(u), _) => {
+            if processes.is_some() {
+                return Err(invalid(format!("{count} only applies to a command")));
+            }
+            let url = Url::parse(&u).map_err(|e| invalid(format!("{from} {u:?}: {e}")))?;
+            if url.scheme() != "http" {
+                return Err(invalid(format!("{from} must be http://")));
+            }
+            if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+                return Err(invalid(format!("{from} must have no path, query or fragment")));
+            }
+            // nauth connects to the host and port and sends nothing else from this URL, so a password would go unused
+            if !url.username().is_empty() || url.password().is_some() {
+                return Err(invalid(format!("{from} must not contain credentials")));
+            }
+            Ok(Some(Upstream::Url(url)))
         }
-        let url = Url::parse(&u).map_err(|e| invalid(format!("{from} {u:?}: {e}")))?;
-        if url.scheme() != "http" {
-            return Err(invalid(format!("{from} must be http://")));
+        (None, None) if processes.is_some() => Err(invalid(format!("{count} needs an upstream command"))),
+        (None, None) => Ok(None),
+        (None, Some(argv)) => {
+            if argv.first().is_none_or(String::is_empty) {
+                return Err(invalid(format!("{from} must not be empty")));
+            }
+            let processes = processes.unwrap_or(1);
+            if processes == 0 || processes > 256 {
+                return Err(invalid(format!("{count} must be between 1 and 256")));
+            }
+            Ok(Some(Upstream::Command { argv, processes }))
         }
-        if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
-            return Err(invalid(format!("{from} must have no path, query or fragment")));
-        }
-        // nauth connects to the host and port and sends nothing else from this URL, so a password would go unused
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(invalid(format!("{from} must not contain credentials")));
-        }
-        return Ok(Some(Upstream::Url(url)));
     }
-    let Some(argv) = command else {
-        if processes.is_some() {
-            return Err(invalid(format!("{count} needs an upstream command")));
-        }
-        return Ok(None);
-    };
-    if argv.first().is_none_or(String::is_empty) {
-        return Err(invalid(format!("{from} must not be empty")));
-    }
-    let processes = processes.unwrap_or(1);
-    if processes == 0 || processes > 256 {
-        return Err(invalid(format!("{count} must be between 1 and 256")));
-    }
-    Ok(Some(Upstream::Command { argv, processes }))
 }
 
 /// A duration as [`Span::parse`] reads it, in the largest unit that divides it: `30d`, `1h`, `90s`.
@@ -596,9 +594,10 @@ fn mask_url(text: &str) -> String {
         && u.password().is_some()
         && u.set_password(Some(MASK)).is_ok()
     {
-        return u.to_string();
+        u.to_string()
+    } else {
+        text.to_string()
     }
-    text.to_string()
 }
 
 /// A command as one line, with quotes around an argument that is empty or has a space in it.
@@ -781,8 +780,8 @@ pub struct Pages {
     pub dir: Option<PathBuf>,
 }
 
-/// Where nauth answers sign-in, the admin API, sign-out, and its pages' static files. A request to one of these never reaches the upstream, so a site whose application has the same
-/// path sets another one in `[paths]`.
+/// Where nauth answers sign-in, the admin API, sign-out, and its pages' static files. A request to one of these
+/// never reaches the upstream, so a site whose application has the same path sets another one in `[paths]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     /// the sign-in page; each provider's start and callback, and the OAuth endpoints, are under it
@@ -1319,9 +1318,10 @@ impl Config {
     pub fn secret(&self) -> Result<&str, ConfigError> {
         let s = self.secret.as_ref().ok_or_else(|| invalid("NAUTH_SECRET is not set"))?;
         if s.len() < 32 {
-            return Err(invalid("NAUTH_SECRET must be at least 32 characters; generate one with `nauth secret`"));
+            Err(invalid("NAUTH_SECRET must be at least 32 characters; generate one with `nauth secret`"))
+        } else {
+            Ok(s)
         }
-        Ok(s)
     }
 
     /// Whether `path` matches one of `site.public_paths`, and so is forwarded without a credential.
@@ -1395,22 +1395,18 @@ fn trailing(after: &str, n: usize) -> Result<(), String> {
 
 /// Whether nauth may fetch `url` at start: `https`, or `http` when the host is `localhost`, `127.0.0.1` or `[::1]`.
 fn is_fetchable(url: &str) -> bool {
-    let Ok(u) = Url::parse(url) else {
-        return false;
-    };
-    match u.scheme() {
+    Url::parse(url).is_ok_and(|u| match u.scheme() {
         "https" => u.host_str().is_some(),
         "http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
         _ => false,
-    }
+    })
 }
 
-/// Whether `s` is `#` followed by 3, 4, 6 or 8 hex digits.
-fn is_css_colour(s: &str) -> bool {
-    let Some(hex) = s.strip_prefix('#') else {
-        return false;
-    };
-    matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+/// Whether `s` is `#` followed by 3, 4, 6 or 8 hex digits. `pages::Pages::load` checks the accent with it again,
+/// because the accent is written into a stylesheet.
+pub fn is_css_colour(s: &str) -> bool {
+    s.strip_prefix('#')
+        .is_some_and(|hex| matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[cfg(test)]
@@ -2041,9 +2037,12 @@ url = "memory://"
         let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "short".into())]));
         let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
         assert!(c.secret().is_err());
-        let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "x".repeat(40))]));
-        let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
-        assert!(c.secret().is_ok());
+        // 32 characters is the shortest accepted
+        for (len, ok) in [(31, false), (32, true), (40, true)] {
+            let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "x".repeat(len))]));
+            let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
+            assert_eq!(c.secret().is_ok(), ok, "{len}");
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! [`rotate`] adds a key and retires the others, and [`remove_retired`] deletes a retired key once its
 //! `retire_after` time has passed.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,7 +59,7 @@ pub struct Identity {
     /// the user, or none for a client-credentials token
     pub user: Option<User>,
     /// `nauth-session`, `nauth-token`, `nauth-link` or an OAuth client id
-    pub client_id: String,
+    pub client_id: Cow<'static, str>,
     pub via: Via,
     pub link: Option<serde_json::Value>,
     pub scopes: Vec<String>,
@@ -67,8 +68,16 @@ pub struct Identity {
 impl Identity {
     /// The `sub` claim: the user's id, or the client id when there is no user.
     pub fn sub(&self) -> &str {
-        self.user.as_ref().map_or(&self.client_id, |u| &u.id)
+        self.user.as_ref().map_or(&*self.client_id, |u| u.id.as_str())
     }
+}
+
+/// The JOSE header of the identity JWT.
+#[derive(Serialize)]
+struct JwtHeader<'a> {
+    alg: &'static str,
+    typ: &'static str,
+    kid: &'a str,
 }
 
 #[derive(Serialize)]
@@ -259,16 +268,17 @@ impl Signer {
             nauth_via: id.via.as_str(),
             nauth_link: id.link.as_ref(),
         };
-        let header = serde_json::json!({"alg": "RS256", "typ": "at+jwt", "kid": kid});
-        let signing_input = format!(
-            "{}.{}",
-            B64.encode(serde_json::to_vec(&header).unwrap_or_default()),
-            B64.encode(serde_json::to_vec(&claims).unwrap_or_default())
-        );
+        let header = JwtHeader { alg: "RS256", typ: "at+jwt", kid };
+        // the header and the claims are signed as they are in the buffer, then the signature is appended to it
+        let mut jwt = B64.encode(serde_json::to_vec(&header).unwrap_or_default());
+        jwt.push('.');
+        B64.encode_string(serde_json::to_vec(&claims).unwrap_or_default(), &mut jwt);
         let mut sig = vec![0; pair.public_modulus_len()];
-        pair.sign(&RSA_PKCS1_SHA256, &aws_lc_rs::rand::SystemRandom::new(), signing_input.as_bytes(), &mut sig)
+        pair.sign(&RSA_PKCS1_SHA256, &aws_lc_rs::rand::SystemRandom::new(), jwt.as_bytes(), &mut sig)
             .map_err(|e| IdentityError::Key(kid.clone(), e.to_string()))?;
-        Ok(format!("{signing_input}.{}", B64.encode(sig)))
+        jwt.push('.');
+        B64.encode_string(sig, &mut jwt);
+        Ok(jwt)
     }
 
     /// The public keys (RFC 7517), retired ones included until they are removed.
@@ -280,7 +290,10 @@ impl Signer {
             .filter(|k| k.record.retire_after.is_none_or(|t| t > now()))
             .map(|k| {
                 let public: PublicKeyComponents<Vec<u8>> = k.pair.public_key().into();
-                serde_json::json!({"kty": "RSA", "use": "sig", "alg": "RS256", "kid": k.record.kid, "n": B64.encode(&public.n), "e": B64.encode(&public.e)})
+                serde_json::json!({
+                    "kty": "RSA", "use": "sig", "alg": "RS256", "kid": k.record.kid,
+                    "n": B64.encode(&public.n), "e": B64.encode(&public.e),
+                })
             })
             .collect();
         serde_json::json!({ "keys": keys })

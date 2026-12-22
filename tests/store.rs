@@ -345,6 +345,60 @@ mod ops {
         o.create_user(new("a@example.com")).await.unwrap();
     }
 
+    /// A change of address that loses to another change of the same user releases the index entry it made for the
+    /// new address. Left as it was, the entry would name a user with another address, and nobody could take the
+    /// address: not another user, and not the same user trying again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn index_entry_of_a_refused_address_change_is_released() {
+        let o = ops();
+        let a = o.create_user(new("a@example.com")).await.unwrap();
+        let (other, id) = (o.clone(), a.id.clone());
+        let lost = o
+            .update_user(&a.id, move |u| {
+                // `change` runs between the read and the write, which is where another caller's change must come
+                let rename = other.update_user(&id, |u| {
+                    u.name = Some("A".into());
+                    Ok(())
+                });
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(rename))?;
+                u.email = "b@example.com".into();
+                Ok(())
+            })
+            .await;
+        assert!(matches!(lost, Err(OpError::Conflict(_))), "{lost:?}");
+        assert_eq!(o.find_user("a@example.com").await.unwrap().name.as_deref(), Some("A"));
+        assert!(o.user_by_email("b@example.com").await.unwrap().is_none());
+        // the same user, trying again
+        let moved = o.update_user(&a.id, |u| {
+            u.email = "b@example.com".into();
+            Ok(())
+        });
+        assert_eq!(moved.await.unwrap().email, "b@example.com");
+        assert_eq!(o.find_user("b@example.com").await.unwrap().id, a.id);
+        // and another user, after another refused change
+        let (other, id) = (o.clone(), a.id.clone());
+        let lost = o
+            .update_user(&a.id, move |u| {
+                let rename = other.update_user(&id, |u| {
+                    u.name = Some("B".into());
+                    Ok(())
+                });
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(rename))?;
+                u.email = "c@example.com".into();
+                Ok(())
+            })
+            .await;
+        assert!(matches!(lost, Err(OpError::Conflict(_))), "{lost:?}");
+        let c = o.create_user(new("c@example.com")).await.unwrap();
+        assert_eq!(o.find_user("c@example.com").await.unwrap().id, c.id);
+        // an address that a user holds is still refused
+        let taken = o.update_user(&a.id, |u| {
+            u.email = "c@example.com".into();
+            Ok(())
+        });
+        assert!(matches!(taken.await, Err(OpError::Conflict(_))));
+    }
+
     #[tokio::test]
     async fn deactivating_revokes_tokens() {
         let o = ops();
@@ -524,5 +578,36 @@ mod sweep {
         assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT - 1).await.unwrap().clients, 0);
         assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT + 1).await.unwrap().clients, 1);
         assert!(ops.client(&admin.record.client_id).await.unwrap().is_some(), "only registered clients");
+    }
+
+    /// `run` first sweeps between 60 and 315 seconds after it starts, and returns when `stop` is cancelled.
+    /// The clock is paused, so the sleeps take no real time.
+    #[tokio::test(start_paused = true)]
+    async fn run_sweeps_on_a_timer_until_stopped() {
+        let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
+        let stale = Client {
+            client_id: format!(
+                "{}{}",
+                nauth::model::CLIENT_PREFIX,
+                ops.secrets.new_id(nauth::model::CLIENT_KIND).unwrap()
+            ),
+            kind: ClientKind::Dynamic,
+            name: "x".into(),
+            redirect_uris: vec![],
+            scopes: vec![],
+            secret_hash: None,
+            created: now() - UNUSED_CLIENT - 10,
+            last_token_expires: None,
+        };
+        let path = Client::path(&stale.client_id);
+        ops.store.create(&path, &stale).await.unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(run(ops.clone(), stop.clone()));
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        assert!(ops.store.get_fresh::<Client>(&path).await.unwrap().is_some(), "swept before the first minute");
+        tokio::time::sleep(Duration::from_secs(257)).await;
+        assert!(ops.store.get_fresh::<Client>(&path).await.unwrap().is_none(), "not swept");
+        stop.cancel();
+        task.await.unwrap();
     }
 }

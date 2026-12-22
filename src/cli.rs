@@ -220,20 +220,6 @@ pub enum KeysCmd {
     Rotate,
 }
 
-#[cfg(test)]
-#[cfg(test)]
-#[test]
-fn children_reach_nauth_where_it_listens() {
-    for (listen, reach) in [
-        ("0.0.0.0:80", "127.0.0.1:80"),
-        ("[::]:80", "[::1]:80"),
-        ("[::1]:80", "[::1]:80"),
-        ("10.0.0.5:80", "10.0.0.5:80"),
-    ] {
-        assert_eq!(loopback_or(listen.parse().unwrap()).to_string(), reach);
-    }
-}
-
 pub const TEST_SECRET: &str = "a test secret that is long enough to be used";
 
 /// Writes a line of the CLI's output. The CLI's job is printing, so this is the one place it is allowed.
@@ -442,21 +428,23 @@ fn show_refused_setup(source: &str, text: &str, env: &Env, over: &Overrides) {
 /// directories of `path` (the value of `PATH`). `None` when there is no such file or it is not executable.
 pub fn find_program(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     fn executable(p: &std::path::Path) -> bool {
-        let Ok(meta) = std::fs::metadata(p) else { return false };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            meta.is_file() && meta.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            meta.is_file()
-        }
+        std::fs::metadata(p).is_ok_and(|meta| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                meta.is_file() && meta.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                meta.is_file()
+            }
+        })
     }
     if name.contains('/') {
-        return executable(std::path::Path::new(name)).then(|| PathBuf::from(name));
+        executable(std::path::Path::new(name)).then(|| PathBuf::from(name))
+    } else {
+        std::env::split_paths(path?).map(|dir| dir.join(name)).find(|p| executable(p))
     }
-    std::env::split_paths(path?).map(|dir| dir.join(name)).find(|p| executable(p))
 }
 
 /// Gives `serve` a new `NAUTH_SECRET` when none is set, and prints it once on stderr so that the next run can
@@ -508,18 +496,18 @@ async fn check_store(config: &Config) -> Result<(), CliError> {
         // the secret is still checked, as it is when the store is tried
         config.secret()?;
         warning(&format!("no object store credentials: {url} was not checked; set NAUTH_STORE_* variables"));
-        return Ok(());
+    } else {
+        let o = ops(config)?;
+        o.store.probe().await.map_err(|e| {
+            if cloud {
+                other(format!("store: {url} cannot be used with the NAUTH_STORE_* credentials given: {e}"))
+            } else {
+                other(e)
+            }
+        })?;
+        let with = if cloud { "credentials accepted, " } else { "" };
+        out(&format!("store: ok ({url}), {with}conditional writes enforced"));
     }
-    let o = ops(config)?;
-    o.store.probe().await.map_err(|e| {
-        if cloud {
-            other(format!("store: {url} cannot be used with the NAUTH_STORE_* credentials given: {e}"))
-        } else {
-            other(e)
-        }
-    })?;
-    let with = if cloud { "credentials accepted, " } else { "" };
-    out(&format!("store: ok ({url}), {with}conditional writes enforced"));
     Ok(())
 }
 
@@ -681,9 +669,10 @@ async fn clients(o: &Ops, c: ClientsCmd) -> Result<(), CliError> {
         ClientsCmd::Add { name, links } => {
             let scopes = if links { vec![crate::model::SCOPE_LINKS.to_string()] } else { vec![] };
             let c = o.create_client(ClientKind::Service, &name, scopes).await.map_err(other)?;
-            json(
-                &serde_json::json!({"name": c.record.name, "client_id": c.record.client_id, "client_secret": c.key, "scopes": c.record.scopes}),
-            );
+            json(&serde_json::json!({
+                "name": c.record.name, "client_id": c.record.client_id, "client_secret": c.key,
+                "scopes": c.record.scopes,
+            }));
         }
         ClientsCmd::List => {
             let list: Vec<_> = o
@@ -692,7 +681,12 @@ async fn clients(o: &Ops, c: ClientsCmd) -> Result<(), CliError> {
                 .map_err(other)?
                 .into_iter()
                 .filter(|c| c.kind != ClientKind::Admin)
-                .map(|c| serde_json::json!({"client_id": c.client_id, "kind": c.kind, "name": c.name, "scopes": c.scopes, "redirect_uris": c.redirect_uris, "created": c.created}))
+                .map(|c| {
+                    serde_json::json!({
+                        "client_id": c.client_id, "kind": c.kind, "name": c.name, "scopes": c.scopes,
+                        "redirect_uris": c.redirect_uris, "created": c.created,
+                    })
+                })
                 .collect();
             json(&list);
         }
@@ -909,6 +903,18 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn children_reach_nauth_where_it_listens() {
+        for (listen, reach) in [
+            ("0.0.0.0:80", "127.0.0.1:80"),
+            ("[::]:80", "[::1]:80"),
+            ("[::1]:80", "[::1]:80"),
+            ("10.0.0.5:80", "10.0.0.5:80"),
+        ] {
+            assert_eq!(loopback_or(listen.parse().unwrap()).to_string(), reach);
+        }
+    }
 
     fn serve_args(args: &[&str]) -> ServeArgs {
         match Cli::try_parse_from(args).map(|c| c.command) {

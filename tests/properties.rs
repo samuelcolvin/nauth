@@ -321,7 +321,7 @@ proptest! {
     #[test]
     fn next_stays_on_the_site(n in pieces(&["/", "\\", ".", "..", "%2f", "%5c", "evil.com", ":", "@", "?", "#", "%09", "a"], 8)) {
         let kept = nauth::login::safe_next(Some(&n), &nauth::config::Paths::default());
-        let u = url::Url::parse("https://app.example.com/x/").unwrap().join(&kept).unwrap();
+        let u = url::Url::parse("https://app.example.com/x/").unwrap().join(kept).unwrap();
         prop_assert_eq!(u.origin(), url::Url::parse("https://app.example.com").unwrap().origin(), "{:?}", n);
     }
 

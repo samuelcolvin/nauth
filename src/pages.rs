@@ -99,7 +99,7 @@ pub struct Pages {
     static_path: String,
     oauth_path: String,
     /// `nauth.css`, with the rule that sets `pages.accent` after it
-    css: String,
+    css: Bytes,
     /// the `data-theme` attribute of every page; `None` for `auto`, which leaves the choice to the browser
     theme: Option<&'static str>,
     favicon: Option<Favicon>,
@@ -111,11 +111,6 @@ pub struct Pages {
 pub struct Provider {
     pub name: &'static str,
     pub url: String,
-}
-
-/// Whether `a` is a hex colour: `#` followed by 3, 6 or 8 hex digits.
-fn accent_ok(a: &str) -> bool {
-    a.strip_prefix('#').is_some_and(|h| matches!(h.len(), 3 | 6 | 8) && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Writes a `{{ value }}` of a template. A string is escaped for HTML text and for a quoted attribute, as
@@ -175,7 +170,7 @@ impl Pages {
                 css = std::fs::read_to_string(&p).map_err(|e| PagesError(format!("{}: {e}", p.display())))?;
             }
         }
-        if !accent_ok(&config.accent) {
+        if !crate::config::is_css_colour(&config.accent) {
             return Err(PagesError(format!("pages.accent must be a hex colour like #4f46e5, not {:?}", config.accent)));
         }
         let favicon_href = match (&config.favicon, &favicon) {
@@ -194,7 +189,7 @@ impl Pages {
             static_path: paths.static_files.clone(),
             oauth_path: paths.oauth(),
             // after the file, so that it replaces the file's own `--accent`
-            css: format!("{css}\n:root {{ --accent: {}; }}\n", config.accent),
+            css: format!("{css}\n:root {{ --accent: {}; }}\n", config.accent).into(),
             theme: match config.theme {
                 Theme::Light => Some("light"),
                 Theme::Dark => Some("dark"),
@@ -217,15 +212,15 @@ impl Pages {
     /// subheading, the logo, the theme, the favicon's address, and the login, static and OAuth paths.
     fn render(&self, name: &str, ctx: minijinja::Value) -> Result<String, PagesError> {
         let base = minijinja::context! {
-            site_name => self.site_name.clone(),
-            heading => self.heading.clone(),
-            subheading => self.subheading.clone(),
-            logo => self.logo.clone(),
+            site_name => self.site_name.as_str(),
+            heading => self.heading.as_str(),
+            subheading => self.subheading.as_deref(),
+            logo => self.logo.as_deref(),
             theme => self.theme,
-            favicon => self.favicon_href.clone(),
-            login_path => self.login_path.clone(),
-            static_path => self.static_path.clone(),
-            oauth_path => self.oauth_path.clone(),
+            favicon => self.favicon_href.as_deref(),
+            login_path => self.login_path.as_str(),
+            static_path => self.static_path.as_str(),
+            oauth_path => self.oauth_path.as_str(),
         };
         let t = self.env.get_template(name).map_err(|e| PagesError(e.to_string()))?;
         t.render(minijinja::context! { ..base, ..ctx }).map_err(|e| PagesError(format!("{name}: {e}")))
@@ -249,19 +244,21 @@ impl Pages {
 
     /// A file under `paths.static`: the stylesheet, or the fetched favicon under the name its type gave it.
     pub fn static_file(&self, name: &str) -> Option<Response<Body>> {
-        const CSS_TYPE: &str = "text/css; charset=utf-8";
-        let (body, kind) = match (name, &self.favicon) {
-            ("nauth.css", _) => (Body::from(self.css.clone()), CSS_TYPE),
-            (_, Some(f)) if name == f.name => (Body::from(f.body.clone()), f.content_type),
-            _ => return None,
+        // cloning the stored bytes copies a pointer, not the text
+        let found = match (name, &self.favicon) {
+            ("nauth.css", _) => Some((Body::from(self.css.clone()), "text/css; charset=utf-8")),
+            (_, Some(f)) if name == f.name => Some((Body::from(f.body.clone()), f.content_type)),
+            _ => None,
         };
-        let mut r = Response::new(body);
-        let h = r.headers_mut();
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
-        h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(FILE_CSP));
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
-        h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-        Some(r)
+        found.map(|(body, kind)| {
+            let mut r = Response::new(body);
+            let h = r.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+            h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(FILE_CSP));
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+            h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            r
+        })
     }
 }
 
@@ -465,6 +462,11 @@ mod tests {
         for bad in ["red", "#12", "#gggggg", "#123456; } body { display: none", ""] {
             c.accent = bad.into();
             assert!(Pages::load(&c, &Paths::default(), None).is_err(), "{bad}");
+        }
+        // every form the configuration accepts loads: `nauth check` must not pass what `serve` then refuses
+        for good in ["#abc", "#abcd", "#4f46e5", "#4f46e5ff"] {
+            c.accent = good.into();
+            assert!(Pages::load(&c, &Paths::default(), None).is_ok(), "{good}");
         }
     }
 
