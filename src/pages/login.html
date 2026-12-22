@@ -1,7 +1,9 @@
 {% extends "base.html" %}
 {% block title %}Sign in - {{ site_name }}{% endblock %}
 {% block content %}
-<h1>Sign in to {{ site_name }}</h1>
+<h1>{{ heading }}</h1>
+{% if subheading %}<p>{{ subheading }}</p>
+{% endif %}<hr>
 {% if message %}<p class="notice" role="alert">{{ message }}</p>{% endif %}
 {% if providers %}
 <ul class="actions">
@@ -13,6 +15,6 @@
   {% endfor %}
 </ul>
 {% else %}
-<p>No sign-in method is configured.</p>
+<p>No sign-in methods are configured.</p>
 {% endif %}
 {% endblock %}

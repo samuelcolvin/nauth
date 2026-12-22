@@ -57,6 +57,7 @@ When the configuration is refused, they print what it sets and then the error.
 
 - the store, by writing to it, which tests the `NAUTH_STORE_*` credentials and that it enforces conditional writes.
   An `s3://`, `gs://` or `az://` store with no `NAUTH_STORE_*` variable is not tried, which is a warning;
+- `pages.favicon`, when it is set, by fetching it;
 - the upstream, given the same way as to `serve`: a URL must answer a request, with any status, and a command's
   program must exist and be executable. No upstream at all is a warning.
 
@@ -289,24 +290,35 @@ cache = "30s"                           # how long a change takes to reach other
 link_max = "7d"
 
 [pages]
-name = "Example"
+name = "Example"                        # the site's name on nauth's pages; the default is the site's host
+# heading = "Sign in to Example"        # the first line of the sign-in page; by default "Sign in to" and the name,
+                                        # or "Sign in" when no name is set
+# subheading = "Use your work account." # the line under the heading; without one, there is none
 accent = "#4f46e5"                      # the focus ring and notices; the pages are otherwise grey
-# logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, the name's first letter
+theme = "auto"                          # "light", "dark", or "auto" to follow the browser's setting
+# logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, no logo is shown
+# favicon = "https://example.com/favicon.png" # fetched once at start and served by nauth; see below
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 
 [paths]                                 # the defaults
 login = "/auth/login"                   # the sign-in page; the provider callbacks and OAuth endpoints are under it
 admin = "/auth/admin"                   # the prefix of the admin API
 logout = "/auth/logout"
-static = "/auth/static"                 # the prefix of the stylesheets and script of nauth's pages
+static = "/auth/static"                 # the prefix of the stylesheets of nauth's pages
 ```
 
 nauth answers requests to the `[paths]` itself, signed in or not, so the application never receives them.
 If the application has a route at one of them, set another path, made of letters, digits and `-._~`.
 Changing `paths.login` changes the redirect URIs registered with Google and GitHub, and moves the OAuth endpoints,
 which are under `{login}/oauth/`.
-A template in `pages.dir` gets `paths.static` as `{{ static_path }}`, `paths.login` as `{{ login_path }}` and the
-OAuth prefix as `{{ oauth_path }}`.
+nauth fetches `pages.favicon` once at start, and its pages link the copy it serves at
+`{static}/favicon.ico`, `favicon.png` or `favicon.svg`, named after the `Content-Type` of the response.
+The URL must be `https`, or `http` on loopback, and must answer 200 with an ICO, PNG or SVG image of at most 1 MiB;
+nauth follows no redirect.
+If the fetch fails, `serve` logs a warning and starts with no favicon, and `check` exits 1.
+The application's own pages are not changed: `/favicon.ico` still goes to the application.
+A template in `pages.dir` gets the favicon's file name as `{{ favicon }}`, `paths.static` as `{{ static_path }}`,
+`paths.login` as `{{ login_path }}` and the OAuth prefix as `{{ oauth_path }}`.
 The only other endpoints are under `/.well-known/`, and those are fixed: `jwks.json` and the two OAuth discovery
 documents.
 

@@ -1,17 +1,19 @@
 //! The HTML pages nauth serves itself: sign-in, OAuth consent, signed-out and error.
 //!
 //! The pages are minijinja templates compiled into the binary. A file of the same name in `pages.dir` replaces
-//! a template or `nauth.css`. Every page is sent with a CSP that allows no inline script or style.
-//! [`Pages::stylesheet`] serves the two stylesheets and the script under `paths.static`.
+//! a template or `nauth.css`. The pages load no script, and every page is sent with a CSP that allows none and
+//! no inline style. [`Pages::static_file`] serves the two stylesheets under `paths.static`, and the favicon
+//! that [`Favicon::fetch`] got from `pages.favicon` at start.
 
 use std::sync::Arc;
 
 use axum::body::Body;
+use bytes::Bytes;
 use http::{HeaderValue, Response, StatusCode, header};
 use minijinja::Environment;
 use serde::Serialize;
 
-use crate::config::Pages as PagesConfig;
+use crate::config::{Pages as PagesConfig, Theme};
 
 const BUILT_IN: [(&str, &str); 5] = [
     ("base.html", include_str!("pages/base.html")),
@@ -21,14 +23,68 @@ const BUILT_IN: [(&str, &str); 5] = [
     ("error.html", include_str!("pages/error.html")),
 ];
 const CSS: &str = include_str!("pages/nauth.css");
-const SCRIPT: &str = include_str!("pages/nauth.js");
 
-/// Script and styles only from this site's own files (nauth's are `nauth.js` and the two stylesheets under
+/// No script at all, and styles only from this site's own files (nauth's are the two stylesheets under
 /// `paths.static`), never inline; nothing from other origins except images (a logo may be elsewhere).
 /// `form-action` is left out on purpose: browsers apply it to the redirect after the consent form, which goes
 /// to the client.
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; \
+const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self' https: data:; \
     base-uri 'none'; frame-ancestors 'none'";
+
+/// Sent with every file under `paths.static`. An SVG favicon opened as a page of its own would otherwise run
+/// its script with the site's origin.
+const FILE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+
+/// The largest favicon nauth keeps, in bytes: 1 MiB.
+const FAVICON_MAX: usize = 1 << 20;
+
+/// The favicon fetched from `pages.favicon`, kept in memory for as long as nauth runs.
+pub struct Favicon {
+    /// the file name under `paths.static`: `favicon.ico`, `favicon.png` or `favicon.svg`
+    pub name: &'static str,
+    content_type: &'static str,
+    body: Bytes,
+}
+
+/// The file name and `Content-Type` nauth serves a favicon with, chosen from the `Content-Type` it was fetched
+/// with. `None` for anything but an ICO, PNG or SVG image, which nauth does not serve.
+fn favicon_kind(content_type: &str) -> Option<(&'static str, &'static str)> {
+    let mime = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some(("favicon.ico", "image/x-icon")),
+        "image/png" => Some(("favicon.png", "image/png")),
+        "image/svg+xml" => Some(("favicon.svg", "image/svg+xml")),
+        _ => None,
+    }
+}
+
+impl Favicon {
+    /// Fetches `url` once. The response must be a 200 (`http` follows no redirect) with the `Content-Type` of an
+    /// ICO, PNG or SVG image and a body of at most [`FAVICON_MAX`] bytes.
+    pub async fn fetch(http: &reqwest::Client, url: &str) -> Result<Self, String> {
+        let mut r = http.get(url).send().await.map_err(|e| format!("{url} could not be fetched: {e}"))?;
+        if r.status() != StatusCode::OK {
+            return Err(format!("{url} answered {}", r.status()));
+        }
+        let sent = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let Some((name, content_type)) = favicon_kind(&sent) else {
+            return Err(format!("{url} has the Content-Type {sent:?}, which is not an ICO, PNG or SVG image"));
+        };
+        let mut body = Vec::new();
+        while let Some(chunk) = r.chunk().await.map_err(|e| format!("{url} could not be read: {e}"))? {
+            if body.len() + chunk.len() > FAVICON_MAX {
+                return Err(format!("{url} is larger than {FAVICON_MAX} bytes"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Self { name, content_type, body: body.into() })
+    }
+
+    /// The size of the image in bytes.
+    pub fn size(&self) -> usize {
+        self.body.len()
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("pages: {0}")]
@@ -37,12 +93,18 @@ pub struct PagesError(String);
 pub struct Pages {
     env: Environment<'static>,
     pub site_name: String,
+    heading: String,
+    subheading: Option<String>,
     logo: Option<String>,
     login_path: String,
     static_path: String,
     oauth_path: String,
     css: String,
-    theme: String,
+    /// `theme.css`: the accent colour
+    accent_css: String,
+    /// the `data-theme` attribute of every page; `None` for `auto`, which leaves the choice to the browser
+    theme: Option<&'static str>,
+    favicon: Option<Favicon>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,7 +121,12 @@ fn accent_ok(a: &str) -> bool {
 impl Pages {
     /// Loads the built-in templates, taking any with a file of the same name in `pages.dir` from that file instead.
     /// Renders each page once, so a template that does not parse or render fails here and not during a request.
-    pub fn load(config: &PagesConfig, paths: &crate::config::Paths) -> Result<Arc<Self>, PagesError> {
+    /// `favicon` is what [`Favicon::fetch`] returned, or `None` for pages with no favicon.
+    pub fn load(
+        config: &PagesConfig,
+        paths: &crate::config::Paths,
+        favicon: Option<Favicon>,
+    ) -> Result<Arc<Self>, PagesError> {
         let mut env = Environment::new();
         // every template is HTML, so every one escapes its variables
         env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
@@ -88,12 +155,20 @@ impl Pages {
         let pages = Self {
             env,
             site_name: config.name.clone(),
+            heading: config.heading.clone(),
+            subheading: config.subheading.clone(),
             logo: config.logo.clone(),
             login_path: paths.login.clone(),
             static_path: paths.static_files.clone(),
             oauth_path: paths.oauth(),
             css,
-            theme: format!(":root {{ --accent: {}; }}\n", config.accent),
+            accent_css: format!(":root {{ --accent: {}; }}\n", config.accent),
+            theme: match config.theme {
+                Theme::Light => Some("light"),
+                Theme::Dark => Some("dark"),
+                Theme::Auto => None,
+            },
+            favicon,
         };
         pages.render("login.html", minijinja::context! { providers => minijinja::Value::from(minijinja::value::Serde(Vec::<Provider>::new())), message => "" })?;
         pages.render(
@@ -105,12 +180,16 @@ impl Pages {
         Ok(Arc::new(pages))
     }
 
-    /// Renders the template `name` with `ctx`, plus what every page gets: the site name, the logo, and the
-    /// login, static and OAuth paths.
+    /// Renders the template `name` with `ctx`, plus what every page gets: the site name, the sign-in heading and
+    /// subheading, the logo, the theme, the favicon's file name, and the login, static and OAuth paths.
     fn render(&self, name: &str, ctx: minijinja::Value) -> Result<String, PagesError> {
         let base = minijinja::context! {
             site_name => self.site_name.clone(),
+            heading => self.heading.clone(),
+            subheading => self.subheading.clone(),
             logo => self.logo.clone(),
+            theme => self.theme,
+            favicon => self.favicon.as_ref().map(|f| f.name),
             login_path => self.login_path.clone(),
             static_path => self.static_path.clone(),
             oauth_path => self.oauth_path.clone(),
@@ -135,17 +214,19 @@ impl Pages {
         self.page(status, "error.html", minijinja::context! { title, message })
     }
 
-    /// A file under `paths.static`: the two stylesheets and the script.
-    pub fn stylesheet(&self, name: &str) -> Option<Response<Body>> {
-        let (body, kind) = match name {
-            "nauth.css" => (self.css.clone(), "text/css; charset=utf-8"),
-            "theme.css" => (self.theme.clone(), "text/css; charset=utf-8"),
-            "nauth.js" => (SCRIPT.to_string(), "text/javascript; charset=utf-8"),
+    /// A file under `paths.static`: one of the two stylesheets, or the favicon under the name its type gave it.
+    pub fn static_file(&self, name: &str) -> Option<Response<Body>> {
+        const CSS_TYPE: &str = "text/css; charset=utf-8";
+        let (body, kind) = match (name, &self.favicon) {
+            ("nauth.css", _) => (Body::from(self.css.clone()), CSS_TYPE),
+            ("theme.css", _) => (Body::from(self.accent_css.clone()), CSS_TYPE),
+            (_, Some(f)) if name == f.name => (Body::from(f.body.clone()), f.content_type),
             _ => return None,
         };
-        let mut r = Response::new(Body::from(body));
+        let mut r = Response::new(body);
         let h = r.headers_mut();
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+        h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(FILE_CSP));
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
         h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         Some(r)
@@ -173,12 +254,21 @@ mod tests {
     use crate::config::Paths;
 
     fn cfg() -> PagesConfig {
-        PagesConfig { name: "Example".into(), accent: "#4f46e5".into(), logo: None, dir: None }
+        PagesConfig {
+            name: "Example".into(),
+            heading: "Sign in to Example".into(),
+            subheading: None,
+            accent: "#4f46e5".into(),
+            theme: Theme::Auto,
+            logo: None,
+            favicon: None,
+            dir: None,
+        }
     }
 
     #[test]
     fn escapes() {
-        let p = Pages::load(&cfg(), &Paths::default()).unwrap();
+        let p = Pages::load(&cfg(), &Paths::default(), None).unwrap();
         let html = p.render("error.html", minijinja::context! { title => "<b>", message => "\"&'" }).unwrap();
         assert!(html.contains("&lt;b&gt;"));
         assert!(!html.contains("<b>"));
@@ -191,24 +281,105 @@ mod tests {
         std::fs::write(dir.path().join("signed_out.html"), "bye from {{ site_name }}").unwrap();
         let mut c = cfg();
         c.dir = Some(dir.path().to_path_buf());
-        let p = Pages::load(&c, &Paths::default()).unwrap();
+        let p = Pages::load(&c, &Paths::default(), None).unwrap();
         assert_eq!(p.render("signed_out.html", minijinja::context! {}).unwrap(), "bye from Example");
         std::fs::write(dir.path().join("login.html"), "{{ nope }}").unwrap();
-        assert!(Pages::load(&c, &Paths::default()).is_err(), "an override using an unknown variable fails at start");
+        assert!(
+            Pages::load(&c, &Paths::default(), None).is_err(),
+            "an override using an unknown variable fails at start"
+        );
     }
 
     #[test]
     fn configured_paths() {
         let paths = Paths { static_files: "/assets/nauth".into(), login: "/signin".into(), ..Paths::default() };
-        let p = Pages::load(&cfg(), &paths).unwrap();
+        let p = Pages::load(&cfg(), &paths, None).unwrap();
         let ctx = minijinja::context! { client_name => "x", email => "x", redirect_host => "x", request => "x" };
         // minijinja escapes `/` as `&#x2f;` inside attributes, which browsers decode
         let html = p.render("consent.html", ctx).unwrap().replace("&#x2f;", "/");
         assert!(html.contains("<link rel=\"stylesheet\" href=\"/assets/nauth/nauth.css\">"), "{html}");
         assert!(html.contains("<link rel=\"stylesheet\" href=\"/assets/nauth/theme.css\">"));
-        assert!(html.contains("<script src=\"/assets/nauth/nauth.js\"></script>"));
+        assert!(!html.contains("<script"));
         assert!(html.contains("<form method=\"post\" action=\"/signin/oauth/authorize\">"));
         assert!(!html.contains("/auth/"));
+    }
+
+    /// `pages.theme` is the `data-theme` attribute of the page, and `auto` sets none. No page has a logo or a
+    /// mark unless `pages.logo` is set.
+    #[test]
+    fn theme_and_logo() {
+        let mut c = cfg();
+        for (theme, tag) in [
+            (Theme::Auto, "<html lang=\"en\">"),
+            (Theme::Light, "<html lang=\"en\" data-theme=\"light\">"),
+            (Theme::Dark, "<html lang=\"en\" data-theme=\"dark\">"),
+        ] {
+            c.theme = theme;
+            let html =
+                Pages::load(&c, &Paths::default(), None).unwrap().render("signed_out.html", minijinja::context! {});
+            let html = html.unwrap();
+            assert!(html.contains(tag), "{html}");
+            assert_eq!(html.matches("data-theme").count(), usize::from(theme != Theme::Auto));
+            assert!(!html.contains("<img") && !html.contains("class=\"mark\""), "{html}");
+        }
+        c.logo = Some("/logo.svg".into());
+        let html = Pages::load(&c, &Paths::default(), None).unwrap().render("signed_out.html", minijinja::context! {});
+        assert!(
+            html.unwrap().replace("&#x2f;", "/").contains("<img class=\"logo\" src=\"/logo.svg\" alt=\"Example\">")
+        );
+    }
+
+    /// The favicon keeps only the type it was fetched with, and anything but an ICO, PNG or SVG image is refused.
+    #[test]
+    fn favicon_kinds() {
+        assert_eq!(favicon_kind("image/png"), Some(("favicon.png", "image/png")));
+        assert_eq!(favicon_kind(" Image/PNG ; charset=binary"), Some(("favicon.png", "image/png")));
+        assert_eq!(favicon_kind("image/x-icon"), Some(("favicon.ico", "image/x-icon")));
+        assert_eq!(favicon_kind("image/vnd.microsoft.icon"), Some(("favicon.ico", "image/x-icon")));
+        assert_eq!(favicon_kind("image/svg+xml"), Some(("favicon.svg", "image/svg+xml")));
+        for bad in ["", "text/html", "image/jpeg", "image/pngx", "text/html; image/png", "application/octet-stream"] {
+            assert_eq!(favicon_kind(bad), None, "{bad}");
+        }
+    }
+
+    /// A page links the favicon only when there is one, and only its own name under `paths.static` serves it.
+    #[test]
+    fn favicon_link() {
+        let none = Pages::load(&cfg(), &Paths::default(), None).unwrap();
+        assert!(!none.render("signed_out.html", minijinja::context! {}).unwrap().contains("rel=\"icon\""));
+        assert!(none.static_file("favicon.png").is_none());
+
+        let icon = Favicon { name: "favicon.png", content_type: "image/png", body: Bytes::from_static(b"png") };
+        assert_eq!(icon.size(), 3);
+        let p = Pages::load(&cfg(), &Paths::default(), Some(icon)).unwrap();
+        let html = p.render("signed_out.html", minijinja::context! {}).unwrap().replace("&#x2f;", "/");
+        assert!(html.contains("<link rel=\"icon\" href=\"/auth/static/favicon.png\">"), "{html}");
+        let r = p.static_file("favicon.png").unwrap();
+        assert_eq!(r.headers()["content-type"], "image/png");
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(r.headers()["content-security-policy"], FILE_CSP);
+        assert!(p.static_file("favicon.ico").is_none() && p.static_file("favicon.svg").is_none());
+        assert_eq!(p.static_file("nauth.css").unwrap().headers()["content-security-policy"], FILE_CSP);
+    }
+
+    /// The sign-in page shows `pages.heading` as its first line and `pages.subheading` under it, both escaped,
+    /// and no second line without a subheading.
+    #[test]
+    fn heading_and_subheading() {
+        let login = |c: &PagesConfig| {
+            let providers = vec![Provider { name: "Google", url: "/auth/login/google".into() }];
+            let ctx = minijinja::context! { providers => minijinja::Value::from(minijinja::value::Serde(providers)), message => "" };
+            Pages::load(c, &Paths::default(), None).unwrap().render("login.html", ctx).unwrap()
+        };
+        let mut c = cfg();
+        let html = login(&c);
+        assert!(html.contains("<h1>Sign in to Example</h1>\n<hr>"), "{html}");
+        assert!(!html.contains("<p>"), "{html}");
+        c.heading = "Welcome <back>".into();
+        c.subheading = Some("Staff & friends".into());
+        let html = login(&c);
+        assert!(html.contains("<h1>Welcome &lt;back&gt;</h1>\n<p>Staff &amp; friends</p>\n<hr>"), "{html}");
+        assert!(!html.contains("Sign in to"), "{html}");
     }
 
     #[test]
@@ -216,19 +387,19 @@ mod tests {
         let mut c = cfg();
         for bad in ["red", "#12", "#gggggg", "#123456; } body { display: none", ""] {
             c.accent = bad.into();
-            assert!(Pages::load(&c, &Paths::default()).is_err(), "{bad}");
+            assert!(Pages::load(&c, &Paths::default(), None).is_err(), "{bad}");
         }
     }
 
     #[test]
     fn headers() {
-        let p = Pages::load(&cfg(), &Paths::default()).unwrap();
+        let p = Pages::load(&cfg(), &Paths::default(), None).unwrap();
         let r = p.error(StatusCode::FORBIDDEN, "No", "no");
         assert_eq!(r.status(), 403);
         let csp = r.headers()["content-security-policy"].to_str().unwrap();
         assert!(csp.contains("default-src 'none'"));
-        // script from this site's files only: never inline, never another origin
-        assert!(csp.contains("script-src 'self';"));
+        // no script from anywhere: the pages load none, and default-src covers it
+        assert!(!csp.contains("script-src"));
         assert!(!csp.contains("unsafe"));
         assert!(!csp.contains("form-action"));
         assert_eq!(r.headers()["x-frame-options"], "DENY");

@@ -53,8 +53,12 @@ headers = { Authorization = "Bearer ..." } # sent with every export; the default
 
 [pages]
 name = "Example"                        # shown on nauth's pages; the default is the site's host
+heading = "Sign in to Example"          # the first line of the sign-in page; the default is "Sign in to" and the name
+subheading = "Use your work account."   # the line under the heading; the default is none
 accent = "#4f46e5"                      # the focus ring and notices
-logo = "https://example.com/logo.svg"   # shown above the heading; the default is the name's first letter
+theme = "auto"                          # "light", "dark", or "auto" (the default) to follow the browser's setting
+logo = "https://example.com/logo.svg"   # shown above the heading; the default is no logo
+favicon = "https://example.com/favicon.png" # fetched at start and served under paths.static; default none
 dir = "./pages"                         # templates here replace the built-in ones of the same name
 
 [limits]
@@ -69,4 +73,4 @@ registered_clients = 10000              # OAuth clients that may register themse
 login = "/auth/login"                   # the sign-in page; the provider callbacks and OAuth endpoints are under it
 admin = "/auth/admin"                   # the prefix of the admin API
 logout = "/auth/logout"                 # POST here ends the session
-static = "/auth/static"                 # the prefix of the stylesheets and script of nauth's pages
+static = "/auth/static"                 # the prefix of the stylesheets of nauth's pages

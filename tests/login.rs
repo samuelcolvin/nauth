@@ -410,9 +410,8 @@ async fn configured_paths() {
     let html = html.replace("&#x2f;", "/");
     assert!(html.contains("href=\"/signin/google?next=%2Fdocs\""), "{html}");
     // the page's files are at the configured path, and the OAuth endpoints are under paths.login
-    assert!(html.contains("<script src=\"/assets/nauth/nauth.js\"></script>"), "{html}");
     assert!(html.contains("href=\"/assets/nauth/nauth.css\"") && html.contains("href=\"/assets/nauth/theme.css\""));
-    for file in ["nauth.js", "nauth.css", "theme.css"] {
+    for file in ["nauth.css", "theme.css"] {
         let r = client().get(n.url(&format!("/assets/nauth/{file}"))).send().await.unwrap();
         assert_eq!(r.status(), 200, "{file}");
     }
@@ -468,30 +467,99 @@ async fn configured_paths() {
     n.shutdown().await;
 }
 
+/// A server for `pages.favicon`: a PNG, an HTML page, and a PNG one byte over nauth's limit.
+async fn icons() -> std::net::SocketAddr {
+    async fn png() -> impl IntoResponse {
+        ([("content-type", "image/png")], b"\x89PNG-icon".to_vec())
+    }
+    async fn page() -> impl IntoResponse {
+        ([("content-type", "text/html")], "<script>alert(1)</script>")
+    }
+    async fn big() -> impl IntoResponse {
+        ([("content-type", "image/png")], vec![0u8; (1 << 20) + 1])
+    }
+    let app = axum::Router::new()
+        .route("/icon.png", axum::routing::get(png))
+        .route("/page", axum::routing::get(page))
+        .route("/big.png", axum::routing::get(big));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    addr
+}
+
+/// nauth fetches `pages.favicon` at start, links it from its pages and serves it under `paths.static` with
+/// the type it was fetched with, to a request with no credential.
+#[tokio::test]
+async fn favicon() {
+    let idp = idp().await;
+    let icons = icons().await;
+    let n = site(&idp, &format!("[pages]\nfavicon = \"http://{icons}/icon.png\"\n")).await;
+    let html = client().get(n.url("/auth/login")).send().await.unwrap().text().await.unwrap().replace("&#x2f;", "/");
+    assert!(html.contains("<link rel=\"icon\" href=\"/auth/static/favicon.png\">"), "{html}");
+    let r = client().get(n.url("/auth/static/favicon.png")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+    // opened as a page of its own, the file can run no script
+    let csp = r.headers()["content-security-policy"].to_str().unwrap().to_string();
+    assert!(csp.contains("default-src 'none'") && csp.contains("sandbox"), "{csp}");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), b"\x89PNG-icon");
+    // only the name its type gave it
+    for other in ["favicon.ico", "favicon.svg", "favicon", "icon.png"] {
+        assert_eq!(client().get(n.url(&format!("/auth/static/{other}"))).send().await.unwrap().status(), 404);
+    }
+}
+
+/// A favicon nauth cannot use does not stop it from starting: its pages have no favicon and it serves none.
+#[tokio::test]
+async fn favicon_refused() {
+    let idp = idp().await;
+    let icons = icons().await;
+    // not an image, larger than 1 MiB, a 404, and a port nothing listens on
+    for url in [
+        format!("http://{icons}/page"),
+        format!("http://{icons}/big.png"),
+        format!("http://{icons}/missing.png"),
+        "http://127.0.0.1:1/icon.png".to_string(),
+    ] {
+        let n = site(&idp, &format!("[pages]\nfavicon = \"{url}\"\n")).await;
+        let r = client().get(n.url("/auth/login")).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{url}");
+        assert!(!r.text().await.unwrap().contains("rel=\"icon\""), "{url}");
+        for name in ["favicon.png", "favicon.ico", "favicon.svg"] {
+            let status = client().get(n.url(&format!("/auth/static/{name}"))).send().await.unwrap().status();
+            assert_eq!(status, 404, "{url} {name}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn login_page() {
     let idp = idp().await;
-    let n = site(&idp, "[pages]\nname = \"Example <Co>\"\naccent = \"#ff0000\"\n").await;
+    let n = site(
+        &idp,
+        "[pages]\nname = \"Example <Co>\"\naccent = \"#ff0000\"\ntheme = \"dark\"\nsubheading = \"Staff only\"\n",
+    )
+    .await;
     let r = client().get(n.url("/auth/login?next=%2Fdocs")).send().await.unwrap();
     assert_eq!(r.status(), 200);
     let csp = r.headers()["content-security-policy"].to_str().unwrap().to_string();
     assert!(csp.contains("default-src 'none'"));
     let html = r.text().await.unwrap();
-    assert!(html.contains("Example &lt;Co&gt;"));
+    assert!(html.contains("<h1>Sign in to Example &lt;Co&gt;</h1>\n<p>Staff only</p>\n<hr>"), "{html}");
     // minijinja escapes `/` as `&#x2f;` inside attributes, which browsers decode
     let html_decoded = html.replace("&#x2f;", "/");
     assert!(html_decoded.contains("href=\"/auth/login/google?next=%2Fdocs\""), "{html}");
     assert!(html_decoded.contains("href=\"/auth/login/github?next=%2Fdocs\""));
-    // the one script is nauth's own file; nothing inline
-    assert_eq!(html.matches("<script").count(), 1);
-    assert!(
-        html.contains("<script src=\"/auth/static/nauth.js\"></script>")
-            || html_decoded.contains("<script src=\"/auth/static/nauth.js\"></script>")
-    );
-    assert!(csp.contains("script-src 'self'") && !csp.contains("unsafe-inline"));
-    let js = client().get(n.url("/auth/static/nauth.js")).send().await.unwrap();
-    assert_eq!(js.headers()["content-type"], "text/javascript; charset=utf-8");
-    assert_eq!(js.headers()["x-content-type-options"], "nosniff");
+    // the page loads no script and the CSP allows none; nauth serves none either
+    assert!(!html.contains("<script"), "{html}");
+    assert!(!csp.contains("script-src") && !csp.contains("unsafe-inline"));
+    assert_eq!(client().get(n.url("/auth/static/nauth.js")).send().await.unwrap().status(), 404);
+    assert!(html.contains("<html lang=\"en\" data-theme=\"dark\">"), "{html}");
+    let css = client().get(n.url("/auth/static/nauth.css")).send().await.unwrap();
+    assert_eq!(css.headers()["content-type"], "text/css; charset=utf-8");
+    assert_eq!(css.headers()["x-content-type-options"], "nosniff");
     assert!(html.contains("Continue with Google") && html.contains("Continue with GitHub"), "{html}");
     let css = client().get(n.url("/auth/static/theme.css")).send().await.unwrap().text().await.unwrap();
     assert!(css.contains("#ff0000"));
