@@ -76,6 +76,15 @@ pub async fn caller(s: &Shared, headers: &HeaderMap, scopes: &[&str]) -> Result<
     Ok(id)
 }
 
+/// Middleware for every admin route: answers 401 or 403 to a request without a valid token holding `nauth:admin`
+/// or `nauth:links`, before the request body is read. Each handler then checks the scope it needs.
+pub async fn authenticate(State(s): State<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> R {
+    if let Err(r) = caller(&s, req.headers(), &[SCOPE_ADMIN, SCOPE_LINKS]).await {
+        return r;
+    }
+    next.run(req).await
+}
+
 macro_rules! admin {
     ($s:expr, $h:expr) => {
         match caller(&$s, &$h, &[SCOPE_ADMIN]).await {
@@ -251,23 +260,14 @@ pub async fn list_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Quer
     s.auth.ops.sessions(&q.user).await.map_or_else(|e| op_error(&e), ok)
 }
 
-/// `DELETE {admin}/sessions?user=`: revokes a user's sessions, access tokens and refresh tokens, and returns
-/// how many.
+/// `DELETE {admin}/sessions?user=`: revokes a user's sessions, access tokens, refresh tokens and authorization
+/// codes, and returns how many.
 pub async fn revoke_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Query<NeedUser>) -> R {
     admin!(s, h);
-    let user = match s.auth.ops.find_user(&q.user).await {
-        Ok(u) => u,
-        Err(e) => return op_error(&e),
-    };
-    let mut n = 0;
-    for c in s.auth.ops.sessions(&user.id).await.unwrap_or_default() {
-        if let Some(k) = Kind::parse(&c.kind)
-            && s.auth.ops.revoke(k, &c.id).await.unwrap_or(false)
-        {
-            n += 1;
-        }
+    match s.auth.ops.revoke_sessions(&q.user).await {
+        Ok(n) => ok(json!({"revoked": n})),
+        Err(e) => op_error(&e),
     }
-    ok(json!({"revoked": n}))
 }
 
 /// `DELETE {admin}/sessions/{kind}/{id}`: revokes one session, access token or refresh token.

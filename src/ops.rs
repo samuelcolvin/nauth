@@ -143,37 +143,15 @@ impl Ops {
     }
 
     /// Creates a user with a new UUIDv7 id. Fails with `Conflict` if another user has the email.
+    ///
+    /// The user record is written before the email index entry. So an entry always names a record that exists,
+    /// unless a deletion stopped half way, and only such an entry is taken over.
     pub async fn create_user(&self, new: NewUser) -> Result<User, OpError> {
         let email = normalise_email(&new.email)?;
-        let id = uuid::Uuid::now_v7().to_string();
         let ix_path = EmailIndex::path(&self.secrets.email_index(&email));
-        // the email index entry, created only if absent, is what makes an email unique
-        match self.store.create(&ix_path, &EmailIndex { user_id: id.clone() }).await {
-            Ok(()) => {}
-            Err(StoreError::AlreadyExists) => {
-                // an entry left by a user deleted half way is reclaimed
-                let existing = self.store.get_fresh::<EmailIndex>(&ix_path).await?;
-                let live = match &existing {
-                    Some((ix, _)) => self
-                        .store
-                        .get_fresh::<User>(&User::path(&ix.user_id))
-                        .await?
-                        .is_some_and(|(u, _)| u.email == email),
-                    None => false,
-                };
-                if live {
-                    return Err(OpError::Conflict(format!("a user with email {email} already exists")));
-                }
-                match existing {
-                    Some((_, v)) => self.store.update(&ix_path, &EmailIndex { user_id: id.clone() }, v).await?,
-                    None => self.store.create(&ix_path, &EmailIndex { user_id: id.clone() }).await?,
-                }
-            }
-            Err(e) => return Err(e.into()),
-        }
         let t = now();
         let user = User {
-            id,
+            id: uuid::Uuid::now_v7().to_string(),
             email,
             name: new.name,
             given_name: new.given_name,
@@ -183,8 +161,48 @@ impl Ops {
             created: t,
             updated: t,
         };
-        self.store.create(&User::path(&user.id), &user).await?;
-        Ok(user)
+        let path = User::path(&user.id);
+        self.store.create(&path, &user).await?;
+        // the email index entry, created only if absent, is what makes an email unique
+        let entry = EmailIndex { user_id: user.id.clone() };
+        let claimed = match self.store.create(&ix_path, &entry).await {
+            Ok(()) => Ok(true),
+            Err(StoreError::AlreadyExists) => self.take_over_index(&ix_path, &entry).await,
+            Err(e) => Err(e.into()),
+        };
+        match claimed {
+            Ok(true) => Ok(user),
+            Ok(false) => {
+                self.store.delete(&path).await?;
+                Err(OpError::Conflict(format!("a user with email {} already exists", user.email)))
+            }
+            Err(e) => {
+                let _ = self.store.delete(&path).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Points an existing email index entry at `entry`'s user, if the user it names has no record. Returns
+    /// false when that user exists, or another caller changed the entry first.
+    async fn take_over_index(&self, ix_path: &str, entry: &EmailIndex) -> Result<bool, OpError> {
+        let Some((existing, version)) = self.store.get_fresh::<EmailIndex>(ix_path).await? else {
+            // deleted since the create was refused
+            return match self.store.create(ix_path, entry).await {
+                Ok(()) => Ok(true),
+                Err(StoreError::AlreadyExists) => Ok(false),
+                Err(e) => Err(e.into()),
+            };
+        };
+        // A record with another email is a user whose change of address is in progress: the entry is theirs.
+        if self.store.get_fresh::<User>(&User::path(&existing.user_id)).await?.is_some() {
+            return Ok(false);
+        }
+        match self.store.update(ix_path, entry, version).await {
+            Ok(()) => Ok(true),
+            Err(StoreError::Precondition) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Every user, sorted by email.
@@ -249,7 +267,8 @@ impl Ops {
     // ---- credentials ----
 
     /// Creates a key and stores its record, with an index marker under each of the user, the client and the refresh
-    /// chain named in `cred`.
+    /// chain named in `cred`. The record is written first, so a marker never names a record still to be written,
+    /// which a listing would take for one that is gone and remove.
     ///
     /// # Arguments
     /// * `kind` - the kind of key
@@ -260,14 +279,14 @@ impl Ops {
         cred.kind = kind.as_str().to_string();
         cred.hash = self.secrets.hash_secret(kind.as_str(), &key.id, key.secret.as_str());
         cred.created = now();
-        cred.expires = ttl.map(|t| cred.created + secs(t));
+        cred.expires = ttl.map(|t| cred.created.saturating_add(secs(t)));
         // indexed under the user, the client and the refresh chain, so any of them can revoke it
         let owners: Vec<String> =
             cred.user_id.iter().chain(cred.client_id.iter()).chain(cred.family.iter()).cloned().collect();
+        self.store.create(&key.path(), &cred).await?;
         for o in &owners {
             self.store.create_marker(&index_path(o, kind, &key.id)).await?;
         }
-        self.store.create(&key.path(), &cred).await?;
         Ok(key)
     }
 
@@ -367,6 +386,22 @@ impl Ops {
         Ok(out)
     }
 
+    /// Revokes a user's sessions, access tokens, refresh tokens and authorization codes, and returns how many.
+    /// Codes are included because one made in a session just before it was revoked could still be exchanged for
+    /// tokens.
+    pub async fn revoke_sessions(&self, user: &str) -> Result<usize, OpError> {
+        let user = self.find_user(user).await?;
+        let mut n = 0;
+        for kind in [Kind::Session, Kind::Access, Kind::Refresh, Kind::Code] {
+            for c in self.creds_of(&user.id, Some(kind)).await? {
+                if self.revoke(kind, &c.id).await? {
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
     // ---- temporary links ----
 
     /// Creates a link: a key that, sent as the `auth` query parameter, authenticates as `user` on one path.
@@ -399,6 +434,10 @@ impl Ops {
         crate::path::check(path).map_err(|e| OpError::Invalid(format!("path {path:?}: {e}")))?;
         if paths.is_reserved(path) {
             return Err(OpError::Invalid(format!("{path} is nauth's own")));
+        }
+        // a request path never holds these, so the link would match nothing and its URL would be misread
+        if path.contains(['?', '#']) {
+            return Err(OpError::Invalid(format!("path {path:?} must be a path, with no query or fragment")));
         }
         if ttl.is_zero() || ttl > max {
             return Err(OpError::Invalid(format!("a link must expire within {}s", max.as_secs())));

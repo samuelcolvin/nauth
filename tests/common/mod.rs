@@ -20,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 pub const SECRET: &str = "a test secret that is long enough to be used";
 
-/// The test upstream: `/echo` answers with what it received, `/sse` streams, `/ws` echoes WebSocket messages.
+/// The test upstream: `/echo` answers with what it received, `/sse` streams, `/ws` echoes WebSocket messages, and
+/// `/cacheable` and `/public/cacheable` answer with `Cache-Control: public`.
 pub async fn upstream() -> SocketAddr {
     async fn echo(
         method: axum::http::Method,
@@ -60,6 +61,9 @@ pub async fn upstream() -> SocketAddr {
     async fn set_cookie() -> impl IntoResponse {
         ([("set-cookie", "__Host-nauth=fixated; Path=/; Secure"), ("set-cookie", "app=1")], "ok")
     }
+    async fn cacheable() -> impl IntoResponse {
+        ([("cache-control", "public, max-age=3600")], "cacheable")
+    }
     async fn slow() -> impl IntoResponse {
         tokio::time::sleep(Duration::from_secs(5)).await;
         "slow"
@@ -69,6 +73,8 @@ pub async fn upstream() -> SocketAddr {
         .route("/ws", get(ws))
         .route("/set-cookie", get(set_cookie))
         .route("/slow", get(slow))
+        .route("/cacheable", get(cacheable))
+        .route("/public/cacheable", get(cacheable))
         .fallback(any(echo));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();

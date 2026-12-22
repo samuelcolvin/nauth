@@ -138,6 +138,41 @@ pub fn resource_ok(origin: &str, resource: &str) -> bool {
 
 // ---- registration (RFC 7591) ----
 
+/// Schemes a redirect URI may not have, besides those [`redirect_uri_ok`] names: each is handled by the browser or
+/// the operating system, not by the application that registered.
+const OTHER_HANDLERS: [&str; 30] = [
+    "search",
+    "search-ms",
+    "view-source",
+    "shell",
+    "intent",
+    "jar",
+    "smb",
+    "nfs",
+    "afp",
+    "ssh",
+    "sftp",
+    "telnet",
+    "vnc",
+    "rdp",
+    "ldap",
+    "ldaps",
+    "mailto",
+    "tel",
+    "sms",
+    "facetime",
+    "content",
+    "shortcuts",
+    "itms-services",
+    "itms-apps",
+    "market",
+    "chrome",
+    "chrome-extension",
+    "moz-extension",
+    "resource",
+    "gopher",
+];
+
 /// Redirect URIs a client may register: https, loopback http (RFC 8252 section 7.3), or a private-use scheme
 /// (section 7.1). Never one that runs or reads something in the browser.
 pub fn redirect_uri_ok(u: &str) -> bool {
@@ -153,19 +188,17 @@ pub fn redirect_uri_ok(u: &str) -> bool {
                 || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
         }
         "javascript" | "data" | "file" | "blob" | "about" | "vbscript" | "ftp" | "ws" | "wss" => false,
-        // schemes that open something on the person's computer rather than an application's callback
-        s if s.starts_with("ms-")
-            || matches!(s, "search" | "search-ms" | "view-source" | "shell" | "intent" | "jar") =>
-        {
-            false
-        }
+        // schemes that open something on the person's computer, or a connection to another machine, rather than
+        // an application's callback
+        s if s.starts_with("ms-") || OTHER_HANDLERS.contains(&s) => false,
         // private-use schemes are reverse domain names: com.example.app:/callback
         s => s.contains('.') || s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
     }
 }
 
 /// `POST {paths.login}/oauth/register`: registers a public client (RFC 7591). Only the name and 1 to 10 redirect URIs
-/// are kept, and the client gets no secret and no scope. 503 once `limits.registered_clients` clients exist.
+/// are kept, and the client gets no secret and no scope. A redirect URI on this site is refused. 503 once
+/// `limits.registered_clients` clients exist.
 pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
     let Ok(Value::Object(req)) = serde_json::from_slice::<Value>(&body) else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", "the body must be a JSON object");
@@ -182,7 +215,12 @@ pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
             );
         }
     };
-    if uris.len() != req["redirect_uris"].as_array().map_or(0, Vec::len) || !uris.iter().all(|u| redirect_uri_ok(u)) {
+    // A redirect URI on this site would show the site's own host on the consent page, and send the code to a page
+    // of the application, where a Referer or a redirect could pass it on.
+    let origin = &s.config.site.origin;
+    if uris.len() != req["redirect_uris"].as_array().map_or(0, Vec::len)
+        || !uris.iter().all(|u| redirect_uri_ok(u) && !resource_ok(origin, u))
+    {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri", "a redirect URI is not allowed");
     }
     if let Some(g) = req.get("grant_types").and_then(Value::as_array)
@@ -309,10 +347,15 @@ fn redirect_error(s: &Shared, redirect_uri: &str, state: Option<&str>, error: &s
     found(&with_params(redirect_uri, &p))
 }
 
-/// Who is signed in in this browser: the user and the session's id.
-async fn signed_in(s: &Shared, headers: &HeaderMap) -> Option<(crate::identity::Identity, String)> {
+/// Who is signed in in this browser: the user and the session's id. `fresh` reads the session and the user from
+/// the store itself, not the cache.
+async fn signed_in(s: &Shared, headers: &HeaderMap, fresh: bool) -> Option<(crate::identity::Identity, String)> {
     let k = crate::headers::session_cookie(headers)?;
-    let id = s.auth.check(&k, Source::Cookie, "/", &http::Method::GET).await?;
+    let id = if fresh {
+        s.auth.check_fresh(&k, Source::Cookie, "/", &http::Method::GET).await?
+    } else {
+        s.auth.check(&k, Source::Cookie, "/", &http::Method::GET).await?
+    };
     Some((id, Key::parse(&k)?.id))
 }
 
@@ -362,7 +405,7 @@ pub async fn authorize(
     if q.scope.as_deref().is_some_and(|sc| sc.split(' ').any(|x| x.starts_with("nauth:"))) {
         return page_error("The application asked for a scope it cannot hold.");
     }
-    let Some((id, session_id)) = signed_in(&s, &headers).await else {
+    let Some((id, session_id)) = signed_in(&s, &headers, false).await else {
         let authorize = format!("{}/authorize", s.config.paths.oauth());
         let next = uri.path_and_query().map_or(authorize.as_str(), |p| p.as_str());
         let enc = percent_encoding::utf8_percent_encode(next, percent_encoding::NON_ALPHANUMERIC);
@@ -441,7 +484,8 @@ pub async fn decide(
             "That took too long. Start again from the application.",
         );
     }
-    match signed_in(&s, &headers).await {
+    // read from the store itself: a code must not be issued in a session that was revoked a moment ago
+    match signed_in(&s, &headers, true).await {
         Some((id, sid)) if sid == req.session_id && id.user.as_ref().is_some_and(|u| u.id == req.user_id) => {}
         _ => {
             return s.pages.error(
@@ -582,12 +626,19 @@ async fn use_once(s: &Shared, key: &Key) -> Result<bool, ()> {
 }
 
 /// Revokes every key in a refresh chain. Called when a used code or refresh token is presented again.
+///
+/// The chain is listed twice. The first pass deletes the used key's record, and [`issue_pair`] revokes its own
+/// new keys when it finds that record gone. A pair that was not listed in the first pass, and was issued before
+/// the record went, is listed in the second.
 async fn revoke_family(s: &Shared, family: Option<&str>) {
     if let Some(f) = family {
-        match s.auth.ops.revoke_all(f).await {
-            Ok(n) => tracing::warn!(
+        let first = s.auth.ops.revoke_all(f).await;
+        let second = s.auth.ops.revoke_all(f).await;
+        match first.and_then(|n| second.map(|late| (n, late))) {
+            Ok((n, late)) => tracing::warn!(
                 family = f,
                 revoked = n,
+                revoked_late = late,
                 "a used code or refresh token was presented again; revoked its chain"
             ),
             Err(e) => tracing::error!(error = %e, "revoking a token chain failed"),
@@ -602,12 +653,15 @@ async fn revoke_family(s: &Shared, family: Option<&str>) {
 /// * `user_id` - the user the tokens act as
 /// * `family` - the refresh chain both belong to; reuse of a refresh token in it revokes them all
 /// * `resource` - the RFC 8707 resource the code was issued for, copied to both records
+/// * `used` - the code or refresh token exchanged for the pair; if its record is gone once the pair is written,
+///   the chain was revoked meanwhile, and the pair is revoked and the request refused
 async fn issue_pair(
     s: &Shared,
     client: &Client,
     user_id: &str,
     family: &str,
     resource: Option<String>,
+    used: &Key,
 ) -> Response<Body> {
     let l = &s.config.lifetimes;
     let base = Cred {
@@ -623,7 +677,16 @@ async fn issue_pair(
     ) else {
         return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
     };
-    note_token(s, client, now() + secs(l.refresh_token)).await;
+    // see `revoke_family`; a store error counts as revoked
+    if !matches!(s.auth.ops.store.get_fresh::<Cred>(&used.path()).await, Ok(Some(_))) {
+        for k in [&access, &refresh] {
+            if let Err(e) = s.auth.ops.revoke(k.kind, &k.id).await {
+                tracing::error!(error = %e, "revoking a token of a revoked chain failed");
+            }
+        }
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "the grant was revoked");
+    }
+    note_token(s, client, now().saturating_add(secs(l.refresh_token))).await;
     json_response(
         StatusCode::OK,
         &json!({
@@ -708,7 +771,7 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
             if !matches!(s.auth.ops.user(user_id).await, Ok(Some(u)) if u.active) {
                 return grant("the user can no longer sign in");
             }
-            issue_pair(&s, &caller.client, user_id, family, code.resource.clone()).await
+            issue_pair(&s, &caller.client, user_id, family, code.resource.clone(), &key).await
         }
         Some("refresh_token") => {
             let Some((key, old)) = load(&s, Kind::Refresh, form.get("refresh_token").map_or("", String::as_str)).await
@@ -737,7 +800,7 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
                 return grant("the user can no longer sign in");
             }
             // the used one goes; its record stays only to detect reuse until it would have expired
-            issue_pair(&s, &caller.client, user_id, family, old.resource.clone()).await
+            issue_pair(&s, &caller.client, user_id, family, old.resource.clone(), &key).await
         }
         Some("client_credentials") => {
             if !caller.authenticated || caller.client.kind == ClientKind::Dynamic {
@@ -771,7 +834,7 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
             let Ok(access) = s.auth.ops.issue(Kind::Access, cred, Some(ttl)).await else {
                 return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
             };
-            note_token(&s, &caller.client, now() + secs(ttl)).await;
+            note_token(&s, &caller.client, now().saturating_add(secs(ttl))).await;
             let mut out =
                 json!({"access_token": access.reveal().as_str(), "token_type": "Bearer", "expires_in": secs(ttl)});
             if !scopes.is_empty() {
@@ -899,6 +962,14 @@ mod tests {
             "ms-officecmd:x",
             "search-ms:query=x",
             "view-source:https://a.com/",
+            "smb://files.example.com/share",
+            "ssh://host.example.com",
+            "mailto:a@example.com",
+            "tel:+15550100",
+            "chrome-extension://abcdefgh/cb",
+            "itms-services://?action=download-manifest",
+            "content://com.example/x",
+            "ldap://host.example.com/x",
         ] {
             assert!(!redirect_uri_ok(bad), "{bad}");
         }

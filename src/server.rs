@@ -21,6 +21,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 use tracing::Instrument as _;
@@ -62,6 +63,23 @@ fn requested_host<B>(req: &Request<B>) -> Option<&str> {
     req.uri().authority().map(http::uri::Authority::as_str).or_else(|| req.headers().get(header::HOST)?.to_str().ok())
 }
 
+/// Holds a request's concurrency permit. The response body (`Held`) takes it out when the body ends, and a WebSocket
+/// tunnel takes it for as long as the tunnel is open. Whoever takes it drops it, which frees the place.
+#[derive(Clone)]
+pub struct PermitSlot(Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>);
+
+impl PermitSlot {
+    /// A slot holding `permit`.
+    pub fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(permit))))
+    }
+
+    /// Takes the permit out, if it is still there.
+    pub fn take(&self) -> Option<OwnedSemaphorePermit> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+}
+
 /// The peer address, for `X-Forwarded-For`.
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub SocketAddr);
@@ -80,6 +98,8 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> 
     let mut req =
         req.map(|b| Body::new(Idle { inner: Body::new(b), limit: idle, timer: Box::pin(tokio::time::sleep(idle)) }));
     req.extensions_mut().insert(Peer(peer));
+    let slot = PermitSlot::new(permit);
+    req.extensions_mut().insert(slot.clone());
 
     let span = tracing::info_span!(
         "request",
@@ -98,16 +118,18 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> 
     }
     let resp = route(&app, req, peer).instrument(span.clone()).await;
     span.record("http.response.status_code", resp.status().as_u16());
-    // the permit is held until the body is finished, so streaming responses count as in flight
-    resp.map(|b| Body::new(Held { inner: b, _permit: permit }))
+    // the permit is held until the last frame of the body, so streaming responses count as in flight
+    resp.map(|b| Body::new(Held { inner: b, slot }))
 }
 
-/// Refuses a request with both `Content-Length` and `Transfer-Encoding`, with more than one `Host` header, or
+/// Refuses a request that still has both `Content-Length` and `Transfer-Encoding`, with more than one `Host` header, or
 /// whose headers and target are larger than `header_bytes` (hyper's own buffer limit is not exact, and HTTP/2
 /// counts differently). `None` means the request passes.
 fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Body>> {
-    // hyper itself refuses conflicting Content-Lengths and bad chunking, and resolves Content-Length with
-    // Transfer-Encoding as RFC 9112 6.3 allows (chunked, then close); any pair it lets through is refused here
+    // hyper itself refuses conflicting Content-Lengths and bad chunking. Given Content-Length with
+    // Transfer-Encoding it does what RFC 9112 6.3 allows: it removes Content-Length, reads the body as chunked and
+    // closes the connection. HTTP/2 refuses Transfer-Encoding. So hyper 1 never passes the pair on, and this
+    // refusal is for a version that does.
     let h = req.headers();
     if h.contains_key(header::TRANSFER_ENCODING) && h.contains_key(header::CONTENT_LENGTH) {
         return Some(plain(StatusCode::BAD_REQUEST, "bad request: both Content-Length and Transfer-Encoding"));
@@ -139,6 +161,10 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
         return plain(StatusCode::BAD_REQUEST, "bad request: unknown host");
     }
     if app.config.paths.is_reserved(&path) {
+        // nauth's own endpoints take small bodies (`endpoints::BODY_LIMIT`), most of them from callers with no
+        // credential, so the whole body must arrive within the header timeout
+        let deadline = Box::pin(tokio::time::sleep(app.config.limits.header_timeout));
+        let req = req.map(|b| Body::new(Deadline { inner: b, timer: deadline }));
         return match app.router.clone().oneshot(req).await {
             Ok(r) => r,
             Err(e) => match e {},
@@ -177,10 +203,19 @@ pub async fn forward(
     app.proxy.forward(req, out).await
 }
 
-/// A body that holds something (a concurrency permit) until it is dropped.
+/// A response body that frees the request's concurrency permit when it yields its last frame, fails or is dropped.
+///
+/// The permit goes with the last frame, not when the client has read it: an HTTP/2 client that advertises a zero
+/// window never reads, and would otherwise hold a permit with each request for one of nauth's short answers.
 struct Held {
     inner: Body,
-    _permit: OwnedSemaphorePermit,
+    slot: PermitSlot,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        drop(self.slot.take());
+    }
 }
 
 impl http_body::Body for Held {
@@ -188,6 +223,36 @@ impl http_body::Body for Held {
     type Error = axum::Error;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        if !matches!(frame, Some(Ok(_))) || self.inner.is_end_stream() {
+            drop(self.slot.take());
+        }
+        Poll::Ready(frame)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// A request body that fails when `timer` ends, however steadily the client is sending. [`Idle`] alone lets a
+/// client hold a permit for as long as it sends a byte within each idle timeout.
+struct Deadline {
+    inner: Body,
+    timer: Pin<Box<Sleep>>,
+}
+
+impl http_body::Body for Deadline {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        // the timer is polled first: a body that always has a frame ready must still meet it
+        if self.timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Some(Err(axum::Error::new("the request body took too long to arrive"))));
+        }
         Pin::new(&mut self.inner).poll_frame(cx)
     }
     fn is_end_stream(&self) -> bool {
@@ -203,7 +268,7 @@ impl http_body::Body for Held {
 struct Idle {
     inner: Body,
     limit: Duration,
-    timer: Pin<Box<tokio::time::Sleep>>,
+    timer: Pin<Box<Sleep>>,
 }
 
 impl http_body::Body for Idle {
@@ -278,5 +343,119 @@ pub async fn serve(app: Arc<App>, listener: TcpListener, shutdown: CancellationT
     tracing::info!("stopped accepting; waiting for requests in flight");
     if tokio::time::timeout(DRAIN, graceful.shutdown()).await.is_err() {
         tracing::warn!("requests were still in flight after {DRAIN:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(limit: &Arc<Semaphore>, inner: Body) -> Held {
+        Held { inner, slot: PermitSlot::new(limit.clone().try_acquire_owned().unwrap()) }
+    }
+
+    fn poll(body: &mut Held) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        http_body::Body::poll_frame(Pin::new(body), &mut Context::from_waker(std::task::Waker::noop()))
+    }
+
+    #[test]
+    fn permit_freed_with_the_last_frame() {
+        let limit = Arc::new(Semaphore::new(1));
+        let mut body = held(&limit, Body::from("unauthorized\n"));
+        assert_eq!(limit.available_permits(), 0);
+        assert!(matches!(poll(&mut body), Poll::Ready(Some(Ok(_)))));
+        // the frame is hyper's to send: a client that never reads it holds no place
+        assert_eq!(limit.available_permits(), 1);
+        drop(body);
+        assert_eq!(limit.available_permits(), 1);
+    }
+
+    #[test]
+    fn permit_freed_by_an_empty_body_and_by_a_drop() {
+        let limit = Arc::new(Semaphore::new(1));
+        let mut body = held(&limit, Body::empty());
+        assert!(matches!(poll(&mut body), Poll::Ready(None)));
+        assert_eq!(limit.available_permits(), 1);
+        drop(body);
+
+        let body = held(&limit, Body::from("never polled"));
+        assert_eq!(limit.available_permits(), 0);
+        drop(body);
+        assert_eq!(limit.available_permits(), 1);
+    }
+
+    #[test]
+    fn permit_taken_from_the_slot_outlives_the_body() {
+        // what a WebSocket tunnel does: the 101's body is dropped at once, and the tunnel keeps the place
+        let limit = Arc::new(Semaphore::new(1));
+        let body = held(&limit, Body::empty());
+        let permit = body.slot.take();
+        drop(body);
+        assert_eq!(limit.available_permits(), 0);
+        drop(permit);
+        assert_eq!(limit.available_permits(), 1);
+    }
+
+    /// A body that yields what it is given, one item a poll, and never says it is at its end.
+    struct Scripted(std::collections::VecDeque<Result<&'static str, &'static str>>);
+
+    impl http_body::Body for Scripted {
+        type Data = Bytes;
+        type Error = axum::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+            Poll::Ready(
+                self.0
+                    .pop_front()
+                    .map(|item| item.map(|data| Frame::data(Bytes::from(data))).map_err(axum::Error::new)),
+            )
+        }
+    }
+
+    #[test]
+    fn permit_kept_between_the_frames_of_a_stream() {
+        let limit = Arc::new(Semaphore::new(1));
+        let mut body = held(&limit, Body::new(Scripted([Ok("a"), Ok("b")].into())));
+        for _ in 0..2 {
+            assert!(matches!(poll(&mut body), Poll::Ready(Some(Ok(_)))));
+            assert_eq!(limit.available_permits(), 0, "a stream that may send more is still in flight");
+        }
+        assert!(matches!(poll(&mut body), Poll::Ready(None)));
+        assert_eq!(limit.available_permits(), 1);
+    }
+
+    #[test]
+    fn permit_freed_when_the_body_fails() {
+        let limit = Arc::new(Semaphore::new(1));
+        let mut body = held(&limit, Body::new(Scripted([Ok("a"), Err("the upstream went away")].into())));
+        assert!(matches!(poll(&mut body), Poll::Ready(Some(Ok(_)))));
+        assert_eq!(limit.available_permits(), 0);
+        assert!(matches!(poll(&mut body), Poll::Ready(Some(Err(_)))));
+        assert_eq!(limit.available_permits(), 1);
+    }
+
+    #[test]
+    fn permit_freed_by_a_drop_while_the_slot_is_held_elsewhere() {
+        // the request's extensions hold a clone of the slot, which can outlive the response body
+        let limit = Arc::new(Semaphore::new(1));
+        let body = held(&limit, Body::from("never polled"));
+        let elsewhere = body.slot.clone();
+        drop(body);
+        assert_eq!(limit.available_permits(), 1);
+        assert!(elsewhere.take().is_none());
+    }
+
+    /// hyper reads these to send `Content-Length` and to end an HTTP/2 stream with its headers.
+    #[test]
+    fn end_and_size_are_the_inner_bodys() {
+        let limit = Arc::new(Semaphore::new(2));
+        let empty = held(&limit, Body::empty());
+        assert!(http_body::Body::is_end_stream(&empty));
+        let full = held(&limit, Body::from("unauthorized\n"));
+        assert!(!http_body::Body::is_end_stream(&full));
+        assert_eq!(http_body::Body::size_hint(&full).exact(), Some(13));
     }
 }

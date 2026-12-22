@@ -77,12 +77,35 @@ impl Auth {
     /// * `source` - where the client sent it, which limits the kinds accepted
     /// * `path`, `method` - the request's path and method, compared only with a link's path and methods
     pub async fn check(&self, presented: &str, source: Source, path: &str, method: &Method) -> Option<Identity> {
+        self.check_with(presented, source, path, method, false).await
+    }
+
+    /// [`Auth::check`], reading the credential and its user from the store itself and not from the cache.
+    /// For a step that issues a new credential: a session another instance revoked seconds ago must not count.
+    pub async fn check_fresh(&self, presented: &str, source: Source, path: &str, method: &Method) -> Option<Identity> {
+        self.check_with(presented, source, path, method, true).await
+    }
+
+    /// The check behind [`Auth::check`] and [`Auth::check_fresh`]. `fresh` reads past the cache.
+    async fn check_with(
+        &self,
+        presented: &str,
+        source: Source,
+        path: &str,
+        method: &Method,
+        fresh: bool,
+    ) -> Option<Identity> {
         let key = Key::parse(presented)?;
         // an id nauth did not issue is refused before the store is read
         if !source.accepts(key.kind) || !self.ops.secrets.id_issued(key.kind.as_str(), &key.id) {
             return None;
         }
-        let cred: Cred = match self.ops.store.get(&key.path()).await {
+        let read = if fresh {
+            self.ops.store.get_fresh::<Cred>(&key.path()).await.map(|found| found.map(|(c, _)| c))
+        } else {
+            self.ops.store.get(&key.path()).await
+        };
+        let cred: Cred = match read {
             Ok(c) => c?,
             Err(e) => {
                 tracing::error!(error = %e, "reading a credential failed");
@@ -96,7 +119,7 @@ impl Auth {
             return None;
         }
         let user = match &cred.user_id {
-            Some(id) => Some(self.active_user(id).await?),
+            Some(id) => Some(self.active_user(id, fresh).await?),
             None => None,
         };
         match key.kind {
@@ -137,8 +160,15 @@ impl Auth {
     }
 
     /// The user with that id, if the record exists and is active. A store error is logged and gives `None`.
-    async fn active_user(&self, id: &str) -> Option<User> {
-        match self.ops.store.get::<User>(&User::path(id)).await {
+    /// `fresh` reads the store itself, not the cache.
+    async fn active_user(&self, id: &str, fresh: bool) -> Option<User> {
+        let path = User::path(id);
+        let read = if fresh {
+            self.ops.store.get_fresh::<User>(&path).await.map(|found| found.map(|(u, _)| u))
+        } else {
+            self.ops.store.get(&path).await
+        };
+        match read {
             Ok(Some(u)) if u.active => Some(u),
             Ok(_) => None,
             Err(e) => {
@@ -196,12 +226,16 @@ impl Auth {
         };
         if clear_cookie {
             resp.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static(CLEAR_COOKIE));
+            // a public response may be cacheable, and a cache that kept this header with it would sign out
+            // everyone it served the response to
+            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         }
         resp
     }
 
     /// Forwards an authenticated request with a signed identity JWT. Sets `Cache-Control: private` on the response
-    /// unless the upstream set `Cache-Control` itself.
+    /// unless the upstream set `Cache-Control` itself, and on a link's response unless the upstream's value
+    /// already keeps it out of shared caches.
     /// Returns 403 for a cookie-authenticated unsafe method or WebSocket upgrade that the browser says came from
     /// another origin.
     ///
@@ -255,11 +289,24 @@ impl Auth {
             resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
         }
         if via == Via::Link {
-            // the key is in the URL: do not let it leak to other sites through Referer
+            // the key is in the URL, which is what a shared cache stores a response under: a cached copy would
+            // be served to that URL after the link expires or is revoked
+            if shared_cacheable(resp.headers()) {
+                resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+            }
+            // and do not let it leak to other sites through Referer
             resp.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
         }
         resp
     }
+}
+
+/// Whether `Cache-Control` lets a shared cache store the response: it has neither `private` nor `no-store`.
+fn shared_cacheable(h: &HeaderMap) -> bool {
+    !h.get_all(header::CACHE_CONTROL).iter().flat_map(|v| v.as_bytes().split(|b| *b == b',')).any(|d| {
+        let d = d.trim_ascii().to_ascii_lowercase();
+        d == b"no-store" || d == b"private" || d.starts_with(b"private=")
+    })
 }
 
 pub const CLEAR_COOKIE: &str = "__Host-nauth=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax";
@@ -395,5 +442,32 @@ mod tests {
         assert_eq!(bearer(&h), Some("abc"));
         h.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
         assert_eq!(bearer(&h), None);
+    }
+
+    #[test]
+    fn cache_control_for_shared_caches() {
+        let h = |values: &[&'static str]| {
+            let mut m = HeaderMap::new();
+            for v in values {
+                m.append(header::CACHE_CONTROL, HeaderValue::from_static(v));
+            }
+            m
+        };
+        let open: [&[&'static str]; 6] =
+            [&[], &["public, max-age=60"], &["max-age=60"], &["s-maxage=60"], &["no-cache"], &["privateer, no-storey"]];
+        for values in open {
+            assert!(shared_cacheable(&h(values)), "{values:?}");
+        }
+        let closed: [&[&'static str]; 6] = [
+            &["private"],
+            &["Private, max-age=5"],
+            &["max-age=5,no-store"],
+            &["public", " NO-STORE "],
+            &["private=\"set-cookie\""],
+            &["public, max-age=60, private"],
+        ];
+        for values in closed {
+            assert!(!shared_cacheable(&h(values)), "{values:?}");
+        }
     }
 }

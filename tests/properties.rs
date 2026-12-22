@@ -16,9 +16,61 @@ fn pieces(set: &'static [&'static str], max: usize) -> impl Strategy<Value = Str
 }
 
 const PATH: &[&str] = &[
-    "/", "/", ".", "..", "%2e", "%2f", "%5c", "%25", "%3b", ";", "\\", "public", "admin", "healthz", "a", "x=1", "%20",
-    "%c0%ae", "~", "+", "%00",
+    "/",
+    "/",
+    ".",
+    "..",
+    "%2e",
+    "%2f",
+    "%5c",
+    "%25",
+    "%3b",
+    ";",
+    "\\",
+    "public",
+    "admin",
+    "healthz",
+    "a",
+    "x=1",
+    "%20",
+    "%c0%ae",
+    "~",
+    "+",
+    "%00",
+    "%252e",
+    "%252f",
+    "%255c",
+    "%32",
+    "%65",
+    "%32%65",
+    "%e0%80%ae",
+    "%c3%a9",
+    "%23",
+    "%3f",
+    "%3F",
 ];
+const COOKIE_BYTES: &[&[u8]] = &[
+    b"__Host-nauth",
+    b"__Host-nauth-signin",
+    b"=",
+    b";",
+    b",",
+    b" ",
+    b"\"",
+    b"a",
+    b"b=1",
+    b"\t",
+    b"x",
+    b"%5F",
+    // bytes that are not ASCII, which `HeaderValue::to_str` refuses: valid UTF-8 and not
+    b"\xc3\xa9",
+    b"\xff",
+];
+
+/// Like [`pieces`], for bytes that need not be text.
+fn byte_pieces(set: &'static [&'static [u8]], max: usize) -> impl Strategy<Value = Vec<u8>> {
+    prop::collection::vec(prop::sample::select(set), 0..max).prop_map(|v| v.concat())
+}
 const COOKIE: &[&str] = &["__Host-nauth", "__Host-nauth-signin", "=", ";", ",", " ", "\"", "a", "b=1", "\t", "x"];
 const QUERY: &[&str] = &["auth", "=", "&", ";", "a", "b=1", "%61uth", "+", "%26", "%3d", "nauth_link_k", "%20", "AUTH"];
 const PUBLIC: [&str; 2] = ["/public/", "/healthz"];
@@ -38,6 +90,7 @@ fn upstream_views(raw: &str) -> Vec<(&'static str, String)> {
         ("decoded (Python, Node, Go)", decode(raw)),
         ("WHATWG URL", decode(&resolve(raw))),
         ("path parameters removed (Java)", decode(&resolve(&no_params))),
+        ("decoded twice", decode(&resolve(&decode(raw)))),
     ]
 }
 
@@ -67,6 +120,79 @@ proptest! {
             for (how, seen) in upstream_views(&raw) {
                 prop_assert!(nauth_public(&seen), "{raw:?} is public to nauth, but {how} routes it to {seen:?}");
             }
+        }
+    }
+
+    /// A path nauth accepts is UTF-8 once decoded, so no overlong form of `.` or `/` reaches an upstream that
+    /// would accept one.
+    #[test]
+    fn accepted_paths_decode_to_utf8(segs in prop::collection::vec(pieces(PATH, 3), 1..6)) {
+        let raw = format!("/{}", segs.join("/"));
+        if nauth::path::check(&raw).is_ok() {
+            prop_assert!(percent_decode_str(&raw).decode_utf8().is_ok(), "{raw:?}");
+        }
+    }
+
+    /// [`nauth_cookies_never_reach_the_upstream`] for header values that are not ASCII.
+    #[test]
+    fn nauth_cookies_never_reach_the_upstream_in_any_bytes(
+        values in prop::collection::vec(byte_pieces(COOKIE_BYTES, 8), 1..3)
+    ) {
+        let mut h = HeaderMap::new();
+        for v in &values {
+            if let Ok(v) = HeaderValue::from_bytes(v) {
+                h.append(header::COOKIE, v);
+            }
+        }
+        to_upstream(&mut h, &forwarding());
+        for v in h.get_all(header::COOKIE) {
+            let s = String::from_utf8_lossy(v.as_bytes());
+            for pair in s.split([';', ',']) {
+                let name = pair.split('=').next().unwrap_or("").trim().trim_matches('"');
+                prop_assert!(!name.starts_with(COOKIE_NAME), "{values:?} forwarded as {s:?}");
+            }
+        }
+    }
+
+    /// The session cookie is read whatever other cookies are beside it, unless it is sent twice.
+    #[test]
+    fn session_cookie_is_read_beside_any_bytes(
+        before in byte_pieces(COOKIE_BYTES, 4),
+        after in byte_pieces(COOKIE_BYTES, 4)
+    ) {
+        let mut value = before.clone();
+        value.extend_from_slice(b"; __Host-nauth=the-session; ");
+        value.extend_from_slice(&after);
+        let Ok(hv) = HeaderValue::from_bytes(&value) else { return Ok(()) };
+        let mut h = HeaderMap::new();
+        h.append(header::COOKIE, hv);
+        let text = String::from_utf8_lossy(&value).into_owned();
+        // a pair with no '=' has no name
+        let named = |p: &&str| p.split_once('=').is_some_and(|(name, _)| name.trim_matches([' ', '\t']) == COOKIE_NAME);
+        let sent = text.split(';').filter(named).count();
+        let read = nauth::headers::session_cookie(&h);
+        if sent == 1 {
+            prop_assert_eq!(read.as_deref(), Some("the-session"), "{:?}", text);
+        } else {
+            prop_assert_eq!(read, None, "{:?}", text);
+        }
+    }
+
+    /// [`upstream_cannot_set_nauth_cookies`] for header values that are not ASCII, and for a cookie with no name,
+    /// which older browsers send back as its value alone.
+    #[test]
+    fn upstream_cannot_set_nauth_cookies_in_any_bytes(v in byte_pieces(COOKIE_BYTES, 8)) {
+        let Ok(hv) = HeaderValue::from_bytes(&v) else { return Ok(()) };
+        let mut h = HeaderMap::new();
+        h.append(header::SET_COOKIE, hv);
+        to_client(&mut h, false);
+        let s = String::from_utf8_lossy(&v);
+        let pair = s.split(';').next().unwrap_or("");
+        let (name, value) = pair.split_once('=').unwrap_or(("", pair));
+        let name = name.trim_matches([' ', '\t']);
+        let stored_as = if name.is_empty() { value.trim_matches([' ', '\t']) } else { name };
+        if stored_as.starts_with(COOKIE_NAME) {
+            prop_assert!(h.get(header::SET_COOKIE).is_none(), "{s:?} was passed to the browser");
         }
     }
 

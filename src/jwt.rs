@@ -11,6 +11,8 @@ pub struct Header {
     pub alg: String,
     pub kid: Option<String>,
     pub typ: Option<String>,
+    /// header parameters the verifier must understand (RFC 7515 section 4.1.11); nauth understands none
+    pub crit: Option<Value>,
 }
 
 /// What the claims must say.
@@ -45,8 +47,8 @@ pub fn decode_header(token: &str) -> Result<Header, String> {
 
 /// Verifies an RS256 JWT's signature and claims, and returns the claims.
 ///
-/// Fails unless `exp` is in the future, `nbf` (when present) has passed, `iss` and `aud` match `expect`, and `sub`
-/// is a string.
+/// Fails if the header has `crit`, and unless `exp` is in the future, `nbf` (when present) has passed, `iss` and
+/// `aud` match `expect`, and `sub` is a string.
 ///
 /// # Arguments
 /// * `token` - the compact JWT
@@ -58,6 +60,9 @@ pub fn verify(token: &str, n: &str, e: &str, expect: &Expect<'_>, now: i64) -> R
     let header: Header = json(h, "header")?;
     if header.alg != "RS256" {
         return Err(format!("unexpected algorithm {:?}", header.alg));
+    }
+    if header.crit.is_some() {
+        return Err("a crit header nauth does not understand".into());
     }
     let key = |v: &str| B64.decode(v).map_err(|_| "the key is not base64url".to_string());
     let sig = B64.decode(s).map_err(|_| "the signature is not base64url")?;

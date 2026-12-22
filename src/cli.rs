@@ -649,14 +649,7 @@ async fn sessions(o: &Ops, c: SessionsCmd) -> Result<(), CliError> {
     match c {
         SessionsCmd::List { user } => json(&o.sessions(&user).await.map_err(other)?),
         SessionsCmd::Revoke { user } => {
-            let mut n = 0;
-            for s in o.sessions(&user).await.map_err(other)? {
-                if let Some(k) = crate::keys::Kind::parse(&s.kind)
-                    && o.revoke(k, &s.id).await.map_err(other)?
-                {
-                    n += 1;
-                }
-            }
+            let n = o.revoke_sessions(&user).await.map_err(other)?;
             out(&format!("revoked {n}"));
         }
     }

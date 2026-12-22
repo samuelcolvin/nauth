@@ -137,7 +137,10 @@ impl Store {
             "memory" => (Arc::new(object_store::memory::InMemory::new()), false),
             "file" => {
                 let dir = parsed.to_file_path().map_err(|()| StoreError::Config(format!("{url}: not a path")))?;
-                std::fs::create_dir_all(&dir)
+                // a directory nauth creates is for its user only: the records hold email addresses, the hashes of
+                // keys and the encrypted signing key
+                std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+                    .create(&dir)
                     .map_err(|e| StoreError::Config(format!("cannot create {}: {e}", dir.display())))?;
                 let fs = object_store::local::LocalFileSystem::new_with_prefix(&dir).map_err(map)?;
                 (Arc::new(fs), true)
@@ -334,6 +337,11 @@ impl Store {
                 Ok(()) => {}
                 Err(StoreError::AlreadyExists) => return Ok(None),
                 Err(e) => return Err(e),
+            }
+            // A revocation deletes the record and then the marker. A caller that read the record before that and
+            // made the marker after it must not claim a record that is gone.
+            if self.fetch(path).await?.is_none() {
+                return Ok(None);
             }
             self.put(path, &value).await?;
         } else {

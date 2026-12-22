@@ -432,6 +432,11 @@ async fn registration_rules() {
         json!({"redirect_uris": []}),
         json!({"redirect_uris": ["http://example.com/cb"]}),
         json!({"redirect_uris": ["javascript:alert(1)"]}),
+        json!({"redirect_uris": ["smb://files.example.com/share"]}),
+        json!({"redirect_uris": ["mailto:a@example.com"]}),
+        // on this site: the consent page would show the site's own host, and the code would go to the application
+        json!({"redirect_uris": [format!("{}/callback", n.origin)]}),
+        json!({"redirect_uris": [REDIRECT, format!("{}/", n.origin)]}),
         json!({"redirect_uris": ["https://a.com/cb", 5]}),
         json!({"redirect_uris": ["https://a.com/cb"], "grant_types": ["client_credentials"]}),
         json!("x"),
@@ -975,5 +980,123 @@ async fn tokens_record_resource_and_client_last_use() {
     let svc_last = ops.client(&svc.record.client_id).await.unwrap().unwrap().last_token_expires.unwrap();
     let now = nauth::model::now();
     assert!((now + 3600 - 5..=now + 3600).contains(&svc_last), "{svc_last}");
+    n.shutdown().await;
+}
+
+/// A link's key is in the URL, which is what a shared cache stores a response under. A response the application
+/// marks `public` would be served to that URL after the link expires or is revoked.
+#[tokio::test]
+async fn link_responses_stay_out_of_shared_caches() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let s = session(&n, "ada@example.com").await;
+    let (ttl, max) = (std::time::Duration::from_mins(1), std::time::Duration::from_hours(24));
+    let paths = nauth::config::Paths::default();
+    let link =
+        n.ops().create_link("ada@example.com", "/cacheable", false, vec![], ttl, max, &paths, None).await.unwrap();
+    let r = client().get(n.url(&format!("/cacheable?auth={}", link.key))).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["cache-control"], "private");
+    assert_eq!(r.headers()["referrer-policy"], "no-referrer");
+    // with a session the application's own Cache-Control is kept, as the README says
+    let r = client().get(n.url("/cacheable")).header("cookie", format!("__Host-nauth={s}")).send().await.unwrap();
+    assert_eq!(r.headers()["cache-control"], "public, max-age=3600");
+    n.shutdown().await;
+}
+
+/// The `Set-Cookie` that clears a stale session must not be stored with a cacheable public response: a cache that
+/// kept it would sign out everyone it served the response to.
+#[tokio::test]
+async fn clearing_a_stale_cookie_is_not_cached() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let r = client().get(n.url("/public/cacheable")).send().await.unwrap();
+    assert_eq!(r.headers()["cache-control"], "public, max-age=3600");
+    assert!(r.headers().get("set-cookie").is_none());
+    let r = client().get(n.url("/public/cacheable")).header("cookie", "__Host-nauth=stale").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers()["set-cookie"].to_str().unwrap().starts_with("__Host-nauth=; Max-Age=0"));
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    n.shutdown().await;
+}
+
+/// The admin API checks the token before it reads the body, so a caller with no token cannot make nauth buffer one.
+#[tokio::test]
+async fn admin_api_reads_no_body_without_a_token() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let post = |path: &str| client().post(n.url(path)).header("content-type", "application/json").body("{not json");
+    for path in ["/auth/admin/tokens", "/auth/admin/admins", "/auth/admin/clients", "/auth/admin/links"] {
+        assert_eq!(post(path).send().await.unwrap().status(), 401, "{path}");
+    }
+    n.ops().create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
+    let user_token = n.ops().create_token("ada@example.com", "x", None).await.unwrap().key;
+    assert_eq!(post("/auth/admin/tokens").bearer_auth(&user_token).send().await.unwrap().status(), 401);
+    // with an admin's token the body is read, and refused for what it is
+    let t = admin_token(&n).await;
+    assert_eq!(post("/auth/admin/tokens").bearer_auth(&t).send().await.unwrap().status(), 400);
+    // a path under the admin prefix that is no route is still a 404
+    assert_eq!(client().get(n.url("/auth/admin/nothing")).send().await.unwrap().status(), 404);
+    n.shutdown().await;
+}
+
+/// A code is made in a session. Revoking the user's sessions must end a code that has not been exchanged yet, or
+/// whoever held the session could still turn it into tokens.
+#[tokio::test]
+async fn revoking_sessions_ends_a_code_not_yet_exchanged() {
+    let up = upstream().await;
+    let n = nauth_private(up, NO_CACHE).await;
+    let client_id = register(&n).await;
+    let s = session(&n, "ada@example.com").await;
+    let (verifier, challenge) = pkce();
+    let code = code_for(&n, &client_id, &challenge, &s).await;
+    assert_eq!(n.ops().revoke_sessions("ada@example.com").await.unwrap(), 2, "the session and the code");
+    let (status, body) = exchange(&n, &client_id, &code, &verifier).await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"], "invalid_grant");
+    n.shutdown().await;
+}
+
+/// Allowing a client reads the session from the store, not from the cache: with the default cache of 30 seconds,
+/// a session that another instance revoked would otherwise still issue a code.
+#[tokio::test]
+async fn consent_needs_a_session_the_store_still_has() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let client_id = register(&n).await;
+    let s = session(&n, "ada@example.com").await;
+    let (_, challenge) = pkce();
+    let cookie = format!("__Host-nauth={s}");
+    // showing the page puts the session in this instance's cache
+    let r = client().get(authorize_url(&n, &client_id, &challenge, "")).header("cookie", &cookie).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let sealed = hidden_request(&r.text().await.unwrap());
+    // `n.ops()` writes to the store as another instance or the CLI would
+    n.ops().revoke_sessions("ada@example.com").await.unwrap();
+    let r = client()
+        .post(n.url("/auth/login/oauth/authorize"))
+        .header("cookie", &cookie)
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("request", sealed.as_str()), ("decision", "allow")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert!(r.headers().get("location").is_none());
+    n.shutdown().await;
+}
+
+/// The largest registration nauth accepts, ten redirect URIs of 2000 bytes, fits in the body limit of its
+/// endpoints.
+#[tokio::test]
+async fn largest_registration_fits_the_body_limit() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let uris: Vec<String> = (0..10).map(|i| format!("https://a.example/{i}{}", "x".repeat(2000 - 19))).collect();
+    assert!(uris.iter().all(|u| u.len() == 2000));
+    let body = json!({"client_name": "n".repeat(100), "redirect_uris": uris});
+    assert!(body.to_string().len() > 20_000);
+    let r = client().post(n.url("/auth/login/oauth/register")).json(&body).send().await.unwrap();
+    assert_eq!(r.status(), 201);
     n.shutdown().await;
 }

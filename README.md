@@ -95,17 +95,25 @@ The application should listen on loopback only (the examples bind `127.0.0.1`), 
 anonymous: anything that reaches it some other way carries no identity.
 A response to a request with a credential gets `Cache-Control: private` unless the application set `Cache-Control`
 itself, so a shared cache in front does not keep one person's page for others.
+A link's response gets `private` unless the application's value already has `private` or `no-store`: the key is in
+the URL, so a copy in a shared cache would be served after the link expires.
+A response that clears a stale session cookie gets `Cache-Control: no-store`.
 
 Before forwarding, nauth removes `Authorization`, any client-sent `Nauth-Jwt-Assertion`, the `auth` query
 parameter, its own cookies, hop-by-hop headers and every `X-Forwarded-*` and `Forwarded` header.
 It also removes every header whose name has an `_` (CGI-style servers read `X_Forwarded_For` as
-`X-Forwarded-For`), the client address headers `X-Real-IP`, `X-Client-IP` and `True-Client-IP`, and the headers some
-frameworks take in place of the request's own path or method: `X-Original-URL`, `X-Rewrite-URL`, `X-Original-URI`,
-`X-Original-Method`, `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override`.
+`X-Forwarded-For`), and the headers some frameworks take in place of the request's own client address, host, path
+or method.
+The client address headers are `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `Client-IP`, `X-Cluster-Client-IP`,
+`CF-Connecting-IP`, `Fastly-Client-IP`, `X-Originating-IP`, `X-Remote-IP`, `X-Remote-Addr`, `X-Forwarded` and
+`Forwarded-For`.
+The host headers are `X-Host`, `X-Original-Host` and `X-HTTP-Host-Override`.
+The path and method headers are `X-Original-URL`, `X-Rewrite-URL`, `X-Original-URI`, `X-Original-Method`,
+`X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override`.
 A `_method` parameter in a query or form is the application's to refuse.
 It then sets `X-Forwarded-Proto` and `X-Forwarded-Host` from `site.url`, `X-Forwarded-For` to the connection's
 address, and `traceparent`.
-The upstream cannot set a cookie named `__Host-nauth*`.
+The upstream cannot set a cookie named `__Host-nauth*`, nor one with no name whose value starts with that.
 
 ## Credentials
 
@@ -140,6 +148,14 @@ Let it limit connections per client too: nauth closes an idle HTTP/1 connection 
 The number of clients that dynamic registration may create is capped at 10,000 (`registered_clients` under
 `[limits]`), and a registered client that gets no token within a day is deleted.
 
+At most `limits.concurrency` requests (1000) are in flight at once, and further ones get a 503.
+A request counts until the last part of its response body is ready to send, and an open WebSocket counts until it
+closes.
+A request to one of nauth's own endpoints may have a body of at most 64 KiB, which must arrive within
+`limits.header_timeout`; the admin API checks the token before it reads the body.
+nauth does not time out a client that reads a response from the application slowly or not at all: that request
+counts until the connection closes, so let the load balancer limit it.
+
 WebSockets and streaming responses (server-sent events) pass through unbuffered.
 Only a WebSocket upgrade (a `GET` with no body) is passed on; any other `Upgrade`, such as `h2c`, is removed, since
 after the upstream switches protocol nauth sees nothing more of what is sent.
@@ -172,6 +188,9 @@ nauth is the authorization server for its own site.
 MCP clients (tested with Claude Code, Codex, claude.ai and ChatGPT) find it from the 401 and register themselves
 (RFC 7591).
 A registered client is always public and can never hold a scope.
+Its redirect URIs are `https`, `http` on loopback, or an application's own scheme (`cursor://`, `com.example.app:/`).
+A redirect URI on the site itself is refused, and so is a scheme the browser or the operating system handles, such
+as `javascript:`, `file:`, `smb:` or `mailto:`.
 Every authorization shows an Allow page naming the client and the host it will redirect to, and nothing is remembered.
 A malformed authorization request gets an error page, never a redirect, so nauth cannot be used as an open
 redirector by a client anyone can register.
@@ -212,6 +231,8 @@ for a one-hour token, then calls:
 
 Users are managed with `nauth users` only: the admin API has no endpoint for them.
 Deactivating or deleting a user revokes everything they hold.
+Revoking a user's sessions revokes their sessions, access tokens, refresh tokens and any authorization code not yet
+exchanged; their bearer tokens and links stay.
 No endpoint or command accepts a secret chosen by the caller: nauth generates every secret and shows it once.
 
 ### Temporary links
@@ -307,6 +328,7 @@ does not.
 GCS through its S3-compatible API ignores them, so use a `gs://` URL for GCS.
 A `file://` store is for one instance: a local directory cannot update a record only if it is unchanged, so updates
 there are last write wins (single-use codes and refresh tokens are still used once).
+nauth creates the directory, if it does not exist, with mode `0700`.
 
 nauth verifies outbound TLS with the operating system's certificates.
 In a minimal container image, install `ca-certificates`, as
@@ -317,6 +339,10 @@ In a minimal container image, install `ca-certificates`, as
 With `command`, nauth starts `processes` copies, each with `PORT` set to a free loopback port, and sends requests to
 them in turn.
 A copy that exits is restarted, with a longer delay each time it keeps failing.
+nauth picks the port, closes it and passes the number on, and takes the copy as ready once anything accepts a
+connection there.
+So another process on the machine that binds the port first receives the requests, with their identity JWTs, until
+the copy exits because it cannot bind: run nauth with a `command` only where every local process is trusted.
 The copies get nauth's environment without its `NAUTH_*` variables, which hold every secret nauth uses.
 That keeps the secrets out of the application's logs and error pages, but not from an application an attacker has
 taken over: it runs as the same operating-system user, so it can read nauth's environment and use whatever the

@@ -69,7 +69,9 @@ impl Upstreams {
 }
 
 /// A free loopback port. Another process could take it before the child binds it; the child then fails to
-/// start and is restarted on a new port.
+/// start and is restarted on a new port. Until the child exits, `run_slot` cannot tell that process from the
+/// child, and requests go to it. The README says so; closing the gap needs another way to give the child its
+/// socket than `PORT`.
 fn free_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }

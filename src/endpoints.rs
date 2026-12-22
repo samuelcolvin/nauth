@@ -75,11 +75,30 @@ async fn login_callback(
     }
 }
 
+/// The largest request body nauth's own endpoints read. The largest legitimate one is a client registration with
+/// ten redirect URIs of 2000 bytes.
+pub const BODY_LIMIT: usize = 64 * 1024;
+
 /// The router for every path nauth answers itself. `server::route` passes it only reserved paths, and one that
 /// matches no route gets a 404.
 pub fn router(shared: Shared) -> Router {
     let oauth = shared.config.paths.oauth();
     let crate::config::Paths { login, admin, logout, static_files } = shared.config.paths.clone();
+    let admin_api = Router::new()
+        .route(&format!("{admin}/tokens"), get(admin::list_tokens).post(admin::create_token))
+        .route(&format!("{admin}/tokens/{{id}}"), delete(admin::revoke_token))
+        .route(&format!("{admin}/admins"), get(admin::list_admins).post(admin::create_admin))
+        .route(&format!("{admin}/admins/{{name}}"), delete(admin::remove_admin))
+        .route(&format!("{admin}/clients"), get(admin::list_clients).post(admin::create_client))
+        .route(&format!("{admin}/clients/{{id}}"), delete(admin::delete_client))
+        .route(&format!("{admin}/sessions"), get(admin::list_sessions).delete(admin::revoke_sessions))
+        .route(&format!("{admin}/sessions/{{kind}}/{{id}}"), delete(admin::revoke_session))
+        .route(&format!("{admin}/links"), get(admin::list_links).post(admin::create_link))
+        .route(&format!("{admin}/links/{{id}}"), delete(admin::revoke_link))
+        .route(&format!("{admin}/keys"), get(admin::list_keys))
+        .route(&format!("{admin}/keys/rotate"), post(admin::rotate_keys))
+        // runs before a handler's extractors, so nauth reads a body only from a caller with a token
+        .route_layer(axum::middleware::from_fn_with_state(shared.clone(), admin::authenticate));
     Router::new()
         .route(crate::path::JWKS, get(jwks))
         .route(&format!("{static_files}/{{name}}"), get(stylesheet))
@@ -96,19 +115,8 @@ pub fn router(shared: Shared) -> Router {
         .route(&format!("{oauth}/token"), post(oauth::token))
         .route(&format!("{oauth}/register"), post(oauth::register))
         .route(&format!("{oauth}/revoke"), post(oauth::revoke))
-        // the admin API
-        .route(&format!("{admin}/tokens"), get(admin::list_tokens).post(admin::create_token))
-        .route(&format!("{admin}/tokens/{{id}}"), delete(admin::revoke_token))
-        .route(&format!("{admin}/admins"), get(admin::list_admins).post(admin::create_admin))
-        .route(&format!("{admin}/admins/{{name}}"), delete(admin::remove_admin))
-        .route(&format!("{admin}/clients"), get(admin::list_clients).post(admin::create_client))
-        .route(&format!("{admin}/clients/{{id}}"), delete(admin::delete_client))
-        .route(&format!("{admin}/sessions"), get(admin::list_sessions).delete(admin::revoke_sessions))
-        .route(&format!("{admin}/sessions/{{kind}}/{{id}}"), delete(admin::revoke_session))
-        .route(&format!("{admin}/links"), get(admin::list_links).post(admin::create_link))
-        .route(&format!("{admin}/links/{{id}}"), delete(admin::revoke_link))
-        .route(&format!("{admin}/keys"), get(admin::list_keys))
-        .route(&format!("{admin}/keys/rotate"), post(admin::rotate_keys))
+        .merge(admin_api)
         .fallback(not_found)
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(shared)
 }

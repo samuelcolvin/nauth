@@ -178,10 +178,10 @@ pub fn cookie(name: &str, value: &str, max_age: i64) -> HeaderValue {
 
 /// The value of the first cookie called `name`.
 fn read_cookie(h: &HeaderMap, name: &str) -> Option<String> {
-    h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|p| {
-        let (k, v) = p.split_once('=')?;
-        (k.trim() == name).then(|| v.trim().to_string())
-    })
+    h.get_all(header::COOKIE)
+        .iter()
+        .flat_map(crate::headers::cookie_pairs)
+        .find_map(|(k, v)| (k == name.as_bytes()).then(|| String::from_utf8_lossy(v).into_owned()))
 }
 
 /// A 302 to `to` with `Cache-Control: no-store`.

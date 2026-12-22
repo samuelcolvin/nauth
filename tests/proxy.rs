@@ -366,3 +366,139 @@ async fn children_stopped_on_shutdown() {
     let alive = std::process::Command::new("kill").args(["-0", &pid.to_string()]).status().unwrap().success();
     assert!(!alive, "child {pid} outlived nauth");
 }
+
+/// An upstream that answers every request with three `Set-Cookie` lines: two for nauth's cookie, one of them with a
+/// byte that is not ASCII, and one for a cookie of its own with such a byte.
+async fn cookie_upstream() -> std::net::SocketAddr {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n".to_vec();
+                resp.extend_from_slice(b"Set-Cookie: __Host-nauth=fixated; Path=/; Secure; x=\xff\r\n");
+                resp.extend_from_slice(b"Set-Cookie: __Host-nauth=plain; Path=/; Secure\r\n");
+                resp.extend_from_slice(b"Set-Cookie: app=1; x=\xff\r\n\r\nok");
+                let _ = s.write_all(&resp).await;
+            });
+        }
+    });
+    addr
+}
+
+/// `HeaderValue::to_str` fails on a byte that is not ASCII, and the filter once kept a line it could not read.
+#[tokio::test]
+async fn upstream_cannot_set_session_cookie_with_other_bytes() {
+    let n = nauth_for(cookie_upstream().await).await;
+    let req = format!("GET /x HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", n.addr);
+    let r = raw(n.addr, req.as_bytes()).await.to_lowercase();
+    assert!(r.contains("200 ok"), "{r}");
+    assert!(!r.contains("__host-nauth"), "{r}");
+    assert!(r.contains("set-cookie: app=1"), "{r}");
+    n.shutdown().await;
+}
+
+/// A cookie with a byte that is not ASCII, beside nauth's, reaches the upstream with the application's other
+/// cookies, and nauth's does not.
+#[tokio::test]
+async fn cookies_with_other_bytes_are_forwarded_without_nauths() {
+    let up = upstream().await;
+    let n = nauth_for(up).await;
+    let mut req = format!("GET /echo HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", n.addr).into_bytes();
+    req.extend_from_slice(b"Cookie: a=1; lang=\xc3\xa9; __Host-nauth=nauth_session_x; b=2\r\n\r\n");
+    let r = raw(n.addr, &req).await;
+    assert!(r.contains("200 OK"), "{r}");
+    // nauth read the session cookie, which is not a valid one, and clears it
+    assert!(r.contains("set-cookie: __Host-nauth=; Max-Age=0"), "{r}");
+    assert!(!r.contains("nauth_session_x"), "{r}");
+    // the test upstream prints a value it cannot read as text as "?": the whole header arrived, as one value
+    assert!(r.contains("\"cookie\":[\"?\"]"), "{r}");
+    n.shutdown().await;
+}
+
+/// `limits.idle_timeout` allows a byte a minute for ever. A body for one of nauth's own endpoints must arrive
+/// within `limits.header_timeout`, or a client with no credential could hold every place in `limits.concurrency`.
+#[tokio::test]
+async fn trickled_body_to_nauths_endpoints_frees_its_place() {
+    let up = upstream().await;
+    let n = nauth(&format!("url = \"http://{up}\""), "[limits]\nconcurrency = 1\nheader_timeout = \"1s\"\n").await;
+    let mut s = tokio::net::TcpStream::connect(n.addr).await.unwrap();
+    let head = format!(
+        "POST /auth/login/oauth/token HTTP/1.1\r\nHost: {}\r\nContent-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: 1000\r\n\r\n",
+        n.addr
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    // a byte every 200 ms is well inside the idle timeout of 60 s
+    for _ in 0..10 {
+        let _ = s.write_all(b"a").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let r = client().get(n.url("/.well-known/jwks.json")).send().await.unwrap();
+    assert_eq!(r.status(), 200, "the trickled request still holds the only place");
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut buf)).await;
+    assert!(!String::from_utf8_lossy(&buf).contains("200 OK"), "{}", String::from_utf8_lossy(&buf));
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn nauths_endpoints_refuse_large_bodies() {
+    let up = upstream().await;
+    let n = nauth_for(up).await;
+    let big = "a".repeat(nauth::endpoints::BODY_LIMIT + 1);
+    let post = |path: &str, kind: &'static str, body: String| {
+        client().post(n.url(path)).header("content-type", kind).body(body).send()
+    };
+    let form = "application/x-www-form-urlencoded";
+    for path in ["/auth/login/oauth/token", "/auth/login/oauth/revoke", "/auth/login/oauth/authorize"] {
+        assert_eq!(post(path, form, big.clone()).await.unwrap().status(), 413, "{path}");
+    }
+    assert_eq!(post("/auth/login/oauth/register", "application/json", big.clone()).await.unwrap().status(), 413);
+    // a body of exactly the limit is read, and refused for what it holds
+    let at_limit = "a".repeat(nauth::endpoints::BODY_LIMIT);
+    assert_eq!(post("/auth/login/oauth/token", form, at_limit).await.unwrap().status(), 401);
+    // the application's own paths take any size
+    assert_eq!(post("/echo", "text/plain", big).await.unwrap().status(), 200);
+    n.shutdown().await;
+}
+
+/// The 101's body is empty, so the request's place would be free as soon as the tunnel opened.
+#[tokio::test]
+async fn open_websockets_count_against_the_concurrency_limit() {
+    let up = upstream().await;
+    let n = nauth(&format!("url = \"http://{up}\""), "[limits]\nconcurrency = 1\n").await;
+    let url = format!("ws://127.0.0.1:{}/ws", n.addr.port());
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    assert_eq!(client().get(n.url("/echo")).send().await.unwrap().status(), 503);
+    ws.send(tokio_tungstenite::tungstenite::Message::Text("hi".into())).await.unwrap();
+    assert_eq!(ws.next().await.unwrap().unwrap().into_text().unwrap().as_str(), "echo: hi");
+    assert_eq!(client().get(n.url("/echo")).send().await.unwrap().status(), 503);
+    drop(ws);
+    // the place is free once the tunnel's task has seen the connection close
+    let mut status = 0;
+    for _ in 0..100 {
+        status = client().get(n.url("/echo")).send().await.unwrap().status().as_u16();
+        if status == 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(status, 200);
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn nauths_error_responses_are_not_stored() {
+    // nothing listens on the upstream's port
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = l.local_addr().unwrap();
+    drop(l);
+    let n = nauth_for(dead).await;
+    let r = client().get(n.url("/x")).send().await.unwrap();
+    assert_eq!(r.status(), 502);
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    n.shutdown().await;
+}
