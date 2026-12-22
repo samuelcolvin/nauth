@@ -28,10 +28,12 @@ nauth -c examples/nauth.toml check
 nauth -c examples/nauth.toml users add ada@example.com
 nauth -c examples/nauth.toml tokens create ada@example.com --name laptop
 nauth -c examples/nauth.toml serve
-curl -H "Authorization: Bearer nauth_token_..." http://localhost:8080/
+curl -H "Authorization: Bearer nauth_token_..." http://localhost:8080/api/whoami
 ```
 
-`examples/nauth.toml` runs `examples/python/app.py` as the upstream, which prints the identity it was given.
+`examples/nauth.toml` runs [`examples/server.py`](examples/server.py) as the upstream.
+It has a page that shows who is signed in, a public page, a JSON API and an MCP server, and `/api/whoami` returns
+the identity it was given.
 The upstream can be given on the command line instead, after `--`:
 
 ```bash
@@ -90,8 +92,8 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 The application must verify the JWT: RS256 only, the key from `https://<site>/.well-known/jwks.json` matching the
 header's `kid`, `iss` and `aud` equal to the site URL, and `exp` in the future.
 When nauth runs the application, it sets `NAUTH_JWKS_URL` (on loopback) and `NAUTH_ISSUER`.
-[`examples/python/app.py`](examples/python/app.py) and [`examples/typescript/app.ts`](examples/typescript/app.ts) do
-this in about twenty lines each.
+`verify` in [`examples/server.py`](examples/server.py) and [`examples/typescript/app.ts`](examples/typescript/app.ts)
+do this.
 The application should listen on loopback only (the examples bind `127.0.0.1`), and treat a request with no JWT as
 anonymous: anything that reaches it some other way carries no identity.
 A response to a request with a credential gets `Cache-Control: private` unless the application set `Cache-Control`
@@ -183,8 +185,40 @@ The user is matched by email alone, not by Google or GitHub account, so whoever 
 provider signs in as that user. With only one provider configured, only that provider's accounts count.
 Sessions last 30 days by default and end at `POST /auth/logout`, sent from one of the site's own pages.
 
-Register a Google OAuth client with the redirect URI `https://<site>/auth/login/google/callback` and a GitHub
-OAuth app with `https://<site>/auth/login/github/callback`.
+### Google and GitHub credentials
+
+Each provider needs an OAuth client that you register in its web console.
+Neither `gcloud` nor `gh` can create one: `gcloud iam oauth-clients` makes Workforce Identity Federation clients,
+which cannot sign in a Google account.
+
+For Google:
+
+1. Open <https://console.cloud.google.com/auth/clients> in the project that will own the client, and configure the
+   consent screen if the console asks.
+   The "Internal" audience admits only accounts of your Workspace organisation.
+2. Create a client of type "Web application".
+3. Add the authorised redirect URI `https://<site>/auth/login/google/callback`.
+4. Copy the client ID and the client secret.
+
+nauth requests the scopes `openid email profile`, which need no verification by Google.
+
+For GitHub:
+
+1. Open <https://github.com/settings/developers>, or "Developer settings" then "OAuth Apps" in an organisation's
+   settings, and choose "New OAuth App".
+2. Set the homepage URL to the site and the authorisation callback URL to
+   `https://<site>/auth/login/github/callback`.
+3. Register the app, then choose "Generate a new client secret". GitHub shows the secret once.
+
+Create an OAuth App and not a GitHub App: nauth requests the scopes `read:user user:email`, and a GitHub App
+ignores scopes.
+
+Both providers accept `http://localhost` in a redirect URI, for a site that runs on your own machine.
+A GitHub OAuth App has one callback URL, so each site needs its own app; a Google client can list several
+redirect URIs.
+
+The client IDs go in `[login.google]` and `[login.github]` in `nauth.toml`, and the secrets in
+`NAUTH_GOOGLE_CLIENT_SECRET` and `NAUTH_GITHUB_CLIENT_SECRET`: see [Configuration](#configuration).
 
 ## OAuth and MCP
 

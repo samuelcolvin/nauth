@@ -5,7 +5,7 @@ listen = "127.0.0.1:8080"
 public_paths = ["/public/"]
 
 [upstream]
-command = ["uv", "run", "examples/python/app.py"]
+command = ["uv", "run", "examples/server.py"]
 processes = 2
 
 [store]
