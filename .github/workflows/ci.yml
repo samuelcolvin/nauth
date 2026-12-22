@@ -148,15 +148,10 @@ jobs:
       - run: make miri
 
   fuzz:
-    name: fuzz ${{ matrix.target }}
+    name: fuzz
     runs-on: ubuntu-latest
     permissions:
       contents: read
-
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [paths, headers, urls, decode, request]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -179,9 +174,8 @@ jobs:
         with:
           tool: cargo-fuzz
 
-      - run: make fuzz TARGET="$TARGET" TIME=60
-        env:
-          TARGET: ${{ matrix.target }}
+      # the time the five targets this one replaces had between them
+      - run: make fuzz TIME=300
 
   # Mutation testing of the lines of src that a pull request changes, see "Mutation testing" in AGENTS.md. `check`
   # needs it: a mutant that survives gets a test, or a comment on its line that says why no test can catch it.

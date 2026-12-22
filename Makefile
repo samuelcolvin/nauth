@@ -65,12 +65,13 @@ mutants-commits: ## Mutate only the lines that commits change, as COMMITS=HEAD~3
 test-scripts: .uv ## Test the scripts in ./scripts
 	uv run --locked pytest scripts
 
-TARGET ?= request
 TIME ?= 60
 .PHONY: fuzz
-fuzz: ## Run a fuzz target, as TARGET=headers TIME=60; one of paths, headers, urls, decode, request (needs nightly and cargo-fuzz)
+fuzz: ## Run the fuzzer for TIME seconds, as TIME=3600 FUZZ_ARGS=-fork=8 (needs nightly and cargo-fuzz)
 	# a cargo-fuzz binary built for musl defaults to the musl target, which sanitizers do not support
-	cargo +nightly fuzz run --target=$$(rustc +nightly --print host-tuple) $(TARGET) -- -max_total_time=$(TIME) $(if $(filter request,$(TARGET)),-dict=fuzz/request.dict)
+	# inputs it finds are kept in fuzz/corpus/nauth, which git ignores; fuzz/seeds is read and not written
+	cargo +nightly fuzz run --target=$$(rustc +nightly --print host-tuple) nauth fuzz/corpus/nauth fuzz/seeds -- \
+		-max_total_time=$(TIME) -dict=fuzz/nauth.dict -max_len=4096 $(FUZZ_ARGS)
 
 .PHONY: build-py
 build-py: .uv ## Build the PyPI wheel, which holds only the binary, into ./dist

@@ -1,0 +1,6 @@
+>POST /auth/logout HTTP/1.1
+Host: fuzz.example
+Cookie: __Host-nauth=stale
+Origin: http://fuzz.example
+Content-Length: 0
+

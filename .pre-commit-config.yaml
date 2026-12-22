@@ -8,9 +8,11 @@ repos:
       - id: check-yaml
       - id: check-toml
       - id: end-of-file-fixer
-        exclude: ^tests/fixtures/
+        # a fuzz seed is the exact bytes of an input, such as a request that ends with an empty line
+        exclude: ^(tests/fixtures|fuzz/seeds)/
       - id: trailing-whitespace
-        exclude: ^tests/fixtures/
+        # a fuzz seed is the exact bytes of an input, such as a request that ends with an empty line
+        exclude: ^(tests/fixtures|fuzz/seeds)/
       - id: check-added-large-files
 
   - repo: https://github.com/codespell-project/codespell

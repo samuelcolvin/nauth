@@ -1,0 +1,6 @@
+>GET /doc?a=1&auth=@L@ HTTP/1.1
+Host: fuzz.example
+
+@UP@200
+Cache-Control: public, max-age=60
+Set-Cookie: app=1

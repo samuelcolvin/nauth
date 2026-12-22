@@ -1,0 +1,5 @@
+>POST /auth/login/oauth/token HTTP/1.1
+Host: fuzz.example
+Content-Length: 100
+
+ab

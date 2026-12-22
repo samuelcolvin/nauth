@@ -1,0 +1,7 @@
+>GET /public/x HTTP/1.1
+Host: fuzz.example
+
+@UP@302
+Location: http://evil.example/
+Nauth-Jwt-Assertion: x
+Connection: close

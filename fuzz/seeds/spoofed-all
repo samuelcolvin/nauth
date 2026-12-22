@@ -1,0 +1,31 @@
+>GET /public/x HTTP/1.1
+Host: fuzz.example
+Forwarded: for=6.6.6.6
+Proxy-Authorization: Basic eDp5
+X-Real-IP: 6
+X-Client-IP: 6
+True-Client-IP: 6
+Client-IP: 6
+X-Cluster-Client-IP: 6
+CF-Connecting-IP: 6
+Fastly-Client-IP: 6
+X-Originating-IP: 6
+X-Remote-IP: 6
+X-Remote-Addr: 6
+X-Forwarded: 6
+Forwarded-For: 6
+X-Host: evil.example
+X-Original-Host: evil.example
+X-HTTP-Host-Override: evil.example
+X-Original-URL: /admin
+X-Rewrite-URL: /admin
+X-Original-URI: /admin
+X-Original-Method: DELETE
+X-HTTP-Method-Override: DELETE
+X-HTTP-Method: DELETE
+X-Method-Override: DELETE
+X-Forwarded-Host: evil.example
+X-Forwarded-Proto: https
+X-Forwarded-Port: 1
+X-Forwarded-Prefix: /admin
+

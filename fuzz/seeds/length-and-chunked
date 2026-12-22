@@ -1,0 +1,10 @@
+>POST /public/x HTTP/1.1
+Host: fuzz.example
+Content-Length: 40
+Transfer-Encoding: chunked
+
+0
+
+GET /private HTTP/1.1
+Host: fuzz.example
+
