@@ -345,10 +345,11 @@ mod ops {
         o.create_user(new("a@example.com")).await.unwrap();
     }
 
-    /// A change of address that loses to another change of the same user removes the index entry it made for the
-    /// new address. Left there, the entry would name a user with another address, and nobody could take the address.
+    /// A change of address that loses to another change of the same user releases the index entry it made for the
+    /// new address. Left as it was, the entry would name a user with another address, and nobody could take the
+    /// address: not another user, and not the same user trying again.
     #[tokio::test(flavor = "multi_thread")]
-    async fn index_entry_of_a_refused_address_change_is_removed() {
+    async fn index_entry_of_a_refused_address_change_is_released() {
         let o = ops();
         let a = o.create_user(new("a@example.com")).await.unwrap();
         let (other, id) = (o.clone(), a.id.clone());
@@ -366,7 +367,36 @@ mod ops {
             .await;
         assert!(matches!(lost, Err(OpError::Conflict(_))), "{lost:?}");
         assert_eq!(o.find_user("a@example.com").await.unwrap().name.as_deref(), Some("A"));
-        o.create_user(new("b@example.com")).await.unwrap();
+        assert!(o.user_by_email("b@example.com").await.unwrap().is_none());
+        // the same user, trying again
+        let moved = o.update_user(&a.id, |u| {
+            u.email = "b@example.com".into();
+            Ok(())
+        });
+        assert_eq!(moved.await.unwrap().email, "b@example.com");
+        assert_eq!(o.find_user("b@example.com").await.unwrap().id, a.id);
+        // and another user, after another refused change
+        let (other, id) = (o.clone(), a.id.clone());
+        let lost = o
+            .update_user(&a.id, move |u| {
+                let rename = other.update_user(&id, |u| {
+                    u.name = Some("B".into());
+                    Ok(())
+                });
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(rename))?;
+                u.email = "c@example.com".into();
+                Ok(())
+            })
+            .await;
+        assert!(matches!(lost, Err(OpError::Conflict(_))), "{lost:?}");
+        let c = o.create_user(new("c@example.com")).await.unwrap();
+        assert_eq!(o.find_user("c@example.com").await.unwrap().id, c.id);
+        // an address that a user holds is still refused
+        let taken = o.update_user(&a.id, |u| {
+            u.email = "c@example.com".into();
+            Ok(())
+        });
+        assert!(matches!(taken.await, Err(OpError::Conflict(_))));
     }
 
     #[tokio::test]

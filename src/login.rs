@@ -110,7 +110,13 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
                     Ok(())
                 })
                 .await;
-            Ok(filled.unwrap_or(user))
+            match filled {
+                // `update_user` read the record from the store, and the user may have been deactivated since
+                // this instance cached them
+                Ok(current) if !current.active => Err(Refused::Inactive),
+                Ok(current) => Ok(current),
+                Err(_) => Ok(user),
+            }
         } else {
             Ok(user)
         };

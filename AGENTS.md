@@ -116,7 +116,7 @@ Include a regression test with every behaviour change.
   `make miri` runs them, and nothing in `tests/`.
 - A test that needs only public functions and calls aws-lc or the store goes in the appropriate file in `tests/`,
   such as the `keys` module in `tests/auth.rs`.
-  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are four.
+  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are five.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the cargo-fuzz targets.

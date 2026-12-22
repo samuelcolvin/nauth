@@ -202,6 +202,24 @@ impl Ops {
         }
     }
 
+    /// Gives up an email index entry that `user_id` reserved, if it still names them. When the user was deleted
+    /// after reserving it, another user may have taken the entry over, and theirs must stay.
+    ///
+    /// The entry is not deleted, because the store cannot delete only if unchanged. It is pointed at no user, and
+    /// written only if it has not changed since it was read; [`Ops::take_over_index`] gives such an entry to
+    /// the next user who wants the address.
+    async fn release_index(&self, ix_path: &str, user_id: &str) -> Result<(), OpError> {
+        let Some((entry, version)) = self.store.get_fresh::<EmailIndex>(ix_path).await? else { return Ok(()) };
+        if entry.user_id != user_id {
+            return Ok(());
+        }
+        match self.store.update(ix_path, &EmailIndex { user_id: String::new() }, version).await {
+            // changed since it was read: it is someone else's now
+            Ok(()) | Err(StoreError::Precondition) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Every user, sorted by email.
     pub async fn list_users(&self) -> Result<Vec<User>, OpError> {
         let mut users: Vec<User> = self.store.list_records("users").await?;
@@ -227,12 +245,16 @@ impl Ops {
         user.updated = now();
         let new_ix = (user.email != before.email).then(|| EmailIndex::path(&self.secrets.email_index(&user.email)));
         if let Some(ix) = &new_ix {
-            self.store.create(ix, &EmailIndex { user_id: user.id.clone() }).await.map_err(|e| match e {
-                StoreError::AlreadyExists => {
-                    OpError::Conflict(format!("a user with email {} already exists", user.email))
-                }
-                e => e.into(),
-            })?;
+            let entry = EmailIndex { user_id: user.id.clone() };
+            let claimed = match self.store.create(ix, &entry).await {
+                Ok(()) => true,
+                // an entry that names no user is free: a deleted user's, or one released below
+                Err(StoreError::AlreadyExists) => self.take_over_index(ix, &entry).await?,
+                Err(e) => return Err(e.into()),
+            };
+            if !claimed {
+                return Err(OpError::Conflict(format!("a user with email {} already exists", user.email)));
+            }
         }
         match self.store.update(&path, &user, version).await {
             Ok(()) => {}
@@ -241,7 +263,7 @@ impl Ops {
                 // `take_over_index` would keep that address from everyone. After any other error the record may
                 // have been written, and the entry stays.
                 if let Some(ix) = &new_ix {
-                    self.store.delete(ix).await?;
+                    self.release_index(ix, &user.id).await?;
                 }
                 return Err(OpError::Conflict("the user changed; try again".into()));
             }
@@ -572,6 +594,41 @@ impl Ops {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A user reserves an address, is deleted, and another user registers the address before the first one's
+    /// change fails. Releasing the reservation must leave the entry with its new owner.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    async fn releasing_a_reservation_leaves_another_users_entry() {
+        let store = crate::store::Store::memory();
+        let ops = Ops::new(store.clone(), std::sync::Arc::new(Secrets::new(crate::cli::TEST_SECRET).unwrap()));
+        let new = |email: &str| NewUser { email: email.into(), active: true, ..NewUser::default() };
+        let ix = EmailIndex::path(&ops.secrets.email_index("b@example.com"));
+
+        // what `update_user` has done when it is about to write a's record with the new address
+        let a = ops.create_user(new("a@example.com")).await.unwrap();
+        store.create(&ix, &EmailIndex { user_id: a.id.clone() }).await.unwrap();
+        // meanwhile a is deleted, and b registers the address, taking over the entry
+        ops.delete_user(&a.id).await.unwrap();
+        let b = ops.create_user(new("b@example.com")).await.unwrap();
+        // a's write fails, and its reservation is released
+        ops.release_index(&ix, &a.id).await.unwrap();
+        assert_eq!(store.get_fresh::<EmailIndex>(&ix).await.unwrap().unwrap().0.user_id, b.id);
+        assert_eq!(ops.user_by_email("b@example.com").await.unwrap().unwrap().id, b.id);
+        let again = ops.create_user(new("b@example.com")).await;
+        assert!(matches!(again, Err(OpError::Conflict(_))), "{again:?}");
+
+        // a reservation that is still its user's own is released: the address is free and found for nobody
+        let c = ops.create_user(new("c@example.com")).await.unwrap();
+        let ix = EmailIndex::path(&ops.secrets.email_index("d@example.com"));
+        store.create(&ix, &EmailIndex { user_id: c.id.clone() }).await.unwrap();
+        ops.release_index(&ix, &c.id).await.unwrap();
+        assert!(ops.user_by_email("d@example.com").await.unwrap().is_none());
+        let d = ops.create_user(new("d@example.com")).await.unwrap();
+        assert_eq!(ops.user_by_email("d@example.com").await.unwrap().unwrap().id, d.id);
+        // and releasing an entry that is not there is not an error
+        ops.release_index(&EmailIndex::path("none"), &c.id).await.unwrap();
+    }
 
     #[test]
     fn email_characters() {
