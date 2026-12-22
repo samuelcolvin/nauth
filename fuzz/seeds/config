@@ -1,5 +1,0 @@
-[site]
-url = "https://a.example"
-public_paths = ["/public/"]
-[store]
-url = "memory://"

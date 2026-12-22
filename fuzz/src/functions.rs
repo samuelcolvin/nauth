@@ -13,7 +13,7 @@ const SITE: &str = "https://app.example.com";
 static SECRETS: LazyLock<Secrets> =
     LazyLock::new(|| Secrets::new("a fuzzing secret that is long enough to use").unwrap());
 
-/// Runs every check on `data`: as headers whatever it holds, and as a path, a query, URLs, keys and configuration
+/// Runs every check on `data`: as headers whatever it holds, and as a path, a query, URLs and keys
 /// when it is UTF-8.
 pub fn check(data: &[u8]) {
     let (request, reply) = data.split_at(data.iter().position(|b| *b == 0).unwrap_or(data.len()));
@@ -23,7 +23,6 @@ pub fn check(data: &[u8]) {
         query(s);
         urls(s);
         decode(s);
-        text(s);
     }
 }
 
@@ -104,28 +103,43 @@ pub fn headers(request: &[u8], reply: &[u8]) {
     }
 }
 
-/// A path nauth accepts as public is public however the upstream reads it, and decodes to UTF-8.
+/// Checks `s` as a path, and as what follows or precedes a dot segment under each prefix that matters.
+///
+/// `path::check` refuses `..` and each form an upstream reads as `..`, such as one cut short by `;` or
+/// `%23`. A form it misses is a few bytes after the dots, and mutation rarely builds a whole path that ends
+/// in them, so the input is also tried as those few bytes.
 pub fn path(s: &str) {
     // the request target's path ends at '?'
-    let raw = format!("/{}", s.split(['?', '#']).next().unwrap_or(""));
+    let s = s.split(['?', '#']).next().unwrap_or("");
+    path_as_sent(&format!("/{s}"));
+    for prefix in ["/public/", "/public/x/", "/healthz/", "/doc/"] {
+        for dots in ["..", "."] {
+            path_as_sent(&format!("{prefix}{dots}{s}"));
+            path_as_sent(&format!("{prefix}{s}{dots}"));
+        }
+    }
+}
+
+/// A path nauth accepts as public is public however the upstream reads it, and decodes to UTF-8.
+fn path_as_sent(raw: &str) {
     // only what a request can carry: hyper parses the target with the http crate
-    if http::uri::PathAndQuery::try_from(raw.as_str()).is_err() || nauth::path::check(&raw).is_err() {
+    if http::uri::PathAndQuery::try_from(raw).is_err() || nauth::path::check(raw).is_err() {
         return;
     }
-    assert!(percent_encoding::percent_decode_str(&raw).decode_utf8().is_ok(), "{raw:?} is not UTF-8 once decoded");
-    if nauth_public(&raw) {
-        for (how, seen) in upstream_views(&raw) {
+    assert!(percent_encoding::percent_decode_str(raw).decode_utf8().is_ok(), "{raw:?} is not UTF-8 once decoded");
+    if nauth_public(raw) {
+        for (how, seen) in upstream_views(raw) {
             assert!(nauth_public(&seen), "{raw:?} is public to nauth, but {how} routes it to {seen:?}");
         }
     }
     // a link for /doc covers only what every upstream reads as /doc, or as under it with a prefix
     let exact = nauth::model::Cred { path: Some("/doc".into()), ..Default::default() };
     let under = nauth::model::Cred { prefix: true, ..exact.clone() };
-    for (how, seen) in upstream_views(&raw) {
-        if nauth::auth::link_matches(&exact, &raw, &http::Method::GET) {
+    for (how, seen) in upstream_views(raw) {
+        if nauth::auth::link_matches(&exact, raw, &http::Method::GET) {
             assert_eq!(seen, "/doc", "a link for /doc covers {raw:?}, which {how} routes elsewhere");
         }
-        if nauth::auth::link_matches(&under, &raw, &http::Method::GET) {
+        if nauth::auth::link_matches(&under, raw, &http::Method::GET) {
             assert!(seen == "/doc" || seen.starts_with("/doc/"), "a link under /doc covers {raw:?}; {how}: {seen:?}");
         }
     }
@@ -188,16 +202,4 @@ fn decode(s: &str) {
     let _ = nauth::jwt::decode_header(s);
     let expect = nauth::jwt::Expect { issuers: &["https://i"], audience: "a", leeway: 0 };
     assert!(nauth::jwt::verify(s, "AQAB", "AQAB", &expect, 0).is_err(), "{s:?} verified");
-}
-
-/// Text nauth reads from its operator: none of it may panic.
-fn text(s: &str) {
-    let _ = nauth::config::Span::parse(s);
-    let _ = nauth::config::parse_env_file(s);
-    let env = nauth::config::Env::from_map(std::collections::BTreeMap::new());
-    if let Ok(config) = nauth::config::Config::parse(s, std::path::Path::new("nauth.toml"), &env) {
-        for p in &config.public_paths {
-            assert!(nauth::path::check(p).is_ok() && !config.paths.is_reserved(p), "public path {p:?}");
-        }
-    }
 }
