@@ -4,7 +4,7 @@
 <h1>{{ heading }}</h1>
 {% if subheading %}<p>{{ subheading }}</p>
 {% endif %}<hr>
-{% if message %}<p class="notice" role="alert">{{ message }}</p>{% endif %}
+{% if message %}<p class="notice{% if done %} done{% endif %}" role="{% if done %}status{% else %}alert{% endif %}">{{ message }}</p>{% endif %}
 {% if providers %}
 <ul class="actions">
   {% for p in providers %}

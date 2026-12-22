@@ -59,7 +59,7 @@ When the configuration is refused, they print what it sets and then the error.
 
 - the store, by writing to it, which tests the `NAUTH_STORE_*` credentials and that it enforces conditional writes.
   An `s3://`, `gs://` or `az://` store with no `NAUTH_STORE_*` variable is not tried, which is a warning;
-- `pages.favicon`, when it is set, by fetching it;
+- `pages.favicon`, when it is a URL, by fetching it;
 - the upstream, given the same way as to `serve`: a URL must answer a request, with any status, and a command's
   program must exist and be executable. No upstream at all is a warning.
 
@@ -184,6 +184,7 @@ Both methods sign in the user with that email, and only verified emails count.
 The user is matched by email alone, not by Google or GitHub account, so whoever controls a verified address at either
 provider signs in as that user. With only one provider configured, only that provider's accounts count.
 Sessions last 30 days by default and end at `POST /auth/logout`, sent from one of the site's own pages.
+nauth answers that request with a redirect to the sign-in page, which says that the person has signed out.
 
 ### Google and GitHub credentials
 
@@ -331,27 +332,31 @@ name = "Example"                        # the site's name on nauth's pages; the 
 accent = "#4f46e5"                      # the focus ring and notices; the pages are otherwise grey
 theme = "auto"                          # "light", "dark", or "auto" to follow the browser's setting
 # logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, no logo is shown
-# favicon = "https://example.com/favicon.png" # fetched once at start and served by nauth; see below
+# favicon = "https://example.com/favicon.png" # a URL nauth fetches once at start, or a public path; see below
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 
 [paths]                                 # the defaults
 login = "/auth/login"                   # the sign-in page; the provider callbacks and OAuth endpoints are under it
 admin = "/auth/admin"                   # the prefix of the admin API
 logout = "/auth/logout"
-static = "/auth/static"                 # the prefix of the stylesheets of nauth's pages
+static = "/auth/static"                 # the prefix of the stylesheet of nauth's pages
 ```
 
 nauth answers requests to the `[paths]` itself, signed in or not, so the application never receives them.
 If the application has a route at one of them, set another path, made of letters, digits and `-._~`.
 Changing `paths.login` changes the redirect URIs registered with Google and GitHub, and moves the OAuth endpoints,
 which are under `{login}/oauth/`.
-nauth fetches `pages.favicon` once at start, and its pages link the copy it serves at
-`{static}/favicon.ico`, `favicon.png` or `favicon.svg`, named after the `Content-Type` of the response.
+`pages.favicon` is a URL or a path on the site.
+nauth fetches a URL once at start, and its pages link the copy it serves at `{static}/favicon.ico`, `favicon.png`
+or `favicon.svg`, named after the `Content-Type` of the response.
 The URL must be `https`, or `http` on loopback, and must answer 200 with an ICO, PNG or SVG image of at most 1 MiB;
 nauth follows no redirect.
 If the fetch fails, `serve` logs a warning and starts with no favicon, and `check` exits 1.
+A path, such as `/favicon.svg`, is an image the application serves: nauth's pages link it and nauth fetches nothing.
+It must be under one of `site.public_paths`, because the sign-in page is shown to people who are not signed in.
+Use a path for an icon from the application itself, which is not running yet when nauth fetches a URL.
 The application's own pages are not changed: `/favicon.ico` still goes to the application.
-A template in `pages.dir` gets the favicon's file name as `{{ favicon }}`, `paths.static` as `{{ static_path }}`,
+A template in `pages.dir` gets the favicon's address as `{{ favicon }}`, `paths.static` as `{{ static_path }}`,
 `paths.login` as `{{ login_path }}` and the OAuth prefix as `{{ oauth_path }}`.
 The only other endpoints are under `/.well-known/`, and those are fixed: `jwks.json` and the two OAuth discovery
 documents.

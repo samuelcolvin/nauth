@@ -12,6 +12,7 @@ nauth sets PORT, NAUTH_ISSUER and NAUTH_JWKS_URL for the process it runs.
 
     GET  /             a page that shows who is signed in
     GET  /public/      a page anyone can load
+    GET  /favicon.svg  an icon; with it in public_paths, `[pages] favicon = "/favicon.svg"` puts it on nauth's pages
     GET  /api/whoami   the identity as JSON
     POST /api/echo     the JSON body sent, with the sender's id
     POST /mcp          the MCP server (streamable HTTP), with the tools `whoami` and `add`
@@ -33,13 +34,20 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 ISSUER = os.environ['NAUTH_ISSUER']
 # caches the keys, and fetches them again when a JWT names a key it has not seen (a rotation)
 jwks = jwt.PyJWKClient(os.environ['NAUTH_JWKS_URL'])
 
 mcp = MCPServer('nauth example')
+
+FAVICON = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="7" fill="#4f46e5"/>'
+    '<path d="M10 23V9l12 14V9" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round"'
+    ' stroke-linejoin="round"/></svg>'
+)
 
 
 def verify(assertion: str) -> dict:
@@ -88,6 +96,12 @@ async def public(request: Request) -> HTMLResponse:
     who = await identity(request.headers, required=False)
     name = who.get('email') or who['sub'] if who else 'nobody'
     return page('A public page', f'<p>You are signed in as {escape(name)}.<p><a href="/">The private page</a>')
+
+
+@mcp.custom_route('/favicon.svg', methods=['GET'])
+async def favicon(request: Request) -> Response:
+    """The site's icon. It holds nothing private, so it needs no identity."""
+    return Response(FAVICON, media_type='image/svg+xml', headers={'x-content-type-options': 'nosniff'})
 
 
 @mcp.custom_route('/api/whoami', methods=['GET'])

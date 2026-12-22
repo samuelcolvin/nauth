@@ -566,10 +566,10 @@ fn json(v: &impl serde::Serialize) {
     out(&serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
-/// The favicon part of `nauth check`: fetches `pages.favicon` as `serve` does. Without the setting it prints
-/// nothing.
+/// The favicon part of `nauth check`: fetches a `pages.favicon` URL as `serve` does. A path is not fetched, since
+/// the upstream serves it, and without the setting it prints nothing.
 async fn check_favicon(config: &Config) -> Result<(), CliError> {
-    let Some(url) = &config.pages.favicon else {
+    let Some(url) = config.pages.favicon.as_ref().filter(|f| !f.starts_with('/')) else {
         return Ok(());
     };
     let http = crate::tls::http_client().map_err(other)?;
@@ -867,8 +867,9 @@ async fn launch(
     let proxy = Proxy::new(upstreams, config.limits.upstream_timeout);
     let config = Arc::new(config);
     let http = crate::tls::http_client().map_err(other)?;
-    // a favicon that cannot be fetched is a warning: nauth still starts, and its pages have no favicon
-    let favicon = match &config.pages.favicon {
+    // a favicon that cannot be fetched is a warning: nauth still starts, and its pages have no favicon.
+    // A path is the upstream's to serve, so nothing is fetched for it.
+    let favicon = match config.pages.favicon.as_ref().filter(|f| !f.starts_with('/')) {
         Some(url) => Favicon::fetch(&http, url).await.map_err(|e| warning(&format!("pages.favicon: {e}"))).ok(),
         None => None,
     };

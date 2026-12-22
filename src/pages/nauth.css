@@ -1,4 +1,4 @@
-/* Greys only; --accent (from theme.css) is used for the focus ring and notices. */
+/* Greys only; --accent is used for the focus ring and notices. */
 :root {
   color-scheme: light dark;
   --accent: #4f46e5;
@@ -32,6 +32,8 @@ code { font-size: .9em; padding: .1em .3em; border-radius: 4px; background: colo
   font-size: 14px; letter-spacing: 0; padding: 10px 12px; border-radius: 8px; color: var(--text); border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
   background: color-mix(in srgb, var(--accent) 10%, var(--bg));
 }
+/* something that worked, such as signing out: grey, where a refusal has the accent colour */
+.notice.done { border-color: var(--border); background: var(--button); }
 .actions { list-style: none; padding: 0; margin: 22px 0 0; display: grid; gap: 10px; }
 .actions.row { grid-template-columns: 1fr 1fr; }
 .button {

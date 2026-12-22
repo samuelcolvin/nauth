@@ -302,6 +302,21 @@ proptest! {
         }
     }
 
+    /// The sign-in page's notice is the fixed text or nothing, and it is there only for a parameter that a browser
+    /// would also read as one named `signed_out`: not for the name inside a value or as part of another name.
+    #[test]
+    fn signed_out_notice_needs_its_own_parameter(
+        q in pieces(&["signed_out", "signed%5Fout", "Signed_out", "=", "&", "next", "%26", "%3D", "+", "<b>", "/", "x"], 8),
+    ) {
+        let named = q.split('&').any(|pair| {
+            let name = pair.split('=').next().unwrap_or("").replace('+', " ");
+            percent_decode_str(&name).decode_utf8_lossy() == "signed_out"
+        });
+        let notice = nauth::login::notice(Some(&q));
+        prop_assert_eq!(notice.is_some(), named, "{:?}", q);
+        prop_assert!(notice.is_none_or(|text| text == "You have signed out."), "{:?}", q);
+    }
+
     /// A `next` nauth accepts stays on the site when a browser resolves it.
     #[test]
     fn next_stays_on_the_site(n in pieces(&["/", "\\", ".", "..", "%2f", "%5c", "evil.com", ":", "@", "?", "#", "%09", "a"], 8)) {

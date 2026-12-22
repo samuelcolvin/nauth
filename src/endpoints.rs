@@ -35,7 +35,7 @@ async fn not_found() -> Response {
     crate::server::plain(StatusCode::NOT_FOUND, "not found")
 }
 
-/// Serves `nauth.css`, `theme.css` or the favicon from under `paths.static`; 404 for any other name.
+/// Serves `nauth.css` or the fetched favicon from under `paths.static`; 404 for any other name.
 async fn static_file(State(s): State<Shared>, Path(name): Path<String>) -> Response {
     s.pages.static_file(&name).unwrap_or_else(|| crate::server::plain(StatusCode::NOT_FOUND, "not found"))
 }

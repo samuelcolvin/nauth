@@ -772,7 +772,7 @@ pub struct Pages {
     pub accent: String,
     pub theme: Theme,
     pub logo: Option<String>,
-    /// fetched once at start and served under `paths.static`
+    /// a URL, fetched once at start and served under `paths.static`, or a public path on the site, only linked
     pub favicon: Option<String>,
     pub dir: Option<PathBuf>,
 }
@@ -787,7 +787,7 @@ pub struct Paths {
     pub admin: String,
     /// `POST` here ends the session
     pub logout: String,
-    /// the prefix of the stylesheets of nauth's pages; `static` in the file
+    /// the prefix of the stylesheet of nauth's pages; `static` in the file
     pub static_files: String,
 }
 
@@ -1120,10 +1120,20 @@ impl Config {
         {
             return Err(invalid("pages.logo must be an https:// URL or a path on the site"));
         }
-        if let Some(favicon) = &file.pages.favicon
-            && !is_fetchable(favicon)
-        {
-            return Err(invalid("pages.favicon must be an https:// URL, or an http:// URL on loopback"));
+        if let Some(favicon) = &file.pages.favicon {
+            if favicon.starts_with('/') {
+                // the sign-in page is shown to people with no credential, so only a public path loads there
+                if crate::path::check(favicon).is_err() || favicon.contains(['?', '#']) {
+                    return Err(invalid(format!("pages.favicon {favicon:?} is not a normalised path")));
+                }
+                if !file.site.public_paths.iter().any(|p| public_match(p, favicon)) {
+                    return Err(invalid(format!("pages.favicon {favicon:?} must be under one of site.public_paths")));
+                }
+            } else if !is_fetchable(favicon) {
+                return Err(invalid(
+                    "pages.favicon must be an https:// URL, an http:// URL on loopback, or a public path on the site",
+                ));
+            }
         }
         // without a name the heading does not show the site's host in its place
         let heading = match (file.pages.heading, &file.pages.name) {
@@ -1435,7 +1445,8 @@ url = "memory://"
         }
     }
 
-    /// `pages.favicon` is fetched by nauth, so it is `https`, or `http` on loopback for a local run.
+    /// A `pages.favicon` URL is fetched by nauth, so it is `https`, or `http` on loopback for a local run. A path
+    /// is linked from pages shown to people who are not signed in, so it is one of `site.public_paths`.
     #[test]
     fn pages_favicon() {
         assert_eq!(parse(MIN).unwrap().pages.favicon, None);
@@ -1445,6 +1456,15 @@ url = "memory://"
         }
         for bad in ["http://example.com/favicon.ico", "/favicon.ico", "file:///etc/passwd", "data:image/png,x", ""] {
             assert!(parse(&format!("{MIN}\n[pages]\nfavicon = \"{bad}\"\n")).is_err(), "{bad}");
+        }
+        let public = MIN.replace("[upstream]", "public_paths = [\"/public/\", \"/favicon.svg\"]\n[upstream]");
+        for ok in ["/favicon.svg", "/public/icon.png"] {
+            let c = parse(&format!("{public}\n[pages]\nfavicon = \"{ok}\"\n")).unwrap();
+            assert_eq!(c.pages.favicon.as_deref(), Some(ok));
+        }
+        for bad in ["/favicon.ico", "/private/icon.png", "/public/../x.png", "/public/i.png?v=1", "//example.com/i.png"]
+        {
+            assert!(parse(&format!("{public}\n[pages]\nfavicon = \"{bad}\"\n")).is_err(), "{bad}");
         }
     }
 
