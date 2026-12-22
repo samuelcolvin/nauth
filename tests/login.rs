@@ -141,11 +141,16 @@ async fn idp() -> Idp {
 }
 
 async fn site(idp: &Idp, signup: &str) -> Nauth {
+    site_with(idp, signup, "").await
+}
+
+/// As [`site`], with `google` as further lines of `[login.google]`.
+async fn site_with(idp: &Idp, signup: &str, google: &str) -> Nauth {
     let up = upstream().await;
     let a = idp.addr;
     let extra = format!(
         "{signup}\n[login.google]\nclient_id = \"google-id\"\nauthorize_url = \"http://{a}/google/auth\"\n\
-         token_url = \"http://{a}/token\"\nkeys_url = \"http://{a}/google/certs\"\n\
+         token_url = \"http://{a}/token\"\nkeys_url = \"http://{a}/google/certs\"\n{google}\n\
          [login.github]\nclient_id = \"github-id\"\nauthorize_url = \"http://{a}/github/auth\"\n\
          token_url = \"http://{a}/token\"\napi_url = \"http://{a}/github\"\n"
     );
@@ -517,6 +522,28 @@ async fn favicon() {
     // only the name its type gave it
     for other in ["favicon.ico", "favicon.svg", "favicon", "icon.png"] {
         assert_eq!(client().get(n.url(&format!("/auth/static/{other}"))).send().await.unwrap().status(), 404);
+    }
+}
+
+/// The request to Google asks for the account chooser unless `login.google.select_account` is false, and the
+/// request to GitHub never has a `prompt`.
+#[tokio::test]
+async fn google_select_account() {
+    let idp = idp().await;
+    for (google, prompt) in [
+        ("", Some("select_account")),
+        ("select_account = true", Some("select_account")),
+        ("select_account = false", None),
+    ] {
+        let n = site_with(&idp, "", google).await;
+        let r = client().get(n.url("/auth/login/google?next=%2F")).send().await.unwrap();
+        assert_eq!(r.status(), 302);
+        let q = query(r.headers()["location"].to_str().unwrap());
+        assert_eq!(q.get("prompt").map(String::as_str), prompt, "{google:?}");
+        assert_eq!(q["scope"], "openid email profile");
+        let r = client().get(n.url("/auth/login/github?next=%2F")).send().await.unwrap();
+        assert!(!query(r.headers()["location"].to_str().unwrap()).contains_key("prompt"));
+        n.shutdown().await;
     }
 }
 

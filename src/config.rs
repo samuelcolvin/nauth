@@ -168,6 +168,8 @@ struct ProviderFile {
     keys_url: Option<String>,
     api_url: Option<String>,
     issuer: Option<String>,
+    /// only in `[login.google]`
+    select_account: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -744,6 +746,8 @@ pub struct Provider {
     pub api_url: String,
     /// Google: the ID token issuer.
     pub issuer: String,
+    /// Google: whether every sign-in shows Google's account chooser (`prompt=select_account`). GitHub: unused.
+    pub select_account: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1068,6 +1072,7 @@ impl Config {
                     keys_url: p.keys_url.unwrap_or_else(|| "https://www.googleapis.com/oauth2/v3/certs".into()),
                     api_url: String::new(),
                     issuer: p.issuer.unwrap_or_else(|| "https://accounts.google.com".into()),
+                    select_account: p.select_account.unwrap_or(true),
                 })
             }
             None => None,
@@ -1077,6 +1082,9 @@ impl Config {
                 let client_secret = env
                     .get("NAUTH_GITHUB_CLIENT_SECRET")
                     .ok_or_else(|| invalid("login.github needs NAUTH_GITHUB_CLIENT_SECRET"))?;
+                if p.select_account.is_some() {
+                    return Err(invalid("login.github has no select_account: only login.google does"));
+                }
                 Some(Provider {
                     client_id: p.client_id,
                     client_secret: client_secret.to_string(),
@@ -1085,6 +1093,7 @@ impl Config {
                     keys_url: String::new(),
                     api_url: p.api_url.unwrap_or_else(|| "https://api.github.com".into()),
                     issuer: String::new(),
+                    select_account: false,
                 })
             }
             None => None,
@@ -1247,7 +1256,12 @@ impl Config {
         }
         for (name, p) in [("google", &self.google), ("github", &self.github)] {
             match p {
-                Some(p) => add(&format!("login.{name}.client_id"), p.client_id.clone()),
+                Some(p) => {
+                    add(&format!("login.{name}.client_id"), p.client_id.clone());
+                    if name == "google" {
+                        add("login.google.select_account", p.select_account.to_string());
+                    }
+                }
                 None => add(&format!("login.{name}"), NOT_SET.to_string()),
             }
         }
@@ -1443,6 +1457,28 @@ url = "memory://"
         for bad in ["Dark", "black", ""] {
             assert!(parse(&format!("{MIN}\n[pages]\ntheme = \"{bad}\"\n")).is_err(), "{bad}");
         }
+    }
+
+    /// `login.google.select_account` is true unless the file says otherwise, and GitHub has no such setting.
+    #[test]
+    fn google_select_account() {
+        let env = Env::from_map(BTreeMap::from([
+            ("NAUTH_GOOGLE_CLIENT_SECRET".to_string(), "g".repeat(8)),
+            ("NAUTH_GITHUB_CLIENT_SECRET".to_string(), "h".repeat(8)),
+        ]));
+        let parse = |text: &str| Config::parse(text, Path::new("nauth.toml"), &env);
+        let google = format!("{MIN}\n[login.google]\nclient_id = \"abc\"\n");
+        let c = parse(&google).unwrap();
+        assert!(c.google.as_ref().unwrap().select_account);
+        let shown = |c: &Config| c.setup().into_iter().find(|s| s.name == "login.google.select_account").unwrap().value;
+        assert_eq!(shown(&c), "true");
+        let c = parse(&format!("{google}select_account = false\n")).unwrap();
+        assert!(!c.google.as_ref().unwrap().select_account);
+        assert_eq!(shown(&c), "false");
+        assert!(parse(&format!("{google}select_account = \"no\"\n")).is_err());
+        let github = format!("{MIN}\n[login.github]\nclient_id = \"gh\"\n");
+        assert!(parse(&github).is_ok());
+        assert!(parse(&format!("{github}select_account = false\n")).is_err());
     }
 
     /// A `pages.favicon` URL is fetched by nauth, so it is `https`, or `http` on loopback for a local run. A path

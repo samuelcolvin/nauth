@@ -29,6 +29,7 @@ domains = ["example.com"]               # only with mode = "domains": the Google
 
 [login.google]                          # leave the table out to turn Google sign-in off
 client_id = "1234.apps.googleusercontent.com"
+select_account = true                   # show Google's account chooser at every sign-in; false lets Google skip it
 
 [login.github]                          # leave the table out to turn GitHub sign-in off
 client_id = "Iv1.0123456789abcdef"

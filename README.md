@@ -183,6 +183,11 @@ nauth rechecks the credential once a minute on connections that stay open, and c
 Both methods sign in the user with that email, and only verified emails count.
 The user is matched by email alone, not by Google or GitHub account, so whoever controls a verified address at either
 provider signs in as that user. With only one provider configured, only that provider's accounts count.
+Every Google sign-in shows Google's account chooser, because nauth sends `prompt=select_account`.
+With `select_account = false` in `[login.google]`, Google asks nothing of a person who has one Google account in
+the browser and has signed in to the site before.
+The chooser is how a person who was refused picks another account, and how sign-out on a shared computer stops the
+next click from signing the same person in.
 Sessions last 30 days by default and end at `POST /auth/logout`, sent from one of the site's own pages.
 nauth answers that request with a redirect to the sign-in page, which says that the person has signed out.
 
@@ -312,6 +317,7 @@ domains = ["example.com"]
 
 [login.google]
 client_id = "..."
+# select_account = false                # skip Google's account chooser when it has one account to offer
 
 [login.github]
 client_id = "..."

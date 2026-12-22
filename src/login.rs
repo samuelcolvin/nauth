@@ -344,20 +344,23 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
     let redirect_uri = s.config.site.url(&format!("{}/{}/callback", s.config.paths.login, method.slug()));
     let challenge = pkce_challenge(&st.verifier);
     let url = match method {
-        Method::Google => form_url(
-            &p.authorize_url,
-            &[
-                ("client_id", &p.client_id),
-                ("redirect_uri", &redirect_uri),
+        Method::Google => {
+            let mut params = vec![
+                ("client_id", p.client_id.as_str()),
+                ("redirect_uri", redirect_uri.as_str()),
                 ("response_type", "code"),
                 ("scope", "openid email profile"),
-                ("state", &st.state),
-                ("nonce", &st.nonce),
-                ("code_challenge", &challenge),
+                ("state", st.state.as_str()),
+                ("nonce", st.nonce.as_str()),
+                ("code_challenge", challenge.as_str()),
                 ("code_challenge_method", "S256"),
-                ("prompt", "select_account"),
-            ],
-        ),
+            ];
+            // without `prompt`, Google asks nothing of a person with one account who has signed in here before
+            if p.select_account {
+                params.push(("prompt", "select_account"));
+            }
+            form_url(&p.authorize_url, &params)
+        }
         Method::Github => form_url(
             &p.authorize_url,
             &[
