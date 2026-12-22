@@ -1,0 +1,6 @@
+>GET /public/x HTTP/1.1
+Host: fuzz.example
+Cookie: __Host-nauth=stale
+
+@UP@
+Cache-Control: public

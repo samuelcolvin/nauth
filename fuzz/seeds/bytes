@@ -1,0 +1,6 @@
+>GET /public/x HTTP/1.1
+Host: fuzz.example
+Cookie: a=ÿ; __Host-nauth=@S@
+
+@UP@
+Set-Cookie: __Host-nauth=x; a=ÿ

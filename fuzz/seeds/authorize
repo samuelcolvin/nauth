@@ -1,0 +1,4 @@
+>GET /auth/login/oauth/authorize?client_id=x&redirect_uri=http%3A%2F%2F127.0.0.1%2Fcb&response_type=code HTTP/1.1
+Host: fuzz.example
+Cookie: __Host-nauth=@S@
+

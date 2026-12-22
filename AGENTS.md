@@ -55,7 +55,7 @@ cargo nextest run --test oauth                      # one integration test file
 cargo nextest run --lib path::                      # the unit tests of one module
 
 make miri            # the unit tests under miri; needs nightly with the miri component
-make fuzz TARGET=headers TIME=60    # needs nightly and cargo-fuzz; targets: paths, headers, urls, decode, request
+make fuzz TIME=60    # the one fuzz target; needs nightly and cargo-fuzz. FUZZ_ARGS=-fork=8 uses eight processes
 make build-py        # the PyPI wheel, built with maturin into ./dist
 uvx prek run --all-files            # every hook, as the lint job in CI runs them
 ```
@@ -119,9 +119,14 @@ Include a regression test with every behaviour change.
   One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are four.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
-- `tests/properties.rs` holds proptest properties, and `fuzz/` the cargo-fuzz targets.
+- `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.
   Both check that nauth and an upstream cannot read the same bytes differently.
   A change to path, header, cookie or query handling needs a property or fuzz assertion, not only an example test.
+- The fuzz target has no second target beside it: a new check is a function in `fuzz/src/functions.rs`, or an
+  assertion in `fuzz/src/world.rs` on what a running nauth sent the upstream or the client.
+  Add an input that is one change away from breaking the check to `fuzz/seeds/`, and any new token to
+  `fuzz/nauth.dict`.
+  To see that the check works, break the code it covers and run `make fuzz`.
 - `tests/secrets.rs` checks that no secret appears in the log.
 
 ## Mutation testing

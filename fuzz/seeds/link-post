@@ -1,0 +1,4 @@
+>POST /doc?auth=@L@ HTTP/1.1
+Host: fuzz.example
+Content-Length: 0
+

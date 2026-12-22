@@ -1,0 +1,8 @@
+>GET /public/x HTTP/1.1
+Host: fuzz.example
+X-Forwarded-For: 6.6.6.6
+X_Real_IP: 6.6.6.6
+Nauth-Jwt-Assertion: a.b.c
+X-Original-URL: /admin
+Connection: close, x-keep
+

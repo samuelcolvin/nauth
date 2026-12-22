@@ -1,0 +1,7 @@
+>POST /private HTTP/1.1
+Host: fuzz.example
+Cookie: __Host-nauth=@S@
+Sec-Fetch-Site: same-origin
+Content-Length: 3
+
+abc

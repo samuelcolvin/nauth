@@ -129,6 +129,39 @@ fn paths_that_left_the_public_prefix() {
     }
 }
 
+/// Every short text that can follow or precede a dot segment under a public prefix: each percent escape and each
+/// printable ASCII character, alone and in pairs. nauth refuses the path, or every upstream still reads it as
+/// public. The dot-segment forms nauth has missed were all one or two of these after the dots.
+#[test]
+fn nothing_around_a_dot_segment_leaves_the_public_prefix() {
+    // not '?' or '#': the path of a request ends there
+    let mut units: Vec<String> =
+        (0x21..0x7f_u8).filter(|b| !b"?#".contains(b)).map(|b| char::from(b).to_string()).collect();
+    units.extend((0..=255_u8).map(|b| format!("%{b:02x}")));
+    units.extend((0..=255_u8).filter(|b| b % 16 > 9 || b / 16 > 9).map(|b| format!("%{b:02X}")));
+    let mut around: Vec<String> = units.clone();
+    around.extend(units.iter().flat_map(|a| units.iter().map(move |b| format!("{a}{b}"))));
+
+    let accepted = |raw: &str| {
+        http::uri::PathAndQuery::try_from(raw).is_ok() && nauth::path::check(raw).is_ok() && nauth_public(raw)
+    };
+    let mut left = Vec::new();
+    for prefix in ["/public/", "/public/x/", "/healthz/"] {
+        for dots in ["..", "."] {
+            for text in &around {
+                for raw in [format!("{prefix}{dots}{text}"), format!("{prefix}{text}{dots}")] {
+                    let views = if accepted(&raw) { upstream_views(&raw) } else { Vec::new() };
+                    if let Some((how, seen)) = views.into_iter().find(|(_, seen)| !nauth_public(seen)) {
+                        left.push(format!("{raw:?}: {how} routes it to {seen:?}"));
+                    }
+                }
+            }
+        }
+    }
+    let first = left[..left.len().min(40)].join("\n");
+    assert!(left.is_empty(), "{} paths are public to nauth and not to an upstream, the first:\n{first}", left.len());
+}
+
 proptest! {
     // PROPTEST_CASES=500000 for a long run
     #![proptest_config(ProptestConfig {

@@ -1,0 +1,8 @@
+>POST /public/x HTTP/1.1
+Host: fuzz.example
+Transfer-Encoding: chunked
+
+3
+abc
+0
+

@@ -1,0 +1,205 @@
+//! Checks on the functions that parse what a client sends, called with the input and no running nauth.
+
+use std::sync::LazyLock;
+
+use http::{HeaderMap, HeaderName, HeaderValue, header};
+use nauth::crypto::{Purpose, Secrets};
+use nauth::headers::{COOKIE_NAME, Forwarding, JWT_HEADER, session_cookie, split_auth_param, to_client, to_upstream};
+
+use crate::{NEVER_FORWARDED, has_auth_param, has_nauth_cookie, nauth_public, sets_nauth_cookie, upstream_views};
+
+const SITE: &str = "https://app.example.com";
+
+static SECRETS: LazyLock<Secrets> =
+    LazyLock::new(|| Secrets::new("a fuzzing secret that is long enough to use").unwrap());
+
+/// Runs every check on `data`: as headers whatever it holds, and as a path, a query, URLs and keys
+/// when it is UTF-8.
+pub fn check(data: &[u8]) {
+    let (request, reply) = data.split_at(data.iter().position(|b| *b == 0).unwrap_or(data.len()));
+    headers(request, reply);
+    if let Ok(s) = std::str::from_utf8(data) {
+        path(s);
+        query(s);
+        urls(s);
+        decode(s);
+    }
+}
+
+/// Lines of `name: value`.
+fn header_map(data: &[u8]) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for line in data.split(|b| *b == b'\n') {
+        let Some(i) = line.iter().position(|b| *b == b':') else { continue };
+        if let (Ok(n), Ok(v)) =
+            (HeaderName::from_bytes(&line[..i]), HeaderValue::from_bytes(line[i + 1..].trim_ascii()))
+        {
+            h.append(n, v);
+        }
+    }
+    h
+}
+
+/// Whatever headers a client sends, the upstream gets none of nauth's credentials and no forwarding header but
+/// nauth's own. Whatever the upstream answers, the browser gets none of nauth's cookies.
+///
+/// # Arguments
+/// * `request` - the client's headers, as lines of `name: value`
+/// * `reply` - the upstream's headers, in the same form
+pub fn headers(request: &[u8], reply: &[u8]) {
+    let f = Forwarding {
+        proto: "https",
+        host: "app.example.com",
+        peer: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        jwt: Some("the.jwt"),
+        traceparent: None,
+        websocket: false,
+    };
+    let sent = header_map(request);
+
+    // the session cookie is the one pair with exactly nauth's name, and none when there are two
+    let named: Vec<&[u8]> = sent
+        .get_all(header::COOKIE)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|b| *b == b';'))
+        .filter_map(|pair| {
+            let i = pair.iter().position(|b| *b == b'=')?;
+            (pair[..i].trim_ascii() == COOKIE_NAME.as_bytes()).then(|| pair[i + 1..].trim_ascii())
+        })
+        .collect();
+    let read = session_cookie(&sent);
+    match named.as_slice() {
+        [one] => assert_eq!(read.as_deref(), Some(String::from_utf8_lossy(one).trim_matches('"')), "{sent:?}"),
+        _ => assert_eq!(read, None, "{sent:?}"),
+    }
+
+    let mut h = sent;
+    // every name that is never forwarded is sent, whatever the input holds
+    for name in NEVER_FORWARDED.into_iter().chain(["x-forwarded-for", "x-forwarded-port", "x_real_ip", JWT_HEADER]) {
+        h.append(HeaderName::from_static(name), HeaderValue::from_static("6.6.6.6"));
+    }
+    to_upstream(&mut h, &f);
+    assert_eq!(h.get_all(JWT_HEADER).iter().collect::<Vec<_>>(), ["the.jwt"]);
+    assert_eq!(h.get_all("x-forwarded-for").iter().collect::<Vec<_>>(), ["127.0.0.1"]);
+    assert_eq!(h.get_all("x-forwarded-host").iter().collect::<Vec<_>>(), ["app.example.com"]);
+    assert_eq!(h.get_all("x-forwarded-proto").iter().collect::<Vec<_>>(), ["https"]);
+    for name in h.keys() {
+        let n = name.as_str();
+        assert!(!NEVER_FORWARDED.contains(&n), "{n} reached the upstream");
+        assert!(!n.contains('_'), "{n} reached the upstream");
+        let ours = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"].contains(&n);
+        assert!(ours || !n.starts_with("x-forwarded-"), "{n} reached the upstream");
+        assert!(!["connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade"].contains(&n), "{n}");
+    }
+    for v in h.get_all(header::COOKIE) {
+        // a forwarded cookie may hold bytes that are not ASCII
+        assert!(!has_nauth_cookie(&String::from_utf8_lossy(v.as_bytes())), "{v:?}");
+    }
+
+    let mut h = header_map(reply);
+    to_client(&mut h, false);
+    for v in h.get_all(header::SET_COOKIE) {
+        assert!(!sets_nauth_cookie(v.as_bytes()), "{v:?} reached the browser");
+    }
+}
+
+/// Checks `s` as a path, and as what follows or precedes a dot segment under each prefix that matters.
+///
+/// `path::check` refuses `..` and each form an upstream reads as `..`, such as one cut short by `;` or
+/// `%23`. A form it misses is a few bytes after the dots, and mutation rarely builds a whole path that ends
+/// in them, so the input is also tried as those few bytes.
+pub fn path(s: &str) {
+    // the request target's path ends at '?'
+    let s = s.split(['?', '#']).next().unwrap_or("");
+    path_as_sent(&format!("/{s}"));
+    for prefix in ["/public/", "/public/x/", "/healthz/", "/doc/"] {
+        for dots in ["..", "."] {
+            path_as_sent(&format!("{prefix}{dots}{s}"));
+            path_as_sent(&format!("{prefix}{s}{dots}"));
+        }
+    }
+}
+
+/// A path nauth accepts as public is public however the upstream reads it, and decodes to UTF-8.
+fn path_as_sent(raw: &str) {
+    // only what a request can carry: hyper parses the target with the http crate
+    if http::uri::PathAndQuery::try_from(raw).is_err() || nauth::path::check(raw).is_err() {
+        return;
+    }
+    assert!(percent_encoding::percent_decode_str(raw).decode_utf8().is_ok(), "{raw:?} is not UTF-8 once decoded");
+    if nauth_public(raw) {
+        for (how, seen) in upstream_views(raw) {
+            assert!(nauth_public(&seen), "{raw:?} is public to nauth, but {how} routes it to {seen:?}");
+        }
+    }
+    // a link for /doc covers only what every upstream reads as /doc, or as under it with a prefix
+    let exact = nauth::model::Cred { path: Some("/doc".into()), ..Default::default() };
+    let under = nauth::model::Cred { prefix: true, ..exact.clone() };
+    for (how, seen) in upstream_views(raw) {
+        if nauth::auth::link_matches(&exact, raw, &http::Method::GET) {
+            assert_eq!(seen, "/doc", "a link for /doc covers {raw:?}, which {how} routes elsewhere");
+        }
+        if nauth::auth::link_matches(&under, raw, &http::Method::GET) {
+            assert!(seen == "/doc" || seen.starts_with("/doc/"), "a link under /doc covers {raw:?}; {how}: {seen:?}");
+        }
+    }
+}
+
+/// No `auth` parameter is left in the query nauth forwards, and taking it out again changes nothing.
+pub fn query(s: &str) {
+    let (kept, _) = split_auth_param(Some(s));
+    if let Some(kept) = kept {
+        assert!(!has_auth_param(&kept), "{s:?} forwarded as {kept:?}");
+        let (again, found) = split_auth_param(Some(&kept));
+        assert_eq!(again.as_deref(), Some(kept.as_str()), "{s:?}");
+        assert!(found.is_empty(), "{s:?}");
+    }
+}
+
+/// URLs nauth accepts from clients: where to go after sign-in, OAuth redirect URIs and resources.
+fn urls(s: &str) {
+    let site = url::Url::parse(SITE).unwrap();
+
+    let next = nauth::login::safe_next(Some(s), &nauth::config::Paths::default());
+    let went = site.join("/x/").unwrap().join(&next).unwrap();
+    assert_eq!(went.origin(), site.origin(), "{s:?} -> {next:?}");
+
+    if nauth::oauth::redirect_uri_ok(s) {
+        let u = url::Url::parse(s).unwrap();
+        let handled = ["javascript", "data", "file", "blob", "about", "vbscript", "view-source", "smb", "mailto"];
+        assert!(!handled.contains(&u.scheme()), "{s:?}");
+        assert!(u.fragment().is_none() && u.username().is_empty() && u.password().is_none(), "{s:?}");
+        if u.scheme() == "http" {
+            let loopback = match u.host() {
+                Some(url::Host::Domain(d)) => d == "localhost",
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            assert!(loopback, "{s:?}");
+        }
+    }
+
+    if nauth::oauth::resource_ok(SITE, s) {
+        assert_eq!(url::Url::parse(s).unwrap().origin(), site.origin(), "{s:?}");
+    }
+}
+
+/// Values nauth decodes from clients: keys, sealed state, JWTs and email addresses.
+fn decode(s: &str) {
+    if let Some(k) = nauth::keys::Key::parse(s) {
+        assert_eq!(k.reveal().as_str(), s);
+        assert!(nauth::keys::valid_id(&k.id));
+        // the fuzzer does not have the secret, so it cannot make an id nauth issued
+        assert!(!SECRETS.id_issued(k.kind.as_str(), &k.id), "{s:?} passes as an id nauth issued");
+    }
+    assert!(SECRETS.decrypt(Purpose::SignInState, "ctx", s).is_err(), "{s:?} decrypted");
+    if let Ok(e) = nauth::ops::normalise_email(s) {
+        assert_eq!(nauth::ops::normalise_email(&e).ok().as_deref(), Some(e.as_str()), "{s:?}");
+        assert_eq!(e, e.to_ascii_lowercase());
+    }
+    // no input verifies as a JWT: the key is not one anything was signed with
+    let _ = nauth::jwt::decode_header(s);
+    let expect = nauth::jwt::Expect { issuers: &["https://i"], audience: "a", leeway: 0 };
+    assert!(nauth::jwt::verify(s, "AQAB", "AQAB", &expect, 0).is_err(), "{s:?} verified");
+}

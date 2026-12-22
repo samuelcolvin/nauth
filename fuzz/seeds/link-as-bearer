@@ -1,0 +1,4 @@
+>GET /private HTTP/1.1
+Host: fuzz.example
+Authorization: Bearer @L@
+

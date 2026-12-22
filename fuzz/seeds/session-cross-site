@@ -1,0 +1,5 @@
+>DELETE /private HTTP/1.1
+Host: fuzz.example
+Cookie: __Host-nauth=@S@
+Origin: http://evil.example
+
