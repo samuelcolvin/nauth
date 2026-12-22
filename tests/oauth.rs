@@ -730,6 +730,24 @@ async fn admin_api() {
         "not itself"
     );
 
+    // clients: an admin is not deleted through clients, and a deleted service client loses its tokens
+    let third: Value = api(reqwest::Method::POST, "/auth/admin/admins")
+        .json(&json!({"name": "third"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let delete_client = |id: &str| api(reqwest::Method::DELETE, &format!("/auth/admin/clients/{id}")).send();
+    assert_eq!(delete_client(third["client_id"].as_str().unwrap()).await.unwrap().status(), 400);
+    let admins: Value = api(reqwest::Method::GET, "/auth/admin/admins").send().await.unwrap().json().await.unwrap();
+    assert!(admins.as_array().unwrap().iter().any(|a| a["name"] == "third"), "{admins}");
+    assert_eq!(status_with(&n, "/auth/admin/tokens", &links_token).await, 403);
+    assert_eq!(delete_client(c["client_id"].as_str().unwrap()).await.unwrap().status(), 204);
+    assert_eq!(status_with(&n, "/auth/admin/tokens", &links_token).await, 401);
+    assert_eq!(delete_client(c["client_id"].as_str().unwrap()).await.unwrap().status(), 404);
+
     // keys
     let before: Value = client().get(n.url("/.well-known/jwks.json")).send().await.unwrap().json().await.unwrap();
     let r: Value = api(reqwest::Method::POST, "/auth/admin/keys/rotate").send().await.unwrap().json().await.unwrap();

@@ -9,13 +9,12 @@ pub fn check_system_store() -> Result<String, String> {
     {
         let found = rustls_native_certs::load_native_certs();
         if found.certs.is_empty() {
-            return Err(
-                "the system certificate store is empty, so nauth cannot verify Google, GitHub, the object store \
+            Err("the system certificate store is empty, so nauth cannot verify Google, GitHub, the object store \
                  or Logfire; install the ca-certificates package (or your system's equivalent)"
-                    .to_string(),
-            );
+                .to_string())
+        } else {
+            Ok(format!("{} system certificates", found.certs.len()))
         }
-        Ok(format!("{} system certificates", found.certs.len()))
     }
     #[cfg(not(all(unix, not(target_vendor = "apple"))))]
     {

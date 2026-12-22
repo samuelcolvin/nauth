@@ -52,6 +52,8 @@ axum = { version = "0.8", features = ["ws"] }
 futures-util = { version = "0.3", features = ["sink"] }
 proptest = "1"
 tempfile = "3"
+# paused time, for the test of the sweep's timer
+tokio = { version = "1.54", features = ["test-util"] }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 tokio-tungstenite = "0.30"
 

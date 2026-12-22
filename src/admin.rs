@@ -79,10 +79,10 @@ pub async fn caller(s: &Shared, headers: &HeaderMap, scopes: &[&str]) -> Result<
 /// Middleware for every admin route: answers 401 or 403 to a request without a valid token holding `nauth:admin`
 /// or `nauth:links`, before the request body is read. Each handler then checks the scope it needs.
 pub async fn authenticate(State(s): State<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> R {
-    if let Err(r) = caller(&s, req.headers(), &[SCOPE_ADMIN, SCOPE_LINKS]).await {
-        return r;
+    match caller(&s, req.headers(), &[SCOPE_ADMIN, SCOPE_LINKS]).await {
+        Ok(_) => next.run(req).await,
+        Err(r) => r,
     }
-    next.run(req).await
 }
 
 macro_rules! admin {
@@ -122,11 +122,10 @@ pub struct NewToken {
 /// `POST {admin}/tokens`: creates a bearer token for a user. The response holds the key, which is not stored.
 pub async fn create_token(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewToken>) -> R {
     admin!(s, h);
-    let ttl = match ttl(b.expires.as_deref()) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    s.auth.ops.create_token(&b.user, &b.name, ttl).await.map_or_else(|e| op_error(&e), created)
+    match ttl(b.expires.as_deref()) {
+        Ok(ttl) => s.auth.ops.create_token(&b.user, &b.name, ttl).await.map_or_else(|e| op_error(&e), created),
+        Err(r) => r,
+    }
 }
 
 /// Revokes one key: 204, or 404 if there is no such key.
@@ -152,6 +151,14 @@ fn client_json(c: &crate::model::Client) -> Value {
         "client_id": c.client_id, "kind": c.kind, "name": c.name, "scopes": c.scopes,
         "redirect_uris": c.redirect_uris, "created": c.created, "last_token_expires": c.last_token_expires,
     })
+}
+
+/// Deletes a client and revokes its keys: 204, or the response for the error.
+async fn remove_client(s: &Shared, client_id: &str) -> R {
+    match s.auth.ops.delete_client(client_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => op_error(&e),
+    }
 }
 
 /// `GET {admin}/admins`: the admin clients.
@@ -181,16 +188,10 @@ pub async fn create_admin(State(s): State<Shared>, h: HeaderMap, axum::Json(b): 
 /// `DELETE {admin}/admins/{name}`: deletes an admin, given by name or client id. 409 if it is the caller.
 pub async fn remove_admin(State(s): State<Shared>, h: HeaderMap, Path(name): Path<String>) -> R {
     let me = admin!(s, h);
-    let a = match s.auth.ops.find_admin(&name).await {
-        Ok(a) => a,
-        Err(e) => return op_error(&e),
-    };
-    if a.client_id == me.client_id {
+    match s.auth.ops.find_admin(&name).await {
         // the CLI can still do it; over HTTP it would lock the caller out mid-request
-        return error(StatusCode::CONFLICT, "an admin cannot remove itself over HTTP");
-    }
-    match s.auth.ops.delete_client(&a.client_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(a) if a.client_id == me.client_id => error(StatusCode::CONFLICT, "an admin cannot remove itself over HTTP"),
+        Ok(a) => remove_client(&s, &a.client_id).await,
         Err(e) => op_error(&e),
     }
 }
@@ -215,18 +216,17 @@ pub struct NewClient {
 /// secret, which is not stored.
 pub async fn create_client(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewClient>) -> R {
     admin!(s, h);
-    // nauth:admin is given only through `admins`
     if b.scopes.iter().any(|x| x != SCOPE_LINKS) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "a service client may hold only nauth:links; create an admin for nauth:admin",
-        );
-    }
-    match s.auth.ops.create_client(ClientKind::Service, &b.name, b.scopes).await {
-        Ok(c) => created(
-            json!({"name": c.record.name, "client_id": c.record.client_id, "client_secret": c.key, "scopes": c.record.scopes}),
-        ),
-        Err(e) => op_error(&e),
+        // nauth:admin is given only through `admins`
+        error(StatusCode::BAD_REQUEST, "a service client may hold only nauth:links; create an admin for nauth:admin")
+    } else {
+        match s.auth.ops.create_client(ClientKind::Service, &b.name, b.scopes).await {
+            Ok(c) => created(json!({
+                "name": c.record.name, "client_id": c.record.client_id, "client_secret": c.key,
+                "scopes": c.record.scopes,
+            })),
+            Err(e) => op_error(&e),
+        }
     }
 }
 
@@ -235,14 +235,10 @@ pub async fn delete_client(State(s): State<Shared>, h: HeaderMap, Path(id): Path
     admin!(s, h);
     match s.auth.ops.client(&id).await {
         Ok(Some(c)) if c.kind == ClientKind::Admin => {
-            return error(StatusCode::BAD_REQUEST, &format!("remove admins through {}/admins", s.config.paths.admin));
+            error(StatusCode::BAD_REQUEST, &format!("remove admins through {}/admins", s.config.paths.admin))
         }
-        Ok(Some(_)) => {}
-        Ok(None) => return error(StatusCode::NOT_FOUND, "no such client"),
-        Err(e) => return op_error(&e),
-    }
-    match s.auth.ops.delete_client(&id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Some(_)) => remove_client(&s, &id).await,
+        Ok(None) => error(StatusCode::NOT_FOUND, "no such client"),
         Err(e) => op_error(&e),
     }
 }

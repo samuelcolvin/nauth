@@ -116,7 +116,7 @@ Include a regression test with every behaviour change.
   `make miri` runs them, and nothing in `tests/`.
 - A test that needs only public functions and calls aws-lc or the store goes in the appropriate file in `tests/`,
   such as the `keys` module in `tests/auth.rs`.
-  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are four.
+  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are five.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.
@@ -191,6 +191,38 @@ Each holds the `nauth` binary and no Python code.
 There is no Windows wheel: `src/upstream.rs` uses Unix process groups and signals, so nauth does not compile there.
 Pushing a tag that matches the version in `Cargo.toml` runs `release-pypi` and then `release-crates`.
 Both use trusted publishing through the GitHub environments of the same names, so the repository holds no token.
+
+## Code style
+
+STRONGLY prefer expression-oriented style: use `if`/`match` as expressions with a trailing (tail) expression rather
+than early `return` with a guard clause.
+E.g. prefer
+
+```rust
+if cond { a } else { b }
+```
+
+over
+
+```rust
+if cond {
+    return a;
+}
+b
+```
+
+This applies to function bodies and block expressions alike.
+Only use early `return` when it genuinely simplifies control flow (e.g. several guard clauses at the top of a
+function).
+
+This applies even more strongly to long `if cond { ... } else if cond2 { ... } ... else { ... }` chains — keep them as
+a single expression yielding a value, rather than scattering `return` statements through each branch.
+
+Avoid unnecessary allocations: return `&str` or `Cow<str>` where the caller does not need a `String`, and do not
+`clone`, `to_string` or `format!` a value only to read it.
+Never do this at the expense of safety or readability.
+Keep the copy when avoiding it would weaken a security rule above, or would need lifetimes and types that make the
+code harder to follow.
 
 ## Writing
 

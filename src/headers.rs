@@ -5,6 +5,7 @@
 //! [`to_client`] removes hop-by-hop headers and any `Set-Cookie` for one of nauth's cookies from the response.
 //! [`split_auth_param`] takes the `auth` parameter out of the query.
 
+use std::borrow::Cow;
 use std::net::SocketAddr;
 
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -98,7 +99,7 @@ pub fn is_websocket_upgrade(method: &http::Method, headers: &HeaderMap) -> bool 
 fn is_nauth_cookie(name: &[u8]) -> bool {
     let name = String::from_utf8_lossy(name);
     let decoded = percent_encoding::percent_decode_str(name.trim().trim_matches('"')).decode_utf8_lossy();
-    decoded.to_ascii_lowercase().starts_with(&COOKIE_NAME.to_ascii_lowercase())
+    decoded.as_bytes().get(..COOKIE_NAME.len()).is_some_and(|start| start.eq_ignore_ascii_case(COOKIE_NAME.as_bytes()))
 }
 
 /// Whether a browser would store a `Set-Cookie` value under one of nauth's names. The name is what precedes the
@@ -140,7 +141,7 @@ pub fn strip_session_cookie(headers: &mut HeaderMap) {
 }
 
 /// The value of nauth's session cookie, if one was sent. Two values is treated as none (and as tampering).
-pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
+pub fn session_cookie(headers: &HeaderMap) -> Option<Cow<'_, str>> {
     let mut found = None;
     for v in headers.get_all(header::COOKIE) {
         for (name, value) in cookie_pairs(v) {
@@ -148,7 +149,10 @@ pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
                 if found.is_some() {
                     return None;
                 }
-                found = Some(String::from_utf8_lossy(value).trim_matches('"').to_string());
+                found = Some(match String::from_utf8_lossy(value) {
+                    Cow::Borrowed(v) => Cow::Borrowed(v.trim_matches('"')),
+                    Cow::Owned(v) => Cow::Owned(v.trim_matches('"').to_string()),
+                });
             }
         }
     }
@@ -212,7 +216,7 @@ pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     if let Ok(v) = HeaderValue::from_str(f.host) {
         headers.insert("x-forwarded-host", v);
     }
-    if let Ok(v) = HeaderValue::from_str(&f.peer.ip().to_string()) {
+    if let Ok(v) = HeaderValue::try_from(f.peer.ip().to_string()) {
         headers.insert("x-forwarded-for", v);
     }
     if let Some(jwt) = f.jwt
@@ -251,9 +255,20 @@ pub fn to_client(headers: &mut HeaderMap, websocket: bool) {
     }
 }
 
+/// One form-encoded name or value, decoded: `+` is a space, then the percent escapes, with invalid UTF-8 replaced.
+/// Borrows `s` when it has neither.
+fn form_decode(s: &str) -> Cow<'_, str> {
+    if s.contains('+') {
+        Cow::Owned(percent_encoding::percent_decode_str(&s.replace('+', " ")).decode_utf8_lossy().into_owned())
+    } else {
+        percent_encoding::percent_decode_str(s).decode_utf8_lossy()
+    }
+}
+
 /// Removes every `auth` parameter from a raw query. Each pair that is kept is unchanged, and empty pairs (`a&&b`,
 /// a trailing `&`) are dropped. Returns the new query (`None` when empty) and the `auth` values found.
-pub fn split_auth_param(query: Option<&str>) -> (Option<String>, Vec<String>) {
+/// The query is borrowed when no pair was dropped.
+pub fn split_auth_param(query: Option<&str>) -> (Option<Cow<'_, str>>, Vec<String>) {
     let Some(q) = query else {
         return (None, Vec::new());
     };
@@ -261,15 +276,10 @@ pub fn split_auth_param(query: Option<&str>) -> (Option<String>, Vec<String>) {
     let mut found = Vec::new();
     for pair in q.split('&') {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let decoded_name =
-            percent_encoding::percent_decode_str(&name.replace('+', " ")).decode_utf8_lossy().into_owned();
-        if decoded_name == "auth" {
-            found.push(percent_encoding::percent_decode_str(&value.replace('+', " ")).decode_utf8_lossy().into_owned());
+        if form_decode(name) == "auth" {
+            found.push(form_decode(value).into_owned());
         } else if pair.contains(';')
-            && pair.split(';').any(|p| {
-                let n = p.split('=').next().unwrap_or("").replace('+', " ");
-                percent_encoding::percent_decode_str(&n).decode_utf8_lossy() == "auth"
-            })
+            && pair.split(';').any(|p| form_decode(p.split('=').next().unwrap_or("")) == "auth")
         {
             // Rack and older Python split a query on ';' too, which would make this an `auth` parameter the
             // upstream sees. It is dropped, and counts as a credential that is not valid.
@@ -278,7 +288,13 @@ pub fn split_auth_param(query: Option<&str>) -> (Option<String>, Vec<String>) {
             kept.push(pair);
         }
     }
-    let q = if kept.is_empty() { None } else { Some(kept.join("&")) };
+    let q = if kept.is_empty() {
+        None
+    } else if kept.len() == q.split('&').count() {
+        Some(Cow::Borrowed(q))
+    } else {
+        Some(Cow::Owned(kept.join("&")))
+    };
     (q, found)
 }
 
@@ -443,16 +459,13 @@ mod tests {
     fn auth_param() {
         assert_eq!(split_auth_param(None), (None, vec![]));
         assert_eq!(split_auth_param(Some("auth=k")), (None, vec!["k".to_string()]));
-        assert_eq!(
-            split_auth_param(Some("a=1&auth=k&b=%20x")),
-            (Some("a=1&b=%20x".to_string()), vec!["k".to_string()])
-        );
+        assert_eq!(split_auth_param(Some("a=1&auth=k&b=%20x")), (Some("a=1&b=%20x".into()), vec!["k".to_string()]));
         assert_eq!(split_auth_param(Some("au%74h=k")).1, vec!["k".to_string()], "encoded name still counts");
         // an `auth` parameter to parsers that split on ';' is removed, and is not a usable credential
         assert_eq!(split_auth_param(Some("a=1&x=1;auth=k")), (Some("a=1".into()), vec![String::new()]));
         assert_eq!(split_auth_param(Some("a=1;b=2")), (Some("a=1;b=2".into()), vec![]));
         assert_eq!(split_auth_param(Some("auth=a&auth=b")).1.len(), 2);
-        assert_eq!(split_auth_param(Some("authx=1&xauth=2")), (Some("authx=1&xauth=2".to_string()), vec![]));
+        assert_eq!(split_auth_param(Some("authx=1&xauth=2")), (Some("authx=1&xauth=2".into()), vec![]));
     }
 
     /// A header map with one value given as bytes, for values that are not ASCII.
