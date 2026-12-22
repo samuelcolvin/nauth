@@ -151,7 +151,7 @@ pub fn query(s: &str) {
     if let Some(kept) = kept {
         assert!(!has_auth_param(&kept), "{s:?} forwarded as {kept:?}");
         let (again, found) = split_auth_param(Some(&kept));
-        assert_eq!(again.as_deref(), Some(kept.as_str()), "{s:?}");
+        assert_eq!(again.as_deref(), Some(&*kept), "{s:?}");
         assert!(found.is_empty(), "{s:?}");
     }
 }
