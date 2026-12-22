@@ -94,10 +94,12 @@ pub fn check(path: &str) -> Result<(), PathError> {
         }
         // Tomcat, Jetty and Spring drop `;params` before resolving dot segments, so `..;x` is `..` to them, and
         // some decode before they do, so `..%3B` counts the same. An upstream that parses the decoded path as a URL
-        // again ends the path at `%23` (`#`) or `%3F` (`?`), so `..%23x` is `..` to it.
+        // again ends the path at `%23` (`#`) or `%3F` (`?`), so `..%23x` is `..` to it. That parser also drops
+        // spaces from the end of what it is given, so `..%20` at the end of the path is `..` to it. Trailing
+        // spaces are dropped from every segment here, which is the same rule for all of them.
         let lower = seg.to_ascii_lowercase();
         let end = [";", "%3b", "%23", "%3f"].iter().filter_map(|d| lower.find(d)).min().unwrap_or(lower.len());
-        let bare = &lower[..end];
+        let bare = lower[..end].trim_end_matches("%20");
         if bare == "." || bare == ".." {
             return Err(PathError::DotSegment);
         }
@@ -142,6 +144,12 @@ mod tests {
             // an encoded `#` or `?` after something other than a dot segment
             "/a%23b",
             "/a/..b%3Fc",
+            // encoded spaces that are not at the end of a dot segment
+            "/a%20",
+            "/a/%20",
+            "/a/%20../b",
+            "/a/..%20b",
+            "/a/...%20",
             // UTF-8, encoded and raw
             "/jos%C3%A9",
             "/jos\u{e9}",
@@ -173,6 +181,13 @@ mod tests {
             ("/public/..%3F/admin", PathError::DotSegment),
             ("/public/..%3fx=1/admin", PathError::DotSegment),
             ("/a/.%23/b", PathError::DotSegment),
+            // spaces at the end of a dot segment, which a URL parser drops at the end of the path
+            ("/healthz/..%20", PathError::DotSegment),
+            ("/healthz/.%20", PathError::DotSegment),
+            ("/public/..%20%20", PathError::DotSegment),
+            ("/public/..%20/admin", PathError::DotSegment),
+            ("/public/..%20%23x", PathError::DotSegment),
+            ("/public/..%20;x/admin", PathError::DotSegment),
             ("/a%2fb", PathError::EncodedSeparator),
             ("/a%2Fb", PathError::EncodedSeparator),
             ("/%2e%2e/x", PathError::EncodedSeparator),

@@ -48,6 +48,7 @@ const PATH: &[&str] = &[
     "%23",
     "%3f",
     "%3F",
+    "..%20",
 ];
 const COOKIE_BYTES: &[&[u8]] = &[
     b"__Host-nauth",
@@ -102,6 +103,29 @@ fn forwarding() -> Forwarding<'static> {
         jwt: None,
         traceparent: None,
         websocket: false,
+    }
+}
+
+/// Paths that some upstream reads as leaving the public prefix, each found by the fuzzer or the property below.
+/// nauth refuses each, or else every upstream still reads it as public.
+#[test]
+fn paths_that_left_the_public_prefix() {
+    for raw in [
+        "/public/..;/admin",
+        "/public/..%3B/admin",
+        "/healthz/..%23555",
+        "/public/..%3F/admin",
+        // a URL parser drops the space from the end of the decoded path
+        "/healthz/..%20",
+        "/healthz/.%20",
+        "/public/..%20%20",
+        "/public/x/..%20",
+    ] {
+        if nauth::path::check(raw).is_ok() && nauth_public(raw) {
+            for (how, seen) in upstream_views(raw) {
+                assert!(nauth_public(&seen), "{raw:?} is public to nauth, but {how} routes it to {seen:?}");
+            }
+        }
     }
 }
 
