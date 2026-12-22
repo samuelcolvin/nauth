@@ -150,7 +150,7 @@ fn nothing_around_a_dot_segment_leaves_the_public_prefix() {
         for dots in ["..", "."] {
             for text in &around {
                 for raw in [format!("{prefix}{dots}{text}"), format!("{prefix}{text}{dots}")] {
-                    let views = accepted(&raw).then(|| upstream_views(&raw)).unwrap_or_default();
+                    let views = if accepted(&raw) { upstream_views(&raw) } else { Vec::new() };
                     if let Some((how, seen)) = views.into_iter().find(|(_, seen)| !nauth_public(seen)) {
                         left.push(format!("{raw:?}: {how} routes it to {seen:?}"));
                     }
