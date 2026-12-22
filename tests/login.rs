@@ -643,3 +643,36 @@ async fn user_found_after_a_refused_creation_must_be_active() {
         assert_eq!(other.list_users().await.unwrap().len(), 1);
     }
 }
+
+/// A sign-in with nothing to fill in does not write the user record, so `updated` stays the time of the last change.
+#[tokio::test]
+async fn sign_in_with_nothing_to_fill_in_does_not_write_the_user() {
+    use nauth::login::{Method, Verified, admit};
+    use nauth::model::User;
+    let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n";
+    let env = nauth::config::Env::from_map(BTreeMap::new());
+    let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
+    let store = nauth::store::Store::memory();
+    let ops = nauth::ops::Ops::new(store.clone(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+    let new = nauth::ops::NewUser {
+        email: "ada@example.com".into(),
+        name: Some("Countess".into()),
+        picture: Some("https://a.example/mine.png".into()),
+        active: true,
+        ..Default::default()
+    };
+    let user = ops.create_user(new).await.unwrap();
+    let path = User::path(&user.id);
+    let (mut stored, version) = store.get_fresh::<User>(&path).await.unwrap().unwrap();
+    stored.updated = 1;
+    store.update(&path, &stored, version).await.unwrap();
+    let v = Verified {
+        email: "ada@example.com".into(),
+        email_verified: true,
+        name: Some("Ada Lovelace".into()),
+        picture: Some("https://idp.example/ada.png".into()),
+        ..Verified::default()
+    };
+    assert_eq!(admit(&ops, &config, Method::Github, &v).await.unwrap().id, user.id);
+    assert_eq!(store.get_fresh::<User>(&path).await.unwrap().unwrap().0, stored);
+}

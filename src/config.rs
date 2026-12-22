@@ -1880,9 +1880,12 @@ url = "memory://"
         let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "short".into())]));
         let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
         assert!(c.secret().is_err());
-        let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "x".repeat(40))]));
-        let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
-        assert!(c.secret().is_ok());
+        // 32 characters is the shortest accepted
+        for (len, ok) in [(31, false), (32, true), (40, true)] {
+            let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "x".repeat(len))]));
+            let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
+            assert_eq!(c.secret().is_ok(), ok, "{len}");
+        }
     }
 
     #[test]
