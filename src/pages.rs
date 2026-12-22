@@ -422,6 +422,18 @@ mod tests {
         assert!(html.contains("&lt;a href=&quot;/x&quot; class=&#x27;y&#x27;&gt;&amp;&lt;/a&gt;"), "{html}");
     }
 
+    /// A template in `pages.dir` can mark a value `safe`, and that value is written without escaping.
+    #[test]
+    fn safe_is_not_escaped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("error.html"), "{{ title }} {{ message|safe }}").unwrap();
+        let mut c = cfg();
+        c.dir = Some(dir.path().to_path_buf());
+        let p = Pages::load(&c, &Paths::default(), None).unwrap();
+        let html = p.render("error.html", minijinja::context! { title => "<i>", message => "<b>" }).unwrap();
+        assert_eq!(html, "&lt;i&gt; <b>");
+    }
+
     /// The sign-in page shows `pages.heading` as its first line and `pages.subheading` under it, both escaped,
     /// and no second line without a subheading.
     #[test]

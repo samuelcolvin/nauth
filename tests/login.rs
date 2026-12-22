@@ -481,7 +481,7 @@ async fn configured_paths() {
     n.shutdown().await;
 }
 
-/// A server for `pages.favicon`: a PNG, an HTML page, and a PNG one byte over nauth's limit.
+/// A server for `pages.favicon`: a PNG, an HTML page, a PNG of exactly nauth's limit and one a byte over it.
 async fn icons() -> std::net::SocketAddr {
     async fn png() -> impl IntoResponse {
         ([("content-type", "image/png")], b"\x89PNG-icon".to_vec())
@@ -492,8 +492,12 @@ async fn icons() -> std::net::SocketAddr {
     async fn big() -> impl IntoResponse {
         ([("content-type", "image/png")], vec![0u8; (1 << 20) + 1])
     }
+    async fn full() -> impl IntoResponse {
+        ([("content-type", "image/png")], vec![7u8; 1 << 20])
+    }
     let app = axum::Router::new()
         .route("/icon.png", axum::routing::get(png))
+        .route("/full.png", axum::routing::get(full))
         .route("/page", axum::routing::get(page))
         .route("/big.png", axum::routing::get(big));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -523,6 +527,19 @@ async fn favicon() {
     for other in ["favicon.ico", "favicon.svg", "favicon", "icon.png"] {
         assert_eq!(client().get(n.url(&format!("/auth/static/{other}"))).send().await.unwrap().status(), 404);
     }
+}
+
+/// A favicon of exactly 1 MiB, which arrives in several chunks, is the largest nauth takes.
+#[tokio::test]
+async fn favicon_at_the_limit() {
+    let idp = idp().await;
+    let icons = icons().await;
+    let n = site(&idp, &format!("[pages]\nfavicon = \"http://{icons}/full.png\"\n")).await;
+    let r = client().get(n.url("/auth/static/favicon.png")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let body = r.bytes().await.unwrap();
+    assert_eq!(body.len(), 1 << 20);
+    assert!(body.iter().all(|b| *b == 7));
 }
 
 /// The request to Google asks for the account chooser unless `login.google.select_account` is false, and the
