@@ -275,6 +275,8 @@ A registered client is always public and can never hold a scope.
 Its redirect URIs are `https`, `http` on loopback, or an application's own scheme (`cursor://`, `com.example.app:/`).
 A redirect URI on the site itself is refused, and so is a scheme the browser or the operating system handles, such
 as `javascript:`, `file:`, `smb:` or `mailto:`.
+A redirect URI whose host ends with a dot (`https://app.example.com./`) is refused too: it names the same host as
+the one without the dot, so it would otherwise let the site's own host be registered.
 Every authorization shows an Allow page naming the client and the host it will redirect to, and nothing is remembered.
 A malformed authorization request gets an error page, never a redirect, so nauth cannot be used as an open
 redirector by a client anyone can register.
