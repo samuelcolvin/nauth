@@ -12,8 +12,9 @@ use percent_encoding::percent_decode_str;
 pub const PUBLIC: [&str; 2] = ["/public/", "/healthz"];
 
 /// Headers the README says no client can send to the upstream: frameworks read them in place of the request's own
-/// client address, host, path or method. Kept apart from nauth's own list, so a name dropped from that one fails.
-pub const NEVER_FORWARDED: [&str; 25] = [
+/// client address, host, path or method, or take from another authenticating proxy as who the person is. Kept apart
+/// from nauth's own list, so a name dropped from that one fails.
+pub const NEVER_FORWARDED: [&str; 32] = [
     "authorization",
     "forwarded",
     "proxy-authorization",
@@ -39,7 +40,24 @@ pub const NEVER_FORWARDED: [&str; 25] = [
     "x-http-method-override",
     "x-http-method",
     "x-method-override",
+    "remote-user",
+    "x-remote-user",
+    "x-webauth-user",
+    "cf-access-jwt-assertion",
+    "x-goog-iap-jwt-assertion",
+    "x-middleware-subrequest",
+    "x-envoy-original-path",
 ];
+
+/// The start of the names of the headers in which other authenticating proxies name the person. No header whose
+/// name starts with one reaches the upstream. `X-Forwarded-*` is checked apart, because nauth sets three of them.
+pub const NEVER_FORWARDED_PREFIXES: [&str; 4] =
+    ["x-auth-request-", "x-goog-authenticated-user-", "x-amzn-oidc-", "x-ms-client-principal"];
+
+/// Whether a header name starts with one of [`NEVER_FORWARDED_PREFIXES`].
+pub fn never_forwarded_prefix(name: &str) -> bool {
+    NEVER_FORWARDED_PREFIXES.iter().any(|p| name.starts_with(p))
+}
 
 /// Whether nauth treats the path as public when `site.public_paths` is [`PUBLIC`].
 pub fn nauth_public(p: &str) -> bool {

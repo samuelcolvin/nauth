@@ -6,7 +6,10 @@ use http::{HeaderMap, HeaderName, HeaderValue, header};
 use nauth::crypto::{Purpose, Secrets};
 use nauth::headers::{COOKIE_NAME, Forwarding, JWT_HEADER, session_cookie, split_auth_param, to_client, to_upstream};
 
-use crate::{NEVER_FORWARDED, has_auth_param, has_nauth_cookie, nauth_public, sets_nauth_cookie, upstream_views};
+use crate::{
+    NEVER_FORWARDED, has_auth_param, has_nauth_cookie, nauth_public, never_forwarded_prefix, sets_nauth_cookie,
+    upstream_views,
+};
 
 const SITE: &str = "https://app.example.com";
 
@@ -75,7 +78,10 @@ pub fn headers(request: &[u8], reply: &[u8]) {
 
     let mut h = sent;
     // every name that is never forwarded is sent, whatever the input holds
-    for name in NEVER_FORWARDED.into_iter().chain(["x-forwarded-for", "x-forwarded-port", "x_real_ip", JWT_HEADER]) {
+    let prefixed =
+        ["x-auth-request-user", "x-goog-authenticated-user-email", "x-amzn-oidc-data", "x-ms-client-principal-name"];
+    let more = ["x-forwarded-for", "x-forwarded-port", "x_real_ip", JWT_HEADER];
+    for name in NEVER_FORWARDED.into_iter().chain(prefixed).chain(more) {
         h.append(HeaderName::from_static(name), HeaderValue::from_static("6.6.6.6"));
     }
     to_upstream(&mut h, &f);
@@ -87,6 +93,7 @@ pub fn headers(request: &[u8], reply: &[u8]) {
         let n = name.as_str();
         assert!(!NEVER_FORWARDED.contains(&n), "{n} reached the upstream");
         assert!(!n.contains('_'), "{n} reached the upstream");
+        assert!(!never_forwarded_prefix(n), "{n} reached the upstream");
         let ours = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"].contains(&n);
         assert!(ours || !n.starts_with("x-forwarded-"), "{n} reached the upstream");
         assert!(!["connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade"].contains(&n), "{n}");

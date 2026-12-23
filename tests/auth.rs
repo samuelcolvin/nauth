@@ -526,6 +526,39 @@ mod crypto {
         assert!(s.decrypt(Purpose::SignInState, "ctx", std::str::from_utf8(&tampered).unwrap()).is_err());
     }
 
+    /// Sign-in state is sealed with AES-256-GCM-SIV: anyone can ask for one, as often as they like, and with
+    /// AES-GCM two sealed under the same random nonce would give away the authentication key. A signing key, which
+    /// the store holds, stays AES-256-GCM, so that a store written by an earlier version still opens.
+    #[test]
+    fn sign_in_state_is_sealed_with_gcm_siv() {
+        use aws_lc_rs::hkdf;
+        struct Len32;
+        impl hkdf::KeyType for Len32 {
+            fn len(&self) -> usize {
+                32
+            }
+        }
+        let open = |algorithm: &'static aead::Algorithm, label: &'static [u8], context: &str, sealed: &str| {
+            let prk =
+                hkdf::Salt::new(hkdf::HKDF_SHA256, b"nauth v1").extract(b"a test secret that is long enough to use");
+            let mut key = [0u8; 32];
+            prk.expand(&[label], Len32).unwrap().fill(&mut key).unwrap();
+            let key = aead::LessSafeKey::new(aead::UnboundKey::new(algorithm, &key).unwrap());
+            let raw = B64.decode(sealed).unwrap();
+            let (nonce, ciphertext) = raw.split_at(aead::NONCE_LEN);
+            let mut buf = ciphertext.to_vec();
+            let nonce = aead::Nonce::try_assume_unique_for_key(nonce).unwrap();
+            key.open_in_place(nonce, aead::Aad::from(context.as_bytes()), &mut buf).map(|plain| plain.to_vec())
+        };
+        let state = s().encrypt(Purpose::SignInState, "ctx", b"hello").unwrap();
+        assert_eq!(open(&aead::AES_256_GCM_SIV, b"nauth sign-in state siv", "ctx", &state).unwrap(), b"hello");
+        assert!(open(&aead::AES_256_GCM, b"nauth sign-in state siv", "ctx", &state).is_err());
+        // not the key an earlier version used with AES-256-GCM
+        assert!(open(&aead::AES_256_GCM_SIV, b"nauth sign-in state", "ctx", &state).is_err());
+        let signing = s().encrypt(Purpose::SigningKey, "kid", b"hello").unwrap();
+        assert_eq!(open(&aead::AES_256_GCM, b"nauth signing key encryption", "kid", &signing).unwrap(), b"hello");
+    }
+
     #[test]
     fn email_index_hashes_the_address_as_given() {
         // the caller normalises: two addresses that normalise differently must not share an index entry

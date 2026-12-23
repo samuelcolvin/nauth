@@ -31,6 +31,9 @@ async fn forwards_and_rewrites_headers() {
             ("x-forwarded-host", "evil.example"),
             ("forwarded", "for=6.6.6.6"),
             ("nauth-jwt-assertion", "forged"),
+            ("remote-user", "admin"),
+            ("x-auth-request-email", "admin@example.com"),
+            ("x-middleware-subrequest", "middleware"),
             ("cookie", "app=1; __Host-nauth=nauth_session_x; other=2"),
             ("traceparent", "00-11111111111111111111111111111111-2222222222222222-01"),
         ],
@@ -43,6 +46,9 @@ async fn forwards_and_rewrites_headers() {
     assert_eq!(h["x-forwarded-proto"][0], "http");
     assert!(h.get("forwarded").is_none());
     assert!(h.get("nauth-jwt-assertion").is_none());
+    for gone in ["remote-user", "x-auth-request-email", "x-middleware-subrequest"] {
+        assert!(h.get(gone).is_none(), "{gone}");
+    }
     assert_eq!(h["cookie"][0], "app=1; other=2");
     assert_ne!(
         h.get("traceparent").and_then(|t| t[0].as_str()),
@@ -81,6 +87,83 @@ async fn bad_paths_refused() {
         let r = raw(n.addr, req.as_bytes()).await;
         assert!(status_line(&r).contains("400"), "{p}: {r}");
     }
+    n.shutdown().await;
+}
+
+/// `path::check` tests that a path is UTF-8 only once an escape is decoded, because the `http` crate refuses a
+/// request target whose raw bytes are not UTF-8. This fails if a later version of it lets them through: an
+/// upstream that accepts overlong UTF-8 reads `\xc0\xae` as `.`.
+#[tokio::test]
+async fn raw_paths_that_are_not_utf8_refused() {
+    let up = upstream().await;
+    let n = nauth_for(up).await;
+    let host = format!("127.0.0.1:{}", n.addr.port());
+    let paths: [&[u8]; 4] = [b"/public/\xc0\xae\xc0\xae/x", b"/public/a\xc0\xafb", b"/public/\xff", b"/public/jos\xe9"];
+    for p in paths {
+        let mut req = b"GET ".to_vec();
+        req.extend_from_slice(p);
+        req.extend_from_slice(format!(" HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes());
+        let r = raw(n.addr, &req).await;
+        assert!(status_line(&r).contains("400"), "{:?}: {r}", String::from_utf8_lossy(p));
+    }
+    // the same name in UTF-8 is not refused
+    let req = format!("GET /public/jos\u{e9} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let r = raw(n.addr, req.as_bytes()).await;
+    assert!(status_line(&r).contains("200"), "{r}");
+    n.shutdown().await;
+}
+
+/// The frames of an HTTP/2 connection that sends one request with no body: the client preface, an empty SETTINGS
+/// frame, and a HEADERS frame with END_STREAM and END_HEADERS on stream 1. `extra` is HPACK appended to the header
+/// block, after `:method: GET`, `:scheme: http`, `:path` and `:authority`.
+fn http2_request(path: &str, authority: &str, extra: &[u8]) -> Vec<u8> {
+    // a literal header field without indexing, its name from the static table: `index` is below 15
+    let literal = |index: u8, value: &str| [&[index, u8::try_from(value.len()).unwrap()], value.as_bytes()].concat();
+    // 0x82 and 0x86 are `:method: GET` and `:scheme: http` in the static table; 4 and 1 are `:path` and `:authority`
+    let block = [&[0x82, 0x86][..], &literal(4, path), &literal(1, authority), extra].concat();
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    // type 1 is HEADERS, flags 0x05 are END_STREAM and END_HEADERS
+    out.extend_from_slice(&[0, 0, u8::try_from(block.len()).unwrap(), 1, 0x05, 0, 0, 0, 1]);
+    out.extend_from_slice(&block);
+    out
+}
+
+/// Sends `request` and reads frames until one on stream 1 or a GOAWAY arrives. Returns that frame's type: 1 is
+/// HEADERS (a response), 3 is RST_STREAM and 7 is GOAWAY.
+async fn http2_answer(addr: std::net::SocketAddr, request: &[u8]) -> u8 {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(request).await.unwrap();
+    let read = async {
+        loop {
+            let mut head = [0u8; 9];
+            s.read_exact(&mut head).await.unwrap();
+            let len = usize::from(head[0]) << 16 | usize::from(head[1]) << 8 | usize::from(head[2]);
+            let mut payload = vec![0u8; len];
+            s.read_exact(&mut payload).await.unwrap();
+            let stream = u32::from_be_bytes([head[5] & 0x7f, head[6], head[7], head[8]]);
+            if stream == 1 || head[3] == 7 {
+                return head[3];
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), read).await.expect("no answer on stream 1")
+}
+
+/// An HTTP/2 request that ends with its headers and still has a `content-length` above zero is refused by the `h2`
+/// crate, before nauth sees it. Forwarded as HTTP/1.1, the upstream would wait for a body that never comes, or
+/// read the next request on the connection as that body. This fails if a later version of `h2` lets it through.
+#[tokio::test]
+async fn http2_length_with_no_body_refused() {
+    let up = upstream().await;
+    let n = nauth_for(up).await;
+    let host = format!("127.0.0.1:{}", n.addr.port());
+    // the same request with no content-length is answered, so the frames are well formed
+    assert_eq!(http2_answer(n.addr, &http2_request("/public/x", &host, &[])).await, 1);
+    // `content-length` is entry 28 of the static table: 0x0f, then 28 - 15
+    let length = [0x0f, 0x0d, 2, b'1', b'0'];
+    let answer = http2_answer(n.addr, &http2_request("/public/x", &host, &length)).await;
+    assert!(matches!(answer, 3 | 7), "frame type {answer}: the request was answered");
     n.shutdown().await;
 }
 

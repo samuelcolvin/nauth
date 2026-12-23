@@ -118,6 +118,12 @@ The client address headers are `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `Cl
 The host headers are `X-Host`, `X-Original-Host` and `X-HTTP-Host-Override`.
 The path and method headers are `X-Original-URL`, `X-Rewrite-URL`, `X-Original-URI`, `X-Original-Method`,
 `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override`.
+It removes the headers in which other authenticating proxies name the person, which an application that was behind
+one may still read: `Remote-User`, `X-Remote-User`, `X-WebAuth-User`, `Cf-Access-Jwt-Assertion`,
+`X-Goog-IAP-JWT-Assertion`, and every header whose name starts with `X-Auth-Request-`,
+`X-Goog-Authenticated-User-`, `X-Amzn-Oidc-` or `X-MS-Client-Principal`.
+It removes `X-Middleware-Subrequest`, with which a request skips the middleware of some Next.js versions, and
+`X-Envoy-Original-Path`.
 A `_method` parameter in a query or form is the application's to refuse.
 It then sets `X-Forwarded-Proto` and `X-Forwarded-Host` from `site.url`, `X-Forwarded-For` to the connection's
 address, and `traceparent`.
@@ -283,6 +289,8 @@ A client with scopes always gets a token limited to them.
 - Authorization code with PKCE `S256` (required), refresh tokens that rotate on every use, and client credentials.
 - Reusing a code or an old refresh token revokes every token in its chain.
 - `resource` (RFC 8707) must be the site URL or a URL under it.
+  The site is one resource: an access token is accepted on every path, whatever path `resource` named.
+  An application that gives an OAuth client less than the person reads `nauth_via` and `client_id` in the JWT.
 - The endpoints are under `/auth/login/oauth/`, and revocation is at `/auth/login/oauth/revoke` (RFC 7009).
 
 ## Administration

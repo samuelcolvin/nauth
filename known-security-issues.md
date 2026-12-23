@@ -158,10 +158,11 @@ prefix reaches a private path.**
 
 nauth removes `Forwarded`, every `X-Forwarded-*` header, every header with an underscore in its name, and a list of
 client address, host and method override headers.
-A header outside the list that the application or its framework trusts is forwarded as the client sent it.
+It also removes a list of the headers in which other authenticating proxies name the person who signed in.
+A header outside the lists that the application or its framework trusts is forwarded as the client sent it.
 
 **Potential impact: an application that reads such a header takes the client's word for its address, host or
-method.**
+method, or for who the person is.**
 
 ## `NAUTH_SECRET` is checked for its prefix and length only
 
