@@ -18,7 +18,7 @@ summary: "authentik nginx forward-auth trusted a client-supplied X-Original-URI 
 In nginx forward-auth mode, the outpost built the URL to evaluate from a header nginx never sets but which clients can send, and nginx forwards client headers to the auth subrequest. An attacker setting that header to an internal outpost path made the outpost answer 200, so nginx passed the real request to the backend unauthenticated.
 
 ## Relevance to nauth
-nauth makes decisions only on the request line path (src/server.rs route, src/auth.rs proxy use req.uri().path()) and reads no X-Original-URI or X-Forwarded-* from clients; src/headers.rs to_upstream deletes every X-Forwarded-*, Forwarded and X-Real-IP. Confirm no code path consults such headers for authorisation, and consider also stripping X-Original-URI/X-Rewrite-URL before forwarding.
+nauth makes decisions only on the request line path (src/server.rs route, src/auth.rs proxy use req.uri().path()) and reads no X-Original-URI or X-Forwarded-* from clients; src/headers.rs to_upstream deletes every X-Forwarded-*, Forwarded and X-Real-IP. No code path consults such headers for authorisation, and `to_upstream` also removes X-Original-URI, X-Original-URL and X-Rewrite-URL before forwarding.
 
 ## References
 - https://github.com/goauthentik/authentik/security/advisories/GHSA-5wcc-hf24-rf5h

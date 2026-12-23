@@ -20,7 +20,7 @@ SuperTokens Core's API-key check and IP allow/deny check caught the "app not fou
 
 ## Relevance to nauth
 
-The fail-open-on-lookup-error pattern matters for nauth. src/auth.rs check() returns None on any store error, and the admin API in src/admin.rs should likewise refuse when the admin lookup fails; confirm every auth guard in src/admin.rs, src/scim.rs and src/oauth.rs caller() maps errors to refusal rather than to "nothing to check".
+The fail-open-on-lookup-error pattern matters for nauth. src/auth.rs check() returns None on any store error, and the admin API in src/admin.rs refuses when the lookup fails because it calls check(); confirm every auth guard in src/admin.rs and src/oauth.rs caller() maps errors to refusal rather than to "nothing to check".
 
 ## References
 

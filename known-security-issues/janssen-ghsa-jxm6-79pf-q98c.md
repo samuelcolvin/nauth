@@ -18,7 +18,7 @@ summary: "Janssen Config API let low-privileged users read other users' profiles
 The Janssen Config API user endpoints did not compare the caller's identity with the target user's INUM. Any authenticated low-privileged user could fetch another user's profile and PATCH their password, taking over the account.
 
 ## Relevance to nauth
-nauth has no user self-service endpoints; all user management in src/admin.rs and src/scim.rs requires an admin credential, and there is a single admin role. Not applicable.
+nauth has no user self-service endpoints; user management is in the CLI (src/ops.rs), and there is a single admin role. Not applicable.
 
 ## References
 - https://github.com/JanssenProject/jans/security/advisories/GHSA-jxm6-79pf-q98c

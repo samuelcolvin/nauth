@@ -18,7 +18,7 @@ summary: "The fix for the /mcp-connect authorization bypass missed /mcp-connect-
 The deny list added for GHSA-vw82-7fv8-r6gp matched the /mcp-connect/ prefix only, so the composite route fell through to the permissive UI fallback and the bypass returned.
 
 ## Relevance to nauth
-Lesson for prefix-based allow and deny lists in nauth (public paths, reserved /.nauth paths in src/path.rs): match on segment boundaries and test sibling paths.
+Lesson for prefix-based allow and deny lists in nauth (public paths, and its own reserved paths in src/config.rs `Paths::is_reserved`): match on segment boundaries and test sibling paths.
 
 ## References
 - https://github.com/obot-platform/obot/security/advisories/GHSA-6fwv-3h4c-37j9

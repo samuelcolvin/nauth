@@ -18,7 +18,7 @@ summary: "A malicious OAuth client display name executed script on the consent p
 The consent page rendered the dynamically registered client name without escaping, so registering a client with HTML in its name ran script in the authorization server's origin when a user viewed the consent screen.
 
 ## Relevance to nauth
-Directly relevant: nauth renders client_name (and client_uri, logo_uri) from DCR on consent.html. src/oauth.rs strips control characters and caps length, but HTML escaping depends on the template code in src/pages.rs. Verify escaping and that the CSP forbids script.
+Directly relevant: nauth renders client_name from DCR on consent.html (client_uri and logo_uri are not kept). src/oauth.rs strips control characters and caps length, and the templates in src/pages.rs escape every value. The CSP allows no script.
 
 ## References
 - https://github.com/1mcp-app/agent/security/advisories/GHSA-6gqg-32mr-c5mr

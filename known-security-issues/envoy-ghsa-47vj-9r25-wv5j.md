@@ -18,7 +18,7 @@ summary: "Crash in api_key_auth HTTP filter when hiding credentials on requests 
 With api_key_auth configured to hide credentials and a query key source next to another source, the filter strips the key from every source, including the query one, and reads :path without checking it exists. A client holding any valid API key can send a classic CONNECT request (which has no :path) and crash the whole Envoy process, repeatedly.
 
 ## Relevance to nauth
-nauth also strips a credential from the query string (headers::split_auth_param, used from auth.rs) before forwarding, so the class (credential-hiding code assuming a request shape) is adjacent. A path-less CONNECT is refused early because server::route runs path::check, which requires a leading /, and Rust has no null deref; worth a test that CONNECT authority-form gets a 400 before auth.rs runs.
+nauth also strips a credential from the query string (headers::split_auth_param, used from auth.rs) before forwarding, so the class (credential-hiding code assuming a request shape) is adjacent. CONNECT is refused with a 405 in server::route before the path is checked, and Rust has no null deref; the test `connect_refused_over_http2` and the raw requests in tests/proxy.rs cover it.
 
 ## References
 - https://github.com/envoyproxy/envoy/security/advisories/GHSA-47vj-9r25-wv5j

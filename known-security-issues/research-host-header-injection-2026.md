@@ -18,7 +18,7 @@ summary: "Frameworks derived hostnames from an unvalidated Host header (includin
 Koa's `ctx.hostname` took everything before the first colon, so a Host containing `@` returned an attacker hostname (CVE-2026-27959). phpBB (CVE-2026-29199) and SysReptor with wildcard ALLOWED_HOSTS (CVE-2026-81179) built password-reset links from the Host header, so a victim's reset link could point at the attacker's server. The common fix is to build absolute URLs from configured base URLs and to reject unknown or malformed Host values at the edge.
 
 ## Relevance to nauth
-nauth refuses any request whose authority is not `site.host` (server.rs, case-insensitive compare) and builds absolute URLs from `site.url` (for example scim.rs `location`, oauth.rs metadata, `iss`), then overwrites Host and sets `X-Forwarded-Host` from config before forwarding. This is the recommended design, so relevance is low; keep tests for `Host: site@evil`, `Host: evil@site`, `site:443` vs `site` and trailing-dot hosts so the comparison cannot be confused, and note that `/.nauth/jwks.json` is answered for any host.
+nauth refuses any request whose authority is not `site.host` (server.rs, case-insensitive compare) and builds absolute URLs from `site.url` (for example oauth.rs metadata and `iss`), then overwrites Host and sets `X-Forwarded-Host` from config before forwarding. This is the recommended design, so relevance is low; keep tests for `Host: site@evil`, `Host: evil@site`, `site:443` vs `site` and trailing-dot hosts so the comparison cannot be confused, and note that `/.well-known/jwks.json` is answered for any host.
 
 ## References
 - https://github.com/koajs/koa/security/advisories/GHSA-7gcc-r8m5-44qm

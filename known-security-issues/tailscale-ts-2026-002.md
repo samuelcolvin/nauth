@@ -20,7 +20,7 @@ The Tailscale client's local web interface gates changes to exit node and advert
 
 ## Relevance to nauth
 
-The pattern, acting on a default before checking authorization, is worth keeping in mind for src/admin.rs and src/scim.rs handlers (authorize first, then parse and act). nauth has no routing or VPN features, so the specific bug does not apply.
+The pattern, acting on a default before checking authorization, is worth keeping in mind for src/admin.rs handlers (authorize first, then parse and act), which the `authenticate` middleware enforces before a body is read. nauth has no routing or VPN features, so the specific bug does not apply.
 
 ## References
 

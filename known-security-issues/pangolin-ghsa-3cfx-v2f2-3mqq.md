@@ -20,7 +20,7 @@ Pangolin's authorisation middlewares looked up the target object from params, bo
 
 ## Relevance to nauth
 
-nauth has no multi-tenancy; admin routes in src/admin.rs are all-or-nothing for the single admin role. The general lesson, authorise the same identifier the handler acts on, applies to src/admin.rs and src/scim.rs handlers taking ids from paths.
+nauth has no multi-tenancy; admin routes in src/admin.rs are all-or-nothing for the single admin role. The general lesson, authorise the same identifier the handler acts on, applies to src/admin.rs handlers taking ids from paths.
 
 ## References
 

@@ -18,7 +18,7 @@ summary: "Caddy remote admin access checked paths with HasPrefix, so access to /
 admin.go authorised remote admin requests with `strings.HasPrefix(r.URL.Path, allowedPath)`, with no segment boundary, so a certificate scoped to `/pki/ca/prod` could reach sibling resources such as `/pki/ca/prod-backup`.
 
 ## Relevance to nauth
-Same check as for CVE-2026-45692: nauth's prefix scoping in src/auth.rs and `public_match()` in src/config.rs only match at a `/` boundary (or a configured prefix ending in `/`), and `is_reserved()` in src/path.rs does the same for `/.nauth`. Not affected; the tests `reserved()` (`/.nauthx`) already cover the sibling case.
+Same check as for CVE-2026-45692: nauth's prefix scoping in src/auth.rs and `public_match()` in src/config.rs only match at a `/` boundary (or a configured prefix ending in `/`), and `Paths::is_reserved()` in src/config.rs does the same for nauth's own paths. Not affected; the tests `reserved()` in src/path.rs (`/.well-known/jwks.jsonx`) already cover the sibling case.
 
 ## References
 - https://github.com/caddyserver/caddy/security/advisories/GHSA-gx7w-56w6-g48x

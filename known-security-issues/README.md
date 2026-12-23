@@ -33,8 +33,10 @@ The frontmatter of each file has `id`, `project`, `category`, `published`, `seve
 
 ## What matters most for nauth
 
-These classes recur across the high-relevance findings, and several match gaps found in a review of nauth's own
-code:
+These classes recur across the high-relevance findings.
+The "Relevance to nauth" notes describe nauth as it is on `main` at the time of this commit; where a note says a gap
+is closed, the code named in the note closes it.
+What is still open is in [`known-security-issues.md`](../known-security-issues.md).
 
 - **Path parsing differentials.** `;` matrix parameters, encoded and dot segments, case. A public or allowed prefix
   that the backend resolves differently: Keycloak CVE-2026-0976 and CVE-2026-3872, cloudflared VULN-170057, Ory
@@ -47,8 +49,9 @@ code:
   redirects, code and refresh-token races, audience and resource binding, consent bypass.
 - **Account linking by email.** Linking by unverified or stale email, IdP confusion: Casdoor CVE-2026-9092, Logto
   CVE-2026-15611 and CVE-2026-55216, Zitadel CVE-2026-56666, GoTrue CVE-2026-155626.
-- **JWT verification.** Algorithm confusion, claim type confusion (jsonwebtoken GHSA-4gj5-m54m-9gq6 is in nauth's
-  dependency tree; 12.0.0 is listed as fixed), empty HMAC keys, unknown `crit`.
+- **JWT verification.** Algorithm confusion, claim type confusion (jsonwebtoken GHSA-4gj5-m54m-9gq6), empty HMAC keys,
+  unknown `crit`.
+  nauth verifies Google ID tokens with its own `src/jwt.rs` and no longer depends on jsonwebtoken.
 - **Unbounded resource use.** Body, session, registration and rate-limit exhaustion, especially in MCP transports and
   gateways.
 

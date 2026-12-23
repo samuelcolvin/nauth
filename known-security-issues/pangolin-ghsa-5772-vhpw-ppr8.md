@@ -20,7 +20,7 @@ Pangolin's lookup-user endpoint reports whether an account exists and was rate-l
 
 ## Relevance to nauth
 
-nauth has no username lookup or password login; sign-in goes through Google/GitHub (src/login.rs). The related check is that the rate limits on token and register in src/oauth.rs are keyed by the socket peer, not by a value the attacker varies.
+nauth has no username lookup or password login; sign-in goes through Google/GitHub (src/login.rs). nauth has no rate limits on token and register; the cap on registered clients is global, and is not keyed by a value the attacker varies.
 
 ## References
 

@@ -20,7 +20,7 @@ supertokens-node's body helpers inflated gzip and deflate request bodies fully i
 
 ## Relevance to nauth
 
-nauth does not decompress request bodies anywhere (no gzip/deflate handling in src/) and streams proxied bodies in src/proxy.rs. Its own pre-auth endpoints that buffer whole bodies, token, register and revoke in src/oauth.rs (axum Bytes extractor), rely on axum's default body limit since DefaultBodyLimit is never set; an explicit small limit there and on SCIM/admin would make this deliberate.
+nauth does not decompress request bodies anywhere (no gzip/deflate handling in src/) and streams proxied bodies in src/proxy.rs. Its own pre-auth endpoints that buffer whole bodies, token, register and revoke in src/oauth.rs (axum Bytes extractor), are limited to 64 KiB by `DefaultBodyLimit::max(BODY_LIMIT)` on the router in src/endpoints.rs, which covers the admin routes too.
 
 ## References
 

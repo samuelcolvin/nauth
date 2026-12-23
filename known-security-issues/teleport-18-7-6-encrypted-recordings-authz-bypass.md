@@ -18,7 +18,7 @@ summary: "Some Teleport v18 encrypted session recording APIs lacked authorizatio
 Teleport v18 added encrypted session recordings. Several of the upload APIs for them did not check authorization properly, so an attacker could create, upload and complete encrypted session uploads into the cluster. The changelog lists debug log lines that show the vulnerable APIs being called on clusters that do not use the feature. Announced in 18.7.6, which recommends upgrading from versions before 18.7.4.
 
 ## Relevance to nauth
-Not applicable directly: nauth records no sessions. The lesson (every new API needs the same auth check as its siblings) applies to src/admin.rs and src/scim.rs routes, which should all pass through the same admin authentication.
+Not applicable directly: nauth records no sessions. The lesson (every new API needs the same auth check as its siblings) applies to src/admin.rs routes, which all pass through the same `authenticate` middleware.
 
 ## References
 - https://goteleport.com/docs/changelog/

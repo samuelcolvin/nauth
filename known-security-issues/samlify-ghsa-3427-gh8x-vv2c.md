@@ -18,7 +18,7 @@ summary: "Unbounded DEFLATE Inflation in SAML Redirect Binding Parser Leads to R
 The samlify advisory "Unbounded DEFLATE Inflation in SAML Redirect Binding Parser Leads to Remote Unauthenticated Denial of Service" was published on 2026-10-20. samlify's HTTP-Redirect binding parser decompresses attacker-controlled SAMLRequest/SAMLResponse query parameters using zlib.inflateRawSync() without any output-size limit, and does so *before* any XML well-formedness check or signature verification takes place. A small, highly compressible payload (a "decompression bomb") on the order of tens of kilobytes can be crafted to inflate to tens or hundreds of megabytes inside the Node.js process, causing significant CPU and memory (RSS) consumption. Affected: samlify < 2.15.0. Fixed: samlify 2.15.0.
 
 ## Relevance to nauth
-nauth has no SAML or XML-signature code. The lesson that carries over is binding every signed sign-in message to the expected issuer, audience and request, which src/login.rs does for Google ID tokens with set_audience, set_issuer and the nonce check.
+nauth has no SAML or XML-signature code. The lesson that carries over is binding every signed sign-in message to the expected issuer, audience and request, which src/login.rs does for Google ID tokens with the issuer and audience checks of `jwt::verify` (src/jwt.rs) and the nonce check.
 
 ## References
 - https://github.com/advisories/GHSA-3427-gh8x-vv2c

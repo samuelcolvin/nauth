@@ -18,7 +18,7 @@ summary: "istiod could still fetch jwksUri targets on loopback, reaching localho
 Bulletin ISTIO-SECURITY-2026-011 lists, without a CVE, GHSA or score, that istiod would fetch a RequestAuthentication jwksUri pointing at a loopback address. That let a user reach endpoints that trust localhost callers, such as istiod's debug endpoints. Loopback targets are now blocked by default. It follows the earlier SSRF fix CVE-2026-41413.
 
 ## Relevance to nauth
-nauth itself serves its JWKS on loopback for the child process (src/server.rs exempts GET /.nauth/jwks.json from the host check, and src/cli.rs passes a 127.0.0.1 URL), and it fetches only the operator-configured Google keys_url (src/login.rs). No user can steer nauth's outbound fetches, but nauth endpoints should not grant extra trust to loopback callers beyond the public JWKS.
+nauth itself serves its JWKS on loopback for the child process (src/server.rs exempts GET /.well-known/jwks.json from the host check, and src/cli.rs passes a loopback URL), and it fetches only the operator-configured Google keys_url (src/login.rs). No user can steer nauth's outbound fetches, but nauth endpoints should not grant extra trust to loopback callers beyond the public JWKS.
 
 ## References
 - https://istio.io/latest/news/security/istio-security-2026-011/

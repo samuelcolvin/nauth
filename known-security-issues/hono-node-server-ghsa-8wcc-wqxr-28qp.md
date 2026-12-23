@@ -18,7 +18,7 @@ summary: "WebSocket upgrade listener leaves non-WebSocket `Upgrade` requests ope
 When the websocket option is enabled, @hono/node-server handles every HTTP Upgrade request on the server. A request whose Upgrade header names a protocol other than websocket is ignored: no response is written and the socket is not closed, so the connection stays open until the client closes it.
 
 ## Relevance to nauth
-nauth proxies WebSocket upgrades by splicing the two upgraded connections (src/proxy.rs `splice`), so the same handling questions (Origin, failed or rejected upgrades, half-open sockets) apply to its own upgrade path. Exposure is reduced behind nauth: unauthenticated clients can only reach the app on `public_paths`, and nauth caps header size and concurrent requests (src/server.rs), but signed-in users and public paths can still trigger it.
+With `upstream.websockets` on, nauth proxies WebSocket upgrades by splicing the two upgraded connections (src/proxy.rs `splice`), so the same handling questions (Origin, failed or rejected upgrades, half-open sockets) apply to its own upgrade path. Exposure is reduced behind nauth: unauthenticated clients can only reach the app on `public_paths`, and nauth caps header size and concurrent requests (src/server.rs), but signed-in users and public paths can still trigger it.
 
 ## References
 - https://github.com/honojs/node-server/security/advisories/GHSA-8wcc-wqxr-28qp

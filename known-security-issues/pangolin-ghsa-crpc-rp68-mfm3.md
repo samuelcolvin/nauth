@@ -20,7 +20,7 @@ Pangolin's private AI gateway resources were documented as per-user grants, but 
 
 ## Relevance to nauth
 
-The nauth equivalent is the upstream trusting identity headers: src/headers.rs drops client Nauth-Jwt-Assertion and src/identity.rs signs a fresh short-lived JWT. The upstream must verify that JWT against /.nauth/jwks.json rather than trust any header blindly.
+The nauth equivalent is the upstream trusting identity headers: src/headers.rs drops client Nauth-Jwt-Assertion and src/identity.rs signs a fresh short-lived JWT. The upstream must verify that JWT against /.well-known/jwks.json rather than trust any header blindly.
 
 ## References
 

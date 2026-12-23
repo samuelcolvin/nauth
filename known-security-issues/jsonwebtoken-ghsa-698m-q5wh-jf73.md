@@ -18,7 +18,7 @@ summary: "jsonwebtoken <= 11.1.0 accepted zero-length HMAC keys, so tokens signe
 `DecodingKey::from_secret` and symmetric (`kty=oct`) JWKs accepted a zero-length key, so HMAC verification ran with an empty key and any token forged with an empty key passed. This matters when a secret is unset by misconfiguration, or when a JWKS has an `oct` entry with an empty `k` that a token's `kid` selects. The advisory lists versions up to 11.1.0 as affected.
 
 ## Relevance to nauth
-jsonwebtoken 12.0.0 is locked; it is outside the affected range and its decoding.rs rejects empty secrets. nauth only verifies RS256 tokens with RSA components and never builds HMAC decoding keys, so the vulnerable path is not used. (Locked version: 12.0.0.)
+nauth no longer depends on jsonwebtoken (it is not in Cargo.lock). It only verifies RS256 tokens with RSA components through aws-lc-rs and has no HMAC verification of JWTs, so the vulnerable path does not exist.
 
 ## References
 - https://github.com/Keats/jsonwebtoken/security/advisories/GHSA-698m-q5wh-jf73

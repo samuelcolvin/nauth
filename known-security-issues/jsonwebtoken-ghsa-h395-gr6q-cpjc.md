@@ -18,7 +18,7 @@ summary: "jsonwebtoken before 10.3.0 skipped exp/nbf checks when the claim had t
 If `exp` or `nbf` arrived with the wrong JSON type (for example a string), jsonwebtoken marked it as failed-to-parse and then treated it as absent, so the time check was skipped unless the claim was listed in `required_spec_claims`. A holder of a validly signed token with such a claim could bypass expiry or not-before checks. Fixed in 10.3.0.
 
 ## Relevance to nauth
-jsonwebtoken 12.0.0 is locked and fixed. nauth verifies provider ID tokens with RS256 and sets required claims exp, iss, aud and sub (src/login.rs), which would also have blocked this. (Locked version: 12.0.0.)
+nauth no longer depends on jsonwebtoken (it is not in Cargo.lock). `jwt::verify` (src/jwt.rs) verifies provider ID tokens with RS256 and requires exp, iss, aud and sub.
 
 ## References
 - https://github.com/Keats/jsonwebtoken/security/advisories/GHSA-h395-gr6q-cpjc

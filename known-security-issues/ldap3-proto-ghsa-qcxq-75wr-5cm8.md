@@ -18,7 +18,7 @@ summary: "ldap3_proto did not limit LDAP filter nesting depth, so a deeply neste
 The ldap3_proto crate parses LDAP search filters in two forms, text (PEG) and ASN.1. Neither parser limited nesting depth, so a deeply nested filter could recurse until the stack overflowed and abort the process. LDAP servers built on the crate, such as LLDAP and Kanidm, could be taken down this way. Fixed in 0.7.1; the advisory points to the related SCIM filter issue GHSA-r5fr-9gmv-jggh.
 
 ## Relevance to nauth
-nauth has no LDAP. The same class could apply to filter parsers, but src/scim.rs parse_filter() accepts only a single simple userName eq expression and is not recursive, so nauth is not exposed to nesting-depth exhaustion there.
+nauth has no LDAP. The same class could apply to filter parsers, but nauth has none, so it is not exposed to nesting-depth exhaustion there.
 
 ## References
 - https://github.com/advisories/GHSA-qcxq-75wr-5cm8

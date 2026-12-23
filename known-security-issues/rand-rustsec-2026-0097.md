@@ -18,7 +18,7 @@ summary: "rand was unsound when a custom logger called rand::rng() during reseed
 With the `log` and thread-RNG features on, a custom logger that itself used `rand::rng()` while `ThreadRng` was reseeding could cause undefined behaviour through re-entrant access. The conditions are narrow. Fixed in 0.8.6, 0.9.3 and 0.10.1.
 
 ## Relevance to nauth
-rand 0.9.5 (governor, opentelemetry_sdk, tungstenite) and 0.10.5 (logfire, object_store) are locked; both are fixed, and nauth installs no custom `log` logger that calls rand. (Locked versions: 0.9.5, 0.10.5.)
+rand 0.9.5 (opentelemetry_sdk, tungstenite) and 0.10.5 (logfire, object_store) are locked; both are fixed, and nauth installs no custom `log` logger that calls rand. (Locked versions: 0.9.5, 0.10.5.)
 
 ## References
 - https://rustsec.org/advisories/RUSTSEC-2026-0097.html

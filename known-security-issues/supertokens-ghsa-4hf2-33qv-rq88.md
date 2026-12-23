@@ -20,7 +20,7 @@ When supertokens-python required verification for automatic account linking, the
 
 ## Relevance to nauth
 
-nauth matches a signing-in person to an existing user by email in admit() (src/login.rs) and only proceeds when the provider reports the email verified. Users are created only from verified provider emails, by invite or admin/SCIM (src/scim.rs, src/admin.rs); an admin- or SCIM-created user with a mistyped or unowned email would be claimed by whoever verifies that email at Google or GitHub, which is by design but worth stating.
+nauth matches a signing-in person to an existing user by email in admit() (src/login.rs) and only proceeds when the provider reports the email verified. Users are created only from verified provider emails, by a sign-in that `signup.mode` admits or by `nauth users add`; an admin-created user with a mistyped or unowned email would be claimed by whoever verifies that email at Google or GitHub, which is by design but worth stating.
 
 ## References
 

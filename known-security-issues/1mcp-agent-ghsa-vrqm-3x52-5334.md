@@ -18,7 +18,7 @@ summary: "The runtime issued full-scope tokens to loopback callers, and a same-h
 Token issuance trusted the connection's source address; behind a reverse proxy on the same host every request arrived from 127.0.0.1, so remote users obtained full-scope tokens.
 
 ## Relevance to nauth
-Directly relevant to the application behind nauth: every request nauth forwards comes from loopback, so the upstream must never treat loopback as trusted. nauth's own loopback exception is only GET /.nauth/jwks.json. Consider saying this in the README for upstream authors.
+Directly relevant to the application behind nauth: every request nauth forwards comes from loopback, so the upstream must never treat loopback as trusted. nauth's own loopback exception is only GET /.well-known/jwks.json, which is answered whatever the host. Consider saying this in the README for upstream authors.
 
 ## References
 - https://github.com/1mcp-app/agent/security/advisories/GHSA-vrqm-3x52-5334

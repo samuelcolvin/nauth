@@ -18,7 +18,7 @@ summary: "Rejected Upgrade requests leave the socket half-open, leading to socke
 When the websocket option is enabled, @hono/node-server answers an Upgrade request that it does not upgrade, such as one for another protocol or for a route without a WebSocket handler, and then closes its side of the socket. It only half-closed the socket, and nothing reads from it afterwards. A client that sends more data and then closes its own side leaves the socket open on the server for good.
 
 ## Relevance to nauth
-nauth proxies WebSocket upgrades by splicing the two upgraded connections (src/proxy.rs `splice`), so the same handling questions (Origin, failed or rejected upgrades, half-open sockets) apply to its own upgrade path. Exposure is reduced behind nauth: unauthenticated clients can only reach the app on `public_paths`, and nauth caps header size and concurrent requests (src/server.rs), but signed-in users and public paths can still trigger it.
+With `upstream.websockets` on, nauth proxies WebSocket upgrades by splicing the two upgraded connections (src/proxy.rs `splice`), so the same handling questions (Origin, failed or rejected upgrades, half-open sockets) apply to its own upgrade path. Exposure is reduced behind nauth: unauthenticated clients can only reach the app on `public_paths`, and nauth caps header size and concurrent requests (src/server.rs), but signed-in users and public paths can still trigger it.
 
 ## References
 - https://github.com/honojs/node-server/security/advisories/GHSA-v7w6-2782-mvq5

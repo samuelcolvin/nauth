@@ -18,7 +18,7 @@ summary: "React Router: RSC Mode CSRF Bypass Allows Action Execution Before 400 
 This is a follow up to CVE-2026-22030 to address related CSRF flows in unstable RSC code paths. > [!NOTE] > This only affects your application if you are using the unstable RSC APIs
 
 ## Relevance to nauth
-nauth's session cookie is `__Host-nauth` with `SameSite=Lax` (src/login.rs), which blocks most cross-site subresource and POST requests from carrying it, but top-level cross-site navigations still send it, so app-level CSRF/Origin checks remain necessary.
+nauth's session cookie is `__Host-nauth` with `SameSite=Lax` (src/login.rs), which blocks most cross-site subresource and POST requests from carrying it, but top-level cross-site navigations still send it. nauth also refuses a cookie-authenticated request with an unsafe method, or a WebSocket upgrade, that the browser says came from another origin (`Auth::forward` in src/auth.rs), so what is left to the app is a GET that changes something.
 
 ## References
 - https://github.com/advisories/GHSA-qwww-vcr4-c8h2

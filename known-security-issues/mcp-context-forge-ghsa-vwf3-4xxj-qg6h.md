@@ -18,7 +18,7 @@ summary: "Prompt templates were rendered with an unsandboxed Jinja2 environment,
 PromptService rendered stored prompt templates with a plain Jinja2 Environment, so a user allowed to create or edit templates could run arbitrary Python on the gateway.
 
 ## Relevance to nauth
-nauth renders only its own built-in pages (src/pages.rs) with fixed templates. Check that client-provided values on the consent page (client_name, client_uri, logo_uri) are escaped.
+nauth renders only its own built-in pages (src/pages.rs) with fixed templates. Check that client-provided values on the consent page (client_name and the host of the redirect URI) are escaped.
 
 ## References
 - https://github.com/IBM/mcp-context-forge/security/advisories/GHSA-vwf3-4xxj-qg6h

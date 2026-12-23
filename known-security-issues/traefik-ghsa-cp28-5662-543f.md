@@ -18,7 +18,7 @@ summary: "sanitizePath leaves dot-segments with path parameters (/..;x/) unresol
 Traefik's sanitizePath option (on by default) resolves . and .. segments and duplicate slashes before routing, but left a dot-segment carrying a path parameter, such as /..;x/, alone. Routing and middlewares saw the unresolved path, which was forwarded unchanged. A backend that strips path parameters (Servlet containers, Spring) resolves /public/..;x/admin to /admin, so where one backend sat behind both a public router and an auth-protected router, one unauthenticated request reached the protected resource. Patched versions resolve dot and empty segments carrying parameters.
 
 ## Relevance to nauth
-Directly relevant. check() in src/path.rs rejects segments equal to "." or "..", but a segment like "..;x" (or ".;x", or ";x" as an empty segment) passes and is forwarded as is. With site.public_paths (config::public_match in src/config.rs), a request for /public/..;x/admin matches the /public/ prefix and goes to the upstream without authentication; a Servlet/Spring/Tomcat upstream would serve /admin. Consider refusing any segment whose part before ';' is empty, "." or ".." (and %3b-encoded variants), with tests.
+Directly relevant, and closed. check() in src/path.rs rejects segments equal to "." or "..", and a segment like "..;x" or ".;x" too; ";x" on its own is forwarded as is. With site.public_paths (config::public_match in src/config.rs), a request for /public/..;x/admin gets a 400 from path::check, so a Servlet/Spring/Tomcat upstream never serves /admin for it.
 
 ## References
 - https://github.com/traefik/traefik/security/advisories/GHSA-cp28-5662-543f

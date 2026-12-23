@@ -18,7 +18,7 @@ summary: "agentgateway forwarded Upgrade: h2c to backends, so a non-compliant ba
 Any Upgrade header, including h2c, was passed to the backend. If the backend accepted the h2c upgrade, the client got a raw HTTP/2 connection to it, and subsequent requests on that connection skipped the gateway's per-request routing and policy checks.
 
 ## Relevance to nauth
-Directly relevant: nauth supports upgrades for WebSocket and splices connections after a 101 (src/proxy.rs splice, src/headers.rs upgrade_protocol keeps any Upgrade value). Check that nauth only forwards Upgrade: websocket and refuses h2c (and other protocols), since after the splice nauth no longer authenticates individual requests; the 60 s recheck only covers credential validity.
+Directly relevant: with `upstream.websockets` on, nauth passes a WebSocket upgrade and splices connections after a 101 (src/proxy.rs splice); `headers::is_websocket_upgrade` accepts only `Upgrade: websocket`, and any other Upgrade is removed as a hop-by-hop header. This matters because after the splice nauth no longer authenticates individual requests; the 60 s recheck only covers credential validity.
 
 ## References
 - https://github.com/agentgateway/agentgateway/security/advisories/GHSA-865q-jmwq-g7g3

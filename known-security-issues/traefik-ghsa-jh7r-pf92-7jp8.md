@@ -18,7 +18,7 @@ summary: "Compress middleware allocates and sorts one entry per Accept-Encoding 
 For each request the Compress middleware allocated an entry for every comma-separated token across all Accept-Encoding headers and sorted them, with no cap. Over HTTP/2 a client can use HPACK indexing to send headers that decode to around 1 MiB per stream while costing little on the wire, and the middleware then allocated roughly twenty times that. A few megabytes of upload could crash Traefik. Patched versions keep at most one entry per supported encoding.
 
 ## Relevance to nauth
-nauth has no compression, but it splits comma-separated header lists itself: remove_hop_by_hop and upgrade_protocol in src/headers.rs collect a Vec from every Connection token. Decoded header size is bounded by max_header_list_size in src/server.rs and re-checked in check_framing, so the allocation is bounded by limits.header_bytes per stream; with many concurrent streams it is bounded by limits.concurrency. Worth keeping per-token work small and not adding parsers that amplify the decoded size.
+nauth has no compression, but it splits comma-separated header lists itself: remove_hop_by_hop and is_websocket_upgrade in src/headers.rs read every Connection token. Decoded header size is bounded by max_header_list_size in src/server.rs and re-checked in check_framing, so the allocation is bounded by limits.header_bytes per stream; with many concurrent streams it is bounded by limits.concurrency. Worth keeping per-token work small and not adding parsers that amplify the decoded size.
 
 ## References
 - https://github.com/traefik/traefik/security/advisories/GHSA-jh7r-pf92-7jp8

@@ -18,7 +18,7 @@ summary: "Process crash via Socket.IO error replies that echo a message's binary
 By default, the WebSocket exception filter includes the data of the message that failed in its error reply. With the Socket.IO adapter, a crafted message with binary data could make that reply far larger than the message itself, and sending it could exhaust memory or terminate the process.
 
 ## Relevance to nauth
-nauth proxies WebSocket upgrades by splicing the two upgraded connections (src/proxy.rs `splice`), so the same handling questions (Origin, failed or rejected upgrades, half-open sockets) apply to its own upgrade path. Exposure is reduced behind nauth: unauthenticated clients can only reach the app on `public_paths`, and nauth caps header size and concurrent requests (src/server.rs), but signed-in users and public paths can still trigger it.
+With `upstream.websockets` on, nauth proxies WebSocket upgrades by splicing the two upgraded connections (src/proxy.rs `splice`), so the same handling questions (Origin, failed or rejected upgrades, half-open sockets) apply to its own upgrade path. Exposure is reduced behind nauth: unauthenticated clients can only reach the app on `public_paths`, and nauth caps header size and concurrent requests (src/server.rs), but signed-in users and public paths can still trigger it.
 
 ## References
 - https://github.com/nestjs/nest/security/advisories/GHSA-pqx8-96w4-q4w8

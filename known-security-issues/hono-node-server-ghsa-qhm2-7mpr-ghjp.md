@@ -18,7 +18,7 @@ summary: "Unhandled `ECONNRESET` on a non-WebSocket `Upgrade` request crashes th
 When the websocket option is enabled, @hono/node-server receives every HTTP Upgrade request on the server. For a request whose Upgrade header names a protocol other than websocket, the socket had no error listener. If the client resets the TCP connection at that point, the resulting error is emitted as an unhandled 'error' event and the process terminates.
 
 ## Relevance to nauth
-nauth proxies WebSocket upgrades by splicing the two upgraded connections (src/proxy.rs `splice`), so the same handling questions (Origin, failed or rejected upgrades, half-open sockets) apply to its own upgrade path. Exposure is reduced behind nauth: unauthenticated clients can only reach the app on `public_paths`, and nauth caps header size and concurrent requests (src/server.rs), but signed-in users and public paths can still trigger it.
+With `upstream.websockets` on, nauth proxies WebSocket upgrades by splicing the two upgraded connections (src/proxy.rs `splice`), so the same handling questions (Origin, failed or rejected upgrades, half-open sockets) apply to its own upgrade path. Exposure is reduced behind nauth: unauthenticated clients can only reach the app on `public_paths`, and nauth caps header size and concurrent requests (src/server.rs), but signed-in users and public paths can still trigger it.
 
 ## References
 - https://github.com/honojs/node-server/security/advisories/GHSA-qhm2-7mpr-ghjp

@@ -18,7 +18,7 @@ summary: "AWS-LC AES-CCM decryption leaked tag validity through timing; aws-lc-s
 AES-CCM decryption through the EVP cipher API (`EVP_aes_*_ccm`) in AWS-LC compared the authentication tag in a way whose timing depended on the result. An attacker who can submit ciphertexts and time the responses could learn whether a forged tag was valid. aws-lc-sys bundles AWS-LC, so the crate was affected from 0.14.0 until 0.38.0.
 
 ## Relevance to nauth
-aws-lc-sys 0.48.0 is locked (through aws-lc-rs 1.20.0, used by rustls, jsonwebtoken, object_store and nauth directly); it is past the fix. nauth and rustls do not use AES-CCM; TLS uses AES-GCM and ChaCha20-Poly1305. (Locked version: 0.48.0.)
+aws-lc-sys 0.48.0 is locked (through aws-lc-rs 1.20.0, used by rustls, object_store and nauth directly); it is past the fix. nauth and rustls do not use AES-CCM; TLS uses AES-GCM and ChaCha20-Poly1305. (Locked version: 0.48.0.)
 
 ## References
 - https://rustsec.org/advisories/RUSTSEC-2026-0045.html

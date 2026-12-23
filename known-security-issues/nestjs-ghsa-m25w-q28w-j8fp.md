@@ -18,7 +18,7 @@ summary: "Process crash via a large WebSocket message to a WsAdapter gateway"
 WsAdapter accepted client messages of up to 100 MiB, the ws library's default, and parsed each message whole before any handler or guard ran. A single large message from any client that could open a connection could exhaust the heap and terminate the process.
 
 ## Relevance to nauth
-nauth proxies WebSocket upgrades by splicing the two upgraded connections (src/proxy.rs `splice`), so the same handling questions (Origin, failed or rejected upgrades, half-open sockets) apply to its own upgrade path. Exposure is reduced behind nauth: unauthenticated clients can only reach the app on `public_paths`, and nauth caps header size and concurrent requests (src/server.rs), but signed-in users and public paths can still trigger it.
+With `upstream.websockets` on, nauth proxies WebSocket upgrades by splicing the two upgraded connections (src/proxy.rs `splice`), so the same handling questions (Origin, failed or rejected upgrades, half-open sockets) apply to its own upgrade path. Exposure is reduced behind nauth: unauthenticated clients can only reach the app on `public_paths`, and nauth caps header size and concurrent requests (src/server.rs), but signed-in users and public paths can still trigger it.
 
 ## References
 - https://github.com/nestjs/nest/security/advisories/GHSA-m25w-q28w-j8fp

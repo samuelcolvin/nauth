@@ -18,7 +18,7 @@ summary: "Redirect and SimpleSign signatures are not bound to the parsed message
 The samlify advisory "Redirect and SimpleSign signatures are not bound to the parsed message" was published on 2026-10-20. On the HTTP-Redirect and POST-SimpleSign bindings, samlify verified the detached signature over the caller-supplied octetString, but parsed the SAML message from the query string or form fields. It never checked that the two carried the same message. Affected: samlify < 2.15.0. Fixed: samlify 2.15.0.
 
 ## Relevance to nauth
-nauth has no SAML or XML-signature code. The lesson that carries over is binding every signed sign-in message to the expected issuer, audience and request, which src/login.rs does for Google ID tokens with set_audience, set_issuer and the nonce check.
+nauth has no SAML or XML-signature code. The lesson that carries over is binding every signed sign-in message to the expected issuer, audience and request, which src/login.rs does for Google ID tokens with the issuer and audience checks of `jwt::verify` (src/jwt.rs) and the nonce check.
 
 ## References
 - https://github.com/advisories/GHSA-wr2x-fh6q-q243

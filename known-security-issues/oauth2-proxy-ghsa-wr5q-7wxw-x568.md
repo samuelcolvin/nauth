@@ -20,7 +20,7 @@ oauth2-proxy can exempt configured source IPs from authentication. In reverse-pr
 
 ## Relevance to nauth
 
-nauth has no IP-based authentication exemption, and src/headers.rs to_upstream() removes every client X-Forwarded-* and Forwarded header before setting X-Forwarded-For from the socket peer. The thing to keep checking is that no auth decision in src/auth.rs or src/server.rs ever reads a client-supplied address header, and that rate limits in src/oauth.rs key on the socket peer rather than a header.
+nauth has no IP-based authentication exemption, and src/headers.rs to_upstream() removes every client X-Forwarded-* and Forwarded header before setting X-Forwarded-For from the socket peer. The thing to keep checking is that no auth decision in src/auth.rs or src/server.rs ever reads a client-supplied address header.
 
 ## References
 

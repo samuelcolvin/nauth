@@ -18,7 +18,7 @@ summary: "authentik inflated SAML messages from any client without a size limit,
 SAML messages arrive DEFLATE-compressed, and authentik decompressed them without bounding the output. A short burst of small, highly compressed requests could exhaust memory, regardless of whether SAML was in use.
 
 ## Relevance to nauth
-nauth does no SAML and no request decompression; pre-auth endpoints that read bodies (src/oauth.rs register and token, src/login.rs callback) take Bytes via axum, which applies its default body limit. Low relevance, but confirm no DefaultBodyLimit::disable is added and that reqwest responses from providers (src/login.rs exchange, JWKS fetch) are size-bounded.
+nauth does no SAML and no request decompression; pre-auth endpoints that read bodies (src/oauth.rs register and token, src/login.rs callback) take Bytes via axum, limited to 64 KiB by `endpoints::BODY_LIMIT`. Low relevance, but confirm no DefaultBodyLimit::disable is added and that reqwest responses from providers (src/login.rs exchange, JWKS fetch) are size-bounded.
 
 ## References
 - https://github.com/goauthentik/authentik/security/advisories/GHSA-pcqx-8jx6-68x4

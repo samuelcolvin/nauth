@@ -18,7 +18,7 @@ summary: "event-listener 5.1.0 to 5.4.1 implemented Send/Sync for StackSlot unco
 `StackSlot`, created by the `listener!` macro, was marked `Send` and `Sync` regardless of the tag type, so a `!Send` tag set with `Event::with_tag` could be moved to another thread, giving a data race in safe code. Fixed in 5.4.2.
 
 ## Relevance to nauth
-event-listener 5.4.2 is locked (through moka and async-lock) and is the fixed release. (Locked version: 5.4.2.)
+event-listener is not in Cargo.lock: nauth no longer depends on moka, which brought it in.
 
 ## References
 - https://rustsec.org/advisories/RUSTSEC-2026-0221.html

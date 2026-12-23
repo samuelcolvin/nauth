@@ -18,7 +18,7 @@ summary: "crossbeam-epoch 0.9.0 to 0.9.19 dereferenced the pointer when formatti
 The pointer-formatting impls for `Atomic` and `Shared` dereferenced the underlying pointer, so formatting a null or dangling one read invalid memory. Fixed in 0.9.20.
 
 ## Relevance to nauth
-crossbeam-epoch 0.9.21 (via moka, used for nauth's caches) is locked, which is past the fix. nauth does not format these types. (Locked version: 0.9.21.)
+crossbeam-epoch is not in Cargo.lock: nauth no longer depends on moka, which brought it in.
 
 ## References
 - https://rustsec.org/advisories/RUSTSEC-2026-0204.html

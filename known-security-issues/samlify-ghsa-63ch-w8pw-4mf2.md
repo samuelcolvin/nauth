@@ -18,7 +18,7 @@ summary: "Signature wrapping bypass for LogoutRequest and AuthnRequest"
 The samlify advisory "Signature wrapping bypass for LogoutRequest and AuthnRequest" was published on 2026-10-20. SAML supports signed <LogoutRequest> and <AuthnRequest> messages that the receiver validates before acting on them. In samlify 2.13.1 this validation can be bypassed: an attacker wraps a single captured, legitimately signed <Assertion> inside a forged <LogoutRequest>, or similar for an <AuthnRequest>. parseLogoutRequest and parseLoginRequest requires a signature when wantLogoutRequestSigned and isWantAuthnRequestsSigned is set: Affected: samlify < 2.15.0. Fixed: samlify 2.15.0.
 
 ## Relevance to nauth
-nauth has no SAML or XML-signature code. The lesson that carries over is binding every signed sign-in message to the expected issuer, audience and request, which src/login.rs does for Google ID tokens with set_audience, set_issuer and the nonce check.
+nauth has no SAML or XML-signature code. The lesson that carries over is binding every signed sign-in message to the expected issuer, audience and request, which src/login.rs does for Google ID tokens with the issuer and audience checks of `jwt::verify` (src/jwt.rs) and the nonce check.
 
 ## References
 - https://github.com/advisories/GHSA-63ch-w8pw-4mf2

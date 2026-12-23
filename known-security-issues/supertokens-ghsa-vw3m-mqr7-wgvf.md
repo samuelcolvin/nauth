@@ -20,7 +20,7 @@ With PostgreSQL in the default LEGACY migration mode and READ COMMITTED transact
 
 ## Relevance to nauth
 
-nauth relies on unique emails to map a sign-in to a user. admit() in src/login.rs handles concurrent first sign-ins via OpError::Conflict from create_user, which depends on the store's create-if-absent email index in src/ops.rs/src/store.rs; that is the right design, provided every path that creates or changes a user's email (admin, SCIM) uses the same index.
+nauth relies on unique emails to map a sign-in to a user. admit() in src/login.rs handles concurrent first sign-ins via OpError::Conflict from create_user, which depends on the store's create-if-absent email index in src/ops.rs/src/store.rs; that is the right design, and the CLI's user commands use the same index.
 
 ## References
 

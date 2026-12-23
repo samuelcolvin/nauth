@@ -18,7 +18,7 @@ summary: "Crafted MCP server and tool descriptions got past the Markdown sanitiz
 Obot rendered server and tool descriptions as Markdown; a crafted description bypassed its HTML sanitizer and executed JavaScript in the browser of any user who opened that server page.
 
 ## Relevance to nauth
-nauth shows client-supplied client_name and client_uri on the consent page. Check they are escaped, not rendered as Markdown or HTML, and that client_uri cannot be a javascript: link.
+nauth shows the client-supplied client_name and the host of its redirect URI on the consent page. Both are escaped by the template, and neither is rendered as a link.
 
 ## References
 - https://github.com/obot-platform/obot/security/advisories/GHSA-9c8h-62wc-j78p

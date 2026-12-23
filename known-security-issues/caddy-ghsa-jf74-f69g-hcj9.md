@@ -18,7 +18,7 @@ summary: "With no HOME or XDG_DATA_HOME, Caddy stored keys under ./caddy and a f
 When neither XDG_DATA_HOME nor HOME is set (some containers, systemd units, CI), Caddy's AppDataDir() falls back to the relative path ./caddy, so certificates, private keys and local CA keys sit under the working directory. `caddy file-server` and any file_server rooted at `.` then served those files to anyone. 2.11.8 hides the absolute data directory from file_server when it is relative.
 
 ## Relevance to nauth
-nauth serves no files from disk (only embedded static assets via `/.nauth/static/{name}` in src/endpoints.rs), and a relative `file://` store URL is resolved against the config file directory in src/config.rs, not served. Low.
+nauth serves no files from disk (only the embedded stylesheet and a favicon fetched at start, via `/auth/static/{name}` in src/endpoints.rs), and a relative `file://` store URL is resolved against the config file directory in src/config.rs, not served. Low.
 
 ## References
 - https://github.com/caddyserver/caddy/security/advisories/GHSA-jf74-f69g-hcj9
