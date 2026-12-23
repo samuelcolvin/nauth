@@ -174,6 +174,7 @@ impl Ops {
             picture: new.picture,
             github_orgs: new.github_orgs,
             signed_up: new.signed_up,
+            providers: std::collections::BTreeMap::new(),
             active: new.active,
             created: t,
             updated: t,
@@ -241,8 +242,9 @@ impl Ops {
     }
 
     /// Makes a store that was written under a lost `NAUTH_SECRET` usable under this one, keeping the users.
-    /// Deletes what only the old secret could use: every credential, client and signing key. The users and their
-    /// email index do not depend on the secret. Without `confirm` it counts and changes nothing.
+    /// Deletes what only the old secret could use: every credential, client and signing key, and the provider
+    /// tokens in each user's record, so that every user counts again as one who has not signed in. The rest of a
+    /// user's record and the email index do not depend on the secret. Without `confirm` it counts and changes nothing.
     /// Refuses with `Conflict` when a signing key, client or credential in the store was made under this secret.
     pub async fn reset_secret(&self, confirm: bool) -> Result<SecretReset, OpError> {
         let signing_keys = self.store.list("keys").await?;
@@ -266,6 +268,15 @@ impl Ops {
             let index = self.store.list("index").await?;
             for path in credentials.iter().chain(&index).chain(&clients).chain(&signing_keys) {
                 self.store.delete(path).await?;
+            }
+            for user in self.list_users().await? {
+                if !user.providers.is_empty() {
+                    self.update_user(&user.id, |u| {
+                        u.providers.clear();
+                        Ok(())
+                    })
+                    .await?;
+                }
             }
         }
         Ok(SecretReset {

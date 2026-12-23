@@ -84,6 +84,10 @@ identity_jwt = "60s"
 cache = "30s"
 # the longest a temporary link may last; default value `7d`
 link_max = "7d"
+# how long Google's or GitHub's word on a person lasts before nauth asks again; default value `1h`
+recheck = "1h"
+# how long a person's keys work while the provider gives no answer; at least `recheck`; default value `2h`
+recheck_limit = "2h"
 
 # where nauth's traces go; leave the table out to export nothing
 [otel]

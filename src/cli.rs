@@ -644,8 +644,11 @@ async fn users(o: &Ops, c: UsersCmd) -> Result<(), CliError> {
                 o.create_user(NewUser { email, name, active: !inactive, ..NewUser::default() }).await.map_err(other)?;
             json(&u);
         }
-        UsersCmd::List => json(&o.list_users().await.map_err(other)?),
-        UsersCmd::Show { user } => json(&o.find_user(&user).await.map_err(other)?),
+        UsersCmd::List => {
+            let users: Vec<_> = o.list_users().await.map_err(other)?.into_iter().map(without_tokens).collect();
+            json(&users);
+        }
+        UsersCmd::Show { user } => json(&without_tokens(o.find_user(&user).await.map_err(other)?)),
         UsersCmd::Deactivate { user } => set_active(o, &user, false).await?,
         UsersCmd::Activate { user } => set_active(o, &user, true).await?,
         UsersCmd::Remove { user } => {
@@ -667,8 +670,16 @@ async fn set_active(o: &Ops, user: &str, active: bool) -> Result<(), CliError> {
         })
         .await
         .map_err(other)?;
-    json(&u);
+    json(&without_tokens(u));
     Ok(())
+}
+
+/// A user as the CLI prints one: each provider link without its encrypted tokens, which are of no use to a reader.
+fn without_tokens(mut user: crate::model::User) -> crate::model::User {
+    for link in user.providers.values_mut() {
+        link.sealed.clear();
+    }
+    user
 }
 
 /// `nauth tokens`: create, list or revoke a bearer token. `revoke` takes the token's id or the whole token.
@@ -900,8 +911,8 @@ async fn launch(
         .map_err(other)?
         .with_github_orgs(config.github.as_ref().is_some_and(|p| p.read_orgs != crate::config::ReadOrgs::Off)),
     );
-    let auth = Arc::new(Auth { ops: Ops::new(store, secrets), signer });
-    tokio::spawn(crate::sweep::run(auth.ops.clone(), stop.clone()));
+    let ops = Ops::new(store, secrets);
+    tokio::spawn(crate::sweep::run(ops.clone(), stop.clone()));
     let stop_children = CancellationToken::new();
     let (upstreams, children) = match &upstream {
         Upstream::Url(u) => {
@@ -928,6 +939,8 @@ async fn launch(
     };
     let pages = crate::pages::Pages::load(&config.pages, &config.paths, favicon).map_err(other)?;
     let login = crate::login::shared_login(http);
+    let recheck = Arc::new(crate::recheck::Rechecker::new(config.clone(), login.clone()));
+    let auth = Arc::new(Auth { ops, signer, recheck: Some(recheck) });
     let router = crate::endpoints::router(crate::endpoints::Shared {
         auth: auth.clone(),
         config: config.clone(),

@@ -43,6 +43,8 @@ impl Source {
 pub struct Auth {
     pub ops: Ops,
     pub signer: Arc<Signer>,
+    /// asks a user's sign-in providers about them again; `None` where nothing signs in, as in the CLI
+    pub recheck: Option<Arc<crate::recheck::Rechecker>>,
 }
 
 /// The `Bearer` credential in `Authorization`, if that is the scheme used.
@@ -159,22 +161,27 @@ impl Auth {
         }
     }
 
-    /// The user with that id, if the record exists and is active. A store error is logged and gives `None`.
+    /// The user with that id, if the record exists, is active, and a provider they signed in with still confirms
+    /// them ([`crate::recheck::Rechecker::confirm`]). A store error is logged and gives `None`.
     /// `fresh` reads the store itself, not the cache.
-    async fn active_user(&self, id: &str, fresh: bool) -> Option<User> {
+    pub async fn active_user(&self, id: &str, fresh: bool) -> Option<User> {
         let path = User::path(id);
         let read = if fresh {
             self.ops.store.get_fresh::<User>(&path).await.map(|found| found.map(|(u, _)| u))
         } else {
             self.ops.store.get(&path).await
         };
-        match read {
-            Ok(Some(u)) if u.active => Some(u),
-            Ok(_) => None,
+        let user = match read {
+            Ok(Some(u)) if u.active => u,
+            Ok(_) => return None,
             Err(e) => {
                 tracing::error!(error = %e, "reading a user failed");
-                None
+                return None;
             }
+        };
+        match &self.recheck {
+            Some(recheck) => recheck.confirm(&self.ops, user).await,
+            None => Some(user),
         }
     }
 
@@ -374,7 +381,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let auth = Auth { ops: Ops::new(store.clone(), secrets.clone()), signer: Arc::new(signer) };
+        let auth = Auth { ops: Ops::new(store.clone(), secrets.clone()), signer: Arc::new(signer), recheck: None };
         let other = crate::crypto::Secrets::new("another secret that is long enough to use").unwrap();
         let get = Method::GET;
 

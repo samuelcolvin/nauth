@@ -673,6 +673,7 @@ mod identity {
             picture: None,
             github_orgs: None,
             signed_up: false,
+            providers: std::collections::BTreeMap::new(),
             active: true,
             created: 0,
             updated: 0,
