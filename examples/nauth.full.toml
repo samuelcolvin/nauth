@@ -42,11 +42,12 @@ access_key_id = "AKIAEXAMPLE"
 secret_access_key = "replace-with-the-secret-access-key"
 
 [signup]
-# who gets a user at first sign-in: "invite", "domains" or "open"; default value `invite`
-mode = "domains"
-# only with mode = "domains": the Google Workspace domains that may join; default value `[]`
+# who gets a user at first sign-in: "invite" (nobody), "organizations" (the Google Workspace domains and GitHub
+# organisations below) or "open" (anyone); default value `invite`
+mode = "organizations"
+# only with mode = "organizations": the Google Workspace domains that may join; default value `[]`
 domains = ["example.com"]
-# only with mode = "domains": the GitHub organisations whose members may join; default value `[]`
+# only with mode = "organizations": the GitHub organisations whose members may join; default value `[]`
 github_orgs = ["example"]
 
 # leave the table out to turn Google sign-in off
@@ -63,8 +64,9 @@ client_secret = "replace-with-the-google-client-secret"
 [login.github]
 # the OAuth client's ID, which this table needs; unset by default
 client_id = "Iv1.0123456789abcdef"
-# read the person's organisations at every sign-in, with the read:org scope; default value `false`
-read_org = true
+# which of the person's organisations to read at every sign-in: "all" (with the read:org scope),
+# "public" (those shown on their profile, with no further scope) or "off"; default value `off`
+read_orgs = "all"
 # the OAuth client's secret, which this table needs; unset by default
 # WARNING: not recommended here in production, instead put NAUTH_GITHUB_CLIENT_SECRET in .env.nauth or set that environment variable
 client_secret = "replace-with-the-github-client-secret"

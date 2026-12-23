@@ -33,7 +33,7 @@ pub struct User {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<String>,
     /// the GitHub organisations the person belonged to at their last GitHub sign-in, lowercased and sorted;
-    /// `None` until a sign-in with `login.github.read_org` on has read them
+    /// `None` until a sign-in with `login.github.read_orgs` on has read them
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_orgs: Option<Vec<String>>,
     /// true when a sign-in that `signup.mode` admitted created the user, and false when an admin added them. Such a

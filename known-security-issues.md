@@ -73,11 +73,12 @@ nauth finds a user by the verified email address a provider reports, and does no
 provider account it was.
 A GitHub account whose verified primary email is a user's address signs in as that user, whatever provider they used
 before.
-The Google Workspace domain (`hd`) is checked when `signup.mode = "domains"` creates a user, not at later sign-ins.
+With `signup.mode = "organizations"`, the Google Workspace domain (`hd`) is checked at every sign-in of a user that a
+sign-in created, and never for a user an admin added.
 An address that is given to someone else later belongs to the old user's record.
 
-**Potential impact: someone removed from the Workspace, or who receives a recycled address, signs in as the existing
-user until an admin deactivates it.**
+**Potential impact: a user an admin added who is removed from the Workspace, or someone who receives a recycled
+address, signs in as the existing user until an admin deactivates it.**
 
 ## A `nauth:links` client can act as any user
 

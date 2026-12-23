@@ -32,6 +32,10 @@ struct Person {
     orgs: Vec<(String, String)>,
     /// answer the request for the memberships with a 500
     orgs_fail: bool,
+    /// the organisations of `orgs` where the membership is public
+    public_orgs: Vec<String>,
+    /// the login that `/user` gives, in place of `ada`
+    login: Option<String>,
 }
 
 #[derive(Default)]
@@ -131,8 +135,39 @@ async fn idp() -> Idp {
         ]))
         .into_response()
     }
-    async fn user() -> impl IntoResponse {
-        axum::Json(json!({"login": "ada", "name": null, "avatar_url": "https://example.com/a.png"}))
+    async fn user(State((st, _)): State<S>, h: axum::http::HeaderMap) -> impl IntoResponse {
+        let t = h["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
+        let login = st.lock().unwrap().tokens.get(&t).and_then(|p| p.login.clone()).unwrap_or_else(|| "ada".into());
+        axum::Json(json!({"login": login, "name": null, "avatar_url": "https://example.com/a.png"}))
+    }
+    /// `/users/{login}/orgs`: the public memberships of the account that the token is for
+    async fn public_orgs(
+        State((st, _)): State<S>,
+        h: axum::http::HeaderMap,
+        axum::extract::Path(login): axum::extract::Path<String>,
+        axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>,
+    ) -> axum::response::Response {
+        let t = h["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
+        let mut st = st.lock().unwrap();
+        st.orgs_fetched += 1;
+        let Some(p) = st.tokens.get(&t).cloned() else {
+            return axum::http::StatusCode::UNAUTHORIZED.into_response();
+        };
+        if login != "ada" || q.contains_key("state") {
+            return axum::http::StatusCode::NOT_FOUND.into_response();
+        }
+        if p.orgs_fail {
+            return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let (page, per): (usize, usize) = (q["page"].parse().unwrap(), q["per_page"].parse().unwrap());
+        let items: Vec<Value> = p
+            .public_orgs
+            .iter()
+            .skip((page - 1) * per)
+            .take(per)
+            .map(|login| json!({"login": login, "id": 1}))
+            .collect();
+        axum::Json(items).into_response()
     }
     async fn orgs(
         State((st, _)): State<S>,
@@ -160,6 +195,7 @@ async fn idp() -> Idp {
     }
     let app = axum::Router::new()
         .route("/github/user/memberships/orgs", get(orgs))
+        .route("/github/users/{login}/orgs", get(public_orgs))
         .route("/google/certs", get(certs))
         .route("/token", post(token))
         .route("/github/user/emails", get(emails))
@@ -290,7 +326,7 @@ async fn invite_mode_refuses_strangers() {
 #[tokio::test]
 async fn domains_mode() {
     let idp = idp().await;
-    let n = site(&idp, "[signup]\nmode = \"domains\"\ndomains = [\"example.com\"]\n").await;
+    let n = site(&idp, "[signup]\nmode = \"organizations\"\ndomains = [\"example.com\"]\n").await;
     // Google with the Workspace claim: created
     let o = sign_in(&n, &idp, "google", ada(), "/").await;
     assert!(o.session.is_some(), "{}", o.resp.text().await.unwrap());
@@ -340,14 +376,14 @@ async fn claims(n: &Nauth, session: &str) -> Value {
     serde_json::from_slice(&B64.decode(jwt.split('.').nth(1).unwrap()).unwrap()).unwrap()
 }
 
-/// With `login.github.read_org`, a GitHub sign-in asks for `read:org`, reads the person's active memberships, keeps
+/// With `login.github.read_orgs = "all"`, a GitHub sign-in asks for `read:org`, reads the person's active memberships, keeps
 /// them on the user and lists them in the identity JWT. A member of an organisation in `signup.github_orgs` gets
 /// a user.
 #[tokio::test]
 async fn github_orgs() {
     let idp = idp().await;
-    let signup = "[signup]\nmode = \"domains\"\ngithub_orgs = [\"Pydantic\"]\n";
-    let n = site_full(&idp, signup, "", "read_org = true\n").await;
+    let signup = "[signup]\nmode = \"organizations\"\ngithub_orgs = [\"Pydantic\"]\n";
+    let n = site_full(&idp, signup, "", "read_orgs = \"all\"\n").await;
     let r = client().get(n.url("/auth/login/github?next=%2F")).send().await.unwrap();
     assert_eq!(query(r.headers()["location"].to_str().unwrap())["scope"], "read:user user:email read:org");
 
@@ -404,12 +440,59 @@ async fn github_orgs() {
     n.shutdown().await;
 }
 
+/// With `login.github.read_orgs = "public"`, a GitHub sign-in asks for no further scope and reads only the
+/// memberships the person shows on their profile, from `/users/{login}/orgs`. A private membership admits nobody.
+#[tokio::test]
+async fn github_orgs_public() {
+    let idp = idp().await;
+    let signup = "[signup]\nmode = \"organizations\"\ngithub_orgs = [\"Pydantic\"]\n";
+    let n = site_full(&idp, signup, "", "read_orgs = \"public\"\n").await;
+    let r = client().get(n.url("/auth/login/github?next=%2F")).send().await.unwrap();
+    assert_eq!(query(r.headers()["location"].to_str().unwrap())["scope"], "read:user user:email");
+    let public = |email: &str, orgs: &[&str]| Person {
+        public_orgs: orgs.iter().map(|o| (*o).to_string()).collect(),
+        // every membership is active, and only those above are public
+        ..member(email, &[("pydantic", "active"), ("zed", "active")])
+    };
+
+    let o = sign_in(&n, &idp, "github", public("ada@example.com", &["zed", "PYDANTIC"]), "/").await;
+    let session = o.session.expect("a public member is admitted");
+    let stored = n.ops().find_user("ada@example.com").await.unwrap().github_orgs;
+    assert_eq!(stored, Some(vec!["pydantic".to_string(), "zed".to_string()]));
+    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["pydantic", "zed"]));
+
+    // a membership that is not public, and a public one of another organisation
+    for (email, orgs) in [("private@example.com", &[][..]), ("other@example.com", &["zed"])] {
+        let o = sign_in(&n, &idp, "github", public(email, orgs), "/").await;
+        assert_eq!(o.resp.status(), 403, "{email}");
+        assert!(o.session.is_none());
+    }
+    // making the membership private ends the next sign-in, and the record then lists what is public
+    let o = sign_in(&n, &idp, "github", public("ada@example.com", &["zed"]), "/").await;
+    assert_eq!(o.resp.status(), 403);
+    assert_eq!(n.ops().find_user("ada@example.com").await.unwrap().github_orgs, Some(vec!["zed".to_string()]));
+    // nobody signs in when the list cannot be read, or the login is not one to put in a path
+    let users = n.ops().list_users().await.unwrap().len();
+    let failing = Person { orgs_fail: true, ..public("bea@example.com", &["pydantic"]) };
+    let o = sign_in(&n, &idp, "github", failing, "/").await;
+    assert!(o.session.is_none() && o.resp.status() != 302);
+    for login in ["", "ada/../x", "ada?x", "a d a", "ada%2f"] {
+        let before = idp.state.lock().unwrap().orgs_fetched;
+        let odd = Person { login: Some(login.into()), ..public("bea@example.com", &["pydantic"]) };
+        let o = sign_in(&n, &idp, "github", odd, "/").await;
+        assert!(o.session.is_none() && o.resp.status() != 302, "{login:?}");
+        assert_eq!(idp.state.lock().unwrap().orgs_fetched, before, "{login:?}");
+    }
+    assert_eq!(n.ops().list_users().await.unwrap().len(), users);
+    n.shutdown().await;
+}
+
 /// The memberships come 100 to a page. nauth reads every page up to the tenth, and refuses a person with more.
 #[tokio::test]
 async fn github_orgs_pages() {
     let idp = idp().await;
-    let signup = "[signup]\nmode = \"domains\"\ngithub_orgs = [\"last\"]\n";
-    let n = site_full(&idp, signup, "", "read_org = true\n").await;
+    let signup = "[signup]\nmode = \"organizations\"\ngithub_orgs = [\"last\"]\n";
+    let n = site_full(&idp, signup, "", "read_orgs = \"all\"\n").await;
     let many = |count: usize| {
         let mut orgs: Vec<(String, String)> = (0..count - 1).map(|i| (format!("org-{i}"), "active".into())).collect();
         orgs.push(("last".into(), "active".into()));
@@ -435,7 +518,7 @@ async fn github_orgs_pages() {
     n.shutdown().await;
 }
 
-/// Without `login.github.read_org`, nauth asks GitHub for no organisation, keeps none, and sends the application
+/// Without `login.github.read_orgs`, nauth asks GitHub for no organisation, keeps none, and sends the application
 /// none, not even a list that a user's record holds from when the setting was on.
 #[tokio::test]
 async fn github_orgs_off() {
@@ -938,7 +1021,7 @@ async fn signed_up_user_must_pass_the_current_rule() {
     };
     let open = config("[signup]\nmode = \"open\"\n");
     let invite = config("");
-    let domains = config("[signup]\nmode = \"domains\"\ndomains = [\"example.com\"]\n");
+    let domains = config("[signup]\nmode = \"organizations\"\ndomains = [\"example.com\"]\n");
     let ops =
         nauth::ops::Ops::new(nauth::store::Store::memory(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
     let person = |email: &str, hd: Option<&str>| Verified {
@@ -960,7 +1043,7 @@ async fn signed_up_user_must_pass_the_current_rule() {
         Err(e) => panic!("{e:?}"),
     };
     for (name, config, want) in
-        [("open", &open, [true, true]), ("invite", &invite, [false, false]), ("domains", &domains, [true, false])]
+        [("open", &open, [true, true]), ("invite", &invite, [false, false]), ("organizations", &domains, [true, false])]
     {
         assert_eq!(admitted(admit(&ops, config, Method::Google, &ada).await), want[0], "{name}");
         assert_eq!(admitted(admit(&ops, config, Method::Google, &bob).await), want[1], "{name}");

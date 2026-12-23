@@ -87,8 +87,9 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 - `sub` is the user's id, which stays the same when their email changes.
   For a client-credentials token `sub` is the client id and there are no person claims.
 - `nauth_via` is `session`, `token`, `oauth` or `link`. `nauth_link` holds a temporary link's JSON.
-- `github_orgs` is there only with `read_org = true` in `[login.github]`, for a user who has signed in with GitHub
-  since: the names, in lower case, of the organisations they belonged to at their last GitHub sign-in.
+- `github_orgs` is there only with `read_orgs` set to `"all"` or `"public"` in `[login.github]`, for a user who has
+  signed in with GitHub since: the names, in lower case, of the organisations nauth read at their last GitHub
+  sign-in.
 - The JWT lasts 60 seconds. On a public path with no credential the header is absent.
 
 The application must verify the JWT: RS256 only, the key from `https://<site>/.well-known/jwks.json` matching the
@@ -179,8 +180,9 @@ nauth rechecks the credential once a minute on connections that stay open, and c
 `[signup] mode` sets who may sign in:
 
 - `invite`: only users that already exist (`nauth users add`).
-- `domains`: as `invite`, and a Google sign-in whose Workspace domain (`hd`) is in `signup.domains` creates the user.
-  So does a GitHub sign-in by a member of an organisation in `signup.github_orgs`.
+- `organizations`: as `invite`, and a person from one of your organisations gets a user at their first sign-in.
+  That is a Google sign-in whose Workspace domain (`hd`) is in `signup.domains`, or a GitHub sign-in by a member of
+  an organisation in `signup.github_orgs`.
   At least one of the two lists must be set.
 - `open`: any verified email creates a user.
 
@@ -200,15 +202,24 @@ With `select_account = false` in `[login.google]`, Google asks nothing of a pers
 the browser and has signed in to the site before.
 The chooser is how a person who was refused picks another account, and how sign-out on a shared computer stops the
 next click from signing the same person in.
-With `read_org = true` in `[login.github]`, which is off by default, nauth asks GitHub for the `read:org` scope and
-reads the organisations the person is an active member of at every GitHub sign-in.
-It keeps their names in lower case on the user, and the identity JWT lists them as `github_orgs`.
-`signup.github_orgs` needs this setting.
+`read_orgs` in `[login.github]` says which of the person's organisations nauth reads at every GitHub sign-in:
+
+- `"off"`, the default: none.
+- `"all"`: every organisation the person is an active member of.
+  nauth asks for the `read:org` scope, and GitHub's consent page then says the application can read organisation and
+  team membership and private project boards. GitHub has no narrower scope.
+- `"public"`: only the organisations where the person has made their membership public.
+  nauth asks for no further scope.
+  A membership is private until the member changes it on the organisation's People page, so each member has to do
+  that before `signup.github_orgs` admits them.
+
+nauth keeps the names in lower case on the user, and the identity JWT lists them as `github_orgs`.
+`signup.github_orgs` needs `"all"` or `"public"`.
 The list is as old as the person's last GitHub sign-in: someone who leaves an organisation keeps the old list
 until they sign in again.
 A sign-in fails when GitHub does not return the organisations, or returns 1000 or more.
-GitHub lists an organisation that restricts OAuth apps only once an owner has approved the app, so its members
-are refused until then.
+With `"all"`, GitHub lists an organisation that restricts OAuth apps only once an owner has approved the app, so
+its members are refused until then.
 
 Sessions last 30 days by default and end at `POST /auth/logout`, sent from one of the site's own pages.
 nauth answers that request with a redirect to the sign-in page, which says that the person has signed out.
@@ -239,7 +250,7 @@ For GitHub:
 3. Register the app, then choose "Generate a new client secret". GitHub shows the secret once.
 
 Create an OAuth App and not a GitHub App: nauth requests the scopes `read:user user:email`, and `read:org` with
-`read_org = true`, and a GitHub App ignores scopes.
+`read_orgs = "all"`, and a GitHub App ignores scopes.
 
 Both providers accept `http://localhost` in a redirect URI, for a site that runs on your own machine.
 A GitHub OAuth App has one callback URL, so each site needs its own app; a Google client can list several
@@ -336,8 +347,8 @@ processes = 2
 url = "s3://my-bucket/nauth"           # gs://..., az://..., file:///var/lib/nauth
 
 [signup]
-mode = "domains"
-domains = ["example.com"]
+mode = "organizations"
+domains = ["example.com"]         # Google Workspace domains; github_orgs lists GitHub organisations
 
 [login.google]
 client_id = "..."

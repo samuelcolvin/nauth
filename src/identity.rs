@@ -133,7 +133,7 @@ pub struct Signer {
     issuer: String,
     lifetime: Duration,
     refresh: Duration,
-    /// whether the JWT lists a user's GitHub organisations: `login.github.read_org`
+    /// whether the JWT lists a user's GitHub organisations: `login.github.read_orgs` is not `off`
     github_orgs: bool,
     set: RwLock<KeySet>,
 }
@@ -156,9 +156,12 @@ fn generate(secrets: &Secrets) -> Result<SigningKey, IdentityError> {
 
 /// Decrypts and parses a signing key's private half. Fails if `NAUTH_SECRET` is not the one it was encrypted under.
 fn open(secrets: &Secrets, k: &SigningKey) -> Result<RsaKeyPair, IdentityError> {
-    let der = secrets
-        .decrypt(Purpose::SigningKey, &k.kid, &k.private_sealed)
-        .map_err(|_| IdentityError::Key(k.kid.clone(), "cannot be decrypted: was NAUTH_SECRET changed?".into()))?;
+    let der = secrets.decrypt(Purpose::SigningKey, &k.kid, &k.private_sealed).map_err(|_| {
+        IdentityError::Key(
+            k.kid.clone(),
+            "cannot be decrypted: was NAUTH_SECRET changed? If so, consider running `nauth reset-secret`.".into(),
+        )
+    })?;
     RsaKeyPair::from_pkcs8(&der).map_err(|e| IdentityError::Key(k.kid.clone(), e.to_string()))
 }
 
@@ -191,7 +194,7 @@ impl Signer {
     }
 
     /// Sets whether the JWT has a `github_orgs` claim, for a user whose record lists their organisations. Without
-    /// this call it has none, so that turning `login.github.read_org` off also stops lists read earlier being sent.
+    /// this call it has none, so that turning `login.github.read_orgs` off also stops lists read earlier being sent.
     #[must_use]
     pub fn with_github_orgs(mut self, on: bool) -> Self {
         self.github_orgs = on;

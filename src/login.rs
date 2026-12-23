@@ -14,7 +14,7 @@ use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::config::{Config, Provider, SignupMode};
+use crate::config::{Config, Provider, ReadOrgs, SignupMode};
 use crate::crypto::{Purpose, pkce_challenge, random_token};
 use crate::endpoints::Shared;
 use crate::keys::{Key, Kind};
@@ -91,7 +91,7 @@ pub enum Refused {
 /// Decides whether a verified person may sign in, creating them when the sign-up mode allows.
 ///
 /// Refuses an email the provider has not verified, an inactive user, and a new person that `signup.mode` does not
-/// admit: `invite` admits none, `domains` a Google Workspace account in `signup.domains` or a GitHub member of
+/// admit: `invite` admits none, `organizations` a Google Workspace account in `signup.domains` or a GitHub member of
 /// an organisation in `signup.github_orgs`, and `open` anyone.
 /// A user that an earlier sign-in created must pass the same rule again, or is refused; one an admin added is not
 /// asked. An existing user's missing name and picture are filled in from the provider, and their GitHub
@@ -113,7 +113,7 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
     // whether `signup.mode` admits this sign-in: asked of a new person, and of a user that a sign-in created
     let passes = match config.signup_mode {
         SignupMode::Invite => false,
-        SignupMode::Domains => domain_ok || org_ok,
+        SignupMode::Organizations => domain_ok || org_ok,
         SignupMode::Open => true,
     };
     if let Some(user) = ops.user_by_email(&email).await? {
@@ -400,8 +400,11 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
             &[
                 ("client_id", &p.client_id),
                 ("redirect_uri", &redirect_uri),
-                // read:org is what lets `github` list the organisations, private memberships included
-                ("scope", if p.read_org { "read:user user:email read:org" } else { "read:user user:email" }),
+                // read:org is what lets `github` list every organisation; the public ones need no scope
+                (
+                    "scope",
+                    if p.read_orgs == ReadOrgs::All { "read:user user:email read:org" } else { "read:user user:email" },
+                ),
                 ("state", &st.state),
                 ("code_challenge", &challenge),
                 ("code_challenge_method", "S256"),
@@ -618,16 +621,23 @@ struct GithubUser {
     avatar_url: Option<String>,
 }
 
-/// One page of `/user/memberships/orgs`.
+/// An item of `/user/memberships/orgs`.
 #[derive(Deserialize)]
 struct GithubMembership {
     state: String,
     organization: GithubOrg,
 }
 
+/// An organisation: an item of `/users/{login}/orgs`, and part of a [`GithubMembership`].
 #[derive(Deserialize)]
 struct GithubOrg {
     login: String,
+}
+
+/// Whether `login` can go into the path of a request to GitHub: letters, digits, `-` and `_`, which is every
+/// character of a GitHub login, including the `_` of an Enterprise Managed User.
+fn login_for_path(login: &str) -> bool {
+    (1..=100).contains(&login.len()) && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// How many memberships GitHub returns in one page, and how many pages [`github`] reads before it gives up.
@@ -635,8 +645,9 @@ const ORGS_PER_PAGE: usize = 100;
 const ORGS_PAGES: usize = 10;
 
 /// Verifies a GitHub sign-in. Exchanges the code, then reads the account's primary email from `/user/emails`,
-/// and the name and avatar from `/user`. With `login.github.read_org`, also reads the organisations the person is
-/// an active member of from `/user/memberships/orgs`; a failure there fails the sign-in.
+/// and the name and avatar from `/user`. With `login.github.read_orgs`, also reads the person's organisations:
+/// `all` reads the active memberships from `/user/memberships/orgs`, and `public` the public ones from
+/// `/users/{login}/orgs`. A failure there fails the sign-in.
 async fn github(
     s: &Shared,
     p: &Provider,
@@ -670,21 +681,36 @@ async fn github(
         Ok(r) if r.status().is_success() => r.json().await.ok(),
         _ => None,
     };
-    let github_orgs = if p.read_org {
+    // the list to read, up to its page parameters
+    let list = match p.read_orgs {
+        ReadOrgs::Off => None,
+        ReadOrgs::All => Some("/user/memberships/orgs?state=active&".to_string()),
+        ReadOrgs::Public => {
+            // GitHub lists only public memberships here, whatever the token; the login is the token's own account
+            let login = user.as_ref().and_then(|u| u.login.as_deref()).filter(|login| login_for_path(login));
+            Some(format!("/users/{}/orgs?", login.ok_or("GitHub did not return the account's login")?))
+        }
+    };
+    let github_orgs = if let Some(list) = list {
         let mut orgs = Vec::new();
         for page in 1..=ORGS_PAGES {
-            let memberships: Vec<GithubMembership> =
-                get(&format!("/user/memberships/orgs?state=active&per_page={ORGS_PER_PAGE}&page={page}"))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .error_for_status()
-                    .map_err(|e| e.to_string())?
-                    .json()
-                    .await
-                    .map_err(|e| e.to_string())?;
-            let full = memberships.len() >= ORGS_PER_PAGE;
-            let active = memberships.into_iter().filter(|m| m.state == "active");
-            orgs.extend(active.map(|m| m.organization.login.to_ascii_lowercase()));
+            let body = get(&format!("{list}per_page={ORGS_PER_PAGE}&page={page}"))
+                .await
+                .map_err(|e| e.to_string())?
+                .error_for_status()
+                .map_err(|e| e.to_string())?
+                .bytes()
+                .await
+                .map_err(|e| e.to_string())?;
+            let (count, names): (usize, Vec<String>) = if p.read_orgs == ReadOrgs::All {
+                let items: Vec<GithubMembership> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                (items.len(), items.into_iter().filter(|m| m.state == "active").map(|m| m.organization.login).collect())
+            } else {
+                let items: Vec<GithubOrg> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                (items.len(), items.into_iter().map(|org| org.login).collect())
+            };
+            let full = count >= ORGS_PER_PAGE;
+            orgs.extend(names.iter().map(|name| name.to_ascii_lowercase()));
             if !full {
                 break;
             }

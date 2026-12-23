@@ -8,4 +8,4 @@ __pycache__
 /dist
 /ignore.*
 .env.nauth
-nauth.toml
+/nauth.toml

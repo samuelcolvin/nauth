@@ -222,7 +222,8 @@ fn a_secret_is_masked_wherever_it_is_printed() {
     let dir = tempfile::tempdir().unwrap();
     let secret = format!("NAUTH_SECRET_zzqq{}", "s".repeat(40));
     // in settings that are not secrets, one of them with the wrong type
-    let text = format!("[pages]\nname = \"{secret}\"\n[login.github]\nclient_id = \"h\"\nread_org = \"{secret}\"\n");
+    let text =
+        format!("[pages]\nname = \"{secret}\"\n[login.google]\nclient_id = \"g\"\nselect_account = \"{secret}\"\n");
     std::fs::write(dir.path().join("nauth.toml"), text).unwrap();
     let o = nauth(dir.path(), &["check"]);
     let (out, err) = (stdout(&o), stderr(&o));

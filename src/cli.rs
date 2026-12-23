@@ -898,7 +898,7 @@ async fn launch(
         )
         .await
         .map_err(other)?
-        .with_github_orgs(config.github.as_ref().is_some_and(|p| p.read_org)),
+        .with_github_orgs(config.github.as_ref().is_some_and(|p| p.read_orgs != crate::config::ReadOrgs::Off)),
     );
     let auth = Arc::new(Auth { ops: Ops::new(store, secrets), signer });
     tokio::spawn(crate::sweep::run(auth.ops.clone(), stop.clone()));

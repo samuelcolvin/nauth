@@ -212,13 +212,39 @@ struct StoreFile {
     options: BTreeMap<String, Hidden>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+/// Reads a setting that is one of a few words: the value beside the word that the file gives as a string.
+/// Anything else is refused with an error that lists the words and does not repeat the value.
+fn one_of<'de, D: serde::Deserializer<'de>, T: Copy>(d: D, words: &[(&str, T)]) -> Result<T, D::Error> {
+    let given = toml::Value::deserialize(d)?;
+    words.iter().find(|(word, _)| given.as_str() == Some(word)).map(|(_, value)| *value).ok_or_else(|| {
+        let quoted: Vec<String> = words.iter().map(|(word, _)| format!("\"{word}\"")).collect();
+        let listed = match quoted.as_slice() {
+            [first, second] => format!("{first} or {second}"),
+            [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
+            [] => String::new(),
+        };
+        serde::de::Error::custom(format!("wanted {listed}"))
+    })
+}
+
+/// `signup.mode`: who gets a user at their first sign-in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SignupMode {
+    /// nobody: only users that an admin added sign in
     #[default]
     Invite,
-    Domains,
+    /// a Google account of a Workspace domain in `signup.domains`, and a GitHub member of an organisation in
+    /// `signup.github_orgs`
+    Organizations,
+    /// anyone with a verified email
     Open,
+}
+
+impl<'de> Deserialize<'de> for SignupMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let words = [("invite", Self::Invite), ("organizations", Self::Organizations), ("open", Self::Open)];
+        one_of(d, &words)
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -254,7 +280,7 @@ struct ProviderFile {
     /// only in `[login.google]`
     select_account: Option<bool>,
     /// only in `[login.github]`
-    read_org: Option<bool>,
+    read_orgs: Option<ReadOrgs>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -321,12 +347,46 @@ impl Default for LifetimesFile {
     }
 }
 
-#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+/// `login.github.read_orgs`: which of a person's GitHub organisations nauth reads at each sign-in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ReadOrgs {
+    /// none, and the identity JWT lists none
+    #[default]
+    Off,
+    /// those the person shows on their profile, which needs no scope
+    Public,
+    /// every organisation they are an active member of, which needs the `read:org` scope
+    All,
+}
+
+impl<'de> Deserialize<'de> for ReadOrgs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        one_of(d, &[("off", Self::Off), ("all", Self::All), ("public", Self::Public)])
+    }
+}
+
+impl ReadOrgs {
+    /// The value as the file has it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReadOrgs::Off => "off",
+            ReadOrgs::Public => "public",
+            ReadOrgs::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum IncomingTraceparent {
     #[default]
     Ignore,
     Respect,
+}
+
+impl<'de> Deserialize<'de> for IncomingTraceparent {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        one_of(d, &[("ignore", Self::Ignore), ("respect", Self::Respect)])
+    }
 }
 
 /// `[otel]`: where nauth's traces go. [`resolve_otel`] combines it with the `OTEL_*` variables.
@@ -343,13 +403,18 @@ struct OtelFile {
 }
 
 /// The colours of nauth's pages: `auto` follows the browser's `prefers-color-scheme`.
-#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Theme {
     Light,
     Dark,
     #[default]
     Auto,
+}
+
+impl<'de> Deserialize<'de> for Theme {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        one_of(d, &[("auto", Self::Auto), ("light", Self::Light), ("dark", Self::Dark)])
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1011,8 +1076,8 @@ pub struct Provider {
     pub issuer: String,
     /// Google: whether every sign-in shows Google's account chooser (`prompt=select_account`). GitHub: unused.
     pub select_account: bool,
-    /// GitHub: whether every sign-in reads the person's organisations, with the `read:org` scope. Google: unused.
-    pub read_org: bool,
+    /// GitHub: which of the person's organisations every sign-in reads. Google: unused.
+    pub read_orgs: ReadOrgs,
 }
 
 #[derive(Debug, Clone)]
@@ -1343,14 +1408,14 @@ impl Config {
         if let Some(bad) = signup_github_orgs.iter().find(|o| !is_github_login(o)) {
             return Err(invalid(format!("signup.github_orgs: {bad:?} is not the name of a GitHub organisation")));
         }
-        if file.signup.mode == SignupMode::Domains && signup_domains.is_empty() && signup_github_orgs.is_empty() {
-            return Err(invalid("signup.mode = \"domains\" needs signup.domains or signup.github_orgs"));
+        if file.signup.mode == SignupMode::Organizations && signup_domains.is_empty() && signup_github_orgs.is_empty() {
+            return Err(invalid("signup.mode = \"organizations\" needs signup.domains or signup.github_orgs"));
         }
-        if file.signup.mode != SignupMode::Domains && !signup_domains.is_empty() {
-            return Err(invalid("signup.domains only applies to signup.mode = \"domains\""));
+        if file.signup.mode != SignupMode::Organizations && !signup_domains.is_empty() {
+            return Err(invalid("signup.domains only applies to signup.mode = \"organizations\""));
         }
-        if file.signup.mode != SignupMode::Domains && !signup_github_orgs.is_empty() {
-            return Err(invalid("signup.github_orgs only applies to signup.mode = \"domains\""));
+        if file.signup.mode != SignupMode::Organizations && !signup_github_orgs.is_empty() {
+            return Err(invalid("signup.github_orgs only applies to signup.mode = \"organizations\""));
         }
         // a secret of a sign-in provider: the variable, or else the file's value, whose name is then recorded
         let mut client_secret = |variable: &str, name: &str, in_file: Option<Hidden>| match (env.get(variable), in_file)
@@ -1365,8 +1430,8 @@ impl Config {
 
         let google = match file.login.google {
             Some(p) => {
-                if p.read_org.is_some() {
-                    return Err(invalid("login.google has no read_org: only login.github does"));
+                if p.read_orgs.is_some() {
+                    return Err(invalid("login.google has no read_orgs: only login.github does"));
                 }
                 Some(Provider {
                     client_id: p.client_id,
@@ -1379,7 +1444,7 @@ impl Config {
                     api_url: String::new(),
                     issuer: p.issuer.unwrap_or_else(|| "https://accounts.google.com".into()),
                     select_account: p.select_account.unwrap_or(true),
-                    read_org: false,
+                    read_orgs: ReadOrgs::Off,
                 })
             }
             None => None,
@@ -1398,13 +1463,13 @@ impl Config {
                     api_url: p.api_url.unwrap_or_else(|| "https://api.github.com".into()),
                     issuer: String::new(),
                     select_account: false,
-                    read_org: p.read_org.unwrap_or(false),
+                    read_orgs: p.read_orgs.unwrap_or_default(),
                 })
             }
             None => None,
         };
-        if !signup_github_orgs.is_empty() && !github.as_ref().is_some_and(|p| p.read_org) {
-            return Err(invalid("signup.github_orgs needs [login.github] with read_org = true"));
+        if !signup_github_orgs.is_empty() && !github.as_ref().is_some_and(|p| p.read_orgs != ReadOrgs::Off) {
+            return Err(invalid("signup.github_orgs needs [login.github] with read_orgs = \"all\" or \"public\""));
         }
 
         let mut otel_file = file.otel;
@@ -1612,7 +1677,7 @@ impl Config {
                     if name == "google" {
                         add("login.google.select_account", p.select_account.to_string());
                     } else {
-                        add("login.github.read_org", p.read_org.to_string());
+                        add("login.github.read_orgs", p.read_orgs.as_str().to_string());
                     }
                 }
                 None => add(&format!("login.{name}"), NOT_SET.to_string()),
@@ -2752,8 +2817,29 @@ url = "memory://"
         assert!(refused("token = \"x\"\n", &Env::default(), &none).contains("unknown field"));
     }
 
-    /// `login.github.read_org` is off unless the file turns it on, and `signup.github_orgs` needs it and the
-    /// `domains` mode.
+    /// A setting that is one of a few words lists them when it is given anything else, and does not repeat the
+    /// value.
+    #[test]
+    fn word_settings_list_their_words() {
+        for (section, key, wanted, good) in [
+            ("signup", "mode", "wanted \"invite\", \"organizations\", or \"open\"", ["invite", "open"]),
+            ("otel", "incoming_traceparent", "wanted \"ignore\" or \"respect\"", ["ignore", "respect"]),
+            ("pages", "theme", "wanted \"auto\", \"light\", or \"dark\"", ["light", "dark"]),
+        ] {
+            for bad in ["true", "1", "\"zzqq\"", "\"\"", "[\"open\"]", "{ open = true }", "\"Open\"", "\"domains\""] {
+                let text = format!("{MIN}[{section}]\n{key} = {bad}\n");
+                let e = Config::parse(&text, Path::new("nauth.toml"), &Env::default()).unwrap_err().to_string();
+                assert_eq!(e, format!("nauth.toml line 9: {wanted}"), "{key} = {bad}");
+            }
+            for word in good {
+                let text = format!("{MIN}[{section}]\n{key} = \"{word}\"\n");
+                assert!(Config::parse(&text, Path::new("nauth.toml"), &Env::default()).is_ok(), "{key} = {word}");
+            }
+        }
+    }
+
+    /// `login.github.read_orgs` is `off` unless the file says `all` or `public`, and `signup.github_orgs` needs
+    /// one of those and the `organizations` mode.
     #[test]
     fn github_orgs_settings() {
         let env = Env::from_map(BTreeMap::from([
@@ -2764,39 +2850,54 @@ url = "memory://"
         let shown = |c: &Config, name: &str| c.setup().into_iter().find(|s| s.name == name).map(|s| s.value);
         let github = "[login.github]\nclient_id = \"gh\"\n";
         let c = parse(github).unwrap();
-        assert!(!c.github.as_ref().unwrap().read_org && c.signup_github_orgs.is_empty());
-        assert_eq!(shown(&c, "login.github.read_org").as_deref(), Some("false"));
+        assert!(c.github.as_ref().unwrap().read_orgs == ReadOrgs::Off && c.signup_github_orgs.is_empty());
+        assert_eq!(shown(&c, "login.github.read_orgs").as_deref(), Some("off"));
         assert_eq!(shown(&c, "signup.github_orgs"), None);
-        let on = format!("{github}read_org = true\n");
-        let c = parse(&on).unwrap();
-        assert!(c.github.as_ref().unwrap().read_org);
-        assert_eq!(shown(&c, "login.github.read_org").as_deref(), Some("true"));
+        let orgs = "[signup]\nmode = \"organizations\"\ngithub_orgs = [\"pydantic\"]\n";
+        for (value, want) in [("off", ReadOrgs::Off), ("public", ReadOrgs::Public), ("all", ReadOrgs::All)] {
+            let text = format!("{github}read_orgs = \"{value}\"\n");
+            let c = parse(&text).unwrap();
+            assert_eq!(c.github.as_ref().unwrap().read_orgs, want);
+            assert_eq!(shown(&c, "login.github.read_orgs").as_deref(), Some(value));
+            // either way of reading the organisations is enough for signup.github_orgs
+            assert_eq!(parse(&format!("{orgs}{text}")).is_ok(), want != ReadOrgs::Off, "{value}");
+        }
+        // the setting is one of the three words: not a boolean, another case, or the name it had before
+        let wanted = "nauth.toml line 11: wanted \"off\", \"all\", or \"public\"";
+        for bad in ["true", "\"All\"", "\"\"", "1", "[\"all\"]", "{ all = true }"] {
+            let e = parse(&format!("{github}read_orgs = {bad}\n")).unwrap_err().to_string();
+            assert_eq!(e, wanted, "{bad}");
+        }
+        assert!(parse(&format!("{github}read_org = true\n")).unwrap_err().to_string().contains("unknown field"));
+        let on = format!("{github}read_orgs = \"all\"\n");
 
-        let c = parse(&format!("[signup]\nmode = \"domains\"\ngithub_orgs = [\"Pydantic\", \"a-b\"]\n{on}")).unwrap();
+        let c =
+            parse(&format!("[signup]\nmode = \"organizations\"\ngithub_orgs = [\"Pydantic\", \"a-b\"]\n{on}")).unwrap();
         assert_eq!(c.signup_github_orgs, ["pydantic", "a-b"]);
         assert_eq!(shown(&c, "signup.github_orgs").as_deref(), Some("pydantic, a-b"));
 
         let refused = |text: &str| parse(text).unwrap_err().to_string();
-        let orgs = "[signup]\nmode = \"domains\"\ngithub_orgs = [\"pydantic\"]\n";
-        let needs = "signup.github_orgs needs [login.github] with read_org = true";
+        let needs = "signup.github_orgs needs [login.github] with read_orgs = \"all\" or \"public\"";
         assert_eq!(refused(orgs), needs);
         assert_eq!(refused(&format!("{orgs}{github}")), needs);
-        assert_eq!(refused(&format!("{orgs}{github}read_org = false\n")), needs);
+        assert_eq!(refused(&format!("{orgs}{github}read_orgs = \"off\"\n")), needs);
         for mode in ["invite", "open"] {
             let text = format!("[signup]\nmode = \"{mode}\"\ngithub_orgs = [\"pydantic\"]\n{on}");
-            assert_eq!(refused(&text), "signup.github_orgs only applies to signup.mode = \"domains\"");
+            assert_eq!(refused(&text), "signup.github_orgs only applies to signup.mode = \"organizations\"");
         }
         assert_eq!(
-            refused("[signup]\nmode = \"domains\"\n"),
-            "signup.mode = \"domains\" needs signup.domains or signup.github_orgs"
+            refused("[signup]\nmode = \"organizations\"\n"),
+            "signup.mode = \"organizations\" needs signup.domains or signup.github_orgs"
         );
         for bad in ["", "-a", "a-", "a b", "a/b", "a.b", &"a".repeat(40)] {
-            let text = format!("[signup]\nmode = \"domains\"\ngithub_orgs = [\"{bad}\"]\n{on}");
+            let text = format!("[signup]\nmode = \"organizations\"\ngithub_orgs = [\"{bad}\"]\n{on}");
             assert!(refused(&text).starts_with("signup.github_orgs: "), "{bad:?}");
         }
-        assert!(parse(&format!("[signup]\nmode = \"domains\"\ngithub_orgs = [\"{}\"]\n{on}", "a".repeat(39))).is_ok());
-        let google = "[login.google]\nclient_id = \"abc\"\nread_org = true\n";
-        assert_eq!(refused(google), "login.google has no read_org: only login.github does");
+        assert!(
+            parse(&format!("[signup]\nmode = \"organizations\"\ngithub_orgs = [\"{}\"]\n{on}", "a".repeat(39))).is_ok()
+        );
+        let google = "[login.google]\nclient_id = \"abc\"\nread_orgs = \"all\"\n";
+        assert_eq!(refused(google), "login.google has no read_orgs: only login.github does");
     }
 
     #[test]
