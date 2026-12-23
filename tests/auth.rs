@@ -636,6 +636,8 @@ mod identity {
             given_name: None,
             family_name: None,
             picture: None,
+            github_orgs: None,
+            signed_up: false,
             active: true,
             created: 0,
             updated: 0,

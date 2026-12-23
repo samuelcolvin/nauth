@@ -20,6 +20,8 @@ If a task seems to need a new feature, option or dependency that the user did no
 Risks to consider in every change:
 
 - a request reaching the upstream without a valid credential, on a path that is not public
+- a person signing in whom `signup.mode` does not admit: someone new, or a user that an earlier sign-in created who
+  no longer passes the rule
 - nauth and the upstream reading the same path, query, header or cookie differently
 - a client setting a header that only nauth may set: the identity JWT, `X-Forwarded-*`, method and URL overrides
 - a credential of one kind accepted where only another is allowed, such as a link used as a bearer token
@@ -104,6 +106,7 @@ the store.
 The CLI and the admin API both call it, so a new operation goes there and not in a handler.
 
 Configuration is `nauth.toml` for settings and `NAUTH_*` environment variables for secrets (`config`).
+The file can hold the secrets too, which nauth warns about; a variable replaces the file's value.
 The TOML structs refuse unknown keys.
 The file is optional: every setting has a default, and `--site-url` and `--store` replace `site.url` and `store.url`.
 

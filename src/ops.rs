@@ -108,6 +108,8 @@ pub struct NewUser {
     pub given_name: Option<String>,
     pub family_name: Option<String>,
     pub picture: Option<String>,
+    pub github_orgs: Option<Vec<String>>,
+    pub signed_up: bool,
     pub active: bool,
 }
 
@@ -154,6 +156,8 @@ impl Ops {
             given_name: new.given_name,
             family_name: new.family_name,
             picture: new.picture,
+            github_orgs: new.github_orgs,
+            signed_up: new.signed_up,
             active: new.active,
             created: t,
             updated: t,

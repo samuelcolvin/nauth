@@ -59,6 +59,45 @@ fn runs_without_a_configuration_file() {
     assert!(stderr(&o).contains("no upstream"), "{}", stderr(&o));
 }
 
+/// `check` takes `NAUTH_SECRET` from `secret` in the file when no variable sets it, and warns that the file holds
+/// a secret without printing it. With the variable in the file that `-e` names, the file's value is not used and
+/// there is no warning.
+#[test]
+fn secret_from_the_file_is_used_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let in_file = format!("file-zzqq-{}", "f".repeat(32));
+    std::fs::write(dir.path().join("nauth.toml"), format!("secret = \"{in_file}\"\n")).unwrap();
+    std::fs::write(dir.path().join("x.env"), format!("NAUTH_SECRET={}\n", "e".repeat(40))).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nauth"))
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("NAUTH_CONFIG")
+            .env_remove("NAUTH_SECRET")
+            .env_remove("PORT")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    let o = run(&["check"]);
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(o.status.success(), "{out}{err}");
+    assert!(err.contains("warning: the configuration file holds secrets (secret); "), "{err}");
+    assert!(err.lines().any(|l| l.split_whitespace().eq(["secret", "***"])), "{err}");
+    assert!(!err.contains("NAUTH_SECRET  ") && !format!("{out}{err}").contains("zzqq"), "{out}{err}");
+
+    let o = run(&["-e", "x.env", "check"]);
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(o.status.success(), "{out}{err}");
+    assert!(!err.contains("holds secrets"), "{err}");
+    assert!(err.contains("NAUTH_SECRET  ***"), "{err}");
+    // a user made with one secret is not found with the other, so the two runs did use different secrets
+    assert!(run(&["users", "add", "ada@example.com"]).status.success());
+    assert!(stdout(&run(&["users", "list"])).contains("ada@example.com"));
+    let o = run(&["-e", "x.env", "users", "show", "ada@example.com"]);
+    assert!(!o.status.success(), "{}{}", stdout(&o), stderr(&o));
+}
+
 /// `--site-url` and `--store` replace the defaults, and a relative `--store` directory is under the working
 /// directory.
 #[test]

@@ -8,6 +8,10 @@
 #   NAUTH_GITHUB_CLIENT_SECRET    with [login.github]
 #   NAUTH_STORE_*                 the store's credentials, such as NAUTH_STORE_ACCESS_KEY_ID
 #   NAUTH_LOGFIRE_TOKEN           to send traces to Logfire
+# The file can hold each of them, in the commented lines marked "a secret" below, for a deployment that cannot set
+# variables. Avoid it where you can: nauth warns about each secret it takes from the file, and a variable replaces it.
+
+# secret = "..."                        # a secret, in place of NAUTH_SECRET
 
 [site]
 url = "https://app.example.com"         # the scheme and host of every URL nauth builds; default http://localhost:<port>
@@ -22,17 +26,22 @@ processes = 1                           # how many copies of the command to run,
 
 [store]
 url = "s3://my-bucket/nauth"            # also gs://, az:// or file:///var/lib/nauth; default file://nauth-store
+# options = { access_key_id = "...", secret_access_key = "..." } # secrets, in place of NAUTH_STORE_*
 
 [signup]
 mode = "domains"                        # who gets a user at first sign-in: "invite" (the default), "domains" or "open"
 domains = ["example.com"]               # only with mode = "domains": the Google Workspace domains that may join
+# github_orgs = ["example"]             # only with mode = "domains": the GitHub organisations whose members may join
 
 [login.google]                          # leave the table out to turn Google sign-in off
 client_id = "1234.apps.googleusercontent.com"
 select_account = true                   # show Google's account chooser at every sign-in; false lets Google skip it
+# client_secret = "..."                 # a secret, in place of NAUTH_GOOGLE_CLIENT_SECRET
 
 [login.github]                          # leave the table out to turn GitHub sign-in off
 client_id = "Iv1.0123456789abcdef"
+orgs = false                            # true reads the person's organisations at every sign-in, with read:org
+# client_secret = "..."                 # a secret, in place of NAUTH_GITHUB_CLIENT_SECRET
 
 [lifetimes]
 session = "30d"                         # a browser session
@@ -46,7 +55,7 @@ link_max = "7d"                         # the longest a temporary link may last
 incoming_traceparent = "ignore"         # "respect" continues the trace of a request's traceparent header
 
 [logfire]
-# token = "..."                         # a secret, so NAUTH_LOGFIRE_TOKEN is the better place for it
+# token = "..."                         # a secret, in place of NAUTH_LOGFIRE_TOKEN
 
 [otel]                                  # leave the table out to export nothing over OTLP
 endpoint = "http://127.0.0.1:4318"      # an OTLP/HTTP collector

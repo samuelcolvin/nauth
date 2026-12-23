@@ -71,6 +71,9 @@ pub struct Verified {
     pub given_name: Option<String>,
     pub family_name: Option<String>,
     pub picture: Option<String>,
+    /// the GitHub organisations the person is an active member of, lowercased and sorted; `None` when the
+    /// sign-in did not read them
+    pub github_orgs: Option<Vec<String>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -88,17 +91,39 @@ pub enum Refused {
 /// Decides whether a verified person may sign in, creating them when the sign-up mode allows.
 ///
 /// Refuses an email the provider has not verified, an inactive user, and a new person that `signup.mode` does not
-/// admit: `invite` admits none, `domains` only a Google Workspace account in `signup.domains`, and `open` anyone.
-/// An existing user's missing name and picture are filled in from the provider.
+/// admit: `invite` admits none, `domains` a Google Workspace account in `signup.domains` or a GitHub member of
+/// an organisation in `signup.github_orgs`, and `open` anyone.
+/// A user that an earlier sign-in created must pass the same rule again, or is refused; one an admin added is not
+/// asked. An existing user's missing name and picture are filled in from the provider, and their GitHub
+/// organisations are replaced by the ones this sign-in read, also when the sign-in is then refused.
 pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> Result<User, Refused> {
     if !v.email_verified {
         return Err(Refused::Unverified(method.name()));
     }
     let email = crate::ops::normalise_email(&v.email)?;
+    let domain_ok = method == Method::Google
+        && v.hd.as_deref().is_some_and(|hd| {
+            // hd is Google's assertion of the Workspace; the email must also be in it
+            let hd = hd.to_ascii_lowercase();
+            config.signup_domains.iter().any(|d| d.eq_ignore_ascii_case(&hd))
+                && email.strip_suffix(hd.as_str()).is_some_and(|local| local.ends_with('@'))
+        });
+    let org_ok = method == Method::Github
+        && v.github_orgs.iter().flatten().any(|org| config.signup_github_orgs.iter().any(|o| o == org));
+    // whether `signup.mode` admits this sign-in: asked of a new person, and of a user that a sign-in created
+    let passes = match config.signup_mode {
+        SignupMode::Invite => false,
+        SignupMode::Domains => domain_ok || org_ok,
+        SignupMode::Open => true,
+    };
     if let Some(user) = ops.user_by_email(&email).await? {
-        return if !user.active {
-            Err(Refused::Inactive)
-        } else if (user.name.is_none() && v.name.is_some()) || (user.picture.is_none() && v.picture.is_some()) {
+        if !user.active {
+            return Err(Refused::Inactive);
+        }
+        let stale = (user.name.is_none() && v.name.is_some())
+            || (user.picture.is_none() && v.picture.is_some())
+            || (v.github_orgs.is_some() && user.github_orgs != v.github_orgs);
+        let user = if stale {
             // fill in what the user record lacks; never overwrite what an admin set
             let v = v.clone();
             let filled = ops
@@ -107,33 +132,26 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
                     u.given_name = u.given_name.take().or(v.given_name);
                     u.family_name = u.family_name.take().or(v.family_name);
                     u.picture = u.picture.take().or(v.picture);
+                    // the provider is the only source of these, so the newest reading replaces the last
+                    u.github_orgs = v.github_orgs.or(u.github_orgs.take());
                     Ok(())
                 })
                 .await;
             match filled {
                 // `update_user` read the record from the store, and the user may have been deactivated since
                 // this instance cached them
-                Ok(current) if !current.active => Err(Refused::Inactive),
-                Ok(current) => Ok(current),
-                Err(_) => Ok(user),
+                Ok(current) if !current.active => return Err(Refused::Inactive),
+                Ok(current) => current,
+                Err(_) => user,
             }
         } else {
-            Ok(user)
+            user
         };
+        // The rule that let a sign-in create this user must hold at every later sign-in, so that leaving the
+        // organisation or the domain ends their access. A user an admin added needs no rule.
+        return if user.signed_up && !passes { Err(Refused::NotInvited(email)) } else { Ok(user) };
     }
-    let domain_ok = method == Method::Google
-        && v.hd.as_deref().is_some_and(|hd| {
-            // hd is Google's assertion of the Workspace; the email must also be in it
-            let hd = hd.to_ascii_lowercase();
-            config.signup_domains.iter().any(|d| d.eq_ignore_ascii_case(&hd))
-                && email.strip_suffix(hd.as_str()).is_some_and(|local| local.ends_with('@'))
-        });
-    let may_create = match config.signup_mode {
-        SignupMode::Invite => false,
-        SignupMode::Domains => domain_ok,
-        SignupMode::Open => true,
-    };
-    if !may_create {
+    if !passes {
         return Err(Refused::NotInvited(email));
     }
     let new = NewUser {
@@ -142,6 +160,8 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
         given_name: v.given_name.clone(),
         family_name: v.family_name.clone(),
         picture: v.picture.clone(),
+        github_orgs: v.github_orgs.clone(),
+        signed_up: true,
         active: true,
     };
     match ops.create_user(new).await {
@@ -380,7 +400,8 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
             &[
                 ("client_id", &p.client_id),
                 ("redirect_uri", &redirect_uri),
-                ("scope", "read:user user:email"),
+                // read:org is what lets `github` list the organisations, private memberships included
+                ("scope", if p.orgs { "read:user user:email read:org" } else { "read:user user:email" }),
                 ("state", &st.state),
                 ("code_challenge", &challenge),
                 ("code_challenge_method", "S256"),
@@ -579,6 +600,7 @@ async fn google(
         given_name: c.given_name,
         family_name: c.family_name,
         picture: c.picture,
+        github_orgs: None,
     })
 }
 
@@ -596,8 +618,25 @@ struct GithubUser {
     avatar_url: Option<String>,
 }
 
+/// One page of `/user/memberships/orgs`.
+#[derive(Deserialize)]
+struct GithubMembership {
+    state: String,
+    organization: GithubOrg,
+}
+
+#[derive(Deserialize)]
+struct GithubOrg {
+    login: String,
+}
+
+/// How many memberships GitHub returns in one page, and how many pages [`github`] reads before it gives up.
+const ORGS_PER_PAGE: usize = 100;
+const ORGS_PAGES: usize = 10;
+
 /// Verifies a GitHub sign-in. Exchanges the code, then reads the account's primary email from `/user/emails`,
-/// and the name and avatar from `/user`.
+/// and the name and avatar from `/user`. With `login.github.orgs`, also reads the organisations the person is
+/// an active member of from `/user/memberships/orgs`; a failure there fails the sign-in.
 async fn github(
     s: &Shared,
     p: &Provider,
@@ -631,6 +670,34 @@ async fn github(
         Ok(r) if r.status().is_success() => r.json().await.ok(),
         _ => None,
     };
+    let github_orgs = if p.orgs {
+        let mut orgs = Vec::new();
+        for page in 1..=ORGS_PAGES {
+            let memberships: Vec<GithubMembership> =
+                get(&format!("/user/memberships/orgs?state=active&per_page={ORGS_PER_PAGE}&page={page}"))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .error_for_status()
+                    .map_err(|e| e.to_string())?
+                    .json()
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let full = memberships.len() >= ORGS_PER_PAGE;
+            let active = memberships.into_iter().filter(|m| m.state == "active");
+            orgs.extend(active.map(|m| m.organization.login.to_ascii_lowercase()));
+            if !full {
+                break;
+            }
+            if page == ORGS_PAGES {
+                return Err("more organisations than nauth reads".into());
+            }
+        }
+        orgs.sort();
+        orgs.dedup();
+        Some(orgs)
+    } else {
+        None
+    };
     Ok(Verified {
         email: primary.email,
         email_verified: primary.verified,
@@ -639,6 +706,7 @@ async fn github(
         given_name: None,
         family_name: None,
         picture: user.and_then(|u| u.avatar_url),
+        github_orgs,
     })
 }
 

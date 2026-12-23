@@ -101,6 +101,8 @@ struct Claims<'a> {
     family_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     picture: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_orgs: Option<&'a [String]>,
     nauth_via: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     nauth_link: Option<&'a serde_json::Value>,
@@ -131,6 +133,8 @@ pub struct Signer {
     issuer: String,
     lifetime: Duration,
     refresh: Duration,
+    /// whether the JWT lists a user's GitHub organisations: `login.github.orgs`
+    github_orgs: bool,
     set: RwLock<KeySet>,
 }
 
@@ -181,8 +185,17 @@ impl Signer {
             issuer,
             lifetime,
             refresh,
+            github_orgs: false,
             set: RwLock::new(KeySet { keys, loaded_at: std::time::Instant::now() }),
         })
+    }
+
+    /// Sets whether the JWT has a `github_orgs` claim, for a user whose record lists their organisations. Without
+    /// this call it has none, so that turning `login.github.orgs` off also stops lists read earlier being sent.
+    #[must_use]
+    pub fn with_github_orgs(mut self, on: bool) -> Self {
+        self.github_orgs = on;
+        self
     }
 
     /// Reads every signing key from the store, newest first. With `create`, generates a key when none is active.
@@ -265,6 +278,7 @@ impl Signer {
             given_name: user.and_then(|u| u.given_name.as_deref()),
             family_name: user.and_then(|u| u.family_name.as_deref()),
             picture: user.and_then(|u| u.picture.as_deref()),
+            github_orgs: user.filter(|_| self.github_orgs).and_then(|u| u.github_orgs.as_deref()),
             nauth_via: id.via.as_str(),
             nauth_link: id.link.as_ref(),
         };

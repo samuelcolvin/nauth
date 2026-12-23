@@ -28,6 +28,10 @@ struct Person {
     wrong_nonce: bool,
     /// sign the ID token with a key id the JWKS does not list
     unknown_kid: bool,
+    /// the GitHub organisation memberships, as (login, state)
+    orgs: Vec<(String, String)>,
+    /// answer the request for the memberships with a 500
+    orgs_fail: bool,
 }
 
 #[derive(Default)]
@@ -37,6 +41,8 @@ struct IdpState {
     tokens: HashMap<String, Person>,
     /// how many times nauth fetched Google's keys
     certs_fetched: usize,
+    /// how many pages of GitHub organisation memberships nauth fetched
+    orgs_fetched: usize,
 }
 
 #[derive(Clone)]
@@ -128,7 +134,32 @@ async fn idp() -> Idp {
     async fn user() -> impl IntoResponse {
         axum::Json(json!({"login": "ada", "name": null, "avatar_url": "https://example.com/a.png"}))
     }
+    async fn orgs(
+        State((st, _)): State<S>,
+        h: axum::http::HeaderMap,
+        axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>,
+    ) -> axum::response::Response {
+        let t = h["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
+        let mut st = st.lock().unwrap();
+        st.orgs_fetched += 1;
+        let Some(p) = st.tokens.get(&t).cloned() else {
+            return axum::http::StatusCode::UNAUTHORIZED.into_response();
+        };
+        if p.orgs_fail || q.get("state").map(String::as_str) != Some("active") {
+            return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let (page, per): (usize, usize) = (q["page"].parse().unwrap(), q["per_page"].parse().unwrap());
+        let items: Vec<Value> = p
+            .orgs
+            .iter()
+            .skip((page - 1) * per)
+            .take(per)
+            .map(|(login, state)| json!({"state": state, "role": "member", "organization": {"login": login, "id": 1}}))
+            .collect();
+        axum::Json(items).into_response()
+    }
     let app = axum::Router::new()
+        .route("/github/user/memberships/orgs", get(orgs))
         .route("/google/certs", get(certs))
         .route("/token", post(token))
         .route("/github/user/emails", get(emails))
@@ -146,13 +177,18 @@ async fn site(idp: &Idp, signup: &str) -> Nauth {
 
 /// As [`site`], with `google` as further lines of `[login.google]`.
 async fn site_with(idp: &Idp, signup: &str, google: &str) -> Nauth {
+    site_full(idp, signup, google, "").await
+}
+
+/// As [`site_with`], with `github` as further lines of `[login.github]`.
+async fn site_full(idp: &Idp, signup: &str, google: &str, github: &str) -> Nauth {
     let up = upstream().await;
     let a = idp.addr;
     let extra = format!(
         "{signup}\n[login.google]\nclient_id = \"google-id\"\nauthorize_url = \"http://{a}/google/auth\"\n\
          token_url = \"http://{a}/token\"\nkeys_url = \"http://{a}/google/certs\"\n{google}\n\
          [login.github]\nclient_id = \"github-id\"\nauthorize_url = \"http://{a}/github/auth\"\n\
-         token_url = \"http://{a}/token\"\napi_url = \"http://{a}/github\"\n"
+         token_url = \"http://{a}/token\"\napi_url = \"http://{a}/github\"\n{github}\n"
     );
     let env = BTreeMap::from([
         ("NAUTH_GOOGLE_CLIENT_SECRET".to_string(), "the-secret".to_string()),
@@ -273,17 +309,157 @@ async fn domains_mode() {
     // nor GitHub, which has no such claim
     let gh = Person { email: "carl@example.com".into(), verified: true, ..Person::default() };
     assert_eq!(sign_in(&n, &idp, "github", gh, "/").await.resp.status(), 403);
-    // but GitHub signs in an existing user with the same email
-    let o = sign_in(
-        &n,
-        &idp,
-        "github",
-        Person { email: "ada@example.com".into(), verified: true, ..Person::default() },
-        "/",
-    )
-    .await;
-    assert!(o.session.is_some());
+    // The user the rule created must pass it at every sign-in: GitHub, and Google without the claim, are refused.
+    let plain = || Person { email: "ada@example.com".into(), verified: true, ..Person::default() };
+    assert_eq!(sign_in(&n, &idp, "github", plain(), "/").await.resp.status(), 403);
+    assert_eq!(sign_in(&n, &idp, "google", plain(), "/").await.resp.status(), 403);
+    assert!(sign_in(&n, &idp, "google", ada(), "/").await.session.is_some());
     assert_eq!(n.ops().list_users().await.unwrap().len(), 1);
+    // a user an admin added is asked for no rule, with either provider
+    let invited = nauth::ops::NewUser { email: "dan@other.org".into(), active: true, ..Default::default() };
+    assert!(!n.ops().create_user(invited).await.unwrap().signed_up);
+    let dan = || Person { email: "dan@other.org".into(), verified: true, ..Person::default() };
+    assert!(sign_in(&n, &idp, "github", dan(), "/").await.session.is_some());
+    assert!(sign_in(&n, &idp, "google", dan(), "/").await.session.is_some());
+    assert!(n.ops().find_user("ada@example.com").await.unwrap().signed_up);
+    n.shutdown().await;
+}
+
+/// A person on GitHub with those organisation memberships, each as (login, state).
+fn member(email: &str, orgs: &[(&str, &str)]) -> Person {
+    let orgs = orgs.iter().map(|(login, state)| ((*login).to_string(), (*state).to_string())).collect();
+    Person { email: email.into(), verified: true, orgs, ..Person::default() }
+}
+
+/// The claims of the identity JWT the upstream gets for a request with that session.
+async fn claims(n: &Nauth, session: &str) -> Value {
+    let r = client().get(n.url("/x")).header("cookie", format!("__Host-nauth={session}")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().await.unwrap();
+    let jwt = echo["headers"]["nauth-jwt-assertion"][0].as_str().unwrap().to_string();
+    serde_json::from_slice(&B64.decode(jwt.split('.').nth(1).unwrap()).unwrap()).unwrap()
+}
+
+/// With `login.github.orgs`, a GitHub sign-in asks for `read:org`, reads the person's active memberships, keeps
+/// them on the user and lists them in the identity JWT. A member of an organisation in `signup.github_orgs` gets
+/// a user.
+#[tokio::test]
+async fn github_orgs() {
+    let idp = idp().await;
+    let signup = "[signup]\nmode = \"domains\"\ngithub_orgs = [\"Pydantic\"]\n";
+    let n = site_full(&idp, signup, "", "orgs = true\n").await;
+    let r = client().get(n.url("/auth/login/github?next=%2F")).send().await.unwrap();
+    assert_eq!(query(r.headers()["location"].to_str().unwrap())["scope"], "read:user user:email read:org");
+
+    // a member is created, whatever the case of the name, and the organisations are sorted
+    let ada = member("ada@example.com", &[("zed", "active"), ("PYDANTIC", "active"), ("waiting", "pending")]);
+    let o = sign_in(&n, &idp, "github", ada, "/").await;
+    let session = o.session.expect("a member is admitted");
+    let orgs = |email: &'static str| {
+        let ops = n.ops();
+        async move { ops.find_user(email).await.unwrap().github_orgs }
+    };
+    assert_eq!(orgs("ada@example.com").await, Some(vec!["pydantic".to_string(), "zed".to_string()]));
+    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["pydantic", "zed"]));
+
+    // no membership, another organisation, an invitation not yet accepted, and a name that only starts the same
+    for (email, memberships) in [
+        ("none@example.com", &[][..]),
+        ("other@example.com", &[("zed", "active")]),
+        ("pending@example.com", &[("pydantic", "pending")]),
+        ("prefix@example.com", &[("pydantic-labs", "active"), ("pydanti", "active")]),
+    ] {
+        let o = sign_in(&n, &idp, "github", member(email, memberships), "/").await;
+        assert_eq!(o.resp.status(), 403, "{email}");
+        assert!(o.session.is_none());
+    }
+    // Google says nothing about GitHub organisations
+    let via_google = member("carl@example.com", &[("pydantic", "active")]);
+    assert_eq!(sign_in(&n, &idp, "google", via_google, "/").await.resp.status(), 403);
+    // when the memberships cannot be read, nobody signs in, not even an existing user
+    let failing = Person { orgs_fail: true, ..member("ada@example.com", &[("pydantic", "active")]) };
+    let o = sign_in(&n, &idp, "github", failing, "/").await;
+    assert!(o.session.is_none() && o.resp.status() != 302);
+    assert_eq!(n.ops().list_users().await.unwrap().len(), 1);
+
+    // The user stays a member to keep signing in, and each sign-in replaces what the record lists.
+    let both = member("ada@example.com", &[("pydantic", "active"), ("alpha", "active")]);
+    let session = sign_in(&n, &idp, "github", both, "/").await.session.expect("still a member");
+    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["alpha", "pydantic"]));
+    // After leaving, the sign-in is refused. The record and the JWT of the session they still hold say so.
+    let o = sign_in(&n, &idp, "github", member("ada@example.com", &[("zed", "active")]), "/").await;
+    assert_eq!(o.resp.status(), 403);
+    assert!(o.session.is_none());
+    assert_eq!(orgs("ada@example.com").await, Some(vec!["zed".to_string()]));
+    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["zed"]));
+    // a Google sign-in reads no organisation, so it does not pass the rule either, and leaves the list as it is
+    let google = Person { email: "ada@example.com".into(), verified: true, ..Person::default() };
+    assert_eq!(sign_in(&n, &idp, "google", google, "/").await.resp.status(), 403);
+    assert_eq!(orgs("ada@example.com").await, Some(vec!["zed".to_string()]));
+    // a user an admin added signs in as a member of nothing, and their organisations are still recorded
+    let invited = nauth::ops::NewUser { email: "dan@example.com".into(), active: true, ..Default::default() };
+    n.ops().create_user(invited).await.unwrap();
+    let o = sign_in(&n, &idp, "github", member("dan@example.com", &[]), "/").await;
+    assert_eq!(claims(&n, &o.session.expect("an invited user")).await["github_orgs"], json!([]));
+    n.shutdown().await;
+}
+
+/// The memberships come 100 to a page. nauth reads every page up to the tenth, and refuses a person with more.
+#[tokio::test]
+async fn github_orgs_pages() {
+    let idp = idp().await;
+    let signup = "[signup]\nmode = \"domains\"\ngithub_orgs = [\"last\"]\n";
+    let n = site_full(&idp, signup, "", "orgs = true\n").await;
+    let many = |count: usize| {
+        let mut orgs: Vec<(String, String)> = (0..count - 1).map(|i| (format!("org-{i}"), "active".into())).collect();
+        orgs.push(("last".into(), "active".into()));
+        orgs
+    };
+    let fetched = || idp.state.lock().unwrap().orgs_fetched;
+    for (email, count, pages, admitted) in [
+        ("a@example.com", 99, 1, true),
+        ("b@example.com", 100, 2, true),
+        ("c@example.com", 150, 2, true),
+        ("d@example.com", 999, 10, true),
+        ("e@example.com", 1000, 10, false),
+    ] {
+        let before = fetched();
+        let person = Person { email: email.into(), verified: true, orgs: many(count), ..Person::default() };
+        let o = sign_in(&n, &idp, "github", person, "/").await;
+        assert_eq!(o.session.is_some(), admitted, "{count}");
+        assert_eq!(fetched() - before, pages, "{count}");
+        if admitted {
+            assert_eq!(n.ops().find_user(email).await.unwrap().github_orgs.unwrap().len(), count);
+        }
+    }
+    n.shutdown().await;
+}
+
+/// Without `login.github.orgs`, nauth asks GitHub for no organisation, keeps none, and sends the application
+/// none, not even a list that a user's record holds from when the setting was on.
+#[tokio::test]
+async fn github_orgs_off() {
+    let idp = idp().await;
+    let n = site(&idp, "[signup]\nmode = \"open\"\n").await;
+    let r = client().get(n.url("/auth/login/github?next=%2F")).send().await.unwrap();
+    assert_eq!(query(r.headers()["location"].to_str().unwrap())["scope"], "read:user user:email");
+    let o = sign_in(&n, &idp, "github", member("ada@example.com", &[("pydantic", "active")]), "/").await;
+    let session = o.session.unwrap();
+    assert_eq!(idp.state.lock().unwrap().orgs_fetched, 0);
+    assert_eq!(n.ops().find_user("ada@example.com").await.unwrap().github_orgs, None);
+    assert!(claims(&n, &session).await.get("github_orgs").is_none());
+
+    let new = nauth::ops::NewUser {
+        email: "bob@example.com".into(),
+        github_orgs: Some(vec!["pydantic".into()]),
+        active: true,
+        ..Default::default()
+    };
+    n.ops().create_user(new).await.unwrap();
+    let o = sign_in(&n, &idp, "github", member("bob@example.com", &[]), "/").await;
+    let c = claims(&n, &o.session.unwrap()).await;
+    assert_eq!(c["email"], "bob@example.com");
+    assert!(c.get("github_orgs").is_none(), "{c}");
     n.shutdown().await;
 }
 
@@ -748,6 +924,52 @@ async fn sign_in_fills_in_only_what_is_missing() {
     assert_eq!(sign_in(&n, &idp, "google", ada(), "/").await.resp.status(), 302);
     assert_eq!(n.ops().user(&u.id).await.unwrap().unwrap().name.as_deref(), Some("Countess"));
     n.shutdown().await;
+}
+
+/// A user that a sign-in created is asked the rule of the `signup.mode` in force at each sign-in, so changing the
+/// mode changes who of them may sign in. A user an admin added is never asked.
+#[tokio::test]
+async fn signed_up_user_must_pass_the_current_rule() {
+    use nauth::login::{Method, Refused, Verified, admit};
+    let config = |signup: &str| {
+        let text = format!("[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n{signup}");
+        let env = nauth::config::Env::from_map(BTreeMap::from([("NAUTH_GOOGLE_CLIENT_SECRET".into(), "s".into())]));
+        nauth::config::Config::parse(&text, std::path::Path::new("nauth.toml"), &env).unwrap()
+    };
+    let open = config("[signup]\nmode = \"open\"\n");
+    let invite = config("");
+    let domains = config("[signup]\nmode = \"domains\"\ndomains = [\"example.com\"]\n");
+    let ops =
+        nauth::ops::Ops::new(nauth::store::Store::memory(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+    let person = |email: &str, hd: Option<&str>| Verified {
+        email: email.into(),
+        email_verified: true,
+        hd: hd.map(str::to_string),
+        ..Verified::default()
+    };
+    let (ada, bob) = (person("ada@example.com", Some("example.com")), person("bob@gmail.com", None));
+    for v in [&ada, &bob] {
+        assert!(admit(&ops, &open, Method::Google, v).await.unwrap().signed_up);
+    }
+    let added = nauth::ops::NewUser { email: "carl@gmail.com".into(), active: true, ..Default::default() };
+    ops.create_user(added).await.unwrap();
+    let carl = person("carl@gmail.com", None);
+    let admitted = |r: Result<nauth::model::User, Refused>| match r {
+        Ok(_) => true,
+        Err(Refused::NotInvited(_)) => false,
+        Err(e) => panic!("{e:?}"),
+    };
+    for (name, config, want) in
+        [("open", &open, [true, true]), ("invite", &invite, [false, false]), ("domains", &domains, [true, false])]
+    {
+        assert_eq!(admitted(admit(&ops, config, Method::Google, &ada).await), want[0], "{name}");
+        assert_eq!(admitted(admit(&ops, config, Method::Google, &bob).await), want[1], "{name}");
+        assert!(admitted(admit(&ops, config, Method::Google, &carl).await), "{name}");
+        // GitHub has no Workspace claim, so only the open mode lets it sign these users in
+        assert_eq!(admitted(admit(&ops, config, Method::Github, &ada).await), name == "open", "{name}");
+    }
+    // a refusal deactivates nobody
+    assert!(ops.list_users().await.unwrap().iter().all(|u| u.active));
 }
 
 /// An instance remembers an address it found unknown for 5 seconds. A user added elsewhere in that time is found

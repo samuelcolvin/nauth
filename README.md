@@ -87,6 +87,8 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 - `sub` is the user's id, which stays the same when their email changes.
   For a client-credentials token `sub` is the client id and there are no person claims.
 - `nauth_via` is `session`, `token`, `oauth` or `link`. `nauth_link` holds a temporary link's JSON.
+- `github_orgs` is there only with `orgs = true` in `[login.github]`, for a user who has signed in with GitHub
+  since: the names, in lower case, of the organisations they belonged to at their last GitHub sign-in.
 - The JWT lasts 60 seconds. On a public path with no credential the header is absent.
 
 The application must verify the JWT: RS256 only, the key from `https://<site>/.well-known/jwks.json` matching the
@@ -178,7 +180,17 @@ nauth rechecks the credential once a minute on connections that stay open, and c
 
 - `invite`: only users that already exist (`nauth users add`).
 - `domains`: as `invite`, and a Google sign-in whose Workspace domain (`hd`) is in `signup.domains` creates the user.
+  So does a GitHub sign-in by a member of an organisation in `signup.github_orgs`.
+  At least one of the two lists must be set.
 - `open`: any verified email creates a user.
+
+A user that a sign-in created must pass the rule again at every sign-in, with the `signup` settings then in force.
+So a person who leaves the organisation or the Workspace domain is refused the next time they sign in, as is every
+such user once `mode` is `invite`.
+A user added with `nauth users add` or the admin API is never asked.
+A refusal ends nothing the person already holds: their sessions and tokens last until they expire, and
+`nauth users deactivate` revokes them at once.
+Users made before nauth recorded how a user was created count as added by an admin.
 
 Both methods sign in the user with that email, and only verified emails count.
 The user is matched by email alone, not by Google or GitHub account, so whoever controls a verified address at either
@@ -188,6 +200,16 @@ With `select_account = false` in `[login.google]`, Google asks nothing of a pers
 the browser and has signed in to the site before.
 The chooser is how a person who was refused picks another account, and how sign-out on a shared computer stops the
 next click from signing the same person in.
+With `orgs = true` in `[login.github]`, which is off by default, nauth asks GitHub for the `read:org` scope and
+reads the organisations the person is an active member of at every GitHub sign-in.
+It keeps their names in lower case on the user, and the identity JWT lists them as `github_orgs`.
+`signup.github_orgs` needs this setting.
+The list is as old as the person's last GitHub sign-in: someone who leaves an organisation keeps the old list
+until they sign in again.
+A sign-in fails when GitHub does not return the organisations, or returns 1000 or more.
+GitHub lists an organisation that restricts OAuth apps only once an owner has approved the app, so its members
+are refused until then.
+
 Sessions last 30 days by default and end at `POST /auth/logout`, sent from one of the site's own pages.
 nauth answers that request with a redirect to the sign-in page, which says that the person has signed out.
 
@@ -216,8 +238,8 @@ For GitHub:
    `https://<site>/auth/login/github/callback`.
 3. Register the app, then choose "Generate a new client secret". GitHub shows the secret once.
 
-Create an OAuth App and not a GitHub App: nauth requests the scopes `read:user user:email`, and a GitHub App
-ignores scopes.
+Create an OAuth App and not a GitHub App: nauth requests the scopes `read:user user:email`, and `read:org` with
+`orgs = true`, and a GitHub App ignores scopes.
 
 Both providers accept `http://localhost` in a redirect URI, for a site that runs on your own machine.
 A GitHub OAuth App has one callback URL, so each site needs its own app; a Google client can list several
@@ -411,7 +433,7 @@ A relative directory in `--store`, such as `file://data`, is under the working d
 The commands other than `serve` do not see `serve`'s `--port` or `--listen`, so after `serve --port 9000` with no
 `site.url`, give `links create` the `--site-url` for its link to have the right port.
 
-Secrets come from `NAUTH_*` environment variables, or from `--env-file`, which may hold only `NAUTH_*` keys.
+Secrets come from `NAUTH_*` environment variables, or from `--env-file` (`-e`), which may hold only `NAUTH_*` keys.
 The env file has `KEY=value` lines and `#` comments.
 A value may be in single quotes, taken as written, or double quotes, with `\n`, `\"` and `\\` escapes.
 Nothing is expanded, so a `$` in a secret is read as written.
@@ -424,6 +446,21 @@ The variables:
 | `NAUTH_GOOGLE_CLIENT_SECRET` | Google sign-in                                                 |
 | `NAUTH_GITHUB_CLIENT_SECRET` | GitHub sign-in                                                 |
 | `NAUTH_LOGFIRE_TOKEN`        | sending nauth's traces to Logfire                              |
+
+`nauth.toml` can hold each of these secrets, for a deployment that cannot set variables.
+Avoid it where you can: the file is committed, copied and read more easily than a variable, and the other
+settings in it are not secret.
+A variable replaces the file's value, and `serve` and `check` warn about each secret they took from the file.
+
+| In `nauth.toml`                            | In place of                  |
+| ------------------------------------------ | ---------------------------- |
+| `secret`, before the first table           | `NAUTH_SECRET`               |
+| `[store.options]`, such as `access_key_id` | `NAUTH_STORE_*`              |
+| `client_secret` in `[login.google]`        | `NAUTH_GOOGLE_CLIENT_SECRET` |
+| `client_secret` in `[login.github]`        | `NAUTH_GITHUB_CLIENT_SECRET` |
+| `token` in `[logfire]`                     | `NAUTH_LOGFIRE_TOKEN`        |
+
+An error about `nauth.toml` gives the number of the line and not its text, because the line may hold a secret.
 
 No `NAUTH_*` variable reaches a process nauth runs.
 Traces also go to any OpenTelemetry collector set in `[otel]` or `OTEL_EXPORTER_OTLP_ENDPOINT`.

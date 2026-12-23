@@ -38,7 +38,7 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "URL")]
     pub store: Option<String>,
     /// A .env file of NAUTH_* variables, read into nauth's configuration (not its environment)
-    #[arg(long, global = true)]
+    #[arg(long, short, global = true)]
     pub env_file: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
@@ -316,10 +316,12 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::Serve(a) => {
             show_setup(&source, &config, a.show_all);
+            warn_of_file_secrets(&config);
             serve(config).await
         }
         Command::Check(a) => {
             show_setup(&source, &config, a.show_all);
+            warn_of_file_secrets(&config);
             let telemetry = crate::telemetry::init(&config).map_err(other)?;
             let result = check(&config).instrument(tracing::info_span!("nauth check")).await;
             telemetry.shutdown();
@@ -479,6 +481,25 @@ fn warning(message: &str) {
     tracing::warn!("{message}");
     let line = format!("warning: {message}");
     err(&if colour() { format!("\x1b[1;33m{line}\x1b[0m") } else { line });
+}
+
+/// What `serve` and `check` say when the configuration file supplied secrets, or `None` when it supplied none.
+/// It names the settings and never their values.
+fn file_secrets_warning(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| {
+        format!(
+            "the configuration file holds secrets ({}); a file is committed, copied and read more easily than a \
+             variable, so set the NAUTH_* variables instead",
+            names.join(", ")
+        )
+    })
+}
+
+/// Warns when the configuration file supplied secrets: see [`file_secrets_warning`].
+fn warn_of_file_secrets(config: &Config) {
+    if let Some(message) = file_secrets_warning(config.file_secrets()) {
+        warning(&message);
+    }
 }
 
 /// Whether the store is one that needs credentials: any but a directory or memory.
@@ -839,7 +860,8 @@ async fn launch(
             config.lifetimes.cache,
         )
         .await
-        .map_err(other)?,
+        .map_err(other)?
+        .with_github_orgs(config.github.as_ref().is_some_and(|p| p.orgs)),
     );
     let auth = Arc::new(Auth { ops: Ops::new(store, secrets), signer });
     tokio::spawn(crate::sweep::run(auth.ops.clone(), stop.clone()));
@@ -983,6 +1005,33 @@ mod tests {
         ] {
             assert_eq!(store_needs_credentials(url), needs, "{url}");
         }
+    }
+
+    /// `-e` is `--env-file`, before or after the command.
+    #[test]
+    fn env_file_short_flag() {
+        for args in [
+            &["nauth", "-e", "x.env", "check"][..],
+            &["nauth", "check", "-e", "x.env"],
+            &["nauth", "--env-file", "x.env", "check"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(cli.env_file.as_deref(), Some(std::path::Path::new("x.env")), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["nauth", "check"]).unwrap().env_file.is_none());
+    }
+
+    /// The warning about secrets in the file names each of them, and there is none without one.
+    #[test]
+    fn file_secrets_warning_text() {
+        assert_eq!(file_secrets_warning(&[]), None);
+        let names = ["secret".to_string(), "login.github.client_secret".to_string()];
+        let text = file_secrets_warning(&names).unwrap();
+        assert!(
+            text.starts_with("the configuration file holds secrets (secret, login.github.client_secret); "),
+            "{text}"
+        );
+        assert!(text.ends_with("set the NAUTH_* variables instead"), "{text}");
     }
 
     #[test]
