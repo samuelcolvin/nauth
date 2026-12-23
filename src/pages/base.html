@@ -13,6 +13,6 @@
   {% if logo %}<img class="logo" src="{{ logo }}" alt="{{ site_name }}">{% endif %}
   {% block content %}{% endblock %}
 </main>
-<footer><a href="https://github.com/samuelcolvin/nauth" target="_blank" rel="noopener">Secured by nauth</a></footer>
-</body>
+{% if secured_by %}<footer><a href="https://github.com/samuelcolvin/nauth" target="_blank" rel="noopener">Secured by nauth</a></footer>
+{% endif %}</body>
 </html>

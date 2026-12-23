@@ -382,6 +382,7 @@ accent = "#4f46e5"                      # the focus ring and notices; the pages 
 theme = "auto"                          # "light", "dark", or "auto" to follow the browser's setting
 # logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, no logo is shown
 # favicon = "https://example.com/favicon.png" # a URL nauth fetches once at start, or a public path; see below
+# secured_by = false                    # removes the "Secured by nauth" link at the foot of nauth's pages
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 
 [paths]                                 # the defaults
@@ -406,7 +407,8 @@ It must be under one of `site.public_paths`, because the sign-in page is shown t
 Use a path for an icon from the application itself, which is not running yet when nauth fetches a URL.
 The application's own pages are not changed: `/favicon.ico` still goes to the application.
 A template in `pages.dir` gets the favicon's address as `{{ favicon }}`, `paths.static` as `{{ static_path }}`,
-`paths.login` as `{{ login_path }}` and the OAuth prefix as `{{ oauth_path }}`.
+`paths.login` as `{{ login_path }}`, the OAuth prefix as `{{ oauth_path }}` and `pages.secured_by` as
+`{{ secured_by }}`.
 The only other endpoints are under `/.well-known/`, and those are fixed: `jwks.json` and the two OAuth discovery
 documents.
 
