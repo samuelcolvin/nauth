@@ -133,7 +133,7 @@ pub struct Signer {
     issuer: String,
     lifetime: Duration,
     refresh: Duration,
-    /// whether the JWT lists a user's GitHub organisations: `login.github.orgs`
+    /// whether the JWT lists a user's GitHub organisations: `login.github.read_org`
     github_orgs: bool,
     set: RwLock<KeySet>,
 }
@@ -191,7 +191,7 @@ impl Signer {
     }
 
     /// Sets whether the JWT has a `github_orgs` claim, for a user whose record lists their organisations. Without
-    /// this call it has none, so that turning `login.github.orgs` off also stops lists read earlier being sent.
+    /// this call it has none, so that turning `login.github.read_org` off also stops lists read earlier being sent.
     #[must_use]
     pub fn with_github_orgs(mut self, on: bool) -> Self {
         self.github_orgs = on;

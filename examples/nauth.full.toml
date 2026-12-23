@@ -1,86 +1,138 @@
-# Every setting nauth reads, each at its default or, where the default suits only one machine or there is none,
-# an example value.
-# examples/nauth.toml is the short one the README's quick start runs.
+# Every setting nauth reads, with it's default value or a reasonable default value.
 #
-# Secrets are not in this file. They come from NAUTH_* variables, in the environment or in --env-file:
-#   NAUTH_SECRET                  always
-#   NAUTH_GOOGLE_CLIENT_SECRET    with [login.google]
-#   NAUTH_GITHUB_CLIENT_SECRET    with [login.github]
-#   NAUTH_STORE_*                 the store's credentials, such as NAUTH_STORE_ACCESS_KEY_ID
-#   NAUTH_LOGFIRE_TOKEN           to send traces to Logfire
-# The file can hold each of them, in the commented lines marked "a secret" below, for a deployment that cannot set
-# variables. Avoid it where you can: nauth warns about each secret it takes from the file, and a variable replaces it.
+# In production leave secrets out and set the NAUTH_* variable that the warning names, in the environment or in
+# `env_file`
 
-# secret = "..."                        # a secret, in place of NAUTH_SECRET
+# a file of NAUTH_* variables, relative to this file, which must exist when it is named here,
+# --env-file (-e) replaces it; default value `.env.nauth`
+env_file = ".env.nauth"
+
+# every key nauth uses is derived from this secret. It MUST be kept secret; unset by default
+# WARNING: not recommended here in production, instead put NAUTH_SECRET in .env.nauth or set that environment variable
+secret = "replace-with-the-output-of-nauth-secret"
 
 [site]
-url = "https://app.example.com"         # the scheme and host of every URL nauth builds; default http://localhost:<port>
-listen = "0.0.0.0:8080"                 # the address nauth binds; PORT, when set, replaces its port
-# port = 8080                           # in place of listen: this port on every address (0.0.0.0)
-public_paths = ["/public/", "/healthz"] # forwarded with no sign-in; the default is none
+# the public address of the site; default value `http://localhost:<port>`
+url = "https://app.example.com"
+# the address nauth binds to; default value `0.0.0.0:8080`
+listen = "0.0.0.0:8080"
+# in place of `listen`, if set the listen address is `0.0.0.0:<port>`; unset by default
+port = 8080
+# forwarded with no sign-in; default value `[]`
+public_paths = ["/public/", "/healthz"]
 
-[upstream]                              # or leave this out and run: nauth serve -- uv run server.py
-command = ["uv", "run", "server.py"]    # a program nauth runs, which listens on $PORT
-processes = 1                           # how many copies of the command to run, from 1 to 256
-# url = "http://127.0.0.1:9000"         # in place of command: an application that is already running
+# leave the table out to give the upstream on the command line: nauth serve -- uv run server.py
+[upstream]
+# a program nauth runs, which listens on $PORT; unset by default
+command = ["uv", "run", "server.py"]
+# how many copies of the command to run, from 1 to 256; default value `1`
+processes = 1
+# in place of `command`, which nauth refuses beside it: an application that is already running; unset by default
+url = "http://127.0.0.1:9000"
 
 [store]
-url = "s3://my-bucket/nauth"            # also gs://, az:// or file:///var/lib/nauth; default file://nauth-store
-# options = { access_key_id = "...", secret_access_key = "..." } # secrets, in place of NAUTH_STORE_*
+# also gs://, az:// or file:///var/lib/nauth; default value `file://nauth-store`
+url = "s3://my-bucket/nauth"
+# the other keys are the settings of that kind of store; this one is also NAUTH_STORE_REGION; unset by default
+region = "eu-west-1"
+# also NAUTH_STORE_ACCESS_KEY_ID; unset by default
+access_key_id = "AKIAEXAMPLE"
+# the secret of that access key; unset by default
+# WARNING: not recommended here in production, instead put NAUTH_STORE_SECRET_ACCESS_KEY in .env.nauth or set that environment variable
+secret_access_key = "replace-with-the-secret-access-key"
 
 [signup]
-mode = "domains"                        # who gets a user at first sign-in: "invite" (the default), "domains" or "open"
-domains = ["example.com"]               # only with mode = "domains": the Google Workspace domains that may join
-# github_orgs = ["example"]             # only with mode = "domains": the GitHub organisations whose members may join
+# who gets a user at first sign-in: "invite", "domains" or "open"; default value `invite`
+mode = "domains"
+# only with mode = "domains": the Google Workspace domains that may join; default value `[]`
+domains = ["example.com"]
+# only with mode = "domains": the GitHub organisations whose members may join; default value `[]`
+github_orgs = ["example"]
 
-[login.google]                          # leave the table out to turn Google sign-in off
+# leave the table out to turn Google sign-in off
+[login.google]
+# the OAuth client's ID, which this table needs; unset by default
 client_id = "1234.apps.googleusercontent.com"
-select_account = true                   # show Google's account chooser at every sign-in; false lets Google skip it
-# client_secret = "..."                 # a secret, in place of NAUTH_GOOGLE_CLIENT_SECRET
+# show Google's account chooser at every sign-in; false lets Google skip it; default value `true`
+select_account = true
+# the OAuth client's secret, which this table needs; unset by default
+# WARNING: not recommended here in production, instead put NAUTH_GOOGLE_CLIENT_SECRET in .env.nauth or set that environment variable
+client_secret = "replace-with-the-google-client-secret"
 
-[login.github]                          # leave the table out to turn GitHub sign-in off
+# leave the table out to turn GitHub sign-in off
+[login.github]
+# the OAuth client's ID, which this table needs; unset by default
 client_id = "Iv1.0123456789abcdef"
-orgs = false                            # true reads the person's organisations at every sign-in, with read:org
-# client_secret = "..."                 # a secret, in place of NAUTH_GITHUB_CLIENT_SECRET
+# read the person's organisations at every sign-in, with the read:org scope; default value `false`
+read_org = true
+# the OAuth client's secret, which this table needs; unset by default
+# WARNING: not recommended here in production, instead put NAUTH_GITHUB_CLIENT_SECRET in .env.nauth or set that environment variable
+client_secret = "replace-with-the-github-client-secret"
 
 [lifetimes]
-session = "30d"                         # a browser session
-access_token = "1h"                     # an OAuth access token
-refresh_token = "30d"                   # an OAuth refresh token
-identity_jwt = "60s"                    # the JWT sent to the application; at most 1h
-cache = "30s"                           # how long a change takes to reach other instances; "0s" turns it off
-link_max = "7d"                         # the longest a temporary link may last
+# a browser session; default value `30d`
+session = "30d"
+# an OAuth access token; default value `1h`
+access_token = "1h"
+# an OAuth refresh token; default value `30d`
+refresh_token = "30d"
+# the JWT sent to the application; at most 1h; default value `60s`
+identity_jwt = "60s"
+# how long a change takes to reach other instances; "0s" turns it off; default value `30s`
+cache = "30s"
+# the longest a temporary link may last; default value `7d`
+link_max = "7d"
 
-[tracing]
-incoming_traceparent = "ignore"         # "respect" continues the trace of a request's traceparent header
-
-[logfire]
-# token = "..."                         # a secret, in place of NAUTH_LOGFIRE_TOKEN
-
-[otel]                                  # leave the table out to export nothing over OTLP
-endpoint = "http://127.0.0.1:4318"      # an OTLP/HTTP collector
-headers = { Authorization = "Bearer ..." } # sent with every export; the default is none
+# where nauth's traces go; leave the table out to export nothing
+[otel]
+# sent to the endpoint as the bearer token; with no endpoint, traces go to the Logfire region it names; unset by default
+# WARNING: not recommended here in production, instead put NAUTH_LOGFIRE_TOKEN in .env.nauth or set that environment variable
+logfire_token = "replace-with-the-logfire-write-token"
+# an OTLP/HTTP collector, without /v1/traces; OTEL_EXPORTER_OTLP_ENDPOINT replaces it; unset by default
+endpoint = "https://logfire-us.pydantic.dev"
+# sent with every export; OTEL_EXPORTER_OTLP_HEADERS replaces a header of the same name; default value `{}`
+headers = { X-Tenant = "example" }
+# "respect" continues the trace of a request's traceparent header; default value `ignore`
+incoming_traceparent = "ignore"
 
 [pages]
-name = "Example"                        # shown on nauth's pages; the default is the site's host
-heading = "Sign in to Example"          # the first line of the sign-in page; the default is "Sign in to" and the name
-subheading = "Use your work account."   # the line under the heading; the default is none
-accent = "#4f46e5"                      # the focus ring and notices
-theme = "auto"                          # "light", "dark", or "auto" (the default) to follow the browser's setting
-logo = "https://example.com/logo.svg"   # shown above the heading; the default is no logo
-favicon = "https://example.com/favicon.png" # fetched at start and served under paths.static, or a public path
-dir = "./pages"                         # templates here replace the built-in ones of the same name
+# shown on nauth's pages; default value is the site's host
+name = "Example"
+# the first line of the sign-in page; default value `Sign in to <name>`
+heading = "Sign in to Example"
+# the line under the heading; unset by default
+subheading = "Use your work account."
+# the focus ring and notices; default value `#4f46e5`
+accent = "#4f46e5"
+# "light", "dark", or "auto" to follow the browser's setting; default value `auto`
+theme = "auto"
+# shown above the heading; unset by default
+logo = "https://example.com/logo.svg"
+# fetched at start and served under paths.static, or a public path; unset by default
+favicon = "https://example.com/favicon.png"
+# templates here replace the built-in ones of the same name; unset by default
+dir = "./pages"
 
 [limits]
-header_bytes = 32768                    # the largest request line and headers
-header_timeout = "10s"                  # how long a client has to send its headers
-idle_timeout = "60s"                    # how long a connection may sit idle
-upstream_timeout = "60s"                # how long the upstream has to start its response
-concurrency = 1000                      # requests in flight at once
-registered_clients = 10000              # OAuth clients that may register themselves
+# the largest request line and headers; default value `32768`
+header_bytes = 32768
+# how long a client has to send its headers; default value `10s`
+header_timeout = "10s"
+# how long a connection may sit idle; default value `60s`
+idle_timeout = "60s"
+# how long the upstream has to start its response; default value `60s`
+upstream_timeout = "60s"
+# requests in flight at once; default value `1000`
+concurrency = 1000
+# OAuth clients that may register themselves; default value `10000`
+registered_clients = 10000
 
 [paths]
-login = "/auth/login"                   # the sign-in page; the provider callbacks and OAuth endpoints are under it
-admin = "/auth/admin"                   # the prefix of the admin API
-logout = "/auth/logout"                 # POST here ends the session
-static = "/auth/static"                 # the prefix of the stylesheet of nauth's pages
+# the sign-in page; the provider callbacks and OAuth endpoints are under it; default value `/auth/login`
+login = "/auth/login"
+# the prefix of the admin API; default value `/auth/admin`
+admin = "/auth/admin"
+# POST here ends the session; default value `/auth/logout`
+logout = "/auth/logout"
+# the prefix of the stylesheet of nauth's pages; default value `/auth/static`
+static = "/auth/static"

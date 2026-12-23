@@ -401,7 +401,7 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
                 ("client_id", &p.client_id),
                 ("redirect_uri", &redirect_uri),
                 // read:org is what lets `github` list the organisations, private memberships included
-                ("scope", if p.orgs { "read:user user:email read:org" } else { "read:user user:email" }),
+                ("scope", if p.read_org { "read:user user:email read:org" } else { "read:user user:email" }),
                 ("state", &st.state),
                 ("code_challenge", &challenge),
                 ("code_challenge_method", "S256"),
@@ -635,7 +635,7 @@ const ORGS_PER_PAGE: usize = 100;
 const ORGS_PAGES: usize = 10;
 
 /// Verifies a GitHub sign-in. Exchanges the code, then reads the account's primary email from `/user/emails`,
-/// and the name and avatar from `/user`. With `login.github.orgs`, also reads the organisations the person is
+/// and the name and avatar from `/user`. With `login.github.read_org`, also reads the organisations the person is
 /// an active member of from `/user/memberships/orgs`; a failure there fails the sign-in.
 async fn github(
     s: &Shared,
@@ -670,7 +670,7 @@ async fn github(
         Ok(r) if r.status().is_success() => r.json().await.ok(),
         _ => None,
     };
-    let github_orgs = if p.orgs {
+    let github_orgs = if p.read_org {
         let mut orgs = Vec::new();
         for page in 1..=ORGS_PAGES {
             let memberships: Vec<GithubMembership> =

@@ -87,7 +87,7 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 - `sub` is the user's id, which stays the same when their email changes.
   For a client-credentials token `sub` is the client id and there are no person claims.
 - `nauth_via` is `session`, `token`, `oauth` or `link`. `nauth_link` holds a temporary link's JSON.
-- `github_orgs` is there only with `orgs = true` in `[login.github]`, for a user who has signed in with GitHub
+- `github_orgs` is there only with `read_org = true` in `[login.github]`, for a user who has signed in with GitHub
   since: the names, in lower case, of the organisations they belonged to at their last GitHub sign-in.
 - The JWT lasts 60 seconds. On a public path with no credential the header is absent.
 
@@ -200,7 +200,7 @@ With `select_account = false` in `[login.google]`, Google asks nothing of a pers
 the browser and has signed in to the site before.
 The chooser is how a person who was refused picks another account, and how sign-out on a shared computer stops the
 next click from signing the same person in.
-With `orgs = true` in `[login.github]`, which is off by default, nauth asks GitHub for the `read:org` scope and
+With `read_org = true` in `[login.github]`, which is off by default, nauth asks GitHub for the `read:org` scope and
 reads the organisations the person is an active member of at every GitHub sign-in.
 It keeps their names in lower case on the user, and the identity JWT lists them as `github_orgs`.
 `signup.github_orgs` needs this setting.
@@ -239,7 +239,7 @@ For GitHub:
 3. Register the app, then choose "Generate a new client secret". GitHub shows the secret once.
 
 Create an OAuth App and not a GitHub App: nauth requests the scopes `read:user user:email`, and `read:org` with
-`orgs = true`, and a GitHub App ignores scopes.
+`read_org = true`, and a GitHub App ignores scopes.
 
 Both providers accept `http://localhost` in a redirect URI, for a site that runs on your own machine.
 A GitHub OAuth App has one callback URL, so each site needs its own app; a Google client can list several
@@ -317,7 +317,8 @@ nauth removes the parameter before forwarding, and its responses carry `Referrer
 
 Settings go in `nauth.toml`, which holds no secret and can be committed.
 The file is optional: see [Running without a file](#running-without-a-file).
-[`examples/nauth.full.toml`](examples/nauth.full.toml) has every setting with a comment on each.
+[`examples/nauth.full.toml`](examples/nauth.full.toml) has every setting with a comment on each, and every secret under
+a warning.
 The main ones:
 
 ```toml
@@ -433,7 +434,13 @@ A relative directory in `--store`, such as `file://data`, is under the working d
 The commands other than `serve` do not see `serve`'s `--port` or `--listen`, so after `serve --port 9000` with no
 `site.url`, give `links create` the `--site-url` for its link to have the right port.
 
-Secrets come from `NAUTH_*` environment variables, or from `--env-file` (`-e`), which may hold only `NAUTH_*` keys.
+Secrets come from `NAUTH_*` environment variables, or from an env file, which may hold only `NAUTH_*` keys.
+`--env-file` (`-e`) names the env file, or `env_file` at the top of `nauth.toml`, where a relative path is relative to
+`nauth.toml`.
+With neither, nauth reads `.env.nauth` beside `nauth.toml`, or in the working directory when there is no `nauth.toml`,
+if that file is there.
+An env file that is named must exist.
+A variable in the environment replaces the same variable in the env file.
 The env file has `KEY=value` lines and `#` comments.
 A value may be in single quotes, taken as written, or double quotes, with `\n`, `\"` and `\\` escapes.
 Nothing is expanded, so a `$` in a secret is read as written.
@@ -445,25 +452,58 @@ The variables:
 | `NAUTH_STORE_*`              | the store's credentials, e.g. `NAUTH_STORE_ACCESS_KEY_ID`      |
 | `NAUTH_GOOGLE_CLIENT_SECRET` | Google sign-in                                                 |
 | `NAUTH_GITHUB_CLIENT_SECRET` | GitHub sign-in                                                 |
-| `NAUTH_LOGFIRE_TOKEN`        | sending nauth's traces to Logfire                              |
+| `NAUTH_LOGFIRE_TOKEN`        | sending nauth's traces to Logfire, see [Traces](#traces)       |
 
 `nauth.toml` can hold each of these secrets, for a deployment that cannot set variables.
 Avoid it where you can: the file is committed, copied and read more easily than a variable, and the other
 settings in it are not secret.
 A variable replaces the file's value, and `serve` and `check` warn about each secret they took from the file.
 
-| In `nauth.toml`                            | In place of                  |
-| ------------------------------------------ | ---------------------------- |
-| `secret`, before the first table           | `NAUTH_SECRET`               |
-| `[store.options]`, such as `access_key_id` | `NAUTH_STORE_*`              |
-| `client_secret` in `[login.google]`        | `NAUTH_GOOGLE_CLIENT_SECRET` |
-| `client_secret` in `[login.github]`        | `NAUTH_GITHUB_CLIENT_SECRET` |
-| `token` in `[logfire]`                     | `NAUTH_LOGFIRE_TOKEN`        |
+| In `nauth.toml`                                              | In place of                  |
+| ------------------------------------------------------------ | ---------------------------- |
+| `secret`, before the first table                             | `NAUTH_SECRET`               |
+| a key of `[store]` beside `url`, such as `secret_access_key` | `NAUTH_STORE_*`              |
+| `client_secret` in `[login.google]`                          | `NAUTH_GOOGLE_CLIENT_SECRET` |
+| `client_secret` in `[login.github]`                          | `NAUTH_GITHUB_CLIENT_SECRET` |
+| `logfire_token` in `[otel]`                                  | `NAUTH_LOGFIRE_TOKEN`        |
 
 An error about `nauth.toml` gives the number of the line and not its text, because the line may hold a secret.
 
+The store's settings are keys of `[store]` beside `url`.
+Each has the name of its `NAUTH_STORE_*` variable without the prefix, in lower case.
+nauth refuses a key that the kind of store in `url` does not read, and a directory store reads none.
+
 No `NAUTH_*` variable reaches a process nauth runs.
-Traces also go to any OpenTelemetry collector set in `[otel]` or `OTEL_EXPORTER_OTLP_ENDPOINT`.
+
+### Traces
+
+`[otel]` says where nauth's traces go, and they go to one place:
+
+```toml
+[otel]
+endpoint = "https://collector.example.com:4318"  # an OTLP/HTTP collector, without /v1/traces
+headers = { X-Tenant = "example" }               # sent with every export
+```
+
+- With `endpoint`, traces go to that collector with `headers`.
+- With a Logfire token and no endpoint, traces go to the Logfire region that the token names.
+- With both, traces go to `endpoint` with the token as `Authorization: Bearer`, which is how a self-hosted Logfire
+  is set. `headers` may then not set `Authorization`.
+- With neither, traces go nowhere.
+
+The token is `NAUTH_LOGFIRE_TOKEN`, or `logfire_token` in `[otel]`.
+`incoming_traceparent = "respect"` in `[otel]` continues the trace that a request's `traceparent` header names; by
+default nauth ignores the header and starts a trace.
+nauth also reads these OpenTelemetry variables, from the environment only and not from `--env-file`:
+
+| Variable                      | Effect                                                                       |
+| ----------------------------- | ---------------------------------------------------------------------------- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | replaces `otel.endpoint`                                                     |
+| `OTEL_EXPORTER_OTLP_HEADERS`  | `name=value` pairs separated by commas; each replaces that name in `headers` |
+| `OTEL_SERVICE_NAME`           | the service name of the traces, in place of `nauth`                          |
+
+A Logfire token is sent to whichever endpoint is set, including one from `OTEL_EXPORTER_OTLP_ENDPOINT`.
+The headers of `OTEL_EXPORTER_OTLP_HEADERS` are used only when there is an endpoint.
 
 At start, `nauth serve` and `nauth check` test that the store enforces conditional writes, and refuse to run if it
 does not.

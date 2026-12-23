@@ -7,3 +7,5 @@ __pycache__
 /.venv
 /dist
 /ignore.*
+.env.nauth
+nauth.toml

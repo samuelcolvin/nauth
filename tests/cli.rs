@@ -98,6 +98,72 @@ fn secret_from_the_file_is_used_with_a_warning() {
     assert!(!o.status.success(), "{}{}", stdout(&o), stderr(&o));
 }
 
+/// `env_file` in the configuration file names the file of `NAUTH_*` variables, relative to the configuration
+/// file and not to the working directory. `-e` replaces it, and a file that is named must exist.
+#[test]
+fn env_file_from_the_configuration_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("conf");
+    std::fs::create_dir(&conf).unwrap();
+    std::fs::write(conf.join("nauth.toml"), "env_file = \"x.env\"\n").unwrap();
+    std::fs::write(conf.join("x.env"), format!("NAUTH_SECRET={}\n", "e".repeat(40))).unwrap();
+    std::fs::write(dir.path().join("other.env"), format!("NAUTH_SECRET={}\n", "o".repeat(40))).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nauth"))
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("NAUTH_CONFIG")
+            .env_remove("NAUTH_SECRET")
+            .env_remove("PORT")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    let listed = |err: &str, name: &str, value: &str| err.lines().any(|l| l.split_whitespace().eq([name, value]));
+    let o = run(&["-c", "conf/nauth.toml", "check"]);
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(o.status.success(), "{out}{err}");
+    assert!(listed(&err, "env_file", "x.env") && listed(&err, "NAUTH_SECRET", "***"), "{err}");
+    // the secret of x.env made this user, so the secret of other.env does not find it
+    assert!(run(&["-c", "conf/nauth.toml", "users", "add", "ada@example.com"]).status.success());
+    assert!(stdout(&run(&["-c", "conf/nauth.toml", "users", "list"])).contains("ada@example.com"));
+    let o = run(&["-c", "conf/nauth.toml", "-e", "other.env", "users", "show", "ada@example.com"]);
+    assert!(!o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    let o = run(&["-c", "conf/nauth.toml", "-e", "other.env", "check"]);
+    assert!(o.status.success() && listed(&stderr(&o), "env_file", "other.env"), "{}", stderr(&o));
+
+    std::fs::write(conf.join("nauth.toml"), "env_file = \"missing.env\"\n").unwrap();
+    let o = run(&["-c", "conf/nauth.toml", "check"]);
+    assert!(!o.status.success() && stderr(&o).contains("missing.env"), "{}", stderr(&o));
+    // with none named, .env.nauth beside the configuration file is read when it is there, and only then
+    std::fs::write(conf.join("nauth.toml"), "").unwrap();
+    let unset = |o: &std::process::Output| {
+        !o.status.success() && stderr(o).contains("NAUTH_SECRET is not set") && !stderr(o).contains("env_file")
+    };
+    let o = run(&["-c", "conf/nauth.toml", "check"]);
+    assert!(unset(&o), "{}", stderr(&o));
+    // one in the working directory is not beside the configuration file
+    std::fs::write(dir.path().join(".env.nauth"), format!("NAUTH_SECRET={}\n", "w".repeat(40))).unwrap();
+    let o = run(&["-c", "conf/nauth.toml", "check"]);
+    assert!(unset(&o), "{}", stderr(&o));
+    std::fs::rename(conf.join("x.env"), conf.join(".env.nauth")).unwrap();
+    let o = run(&["-c", "conf/nauth.toml", "check"]);
+    let err = stderr(&o);
+    assert!(o.status.success() && listed(&err, "NAUTH_SECRET", "***"), "{err}");
+    assert!(err.lines().any(|l| l.trim_start().starts_with("env_file") && l.ends_with("conf/.env.nauth")), "{err}");
+    assert!(stdout(&run(&["-c", "conf/nauth.toml", "users", "list"])).contains("ada@example.com"));
+    // and with no configuration file, the one in the working directory
+    let o = run(&["check"]);
+    assert!(o.status.success() && stderr(&o).lines().any(|l| l.ends_with("/.env.nauth")), "{}", stderr(&o));
+    std::fs::rename(conf.join(".env.nauth"), conf.join("x.env")).unwrap();
+
+    // the file holds only nauth's variables, as one named with -e does
+    std::fs::write(conf.join("nauth.toml"), "env_file = \"x.env\"\n").unwrap();
+    std::fs::write(conf.join("x.env"), "PATH=/zzqq\n").unwrap();
+    let o = run(&["-c", "conf/nauth.toml", "check"]);
+    assert!(!o.status.success() && stderr(&o).contains("does not start with NAUTH_"), "{}", stderr(&o));
+}
+
 /// `--site-url` and `--store` replace the defaults, and a relative `--store` directory is under the working
 /// directory.
 #[test]

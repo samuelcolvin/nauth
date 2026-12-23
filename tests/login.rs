@@ -340,14 +340,14 @@ async fn claims(n: &Nauth, session: &str) -> Value {
     serde_json::from_slice(&B64.decode(jwt.split('.').nth(1).unwrap()).unwrap()).unwrap()
 }
 
-/// With `login.github.orgs`, a GitHub sign-in asks for `read:org`, reads the person's active memberships, keeps
+/// With `login.github.read_org`, a GitHub sign-in asks for `read:org`, reads the person's active memberships, keeps
 /// them on the user and lists them in the identity JWT. A member of an organisation in `signup.github_orgs` gets
 /// a user.
 #[tokio::test]
 async fn github_orgs() {
     let idp = idp().await;
     let signup = "[signup]\nmode = \"domains\"\ngithub_orgs = [\"Pydantic\"]\n";
-    let n = site_full(&idp, signup, "", "orgs = true\n").await;
+    let n = site_full(&idp, signup, "", "read_org = true\n").await;
     let r = client().get(n.url("/auth/login/github?next=%2F")).send().await.unwrap();
     assert_eq!(query(r.headers()["location"].to_str().unwrap())["scope"], "read:user user:email read:org");
 
@@ -409,7 +409,7 @@ async fn github_orgs() {
 async fn github_orgs_pages() {
     let idp = idp().await;
     let signup = "[signup]\nmode = \"domains\"\ngithub_orgs = [\"last\"]\n";
-    let n = site_full(&idp, signup, "", "orgs = true\n").await;
+    let n = site_full(&idp, signup, "", "read_org = true\n").await;
     let many = |count: usize| {
         let mut orgs: Vec<(String, String)> = (0..count - 1).map(|i| (format!("org-{i}"), "active".into())).collect();
         orgs.push(("last".into(), "active".into()));
@@ -435,7 +435,7 @@ async fn github_orgs_pages() {
     n.shutdown().await;
 }
 
-/// Without `login.github.orgs`, nauth asks GitHub for no organisation, keeps none, and sends the application
+/// Without `login.github.read_org`, nauth asks GitHub for no organisation, keeps none, and sends the application
 /// none, not even a list that a user's record holds from when the setting was on.
 #[tokio::test]
 async fn github_orgs_off() {

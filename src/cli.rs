@@ -37,7 +37,8 @@ pub struct Cli {
     /// The object store's URL, in place of store.url; without either, the directory ./nauth-store
     #[arg(long, global = true, value_name = "URL")]
     pub store: Option<String>,
-    /// A .env file of NAUTH_* variables, read into nauth's configuration (not its environment)
+    /// A file of NAUTH_* variables, read into nauth's configuration (not its environment) [default: .env.nauth
+    /// beside the configuration file, if it is there]
     #[arg(long, short, global = true)]
     pub env_file: Option<PathBuf>,
     #[command(subcommand)]
@@ -281,7 +282,6 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         out(&s);
         return Ok(());
     }
-    let env = Env::load(cli.env_file.as_deref())?;
     let serve_args = match &cli.command {
         Command::Serve(a) | Command::Check(a) => Some(a),
         _ => None,
@@ -298,12 +298,19 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         // not a NAUTH_* variable: the platform sets it, as it does for any server. Every command reads it,
         // because the default site.url has the port in it.
         env_port: std::env::var("PORT").ok(),
+        otel_env: crate::config::OtelEnv::load(),
+        env_file: cli.env_file.clone(),
     };
     let file = crate::config::read(cli.config.as_deref())?;
     let source = file.as_ref().map_or_else(|| NO_FILE.to_string(), |(path, _)| path.display().to_string());
     let (path, text) = file.unwrap_or_else(|| (crate::config::DEFAULT_FILE.into(), String::new()));
     // absolute, so that a relative store.url gives a file:// URL with an absolute path
     let path = std::path::absolute(&path).unwrap_or(path);
+    // --env-file, or the file's env_file, which is relative to the configuration file, or .env.nauth beside it
+    let named = cli.env_file.clone().or_else(|| crate::config::env_file_of(&text, &path));
+    let found = if named.is_none() { crate::config::default_env_file(&path) } else { None };
+    let env = Env::load(named.as_deref().or(found.as_deref()))?;
+    let over = Overrides { env_file: over.env_file.or(found), ..over };
     let config = match Config::parse_with(&text, &path, &env, &over) {
         Ok(config) => config,
         Err(e) => {
@@ -384,7 +391,7 @@ pub fn setup_text(source: &str, setup: &[Setting], colour: bool, show_all: bool)
     for s in shown {
         let (section, name) = split(&s.name);
         if name.is_empty() {
-            // a whole section with no value, such as `otel`
+            // a whole section with no value, such as `login.google`
             let _ = writeln!(out, "{} {}", paint("1", &section), paint("2", &s.value));
             current = section;
             continue;
@@ -861,7 +868,7 @@ async fn launch(
         )
         .await
         .map_err(other)?
-        .with_github_orgs(config.github.as_ref().is_some_and(|p| p.orgs)),
+        .with_github_orgs(config.github.as_ref().is_some_and(|p| p.read_org)),
     );
     let auth = Arc::new(Auth { ops: Ops::new(store, secrets), signer });
     tokio::spawn(crate::sweep::run(auth.ops.clone(), stop.clone()));
