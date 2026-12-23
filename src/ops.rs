@@ -10,7 +10,9 @@ use serde::Serialize;
 
 use crate::crypto::{CryptoError, Secrets};
 use crate::keys::{Key, Kind};
-use crate::model::{CLIENT_KIND, Client, ClientKind, Cred, EmailIndex, User, index_path, index_prefix, now, secs};
+use crate::model::{
+    CLIENT_KIND, Client, ClientKind, Cred, EmailIndex, SigningKey, User, index_path, index_prefix, now, secs,
+};
 use crate::store::{Store, StoreError};
 
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +27,19 @@ pub enum OpError {
     Conflict(String),
     #[error("{0}")]
     Invalid(String),
+}
+
+/// What [`Ops::reset_secret`] kept and deleted, or would delete with `confirm`.
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub struct SecretReset {
+    /// false when nothing was changed and the numbers say what a run with `confirm` would do
+    pub done: bool,
+    /// the users, which are kept
+    pub users: usize,
+    /// the objects under `cred/` that are deleted: sessions, tokens, links and OAuth grants
+    pub credentials: usize,
+    pub clients: usize,
+    pub signing_keys: usize,
 }
 
 /// Everything an operation needs.
@@ -108,6 +123,8 @@ pub struct NewUser {
     pub given_name: Option<String>,
     pub family_name: Option<String>,
     pub picture: Option<String>,
+    pub github_orgs: Option<Vec<String>>,
+    pub signed_up: bool,
     pub active: bool,
 }
 
@@ -127,7 +144,8 @@ impl Ops {
     /// The user with that email, found through the email index. `None` if there is none, or the address is not valid.
     pub async fn user_by_email(&self, email: &str) -> Result<Option<User>, OpError> {
         let Ok(email) = normalise_email(email) else { return Ok(None) };
-        let Some(ix) = self.store.get::<EmailIndex>(&EmailIndex::path(&self.secrets.email_index(&email))).await? else {
+        let Some(ix) = self.store.get::<EmailIndex>(&EmailIndex::path(&crate::crypto::email_index(&email))).await?
+        else {
             return Ok(None);
         };
         Ok(self.user(&ix.user_id).await?.filter(|u| u.email == email))
@@ -145,7 +163,7 @@ impl Ops {
     /// unless a deletion stopped half way, and only such an entry is taken over.
     pub async fn create_user(&self, new: NewUser) -> Result<User, OpError> {
         let email = normalise_email(&new.email)?;
-        let ix_path = EmailIndex::path(&self.secrets.email_index(&email));
+        let ix_path = EmailIndex::path(&crate::crypto::email_index(&email));
         let t = now();
         let user = User {
             id: uuid::Uuid::now_v7().to_string(),
@@ -154,6 +172,8 @@ impl Ops {
             given_name: new.given_name,
             family_name: new.family_name,
             picture: new.picture,
+            github_orgs: new.github_orgs,
+            signed_up: new.signed_up,
             active: new.active,
             created: t,
             updated: t,
@@ -220,6 +240,59 @@ impl Ops {
         }
     }
 
+    /// Makes a store that was written under a lost `NAUTH_SECRET` usable under this one, keeping the users.
+    /// Deletes what only the old secret could use: every credential, client and signing key. The users and their
+    /// email index do not depend on the secret. Without `confirm` it counts and changes nothing.
+    /// Refuses with `Conflict` when a signing key, client or credential in the store was made under this secret.
+    pub async fn reset_secret(&self, confirm: bool) -> Result<SecretReset, OpError> {
+        let signing_keys = self.store.list("keys").await?;
+        let clients = self.store.list("clients").await?;
+        let credentials = self.store.list("cred").await?;
+        let mut current = clients.iter().chain(&credentials).any(|path| self.issued_here(path));
+        for path in &signing_keys {
+            if let Some((key, _)) = self.store.get_fresh::<SigningKey>(path).await? {
+                current |=
+                    self.secrets.decrypt(crate::crypto::Purpose::SigningKey, &key.kid, &key.private_sealed).is_ok();
+            }
+        }
+        if current {
+            return Err(OpError::Conflict(
+                "this NAUTH_SECRET made a signing key, client or credential in the store, so there is nothing to reset"
+                    .into(),
+            ));
+        }
+        if confirm {
+            // a run that stopped part way left nothing made under this secret, so the next run is not refused
+            let index = self.store.list("index").await?;
+            for path in credentials.iter().chain(&index).chain(&clients).chain(&signing_keys) {
+                self.store.delete(path).await?;
+            }
+        }
+        Ok(SecretReset {
+            done: confirm,
+            users: self.store.list("users").await?.len(),
+            credentials: credentials.len(),
+            clients: clients.len(),
+            signing_keys: signing_keys.len(),
+        })
+    }
+
+    /// Whether the record at `path`, a client's or a credential's, has an id that this secret issued.
+    fn issued_here(&self, path: &str) -> bool {
+        let mut parts = path.split('/');
+        let (dir, second, third) = (parts.next(), parts.next().unwrap_or_default(), parts.next());
+        match (dir, third) {
+            (Some("clients"), None) => second
+                .strip_suffix(".json")
+                .and_then(Client::id_part)
+                .is_some_and(|id| self.secrets.id_issued(CLIENT_KIND, id)),
+            (Some("cred"), Some(file)) => {
+                file.strip_suffix(".json").is_some_and(|id| self.secrets.id_issued(second, id))
+            }
+            _ => false,
+        }
+    }
+
     /// Every user, sorted by email.
     pub async fn list_users(&self) -> Result<Vec<User>, OpError> {
         let mut users: Vec<User> = self.store.list_records("users").await?;
@@ -243,7 +316,7 @@ impl Ops {
         user.id = before.id.clone();
         user.email = normalise_email(&user.email)?;
         user.updated = now();
-        let new_ix = (user.email != before.email).then(|| EmailIndex::path(&self.secrets.email_index(&user.email)));
+        let new_ix = (user.email != before.email).then(|| EmailIndex::path(&crate::crypto::email_index(&user.email)));
         if let Some(ix) = &new_ix {
             let entry = EmailIndex { user_id: user.id.clone() };
             let claimed = match self.store.create(ix, &entry).await {
@@ -270,7 +343,7 @@ impl Ops {
             Err(e) => return Err(e.into()),
         }
         if new_ix.is_some() {
-            self.store.delete(&EmailIndex::path(&self.secrets.email_index(&before.email))).await?;
+            self.store.delete(&EmailIndex::path(&crate::crypto::email_index(&before.email))).await?;
         }
         if before.active && !user.active {
             self.revoke_all(&user.id).await?;
@@ -283,7 +356,7 @@ impl Ops {
         let Some(user) = self.user(id).await? else { return Err(OpError::NotFound(format!("user {id}"))) };
         self.revoke_all(&user.id).await?;
         self.store.delete(&User::path(&user.id)).await?;
-        let ix = EmailIndex::path(&self.secrets.email_index(&user.email));
+        let ix = EmailIndex::path(&crate::crypto::email_index(&user.email));
         if self.store.get_fresh::<EmailIndex>(&ix).await?.is_some_and(|(e, _)| e.user_id == user.id) {
             self.store.delete(&ix).await?;
         }
@@ -603,7 +676,7 @@ mod tests {
         let store = crate::store::Store::memory();
         let ops = Ops::new(store.clone(), std::sync::Arc::new(Secrets::new(crate::cli::TEST_SECRET).unwrap()));
         let new = |email: &str| NewUser { email: email.into(), active: true, ..NewUser::default() };
-        let ix = EmailIndex::path(&ops.secrets.email_index("b@example.com"));
+        let ix = EmailIndex::path(&crate::crypto::email_index("b@example.com"));
 
         // what `update_user` has done when it is about to write a's record with the new address
         let a = ops.create_user(new("a@example.com")).await.unwrap();
@@ -620,7 +693,7 @@ mod tests {
 
         // a reservation that is still its user's own is released: the address is free and found for nobody
         let c = ops.create_user(new("c@example.com")).await.unwrap();
-        let ix = EmailIndex::path(&ops.secrets.email_index("d@example.com"));
+        let ix = EmailIndex::path(&crate::crypto::email_index("d@example.com"));
         store.create(&ix, &EmailIndex { user_id: c.id.clone() }).await.unwrap();
         ops.release_index(&ix, &c.id).await.unwrap();
         assert!(ops.user_by_email("d@example.com").await.unwrap().is_none());

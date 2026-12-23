@@ -182,6 +182,81 @@ mod ops {
         NewUser { email: email.into(), active: true, ..NewUser::default() }
     }
 
+    /// After `NAUTH_SECRET` is lost, `reset_secret` under a new one deletes every credential, client and signing
+    /// key and keeps the users, who are found by email under either secret. It changes nothing without
+    /// `confirm`, and refuses under the secret that wrote the store.
+    #[tokio::test]
+    async fn reset_secret_keeps_the_users() {
+        let old = ops();
+        let ada = old.create_user(new("ada@example.com")).await.unwrap();
+        let off = old.create_user(NewUser { email: "off@example.com".into(), ..NewUser::default() }).await.unwrap();
+        let cred = Cred { user_id: Some(ada.id.clone()), ..Cred::default() };
+        let session = old.issue(Kind::Session, cred, Some(Duration::from_secs(60))).await.unwrap();
+        old.create_token("ada@example.com", "ci", None).await.unwrap();
+        old.create_client(ClientKind::Admin, "root", vec!["nauth:admin".into()]).await.unwrap();
+        let minute = Duration::from_secs(60);
+        nauth::identity::rotate(&old.store, &old.secrets, minute, minute).await.unwrap();
+        let before = old.store.list("").await.unwrap();
+
+        // under the secret that wrote the store there is nothing to reset, with or without `confirm`
+        for confirm in [false, true] {
+            let e = old.reset_secret(confirm).await.unwrap_err();
+            assert!(matches!(&e, OpError::Conflict(m) if m.ends_with("there is nothing to reset")), "{e}");
+        }
+        assert_eq!(old.store.list("").await.unwrap(), before);
+
+        let secret = format!("{}-another", nauth::cli::TEST_SECRET);
+        let o = Ops::new(old.store.clone(), Arc::new(Secrets::new(&secret).unwrap()));
+        // the email index has no key in it
+        assert_eq!(o.user_by_email("ada@example.com").await.unwrap().unwrap().id, ada.id);
+        let want = SecretReset { done: false, users: 2, credentials: 2, clients: 1, signing_keys: 1 };
+        assert_eq!(o.reset_secret(false).await.unwrap(), want);
+        assert_eq!(o.store.list("").await.unwrap(), before);
+
+        assert_eq!(o.reset_secret(true).await.unwrap(), SecretReset { done: true, ..want });
+        for prefix in ["cred", "index", "clients", "keys"] {
+            assert_eq!(o.store.list(prefix).await.unwrap(), Vec::<String>::new(), "{prefix}");
+        }
+        assert_eq!(o.store.list("emails").await.unwrap().len(), 2);
+        assert!(o.store.get_fresh::<Cred>(&session.path()).await.unwrap().is_none());
+        // the users are as they were
+        let found = o.user_by_email("ada@example.com").await.unwrap().unwrap();
+        assert_eq!((found.id.as_str(), found.active), (ada.id.as_str(), true));
+        let found = o.user_by_email("off@example.com").await.unwrap().unwrap();
+        assert_eq!((found.id.as_str(), found.active), (off.id.as_str(), false));
+
+        // a second run has nothing to delete; once the new secret has made something, a run is refused
+        let again = SecretReset { done: true, users: 2, credentials: 0, clients: 0, signing_keys: 0 };
+        assert_eq!(o.reset_secret(true).await.unwrap(), again);
+        o.create_token("ada@example.com", "ci", None).await.unwrap();
+        assert!(o.reset_secret(true).await.is_err());
+        assert_eq!(o.store.list("cred").await.unwrap().len(), 1);
+    }
+
+    /// Each kind of record made under this secret is enough for `reset_secret` to refuse.
+    #[tokio::test]
+    async fn reset_secret_refuses_each_kind_of_record() {
+        let minute = Duration::from_secs(60);
+        let other = |o: &Ops| {
+            let secret = format!("{}-another", nauth::cli::TEST_SECRET);
+            Ops::new(o.store.clone(), Arc::new(Secrets::new(&secret).unwrap()))
+        };
+        let o = ops();
+        o.create_client(ClientKind::Service, "svc", vec![]).await.unwrap();
+        assert!(o.reset_secret(true).await.is_err());
+        assert_eq!(other(&o).reset_secret(false).await.unwrap().clients, 1);
+        let o = ops();
+        nauth::identity::rotate(&o.store, &o.secrets, minute, minute).await.unwrap();
+        assert!(o.reset_secret(true).await.is_err());
+        assert_eq!(other(&o).reset_secret(false).await.unwrap().signing_keys, 1);
+        let o = ops();
+        o.issue(Kind::Link, Cred::default(), None).await.unwrap();
+        assert!(o.reset_secret(true).await.is_err());
+        assert_eq!(other(&o).reset_secret(false).await.unwrap().credentials, 1);
+        // an empty store has nothing to refuse for
+        assert_eq!(ops().reset_secret(true).await.unwrap(), SecretReset { done: true, ..SecretReset::default() });
+    }
+
     #[tokio::test]
     async fn email_unique_and_normalised() {
         let o = ops();
@@ -266,7 +341,7 @@ mod ops {
         let o = ops();
         let ada = o.create_user(new("ada@example.com")).await.unwrap();
         let entry = nauth::model::EmailIndex { user_id: ada.id.clone() };
-        let index = nauth::model::EmailIndex::path(&o.secrets.email_index("new@example.com"));
+        let index = nauth::model::EmailIndex::path(&nauth::crypto::email_index("new@example.com"));
         o.store.create(&index, &entry).await.unwrap();
         assert!(matches!(o.create_user(new("new@example.com")).await, Err(OpError::Conflict(_))));
         assert_eq!(o.list_users().await.unwrap().len(), 1, "the refused user's record was removed");

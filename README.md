@@ -89,6 +89,9 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 - `sub` is the user's id, which stays the same when their email changes.
   For a client-credentials token `sub` is the client id and there are no person claims.
 - `nauth_via` is `session`, `token`, `oauth` or `link`. `nauth_link` holds a temporary link's JSON.
+- `github_orgs` is there only with `read_orgs` set to `"all"` or `"public"` in `[login.github]`, for a user who has
+  signed in with GitHub since: the names, in lower case, of the organisations nauth read at their last GitHub
+  sign-in.
 - The JWT lasts 60 seconds. On a public path with no credential the header is absent.
 
 The application must verify the JWT: RS256 only, the key from `https://<site>/.well-known/jwks.json` matching the
@@ -132,7 +135,7 @@ The upstream cannot set a cookie named `__Host-nauth*`, nor one with no name who
 Every key has the form `nauth_<kind>_<id><secret>`.
 After the kind a key is 75 letters and digits: the id is the first 32, and the secret is the other 43, which is 256
 random bits.
-`nauth secret` prints a value of the same form as the secret.
+`nauth secret` prints `NAUTH_SECRET_` and a value of the same form as the secret.
 The store holds the record at `cred/<kind>/<id>.json` with an HMAC of the secret, keyed from `NAUTH_SECRET`.
 Someone who can read the store gets no usable key.
 Someone who can write it cannot make a key, nor publish a signing key (the JWKS is made from the private keys, which
@@ -184,8 +187,19 @@ nauth rechecks the credential once a minute on connections that stay open, and c
 `[signup] mode` sets who may sign in:
 
 - `invite`: only users that already exist (`nauth users add`).
-- `domains`: as `invite`, and a Google sign-in whose Workspace domain (`hd`) is in `signup.domains` creates the user.
+- `organizations`: as `invite`, and a person from one of your organisations gets a user at their first sign-in.
+  That is a Google sign-in whose Workspace domain (`hd`) is in `signup.domains`, or a GitHub sign-in by a member of
+  an organisation in `signup.github_orgs`.
+  At least one of the two lists must be set.
 - `open`: any verified email creates a user.
+
+A user that a sign-in created must pass the rule again at every sign-in, with the `signup` settings then in force.
+So a person who leaves the organisation or the Workspace domain is refused the next time they sign in, as is every
+such user once `mode` is `invite`.
+A user added with `nauth users add` or the admin API is never asked.
+A refusal ends nothing the person already holds: their sessions and tokens last until they expire, and
+`nauth users deactivate` revokes them at once.
+Users made before nauth recorded how a user was created count as added by an admin.
 
 Both methods sign in the user with that email, and only verified emails count.
 The user is matched by email alone, not by Google or GitHub account, so whoever controls a verified address at either
@@ -195,6 +209,25 @@ With `select_account = false` in `[login.google]`, Google asks nothing of a pers
 the browser and has signed in to the site before.
 The chooser is how a person who was refused picks another account, and how sign-out on a shared computer stops the
 next click from signing the same person in.
+`read_orgs` in `[login.github]` says which of the person's organisations nauth reads at every GitHub sign-in:
+
+- `"off"`, the default: none.
+- `"all"`: every organisation the person is an active member of.
+  nauth asks for the `read:org` scope, and GitHub's consent page then says the application can read organisation and
+  team membership and private project boards. GitHub has no narrower scope.
+- `"public"`: only the organisations where the person has made their membership public.
+  nauth asks for no further scope.
+  A membership is private until the member changes it on the organisation's People page, so each member has to do
+  that before `signup.github_orgs` admits them.
+
+nauth keeps the names in lower case on the user, and the identity JWT lists them as `github_orgs`.
+`signup.github_orgs` needs `"all"` or `"public"`.
+The list is as old as the person's last GitHub sign-in: someone who leaves an organisation keeps the old list
+until they sign in again.
+A sign-in fails when GitHub does not return the organisations, or returns 1000 or more.
+With `"all"`, GitHub lists an organisation that restricts OAuth apps only once an owner has approved the app, so
+its members are refused until then.
+
 Sessions last 30 days by default and end at `POST /auth/logout`, sent from one of the site's own pages.
 nauth answers that request with a redirect to the sign-in page, which says that the person has signed out.
 
@@ -223,8 +256,8 @@ For GitHub:
    `https://<site>/auth/login/github/callback`.
 3. Register the app, then choose "Generate a new client secret". GitHub shows the secret once.
 
-Create an OAuth App and not a GitHub App: nauth requests the scopes `read:user user:email`, and a GitHub App
-ignores scopes.
+Create an OAuth App and not a GitHub App: nauth requests the scopes `read:user user:email`, and `read:org` with
+`read_orgs = "all"`, and a GitHub App ignores scopes.
 
 Both providers accept `http://localhost` in a redirect URI, for a site that runs on your own machine.
 A GitHub OAuth App has one callback URL, so each site needs its own app; a Google client can list several
@@ -266,6 +299,7 @@ nauth sessions list|revoke
 nauth links create|list|revoke
 nauth keys list|rotate
 nauth sweep
+nauth reset-secret [--confirm]      # after losing NAUTH_SECRET
 ```
 
 Over HTTP, an admin exchanges its client id and secret at `/auth/login/oauth/token` (`grant_type=client_credentials`)
@@ -302,7 +336,8 @@ nauth removes the parameter before forwarding, and its responses carry `Referrer
 
 Settings go in `nauth.toml`, which holds no secret and can be committed.
 The file is optional: see [Running without a file](#running-without-a-file).
-[`examples/nauth.full.toml`](examples/nauth.full.toml) has every setting with a comment on each.
+[`examples/nauth.full.toml`](examples/nauth.full.toml) has every setting with a comment on each, and every secret under
+a warning.
 The main ones:
 
 ```toml
@@ -320,8 +355,8 @@ websockets = true                      # pass WebSocket upgrades to the applicat
 url = "s3://my-bucket/nauth"           # gs://..., az://..., file:///var/lib/nauth
 
 [signup]
-mode = "domains"
-domains = ["example.com"]
+mode = "organizations"
+domains = ["example.com"]         # Google Workspace domains; github_orgs lists GitHub organisations
 
 [login.google]
 client_id = "..."
@@ -393,6 +428,21 @@ A file named with `-c` or `NAUTH_CONFIG` must exist.
 `serve` also starts without `NAUTH_SECRET`: it generates one and prints it once on stderr, on the line after a
 warning.
 Set that value as `NAUTH_SECRET` for the next run and for the other commands, which do not generate one.
+The value starts with `NAUTH_SECRET_`, as one from `nauth secret` does, and nauth refuses a `NAUTH_SECRET` that does
+not start with it or has fewer than 32 characters after it.
+In every line nauth prints, it replaces what follows `NAUTH_SECRET_`, up to the next space, with `***`.
+So a secret in the wrong setting of `nauth.toml` is not shown in the list of settings or in an error.
+The only lines printed without this are the output of `nauth secret` and the secret that `serve` generates.
+
+If you lose `NAUTH_SECRET`, set a new one and run `nauth reset-secret --confirm`.
+It deletes every session, token, link, OAuth grant, client and signing key, because only the lost secret could use
+them, and keeps the users: who is added, who is deactivated and who signed up.
+Everyone signs in again, tokens and clients have to be created again, and `serve` makes a new signing key.
+Without `--confirm` the command prints how many of each it would delete and changes nothing.
+It refuses to run when the secret it is given made anything in the store, so it cannot empty a store whose secret
+is not lost.
+A user's email is indexed under the SHA-256 of the address, without a key, so the index does not depend on the
+secret. Someone who can list the store's object names can test a guess at an address against it.
 A run with another secret cannot read the signing keys in the store and stops with an error, and no key made
 under the first secret is valid under it.
 The warning is not sent to the traces, but anything that collects nauth's stderr gets the secret, so set
@@ -419,22 +469,79 @@ A relative directory in `--store`, such as `file://data`, is under the working d
 The commands other than `serve` do not see `serve`'s `--port` or `--listen`, so after `serve --port 9000` with no
 `site.url`, give `links create` the `--site-url` for its link to have the right port.
 
-Secrets come from `NAUTH_*` environment variables, or from `--env-file`, which may hold only `NAUTH_*` keys.
+Secrets come from `NAUTH_*` environment variables, or from an env file, which may hold only `NAUTH_*` keys.
+`--env-file` (`-e`) names the env file, or `env_file` at the top of `nauth.toml`, where a relative path is relative to
+`nauth.toml`.
+With neither, nauth reads `.env.nauth` beside `nauth.toml`, or in the working directory when there is no `nauth.toml`,
+if that file is there.
+An env file that is named must exist.
+A variable in the environment replaces the same variable in the env file.
 The env file has `KEY=value` lines and `#` comments.
 A value may be in single quotes, taken as written, or double quotes, with `\n`, `\"` and `\\` escapes.
 Nothing is expanded, so a `$` in a secret is read as written.
 The variables:
 
-| Variable                     | For                                                            |
-| ---------------------------- | -------------------------------------------------------------- |
-| `NAUTH_SECRET`               | key hashing, signing-key encryption, sign-in state (32+ chars) |
-| `NAUTH_STORE_*`              | the store's credentials, e.g. `NAUTH_STORE_ACCESS_KEY_ID`      |
-| `NAUTH_GOOGLE_CLIENT_SECRET` | Google sign-in                                                 |
-| `NAUTH_GITHUB_CLIENT_SECRET` | GitHub sign-in                                                 |
-| `NAUTH_LOGFIRE_TOKEN`        | sending nauth's traces to Logfire                              |
+| Variable                     | For                                                       |
+| ---------------------------- | --------------------------------------------------------- |
+| `NAUTH_SECRET`               | key hashing, signing-key encryption, sign-in state        |
+| `NAUTH_STORE_*`              | the store's credentials, e.g. `NAUTH_STORE_ACCESS_KEY_ID` |
+| `NAUTH_GOOGLE_CLIENT_SECRET` | Google sign-in                                            |
+| `NAUTH_GITHUB_CLIENT_SECRET` | GitHub sign-in                                            |
+| `NAUTH_LOGFIRE_TOKEN`        | sending nauth's traces to Logfire, see [Traces](#traces)  |
+
+`nauth.toml` can hold each of these secrets, for a deployment that cannot set variables.
+Avoid it where you can: the file is committed, copied and read more easily than a variable, and the other
+settings in it are not secret.
+A variable replaces the file's value, and `serve` and `check` warn about each secret they took from the file.
+
+| In `nauth.toml`                                              | In place of                  |
+| ------------------------------------------------------------ | ---------------------------- |
+| `secret`, before the first table                             | `NAUTH_SECRET`               |
+| a key of `[store]` beside `url`, such as `secret_access_key` | `NAUTH_STORE_*`              |
+| `client_secret` in `[login.google]`                          | `NAUTH_GOOGLE_CLIENT_SECRET` |
+| `client_secret` in `[login.github]`                          | `NAUTH_GITHUB_CLIENT_SECRET` |
+| `logfire_token` in `[otel]`                                  | `NAUTH_LOGFIRE_TOKEN`        |
+
+An error about `nauth.toml` gives the number of the line and not its text, because the line may hold a secret.
+It can quote a value that has the wrong type, so only `NAUTH_SECRET` is certain to be masked in it.
+
+The store's settings are keys of `[store]` beside `url`.
+Each has the name of its `NAUTH_STORE_*` variable without the prefix, in lower case.
+nauth refuses a key that the kind of store in `url` does not read, and a directory store reads none.
 
 No `NAUTH_*` variable reaches a process nauth runs.
-Traces also go to any OpenTelemetry collector set in `[otel]` or `OTEL_EXPORTER_OTLP_ENDPOINT`.
+
+### Traces
+
+`[otel]` says where nauth's traces go, and they go to one place:
+
+```toml
+[otel]
+endpoint = "https://collector.example.com:4318"  # an OTLP/HTTP collector, without /v1/traces
+headers = { X-Tenant = "example" }               # sent with every export
+```
+
+- With `endpoint`, traces go to that collector with `headers`.
+- With a Logfire token and no endpoint, traces go to the Logfire region that the token names.
+- With both, traces go to `endpoint` with the token as `Authorization: Bearer`, which is how a self-hosted Logfire
+  is set. `headers` may then not set `Authorization`.
+- With neither, traces go nowhere.
+
+`serve` and `check` list `headers` as the names of the headers and never print a value.
+
+The token is `NAUTH_LOGFIRE_TOKEN`, or `logfire_token` in `[otel]`.
+`incoming_traceparent = "respect"` in `[otel]` continues the trace that a request's `traceparent` header names; by
+default nauth ignores the header and starts a trace.
+nauth also reads these OpenTelemetry variables, from the environment only and not from `--env-file`:
+
+| Variable                      | Effect                                                                       |
+| ----------------------------- | ---------------------------------------------------------------------------- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | replaces `otel.endpoint`                                                     |
+| `OTEL_EXPORTER_OTLP_HEADERS`  | `name=value` pairs separated by commas; each replaces that name in `headers` |
+| `OTEL_SERVICE_NAME`           | the service name of the traces, in place of `nauth`                          |
+
+A Logfire token is sent to whichever endpoint is set, including one from `OTEL_EXPORTER_OTLP_ENDPOINT`.
+The headers of `OTEL_EXPORTER_OTLP_HEADERS` are used only when there is an endpoint.
 
 At start, `nauth serve` and `nauth check` test that the store enforces conditional writes, and refuse to run if it
 does not.

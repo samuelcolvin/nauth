@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nauth::config::{Config, Env, MASK, NOT_SET, Upstream};
+use nauth::config::{Config, Env, NOT_SET, Upstream};
 
 fn load(name: &str, env: &[&str]) -> Config {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(name);
@@ -22,22 +22,34 @@ fn quick_start() {
     assert!(matches!(c.upstream, Some(Upstream::Command { processes: 2, .. })));
 }
 
-/// `nauth.full.toml` sets every setting, so nothing in the setup is left unset, and each default it states is the
-/// one nauth uses when the setting is left out.
+/// `nauth.full.toml` sets every setting and every secret. Without the two settings that replace another, it loads
+/// with no variable, nothing in the setup is left unset, and each default it states is the one nauth uses when the
+/// setting is left out.
 #[test]
 fn full() {
-    let secrets = ["NAUTH_SECRET", "NAUTH_GOOGLE_CLIENT_SECRET", "NAUTH_GITHUB_CLIENT_SECRET", "NAUTH_LOGFIRE_TOKEN"];
-    let full = pairs(&load("nauth.full.toml", &secrets));
+    // the file lists `site.port` and `upstream.url` beside the settings they replace, which nauth refuses
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/nauth.full.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(Config::parse(&text, &path, &Env::default()).is_err());
+    let alternatives = ["port = 8080", "url = \"http://127.0.0.1:9000\""];
+    let kept: Vec<&str> = text.lines().filter(|line| !alternatives.contains(line)).collect();
+    assert_eq!(kept.len() + 2, text.lines().count());
+    let config = Config::parse(&kept.join("\n"), &path, &Env::default()).unwrap();
+    let secrets = ["secret", "store.secret_access_key", "login.google.client_secret"];
+    for name in secrets {
+        assert!(config.file_secrets().iter().any(|s| s == name), "{name} in {:?}", config.file_secrets());
+    }
+    let full = pairs(&config);
     for (key, value) in &full {
         assert_ne!(value, NOT_SET, "{key}");
         assert_ne!(value, "(none)", "{key}");
     }
     let minimal = "[site]\nurl = \"https://app.example.com\"\n[store]\nurl = \"s3://my-bucket/nauth\"\n";
     let defaults = pairs(&Config::parse(minimal, Path::new("nauth.toml"), &Env::default()).unwrap());
-    let sections = ["lifetimes.", "tracing.", "limits.", "paths."];
+    let sections = ["lifetimes.", "limits.", "paths."];
     let mut compared = 0;
     for (key, value) in &defaults {
-        if key == "site.listen" || sections.iter().any(|s| key.starts_with(s)) {
+        if key == "site.listen" || key == "otel.incoming_traceparent" || sections.iter().any(|s| key.starts_with(s)) {
             assert!(full.contains(&(key.clone(), value.clone())), "{key} is {value} by default");
             compared += 1;
         }
@@ -45,5 +57,5 @@ fn full() {
     assert_eq!(compared, 18);
     assert!(full.contains(&("upstream.processes".into(), "1".into())));
     assert!(full.contains(&("pages.accent".into(), "#4f46e5".into())));
-    assert!(full.contains(&("otel.headers.Authorization".into(), MASK.into())));
+    assert!(full.contains(&("otel.headers".into(), "X-Tenant".into())));
 }

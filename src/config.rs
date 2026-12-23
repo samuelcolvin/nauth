@@ -1,9 +1,10 @@
-//! Configuration: `nauth.toml` for settings, `NAUTH_*` environment variables for secrets.
+//! Configuration: `nauth.toml` for settings, `NAUTH_*` environment variables for secrets. The file can hold the
+//! secrets too; a variable replaces the file's value, and [`Config::file_secrets`] names those the file supplied.
 //!
 //! [`Config::parse`] reads the TOML into the `*File` structs, which refuse unknown keys, then validates each
 //! value and builds [`Config`]. Every setting has a default, so the file is optional: [`read`] finds it, and
 //! an empty text stands for no file. [`Env`] holds the `NAUTH_*` variables from the process environment and
-//! from an optional `.env` file.
+//! from an optional env file, `.env.nauth` unless another is named.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -17,8 +18,10 @@ use url::Url;
 pub enum ConfigError {
     #[error("reading {path}: {source}")]
     Read { path: PathBuf, source: std::io::Error },
-    #[error("{path}: {source}")]
-    Parse { path: PathBuf, source: Box<toml::de::Error> },
+    /// The file is not TOML, or not the TOML nauth reads. The message has the line's number and not its text,
+    /// because the line may hold a secret.
+    #[error("{}{}: {message}", path.display(), line.map(|l| format!(" line {l}")).unwrap_or_default())]
+    Parse { path: PathBuf, line: Option<usize>, message: String },
     #[error("{0}")]
     Invalid(String),
 }
@@ -69,9 +72,86 @@ fn span(s: &str) -> Span {
     Span::parse(s).unwrap_or(Span(Duration::from_secs(60)))
 }
 
+/// What a value of `NAUTH_SECRET` starts with. `nauth secret` gives it, [`Config::secret`] requires it, and
+/// [`redact`] finds a secret by it in a line that is about to be printed.
+pub const SECRET_PREFIX: &str = "NAUTH_SECRET_";
+
+/// `text` with [`MASK`] in place of what follows each [`SECRET_PREFIX`], up to the next space or control
+/// character. The CLI prints every line through this, so that a `NAUTH_SECRET` in a setting or an error message
+/// is not shown wherever in the configuration it was written.
+pub fn redact(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(SECRET_PREFIX) {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find(SECRET_PREFIX) {
+            let (before, after) = rest.split_at(at + SECRET_PREFIX.len());
+            let end = after.find(|c: char| c.is_whitespace() || c.is_control()).unwrap_or(after.len());
+            out.push_str(before);
+            if end > 0 {
+                out.push_str(MASK);
+            }
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        out.into()
+    } else {
+        text.into()
+    }
+}
+
+/// A secret from the file. `Debug` shows [`MASK`], and a value that is not a string is refused without being
+/// repeated in the error.
+#[derive(Clone)]
+struct Hidden(String);
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(MASK)
+    }
+}
+
+impl<'de> Deserialize<'de> for Hidden {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Text(String),
+            Other(serde::de::IgnoredAny),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Text(text) => Ok(Hidden(text)),
+            Raw::Other(_) => Err(serde::de::Error::custom("a secret must be a string")),
+        }
+    }
+}
+
+/// `otel.headers`: the name and value of each header. Anything but a table of strings is refused without being
+/// repeated in the error, because a header's value is a credential.
+#[derive(Debug, Default)]
+struct Headers(BTreeMap<String, Hidden>);
+
+impl<'de> Deserialize<'de> for Headers {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Table(BTreeMap<String, Hidden>),
+            Other(serde::de::IgnoredAny),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Table(headers) => Ok(Headers(headers)),
+            Raw::Other(_) => Err(serde::de::Error::custom("otel.headers must be a table of strings")),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
+    /// the file of `NAUTH_*` variables, which [`env_file_of`] reads before the variables are loaded
+    env_file: Option<PathBuf>,
+    /// `NAUTH_SECRET`, for a deployment that cannot set the variable
+    secret: Option<Hidden>,
     #[serde(default)]
     site: SiteFile,
     #[serde(default)]
@@ -82,12 +162,10 @@ struct FileConfig {
     signup: SignupFile,
     #[serde(default)]
     login: LoginFile,
-    logfire: Option<LogfireFile>,
     #[serde(default)]
     lifetimes: LifetimesFile,
     #[serde(default)]
-    tracing: TracingFile,
-    otel: Option<OtelFile>,
+    otel: OtelFile,
     #[serde(default)]
     pages: PagesFile,
     #[serde(default)]
@@ -126,19 +204,49 @@ struct UpstreamFile {
     websockets: bool,
 }
 
+/// `[store]`: `url`, and beside it the store's options, which [`store_option_known`] checks in place of
+/// `deny_unknown_fields`.
 #[derive(Debug, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 struct StoreFile {
     url: Option<String>,
+    /// the `NAUTH_STORE_*` variables without the prefix, in lower case
+    #[serde(flatten)]
+    options: BTreeMap<String, Hidden>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+/// Reads a setting that is one of a few words: the value beside the word that the file gives as a string.
+/// Anything else is refused with an error that lists the words and does not repeat the value.
+fn one_of<'de, D: serde::Deserializer<'de>, T: Copy>(d: D, words: &[(&str, T)]) -> Result<T, D::Error> {
+    let given = toml::Value::deserialize(d)?;
+    words.iter().find(|(word, _)| given.as_str() == Some(word)).map(|(_, value)| *value).ok_or_else(|| {
+        let quoted: Vec<String> = words.iter().map(|(word, _)| format!("\"{word}\"")).collect();
+        let listed = match quoted.as_slice() {
+            [first, second] => format!("{first} or {second}"),
+            [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
+            [] => String::new(),
+        };
+        serde::de::Error::custom(format!("wanted {listed}"))
+    })
+}
+
+/// `signup.mode`: who gets a user at their first sign-in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SignupMode {
+    /// nobody: only users that an admin added sign in
     #[default]
     Invite,
-    Domains,
+    /// a Google account of a Workspace domain in `signup.domains`, and a GitHub member of an organisation in
+    /// `signup.github_orgs`
+    Organizations,
+    /// anyone with a verified email
     Open,
+}
+
+impl<'de> Deserialize<'de> for SignupMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let words = [("invite", Self::Invite), ("organizations", Self::Organizations), ("open", Self::Open)];
+        one_of(d, &words)
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -148,6 +256,8 @@ struct SignupFile {
     mode: SignupMode,
     #[serde(default)]
     domains: Vec<String>,
+    #[serde(default)]
+    github_orgs: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -162,6 +272,8 @@ struct LoginFile {
 #[serde(deny_unknown_fields)]
 struct ProviderFile {
     client_id: String,
+    /// `NAUTH_GOOGLE_CLIENT_SECRET` or `NAUTH_GITHUB_CLIENT_SECRET`, for a deployment that cannot set the variable
+    client_secret: Option<Hidden>,
     authorize_url: Option<String>,
     token_url: Option<String>,
     keys_url: Option<String>,
@@ -169,12 +281,8 @@ struct ProviderFile {
     issuer: Option<String>,
     /// only in `[login.google]`
     select_account: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LogfireFile {
-    token: Option<String>,
+    /// only in `[login.github]`
+    read_orgs: Option<ReadOrgs>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -241,37 +349,74 @@ impl Default for LifetimesFile {
     }
 }
 
-#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+/// `login.github.read_orgs`: which of a person's GitHub organisations nauth reads at each sign-in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ReadOrgs {
+    /// none, and the identity JWT lists none
+    #[default]
+    Off,
+    /// those the person shows on their profile, which needs no scope
+    Public,
+    /// every organisation they are an active member of, which needs the `read:org` scope
+    All,
+}
+
+impl<'de> Deserialize<'de> for ReadOrgs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        one_of(d, &[("off", Self::Off), ("all", Self::All), ("public", Self::Public)])
+    }
+}
+
+impl ReadOrgs {
+    /// The value as the file has it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReadOrgs::Off => "off",
+            ReadOrgs::Public => "public",
+            ReadOrgs::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum IncomingTraceparent {
     #[default]
     Ignore,
     Respect,
 }
 
+impl<'de> Deserialize<'de> for IncomingTraceparent {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        one_of(d, &[("ignore", Self::Ignore), ("respect", Self::Respect)])
+    }
+}
+
+/// `[otel]`: where nauth's traces go. [`resolve_otel`] combines it with the `OTEL_*` variables.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct TracingFile {
+struct OtelFile {
+    /// `NAUTH_LOGFIRE_TOKEN`, for a deployment that cannot set the variable
+    logfire_token: Option<Hidden>,
+    endpoint: Option<String>,
+    #[serde(default)]
+    headers: Headers,
     #[serde(default)]
     incoming_traceparent: IncomingTraceparent,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OtelFile {
-    endpoint: String,
-    #[serde(default)]
-    headers: BTreeMap<String, String>,
-}
-
 /// The colours of nauth's pages: `auto` follows the browser's `prefers-color-scheme`.
-#[derive(Debug, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Theme {
     Light,
     Dark,
     #[default]
     Auto,
+}
+
+impl<'de> Deserialize<'de> for Theme {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        one_of(d, &[("auto", Self::Auto), ("light", Self::Light), ("dark", Self::Dark)])
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -413,6 +558,95 @@ pub struct Overrides {
     pub port: Option<u16>,
     /// the `PORT` environment variable, which platforms that run containers set
     pub env_port: Option<String>,
+    /// the `OTEL_*` environment variables nauth reads
+    pub otel_env: OtelEnv,
+    /// `--env-file`, in place of `env_file`; or, when neither is set, the [`DEFAULT_ENV_FILE`] that was found
+    pub env_file: Option<PathBuf>,
+}
+
+/// The OpenTelemetry variables that replace settings of `[otel]`. They are not `NAUTH_*` variables: a platform
+/// sets them for every program it runs, so they are read from the environment and never from `--env-file`.
+#[derive(Clone, Default)]
+pub struct OtelEnv {
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT`, in place of `otel.endpoint`
+    pub endpoint: Option<String>,
+    /// `OTEL_EXPORTER_OTLP_HEADERS`: `name=value` pairs separated by commas, added to `otel.headers`
+    pub headers: Option<String>,
+    /// `OTEL_SERVICE_NAME`, in place of `nauth`
+    pub service_name: Option<String>,
+}
+
+impl OtelEnv {
+    /// Reads the variables from the process environment.
+    pub fn load() -> Self {
+        let var = |name: &str| std::env::var(name).ok();
+        Self {
+            endpoint: var("OTEL_EXPORTER_OTLP_ENDPOINT"),
+            headers: var("OTEL_EXPORTER_OTLP_HEADERS"),
+            service_name: var("OTEL_SERVICE_NAME"),
+        }
+    }
+}
+
+/// The headers are credentials, so only the other two values are shown.
+impl std::fmt::Debug for OtelEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtelEnv")
+            .field("endpoint", &self.endpoint.as_deref().map(mask_url))
+            .field("service_name", &self.service_name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A variable's value with the space around it removed, or `None` when that leaves nothing.
+fn set_value(value: Option<&String>) -> Option<&str> {
+    value.map(|v| v.trim()).filter(|v| !v.is_empty())
+}
+
+/// The pairs of `OTEL_EXPORTER_OTLP_HEADERS`: `name=value` separated by commas, with percent escapes in a value
+/// decoded, as the OpenTelemetry specification gives them. The error does not repeat the text, which holds
+/// credentials.
+fn otel_header_pairs(text: &str) -> Result<Vec<(String, String)>, ConfigError> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((name, value)) if !name.trim().is_empty() => {
+                let value = percent_encoding::percent_decode_str(value.trim()).decode_utf8_lossy();
+                Ok((name.trim().to_string(), value.into_owned()))
+            }
+            _ => Err(invalid("OTEL_EXPORTER_OTLP_HEADERS must be name=value pairs separated by commas")),
+        })
+        .collect()
+}
+
+/// The collector nauth exports to, from `[otel]` and the `OTEL_*` variables, which replace the file's endpoint
+/// and its header of the same name. `None` with no endpoint: the variable's headers then go nowhere.
+///
+/// # Arguments
+/// * `token` - whether there is a Logfire token, which is sent as the `Authorization` header
+fn resolve_otel(file: OtelFile, env: &OtelEnv, token: bool) -> Result<Option<Otel>, ConfigError> {
+    let from_env = set_value(env.endpoint.as_ref());
+    let name = if from_env.is_some() { "OTEL_EXPORTER_OTLP_ENDPOINT" } else { "otel.endpoint" };
+    match from_env.map(str::to_string).or(file.endpoint) {
+        None if file.headers.0.is_empty() => Ok(None),
+        None => Err(invalid("otel.headers needs otel.endpoint")),
+        Some(endpoint) => {
+            let http = Url::parse(&endpoint).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
+            if !http {
+                return Err(invalid(format!("{name} must be an http:// or https:// URL")));
+            }
+            let mut headers: BTreeMap<String, String> = file.headers.0.into_iter().map(|(k, v)| (k, v.0)).collect();
+            for (name, value) in otel_header_pairs(env.headers.as_deref().unwrap_or_default())? {
+                headers.retain(|k, _| !k.eq_ignore_ascii_case(&name));
+                headers.insert(name, value);
+            }
+            if token && headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
+                return Err(invalid("otel.headers has an Authorization header, which the Logfire token sets"));
+            }
+            Ok(Some(Otel { endpoint, headers }))
+        }
+    }
 }
 
 /// The file read when no other is named, in the working directory.
@@ -432,6 +666,26 @@ pub fn read(named: Option<&Path>) -> Result<Option<(PathBuf, String)>, ConfigErr
         Err(e) if named.is_none() && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(ConfigError::Read { path: path.into(), source }),
     }
+}
+
+/// The env file read when `--env-file` and `env_file` name none and this one exists, beside the configuration
+/// file. `.gitignore` templates commonly ignore `.env.*`.
+pub const DEFAULT_ENV_FILE: &str = ".env.nauth";
+
+/// The env file to read when none is named: [`DEFAULT_ENV_FILE`] in the directory of the configuration file at
+/// `path`, if it is there. One that is named must exist; this one is optional.
+pub fn default_env_file(path: &Path) -> Option<PathBuf> {
+    let file = path.parent().unwrap_or(Path::new(".")).join(DEFAULT_ENV_FILE);
+    file.is_file().then_some(file)
+}
+
+/// The `env_file` setting of a configuration file's text, relative to the directory of that file at `path`.
+/// The variables are loaded before the configuration is parsed, because they replace its secrets, so this reads
+/// the one setting alone. `None` when it is not set or the text is not TOML, which [`Config::parse_with`] reports.
+pub fn env_file_of(text: &str, path: &Path) -> Option<PathBuf> {
+    let table = toml::from_str::<toml::Table>(text).ok()?;
+    let named = table.get("env_file")?.as_str()?;
+    Some(path.parent().unwrap_or(Path::new(".")).join(named))
 }
 
 /// A `file://` URL with its directory resolved against `base`, which changes only a relative directory: joining
@@ -590,6 +844,19 @@ fn flatten(table: &toml::Table, prefix: &str, out: &mut BTreeMap<String, String>
     }
 }
 
+/// Whether the store at `url` reads an option of this name: the file refuses any other key of `[store]`.
+/// A directory or in-memory store reads none.
+fn store_option_known(url: &str, name: &str) -> bool {
+    use object_store::ObjectStoreScheme as Scheme;
+    let scheme = Url::parse(url).ok().and_then(|u| Scheme::parse(&u).ok()).map(|(scheme, _)| scheme);
+    match scheme {
+        Some(Scheme::AmazonS3) => name.parse::<object_store::aws::AmazonS3ConfigKey>().is_ok(),
+        Some(Scheme::GoogleCloudStorage) => name.parse::<object_store::gcp::GoogleConfigKey>().is_ok(),
+        Some(Scheme::MicrosoftAzure) => name.parse::<object_store::azure::AzureConfigKey>().is_ok(),
+        _ => false,
+    }
+}
+
 /// A URL with [`MASK`] in place of its password, or the text unchanged when it has none or is not a URL.
 fn mask_url(text: &str) -> String {
     if let Ok(mut u) = Url::parse(text)
@@ -610,7 +877,9 @@ fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 40] = [
+const ORDER: [&str; 44] = [
+    "env_file",
+    "secret",
     "site.url",
     "site.listen",
     "site.port",
@@ -619,8 +888,10 @@ const ORDER: [&str; 40] = [
     "upstream.command",
     "upstream.processes",
     "store.url",
+    "store",
     "signup.mode",
     "signup.domains",
+    "signup.github_orgs",
     "login.google",
     "login.github",
     "lifetimes.session",
@@ -629,10 +900,10 @@ const ORDER: [&str; 40] = [
     "lifetimes.identity_jwt",
     "lifetimes.cache",
     "lifetimes.link_max",
-    "tracing.incoming_traceparent",
-    "logfire.token",
+    "otel.logfire_token",
     "otel.endpoint",
     "otel.headers",
+    "otel.incoming_traceparent",
     "pages.name",
     "pages.heading",
     "pages.subheading",
@@ -700,10 +971,37 @@ pub fn setup_unchecked(text: &str, env: &Env, over: &Overrides) -> Vec<Setting> 
         values.insert("site.listen".into(), addr.to_string());
     }
     if env.get("NAUTH_LOGFIRE_TOKEN").is_some() {
-        values.insert("logfire.token".into(), MASK.into());
+        values.insert("otel.logfire_token".into(), MASK.into());
     }
+    if let Some(env_file) = &over.env_file {
+        values.insert("env_file".into(), env_file.display().to_string());
+    }
+    if let Some(endpoint) = set_value(over.otel_env.endpoint.as_ref()) {
+        values.insert("otel.endpoint".into(), endpoint.to_string());
+    }
+    // otel.headers is listed as the names of the headers, and as a mask when it is not a table
+    let headers = table.get("otel").and_then(|otel| otel.get("headers"));
+    let mut names: Vec<String> =
+        headers.and_then(toml::Value::as_table).into_iter().flatten().map(|(k, _)| k.clone()).collect();
+    if values.contains_key("otel.endpoint") {
+        for (name, _) in otel_header_pairs(over.otel_env.headers.as_deref().unwrap_or_default()).unwrap_or_default() {
+            names.retain(|k| !k.eq_ignore_ascii_case(&name));
+            names.push(name);
+        }
+    }
+    names.sort();
+    values.retain(|name, _| name != "otel.headers" && !name.starts_with("otel.headers."));
+    if headers.is_some_and(|h| !h.is_table()) {
+        values.insert("otel.headers".into(), MASK.into());
+    } else if !names.is_empty() {
+        values.insert("otel.headers".into(), names.join(", "));
+    }
+    // a variable replaces the file's secret, and is listed under its own name
+    values.retain(|name, _| secret_variable(name).is_none_or(|variable| env.get(&variable).is_none()));
     for (name, value) in &mut values {
-        if name == "logfire.token" || name.starts_with("otel.headers.") {
+        if name == "otel.headers" {
+            // the names of the headers, or the mask, from above
+        } else if is_secret_name(name) {
             *value = MASK.into();
         } else if matches!(name.as_str(), "store.url" | "upstream.url" | "otel.endpoint") {
             *value = mask_url(value);
@@ -730,6 +1028,37 @@ pub fn setup_unchecked(text: &str, env: &Env, over: &Overrides) -> Vec<Setting> 
     out
 }
 
+/// Whether `name` has the form of a GitHub organisation's name: 1 to 39 letters, digits and hyphens, with no
+/// hyphen at either end.
+fn is_github_login(name: &str) -> bool {
+    (1..=39).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
+/// Whether a setting of the file, named as [`Config::setup`] names it, holds a secret. A name under a secret
+/// counts too: `secret.value` is what `secret = { value = "..." }` gives.
+fn is_secret_name(name: &str) -> bool {
+    let mut parts = name.split('.');
+    let first = parts.next().unwrap_or_default();
+    first == "secret"
+        || name.strip_prefix("store.").is_some_and(|option| option != "url")
+        || name.strip_prefix("otel.").is_some_and(|rest| rest.split('.').next() == Some("logfire_token"))
+        || parts.any(|part| part == "client_secret")
+}
+
+/// The variable that replaces a secret of the file, for the secrets [`Config::setup`] lists by the variable.
+fn secret_variable(name: &str) -> Option<String> {
+    match name {
+        "secret" => Some("NAUTH_SECRET".to_string()),
+        "login.google.client_secret" => Some("NAUTH_GOOGLE_CLIENT_SECRET".to_string()),
+        "login.github.client_secret" => Some("NAUTH_GITHUB_CLIENT_SECRET".to_string()),
+        "store.url" => None,
+        _ => name.strip_prefix("store.").map(|option| format!("NAUTH_STORE_{}", option.to_uppercase())),
+    }
+}
+
 /// What [`Config::setup`] shows in place of a secret.
 pub const MASK: &str = "***";
 /// What [`Config::setup`] shows for a setting with no value.
@@ -749,6 +1078,8 @@ pub struct Provider {
     pub issuer: String,
     /// Google: whether every sign-in shows Google's account chooser (`prompt=select_account`). GitHub: unused.
     pub select_account: bool,
+    /// GitHub: which of the person's organisations every sign-in reads. Google: unused.
+    pub read_orgs: ReadOrgs,
 }
 
 #[derive(Debug, Clone)]
@@ -895,17 +1226,27 @@ pub struct Config {
     pub store_options: Vec<(String, String)>,
     pub signup_mode: SignupMode,
     pub signup_domains: Vec<String>,
+    /// lowercased; a new person who signs in with GitHub as a member of one of these gets a user
+    pub signup_github_orgs: Vec<String>,
     pub google: Option<Provider>,
     pub github: Option<Provider>,
+    /// `NAUTH_LOGFIRE_TOKEN` or `otel.logfire_token`: traces go to Logfire, or to `otel` with this as the bearer token
     pub logfire_token: Option<String>,
+    /// the collector that `otel.endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT` names
     pub otel: Option<Otel>,
+    /// `OTEL_SERVICE_NAME`, or `nauth`
+    pub service_name: String,
     pub lifetimes: Lifetimes,
     pub incoming_traceparent: IncomingTraceparent,
     pub pages: Pages,
     pub limits: Limits,
     pub paths: Paths,
+    /// `--env-file`, or `env_file` as the file gives it: the file the `NAUTH_*` variables were also read from
+    pub env_file: Option<PathBuf>,
     /// `NAUTH_SECRET`; checked when the config is loaded for anything that touches the store
     pub secret: Option<zeroize::Zeroizing<String>>,
+    /// the names of the secrets that came from the file and not from a `NAUTH_*` variable, such as `secret`
+    file_secrets: Vec<String>,
     /// the names, as [`Config::setup`] gives them, of the settings that the file, the command line or `PORT` set
     given: BTreeSet<String>,
 }
@@ -938,7 +1279,7 @@ impl std::fmt::Debug for Config {
     }
 }
 
-/// The `NAUTH_*` variables: the real environment, then a `.env` file underneath it.
+/// The `NAUTH_*` variables: the real environment, then an env file underneath it.
 #[derive(Default, Clone)]
 pub struct Env {
     vars: BTreeMap<String, String>,
@@ -1026,8 +1367,12 @@ impl Config {
     /// * `env` - the `NAUTH_*` variables, which supply the secrets and the object store's options
     /// * `over` - the settings given on the command line
     pub fn parse_with(text: &str, path: &Path, env: &Env, over: &Overrides) -> Result<Self, ConfigError> {
-        let file: FileConfig =
-            toml::from_str(text).map_err(|e| ConfigError::Parse { path: path.into(), source: Box::new(e) })?;
+        let file: FileConfig = toml::from_str(text).map_err(|e: toml::de::Error| ConfigError::Parse {
+            path: path.into(),
+            line: e.span().and_then(|s| text.get(..s.start)).map(|before| before.matches('\n').count() + 1),
+            message: e.message().to_string(),
+        })?;
+        let mut file_secrets = Vec::new();
         let base = path.parent().unwrap_or(Path::new("."));
 
         let listen = resolve_listen(file.site.listen.as_deref(), file.site.port, over)?;
@@ -1050,28 +1395,55 @@ impl Config {
             None => under_dir(file.store.url.unwrap_or_else(|| DEFAULT_STORE.into()), base),
         };
         Url::parse(&store_url).map_err(|e| invalid(format!("store.url {store_url:?}: {e}")))?;
-        let store_options = env
-            .vars
-            .iter()
-            .filter_map(|(k, v)| k.strip_prefix("NAUTH_STORE_").map(|o| (o.to_ascii_lowercase(), v.clone())))
-            .collect();
+        // the file's options, then the variables, which replace an option of the same name
+        let mut options = BTreeMap::new();
+        for (name, value) in file.store.options {
+            if !store_option_known(&store_url, &name) {
+                return Err(invalid(format!("store: {name:?} is not a setting of this store, such as access_key_id")));
+            }
+            options.insert(name, (value.0, true));
+        }
+        for (k, v) in &env.vars {
+            if let Some(option) = k.strip_prefix("NAUTH_STORE_") {
+                options.insert(option.to_ascii_lowercase(), (v.clone(), false));
+            }
+        }
+        file_secrets.extend(options.iter().filter(|(_, (_, f))| *f).map(|(name, _)| format!("store.{name}")));
+        let store_options = options.into_iter().map(|(name, (value, _))| (name, value)).collect();
 
         let signup_domains: Vec<String> = file.signup.domains.iter().map(|d| d.to_ascii_lowercase()).collect();
-        if file.signup.mode == SignupMode::Domains && signup_domains.is_empty() {
-            return Err(invalid("signup.mode = \"domains\" needs signup.domains"));
+        let signup_github_orgs: Vec<String> = file.signup.github_orgs.iter().map(|o| o.to_ascii_lowercase()).collect();
+        if let Some(bad) = signup_github_orgs.iter().find(|o| !is_github_login(o)) {
+            return Err(invalid(format!("signup.github_orgs: {bad:?} is not the name of a GitHub organisation")));
         }
-        if file.signup.mode != SignupMode::Domains && !signup_domains.is_empty() {
-            return Err(invalid("signup.domains only applies to signup.mode = \"domains\""));
+        if file.signup.mode == SignupMode::Organizations && signup_domains.is_empty() && signup_github_orgs.is_empty() {
+            return Err(invalid("signup.mode = \"organizations\" needs signup.domains or signup.github_orgs"));
         }
+        if file.signup.mode != SignupMode::Organizations && !signup_domains.is_empty() {
+            return Err(invalid("signup.domains only applies to signup.mode = \"organizations\""));
+        }
+        if file.signup.mode != SignupMode::Organizations && !signup_github_orgs.is_empty() {
+            return Err(invalid("signup.github_orgs only applies to signup.mode = \"organizations\""));
+        }
+        // a secret of a sign-in provider: the variable, or else the file's value, whose name is then recorded
+        let mut client_secret = |variable: &str, name: &str, in_file: Option<Hidden>| match (env.get(variable), in_file)
+        {
+            (Some(v), _) => Ok(v.to_string()),
+            (None, Some(h)) if !h.0.is_empty() => {
+                file_secrets.push(format!("login.{name}.client_secret"));
+                Ok(h.0)
+            }
+            _ => Err(invalid(format!("login.{name} needs {variable}"))),
+        };
 
         let google = match file.login.google {
             Some(p) => {
-                let client_secret = env
-                    .get("NAUTH_GOOGLE_CLIENT_SECRET")
-                    .ok_or_else(|| invalid("login.google needs NAUTH_GOOGLE_CLIENT_SECRET"))?;
+                if p.read_orgs.is_some() {
+                    return Err(invalid("login.google has no read_orgs: only login.github does"));
+                }
                 Some(Provider {
                     client_id: p.client_id,
-                    client_secret: client_secret.to_string(),
+                    client_secret: client_secret("NAUTH_GOOGLE_CLIENT_SECRET", "google", p.client_secret)?,
                     authorize_url: p
                         .authorize_url
                         .unwrap_or_else(|| "https://accounts.google.com/o/oauth2/v2/auth".into()),
@@ -1080,39 +1452,46 @@ impl Config {
                     api_url: String::new(),
                     issuer: p.issuer.unwrap_or_else(|| "https://accounts.google.com".into()),
                     select_account: p.select_account.unwrap_or(true),
+                    read_orgs: ReadOrgs::Off,
                 })
             }
             None => None,
         };
         let github = match file.login.github {
             Some(p) => {
-                let client_secret = env
-                    .get("NAUTH_GITHUB_CLIENT_SECRET")
-                    .ok_or_else(|| invalid("login.github needs NAUTH_GITHUB_CLIENT_SECRET"))?;
                 if p.select_account.is_some() {
                     return Err(invalid("login.github has no select_account: only login.google does"));
                 }
                 Some(Provider {
                     client_id: p.client_id,
-                    client_secret: client_secret.to_string(),
+                    client_secret: client_secret("NAUTH_GITHUB_CLIENT_SECRET", "github", p.client_secret)?,
                     authorize_url: p.authorize_url.unwrap_or_else(|| "https://github.com/login/oauth/authorize".into()),
                     token_url: p.token_url.unwrap_or_else(|| "https://github.com/login/oauth/access_token".into()),
                     keys_url: String::new(),
                     api_url: p.api_url.unwrap_or_else(|| "https://api.github.com".into()),
                     issuer: String::new(),
                     select_account: false,
+                    read_orgs: p.read_orgs.unwrap_or_default(),
                 })
             }
             None => None,
         };
+        if !signup_github_orgs.is_empty() && !github.as_ref().is_some_and(|p| p.read_orgs != ReadOrgs::Off) {
+            return Err(invalid("signup.github_orgs needs [login.github] with read_orgs = \"all\" or \"public\""));
+        }
 
-        let logfire_token = env
-            .get("NAUTH_LOGFIRE_TOKEN")
-            .map(str::to_string)
-            .or_else(|| file.logfire.and_then(|l| l.token))
-            .filter(|t| !t.is_empty());
-
-        let otel = file.otel.map(|o| Otel { endpoint: o.endpoint, headers: o.headers });
+        let mut otel_file = file.otel;
+        let logfire_token = match (env.get("NAUTH_LOGFIRE_TOKEN"), otel_file.logfire_token.take()) {
+            (Some(v), _) => Some(v.to_string()),
+            (None, Some(h)) if !h.0.is_empty() => {
+                file_secrets.push("otel.logfire_token".into());
+                Some(h.0)
+            }
+            _ => None,
+        };
+        let incoming_traceparent = otel_file.incoming_traceparent;
+        let otel = resolve_otel(otel_file, &over.otel_env, logfire_token.is_some())?;
+        let service_name = set_value(over.otel_env.service_name.as_ref()).unwrap_or("nauth").to_string();
 
         let l = file.lifetimes;
         let lifetimes = Lifetimes {
@@ -1181,7 +1560,14 @@ impl Config {
             registered_clients: lf.registered_clients,
         };
 
-        let secret = env.get("NAUTH_SECRET").map(|s| zeroize::Zeroizing::new(s.to_string()));
+        let secret = match (env.get("NAUTH_SECRET"), file.secret) {
+            (Some(v), _) => Some(zeroize::Zeroizing::new(v.to_string())),
+            (None, Some(h)) if !h.0.is_empty() => {
+                file_secrets.push("secret".into());
+                Some(zeroize::Zeroizing::new(h.0))
+            }
+            _ => None,
+        };
 
         // the text parsed as a `FileConfig` above, so it parses as a table
         let mut in_file = BTreeMap::new();
@@ -1203,9 +1589,19 @@ impl Config {
         if over.store.is_some() {
             given.insert("store.url".into());
         }
+        if over.env_file.is_some() {
+            given.insert("env_file".into());
+        }
         if logfire_token.is_some() {
             // from NAUTH_LOGFIRE_TOKEN when not from the file
-            given.insert("logfire.token".into());
+            given.insert("otel.logfire_token".into());
+        }
+        if let Some(o) = &otel {
+            // from the OTEL_* variables when not from the file
+            given.insert("otel.endpoint".into());
+            if !o.headers.is_empty() {
+                given.insert("otel.headers".into());
+            }
         }
 
         Ok(Self {
@@ -1218,16 +1614,20 @@ impl Config {
             store_options,
             signup_mode: file.signup.mode,
             signup_domains,
+            signup_github_orgs,
             google,
             github,
             logfire_token,
             otel,
+            service_name,
+            env_file: over.env_file.clone().or(file.env_file),
             lifetimes,
-            incoming_traceparent: file.tracing.incoming_traceparent,
+            incoming_traceparent,
             pages,
             limits,
             paths,
             secret,
+            file_secrets,
             given,
         })
     }
@@ -1245,6 +1645,13 @@ impl Config {
         let list = |v: &[String]| if v.is_empty() { "(none)".to_string() } else { v.join(", ") };
         let masked = |set: bool| if set { MASK } else { NOT_SET }.to_string();
 
+        let in_file = |name: &str| self.file_secrets.iter().any(|s| s == name);
+        if let Some(env_file) = &self.env_file {
+            add("env_file", env_file.display().to_string());
+        }
+        if in_file("secret") {
+            add("secret", MASK.to_string());
+        }
         add("site.url", self.site.origin.clone());
         add("site.listen", self.listen.to_string());
         add("site.public_paths", list(&self.public_paths));
@@ -1258,16 +1665,28 @@ impl Config {
         }
         // a password in the store's URL is a credential like any other
         add("store.url", mask_url(&self.store_url));
+        for name in self.file_secrets.iter().filter(|s| s.starts_with("store.")) {
+            add(name, MASK.to_string());
+        }
         add("signup.mode", format!("{:?}", self.signup_mode).to_lowercase());
         if !self.signup_domains.is_empty() {
             add("signup.domains", list(&self.signup_domains));
+        }
+        if !self.signup_github_orgs.is_empty() {
+            add("signup.github_orgs", list(&self.signup_github_orgs));
         }
         for (name, p) in [("google", &self.google), ("github", &self.github)] {
             match p {
                 Some(p) => {
                     add(&format!("login.{name}.client_id"), p.client_id.clone());
+                    let client_secret = format!("login.{name}.client_secret");
+                    if in_file(&client_secret) {
+                        add(&client_secret, MASK.to_string());
+                    }
                     if name == "google" {
                         add("login.google.select_account", p.select_account.to_string());
+                    } else {
+                        add("login.github.read_orgs", p.read_orgs.as_str().to_string());
                     }
                 }
                 None => add(&format!("login.{name}"), NOT_SET.to_string()),
@@ -1280,17 +1699,18 @@ impl Config {
         add("lifetimes.identity_jwt", span_text(l.identity_jwt));
         add("lifetimes.cache", span_text(l.cache));
         add("lifetimes.link_max", span_text(l.link_max));
-        add("tracing.incoming_traceparent", format!("{:?}", self.incoming_traceparent).to_lowercase());
-        add("logfire.token", masked(self.logfire_token.is_some()));
+        add("otel.logfire_token", masked(self.logfire_token.is_some()));
         match &self.otel {
             Some(o) => {
                 add("otel.endpoint", mask_url(&o.endpoint));
-                for name in o.headers.keys() {
-                    add(&format!("otel.headers.{name}"), MASK.to_string());
+                // the names of the headers and never a value
+                if !o.headers.is_empty() {
+                    add("otel.headers", o.headers.keys().map(String::as_str).collect::<Vec<_>>().join(", "));
                 }
             }
-            None => add("otel", NOT_SET.to_string()),
+            None => add("otel.endpoint", NOT_SET.to_string()),
         }
+        add("otel.incoming_traceparent", format!("{:?}", self.incoming_traceparent).to_lowercase());
         add("pages.name", self.pages.name.clone());
         add("pages.heading", self.pages.heading.clone());
         add("pages.subheading", self.pages.subheading.clone().unwrap_or_else(|| NOT_SET.to_string()));
@@ -1310,26 +1730,40 @@ impl Config {
         add("paths.admin", self.paths.admin.clone());
         add("paths.logout", self.paths.logout.clone());
         add("paths.static", self.paths.static_files.clone());
-        add("env.NAUTH_SECRET", masked(self.secret.is_some()));
-        for (option, _) in &self.store_options {
-            add(&format!("env.NAUTH_STORE_{}", option.to_ascii_uppercase()), MASK.to_string());
+        // a secret the file supplied is listed above under its name in the file, and not here
+        if !in_file("secret") {
+            add("env.NAUTH_SECRET", masked(self.secret.is_some()));
         }
-        if self.google.is_some() {
+        for (option, _) in &self.store_options {
+            if !in_file(&format!("store.{option}")) {
+                add(&format!("env.NAUTH_STORE_{}", option.to_ascii_uppercase()), MASK.to_string());
+            }
+        }
+        if self.google.is_some() && !in_file("login.google.client_secret") {
             add("env.NAUTH_GOOGLE_CLIENT_SECRET", MASK.to_string());
         }
-        if self.github.is_some() {
+        if self.github.is_some() && !in_file("login.github.client_secret") {
             add("env.NAUTH_GITHUB_CLIENT_SECRET", MASK.to_string());
         }
         out
     }
 
+    /// The names, as [`Config::setup`] gives them, of the secrets that the file supplied because no `NAUTH_*`
+    /// variable did. `serve` and `check` warn about each.
+    pub fn file_secrets(&self) -> &[String] {
+        &self.file_secrets
+    }
+
     /// `NAUTH_SECRET`, required for anything that reads or writes the store.
+    /// It must be [`SECRET_PREFIX`] and at least 32 more characters, so that [`redact`] recognises it.
     pub fn secret(&self) -> Result<&str, ConfigError> {
         let s = self.secret.as_ref().ok_or_else(|| invalid("NAUTH_SECRET is not set"))?;
-        if s.len() < 32 {
-            Err(invalid("NAUTH_SECRET must be at least 32 characters; generate one with `nauth secret`"))
-        } else {
+        if s.strip_prefix(SECRET_PREFIX).is_some_and(|rest| rest.len() >= 32) {
             Ok(s)
+        } else {
+            Err(invalid(
+                "NAUTH_SECRET must be NAUTH_SECRET_ followed by at least 32 characters; generate one with `nauth secret`",
+            ))
         }
     }
 
@@ -1726,10 +2160,10 @@ url = "memory://"
             ("lifetimes.access_token", "1h"),
             ("lifetimes.refresh_token", "30d"),
             ("lifetimes.cache", "0s"),
-            ("tracing.incoming_traceparent", "ignore"),
-            ("logfire.token", NOT_SET),
+            ("otel.logfire_token", NOT_SET),
             ("otel.endpoint", "http://otel:4318"),
-            ("otel.headers.Authorization", MASK),
+            ("otel.headers", "Authorization"),
+            ("otel.incoming_traceparent", "ignore"),
             ("pages.name", "app.example.com"),
             ("pages.heading", "Sign in"),
             ("pages.subheading", NOT_SET),
@@ -1772,7 +2206,14 @@ url = "memory://"
         assert_eq!(names_set(MIN, &[], &none), ["site.url", "upstream.url", "store.url"]);
         // a default is not set, and a section with nothing in it is not either
         let all = parse(MIN).unwrap().setup();
-        for name in ["site.listen", "site.public_paths", "login.google", "lifetimes.cache", "logfire.token", "otel"] {
+        for name in [
+            "site.listen",
+            "site.public_paths",
+            "login.google",
+            "lifetimes.cache",
+            "otel.logfire_token",
+            "otel.endpoint",
+        ] {
             assert!(all.iter().any(|s| s.name == name && !s.set), "{name}");
         }
         assert!(all.contains(&Setting { name: "env.NAUTH_SECRET".into(), value: NOT_SET.into(), set: false }));
@@ -1791,14 +2232,14 @@ url = "memory://"
                 "login.github.client_id",
                 "lifetimes.cache",
                 "otel.endpoint",
-                "otel.headers.Authorization",
+                "otel.headers",
                 "paths.static",
                 "env.NAUTH_SECRET",
                 "env.NAUTH_STORE_REGION",
                 "env.NAUTH_GITHUB_CLIENT_SECRET",
             ]
         );
-        assert!(names_set(MIN, &["NAUTH_LOGFIRE_TOKEN"], &none).contains(&"logfire.token".to_string()));
+        assert!(names_set(MIN, &["NAUTH_LOGFIRE_TOKEN"], &none).contains(&"otel.logfire_token".to_string()));
 
         // the command line and PORT set what they replace
         let listen = |over: Overrides| names_set(MIN, &[], &over).contains(&"site.listen".to_string());
@@ -1831,8 +2272,8 @@ url = "memory://"
 
         // a provider with no secret: everything the file sets, in the order of `Config::setup`
         let text = "[paths]\nstatic = \"/s\"\n[login.google]\nclient_id = \"abc\"\n[lifetimes]\ncache = \"30s\"\n\
-                    [otel]\nendpoint = \"http://u:otel-pass@otel:4318\"\nheaders = { Authorization = \"otel-secret\" }\n\
-                    [logfire]\ntoken = \"logfire-secret\"\n[upstream]\ncommand = [\"uv\", \"run\", \"my app.py\"]\n\
+                    [otel]\nendpoint = \"http://u:otel-pass@otel:4318\"\nheaders = { X-Key = \"otel-secret\" }\n\
+                    logfire_token = \"logfire-secret\"\n[upstream]\ncommand = [\"uv\", \"run\", \"my app.py\"]\n\
                     processes = 2\n[store]\nurl = \"s3://user:hunter2@bucket/nauth\"\n\
                     [site]\npublic_paths = [\"/a\", \"/b\"]\nport = 9000\nurl = \"https://app.example.com\"\n";
         let got = unchecked(text, &["NAUTH_SECRET", "NAUTH_STORE_REGION"], &none);
@@ -1845,9 +2286,9 @@ url = "memory://"
             ("store.url", "s3://user:***@bucket/nauth"),
             ("login.google.client_id", "abc"),
             ("lifetimes.cache", "30s"),
-            ("logfire.token", MASK),
+            ("otel.logfire_token", MASK),
             ("otel.endpoint", "http://u:***@otel:4318/"),
-            ("otel.headers.Authorization", MASK),
+            ("otel.headers", "X-Key"),
             ("paths.static", "/s"),
             ("env.NAUTH_SECRET", MASK),
             ("env.NAUTH_STORE_REGION", MASK),
@@ -1881,7 +2322,7 @@ url = "memory://"
             Overrides { upstream: Some(vec!["b".into(), String::new()]), processes: Some(3), ..Overrides::default() };
         let got = unchecked(&command, &["NAUTH_GITHUB_CLIENT_SECRET", "NAUTH_LOGFIRE_TOKEN"], &over);
         assert!(got.contains(&pair("upstream.command", "b \"\"")) && got.contains(&pair("upstream.processes", "3")));
-        assert!(got.contains(&pair("logfire.token", MASK)), "{got:?}");
+        assert!(got.contains(&pair("otel.logfire_token", MASK)), "{got:?}");
         assert_eq!(got.last(), Some(&pair("env.NAUTH_GITHUB_CLIENT_SECRET", MASK)));
         // a URL after -- takes the file's process count away with its command
         let counted = command.replace("command = [\"a\"]", "command = [\"a\"]\nprocesses = 2");
@@ -1915,7 +2356,10 @@ url = "memory://"
     /// A configuration that is accepted lists the same settings, in the same order, whether it is validated or not.
     #[test]
     fn unchecked_setup_matches_setup() {
-        let text = include_str!("../examples/nauth.full.toml");
+        // without `site.port` and `upstream.url`, which the file lists beside the settings they replace
+        let alternatives = ["port = 8080", "url = \"http://127.0.0.1:9000\""];
+        let lines = include_str!("../examples/nauth.full.toml").lines().filter(|line| !alternatives.contains(line));
+        let text = &lines.collect::<Vec<_>>().join("\n");
         let names = ["NAUTH_SECRET", "NAUTH_GOOGLE_CLIENT_SECRET", "NAUTH_GITHUB_CLIENT_SECRET", "NAUTH_STORE_REGION"];
         let env = Env::from_map(names.iter().map(|k| ((*k).to_string(), "x".repeat(40))).collect());
         let over = Overrides::default();
@@ -2057,17 +2501,435 @@ url = "memory://"
         assert_eq!(c.google.unwrap().client_secret, "s");
     }
 
+    /// A secret is `NAUTH_SECRET_` and at least 32 more characters. The error does not repeat the value.
     #[test]
-    fn secret_length() {
-        let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "short".into())]));
-        let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
-        assert!(c.secret().is_err());
-        // 32 characters is the shortest accepted
-        for (len, ok) in [(31, false), (32, true), (40, true)] {
-            let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "x".repeat(len))]));
-            let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
-            assert_eq!(c.secret().is_ok(), ok, "{len}");
+    fn secret_form() {
+        let secret = |value: String| {
+            let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), value)]));
+            Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap()
+        };
+        for (len, ok) in [(0, false), (31, false), (32, true), (40, true)] {
+            assert_eq!(secret(format!("{SECRET_PREFIX}{}", "x".repeat(len))).secret().is_ok(), ok, "{len}");
         }
+        // the prefix is required, at the start and in this case
+        for bad in ["short".to_string(), "zzqq".repeat(20), format!("x{SECRET_PREFIX}{}", "zzqq".repeat(10))] {
+            let e = secret(bad.clone()).secret().unwrap_err().to_string();
+            let want = "NAUTH_SECRET must be NAUTH_SECRET_ followed by at least 32 characters; generate one with \
+                        `nauth secret`";
+            assert_eq!(e, want, "{bad}");
+            // the message is printed as it is: its own `NAUTH_SECRET_` has a space after it
+            assert_eq!(redact(&e), e);
+        }
+        let lower = format!("nauth_secret_{}", "x".repeat(40));
+        assert!(secret(lower).secret().is_err());
+    }
+
+    /// What follows each `NAUTH_SECRET_` is masked up to the next space or control character, and nothing else is.
+    #[test]
+    fn redact_masks_a_secret() {
+        for same in ["", "no secret", "export NAUTH_SECRET=abc", "NAUTH_SECRET_", "NAUTH_SECRET_ x", "NAUTH_SECRET_\n"]
+        {
+            assert!(matches!(redact(same), std::borrow::Cow::Borrowed(_)) || redact(same) == same, "{same:?}");
+            assert_eq!(redact(same), same, "{same:?}");
+        }
+        for (text, want) in [
+            ("NAUTH_SECRET_abc", "NAUTH_SECRET_***"),
+            ("export NAUTH_SECRET=NAUTH_SECRET_abc", "export NAUTH_SECRET=NAUTH_SECRET_***"),
+            ("string \"NAUTH_SECRET_a\", expected a map", "string \"NAUTH_SECRET_*** expected a map"),
+            ("a NAUTH_SECRET_b-c.d/é\tNAUTH_SECRET_e\nf", "a NAUTH_SECRET_***\tNAUTH_SECRET_***\nf"),
+            ("\x1b[33mNAUTH_SECRET_abc\x1b[0m", "\x1b[33mNAUTH_SECRET_***\x1b[0m"),
+            ("NAUTH_SECRET_NAUTH_SECRET_abc x", "NAUTH_SECRET_*** x"),
+            ("NAUTH_SECRET_ NAUTH_SECRET_abc", "NAUTH_SECRET_ NAUTH_SECRET_***"),
+        ] {
+            assert_eq!(redact(text), want, "{text:?}");
+        }
+    }
+
+    /// A secret written with the wrong type is not repeated: not by the listing of a refused configuration and not
+    /// by the error.
+    #[test]
+    fn mistyped_secrets_are_not_shown() {
+        let path = Path::new("nauth.toml");
+        let otel = "[otel]\nendpoint = \"https://otel.example.com\"\n";
+        for (text, name, error) in [
+            (format!("secret = {{ value = \"v-zzqq\" }}\n{MIN}"), "secret.value", "a secret must be a string"),
+            (format!("secret = [\"v-zzqq\"]\n{MIN}"), "secret", "a secret must be a string"),
+            (
+                format!("{MIN}{otel}headers = \"Authorization=v-zzqq\"\n"),
+                "otel.headers",
+                "otel.headers must be a table of strings",
+            ),
+            (format!("{MIN}{otel}headers = [\"v-zzqq\"]\n"), "otel.headers", "otel.headers must be a table of strings"),
+            (
+                format!("{MIN}{otel}headers = {{ a = 1, b = [\"v-zzqq\"] }}\n"),
+                "otel.headers",
+                "otel.headers must be a table of strings",
+            ),
+            (
+                format!("{MIN}{otel}logfire_token = {{ a = \"v-zzqq\" }}\n"),
+                "otel.logfire_token.a",
+                "a secret must be a string",
+            ),
+            (
+                format!("{MIN}[login.github]\nclient_id = \"h\"\nclient_secret = {{ a = \"v-zzqq\" }}\n"),
+                "login.github.client_secret.a",
+                "a secret must be a string",
+            ),
+        ] {
+            let e = Config::parse(&text, path, &Env::default()).unwrap_err().to_string();
+            assert!(e.ends_with(error) && !e.contains("zzqq"), "{e}");
+            let listed = setup_unchecked(&text, &Env::default(), &Overrides::default());
+            assert!(listed.iter().any(|s| s.name == name), "{name} in {listed:?}");
+            assert!(!format!("{listed:?}").contains("zzqq"), "{listed:?}");
+        }
+        // a table of headers is listed by its names
+        let listed = setup_unchecked(
+            &format!("{MIN}{otel}headers = {{ a = 1, b = [\"v-zzqq\"] }}\n"),
+            &Env::default(),
+            &Overrides::default(),
+        );
+        assert!(listed.iter().any(|s| s.name == "otel.headers" && s.value == "a, b"), "{listed:?}");
+    }
+
+    /// The file may hold every secret. A `NAUTH_*` variable replaces the file's value, and the listing names a
+    /// secret where it came from and never shows it.
+    #[test]
+    fn secrets_from_the_file() {
+        let root = format!("{SECRET_PREFIX}root-zzqq-{}", "x".repeat(32));
+        let s3 = MIN.replace("memory://", "s3://bucket/nauth");
+        let text = format!(
+            "secret = \"{root}\"\n{s3}\naccess_key_id = \"ak-zzqq\"\nregion = \"r-zzqq\"\n\
+             [login.google]\nclient_id = \"g\"\nclient_secret = \"gs-zzqq\"\n\
+             [login.github]\nclient_id = \"h\"\nclient_secret = \"hs-zzqq\"\n[otel]\nlogfire_token = \"lf-zzqq\"\n"
+        );
+        let path = Path::new("nauth.toml");
+        let c = Config::parse(&text, path, &Env::default()).unwrap();
+        assert_eq!(c.secret().unwrap(), root);
+        let options = vec![("access_key_id".to_string(), "ak-zzqq".to_string()), ("region".into(), "r-zzqq".into())];
+        assert_eq!(c.store_options, options);
+        assert_eq!(c.google.as_ref().unwrap().client_secret, "gs-zzqq");
+        assert_eq!(c.github.as_ref().unwrap().client_secret, "hs-zzqq");
+        assert_eq!(c.logfire_token.as_deref(), Some("lf-zzqq"));
+        let names = [
+            "store.access_key_id",
+            "store.region",
+            "login.google.client_secret",
+            "login.github.client_secret",
+            "otel.logfire_token",
+            "secret",
+        ];
+        assert_eq!(c.file_secrets(), names);
+        let setup = c.setup();
+        for name in names {
+            assert!(setup.iter().any(|s| s.name == name && s.value == MASK && s.set), "{name}");
+        }
+        assert!(!setup.iter().any(|s| s.name.starts_with("env.")), "{setup:?}");
+        // neither listing nor `Debug` has a value
+        let unchecked = setup_unchecked(&text, &Env::default(), &Overrides::default());
+        assert!(unchecked.iter().any(|s| s.name == "secret" && s.value == MASK));
+        assert!(!format!("{setup:?}{unchecked:?}{c:?}").contains("zzqq"));
+
+        // a variable replaces the file's value, and that secret is then listed as the variable
+        let env = Env::from_map(BTreeMap::from([
+            ("NAUTH_SECRET".to_string(), format!("{SECRET_PREFIX}{}", "e".repeat(32))),
+            ("NAUTH_STORE_REGION".to_string(), "env-region".to_string()),
+            ("NAUTH_STORE_TOKEN".to_string(), "env-token".to_string()),
+            ("NAUTH_GOOGLE_CLIENT_SECRET".to_string(), "env-g".to_string()),
+            ("NAUTH_GITHUB_CLIENT_SECRET".to_string(), "env-h".to_string()),
+            ("NAUTH_LOGFIRE_TOKEN".to_string(), "env-lf".to_string()),
+        ]));
+        let c = Config::parse(&text, path, &env).unwrap();
+        assert_eq!(c.secret().unwrap(), format!("{SECRET_PREFIX}{}", "e".repeat(32)));
+        let options: Vec<(&str, &str)> = c.store_options.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(options, [("access_key_id", "ak-zzqq"), ("region", "env-region"), ("token", "env-token")]);
+        assert_eq!(c.google.as_ref().unwrap().client_secret, "env-g");
+        assert_eq!(c.github.as_ref().unwrap().client_secret, "env-h");
+        assert_eq!(c.logfire_token.as_deref(), Some("env-lf"));
+        assert_eq!(c.file_secrets(), ["store.access_key_id"]);
+        let listed: Vec<String> = c.setup().into_iter().filter(|s| s.value == MASK).map(|s| s.name).collect();
+        let want = [
+            "store.access_key_id",
+            "otel.logfire_token",
+            "env.NAUTH_SECRET",
+            "env.NAUTH_STORE_REGION",
+            "env.NAUTH_STORE_TOKEN",
+            "env.NAUTH_GOOGLE_CLIENT_SECRET",
+            "env.NAUTH_GITHUB_CLIENT_SECRET",
+        ];
+        assert_eq!(listed, want);
+
+        // an empty value in the file is no value, and an option's name has the form of the variable's
+        let empty = format!("secret = \"\"\n{MIN}\n[login.github]\nclient_id = \"h\"\nclient_secret = \"\"\n");
+        let e = Config::parse(&empty, path, &Env::default()).unwrap_err().to_string();
+        assert_eq!(e, "login.github needs NAUTH_GITHUB_CLIENT_SECRET");
+        let c = Config::parse(&format!("secret = \"\"\n{MIN}"), path, &Env::default()).unwrap();
+        assert!(c.secret.is_none() && c.file_secrets().is_empty());
+        // a key of [store] that the store does not read is refused, as an unknown key is elsewhere
+        let refused = |text: &str| Config::parse(text, path, &Env::default()).unwrap_err().to_string();
+        for bad in ["Access_Key", "a-b", "urll", "account_name", ""] {
+            let e = refused(&format!("{s3}\n\"{bad}\" = \"v\"\n"));
+            assert_eq!(e, format!("store: {bad:?} is not a setting of this store, such as access_key_id"));
+        }
+        // a directory store reads no option, and each cloud store reads its own
+        assert!(refused(&format!("{MIN}\nregion = \"v\"\n")).starts_with("store: \"region\" is not a setting"));
+        for (url, option) in [("gs://b/n", "service_account"), ("az://c/n", "account_name")] {
+            let text = s3.replace("s3://bucket/nauth", url);
+            assert!(Config::parse(&format!("{text}\n{option} = \"v\"\n"), path, &Env::default()).is_ok(), "{url}");
+            assert!(refused(&format!("{text}\nregion = \"v\"\n")).starts_with("store: \"region\""), "{url}");
+        }
+    }
+
+    /// An error about the file gives the line's number and not its text, and never repeats a secret's value.
+    #[test]
+    fn parse_error_shows_no_line() {
+        let parse = |text: &str| Config::parse(text, Path::new("nauth.toml"), &Env::default()).unwrap_err().to_string();
+        // a secret with its closing quote missing, and secrets of the wrong type
+        let e = parse("[site]\nurl = \"https://a.example\"\n[otel]\nlogfire_token = \"zzqq-unfinished\n");
+        assert!(e.starts_with("nauth.toml line 4: "), "{e}");
+        assert!(!e.contains("zzqq"), "{e}");
+        for text in [
+            "secret = 99887766\n",
+            "[store]\nurl = \"s3://b/n\"\naccess_key_id = 99887766\n",
+            "[login.github]\nclient_id = \"x\"\nclient_secret = [99887766]\n",
+        ] {
+            let e = parse(text);
+            assert!(e.contains("a secret must be a string") && !e.contains("99887766"), "{e}");
+        }
+        assert_eq!(
+            parse("[site]\nurl = \"https://a.example\"\ncolour = 1\n").split(':').next(),
+            Some("nauth.toml line 3")
+        );
+    }
+
+    /// `env_file` is read from the text alone, relative to the configuration file, and `--env-file` replaces it in
+    /// the listing.
+    #[test]
+    fn env_file_setting() {
+        let path = Path::new("/etc/nauth/nauth.toml");
+        let text = format!("env_file = \"secrets/x.env\"\n{MIN}");
+        assert_eq!(env_file_of(&text, path), Some(PathBuf::from("/etc/nauth/secrets/x.env")));
+        assert_eq!(env_file_of("env_file = \"/run/x.env\"\n", path), Some(PathBuf::from("/run/x.env")));
+        assert_eq!(env_file_of("env_file = \"x.env\"\n", Path::new("nauth.toml")), Some(PathBuf::from("x.env")));
+        for none in [MIN, "env_file = 3\n", "env_file = \"x.env\"\n[site"] {
+            assert_eq!(env_file_of(none, path), None, "{none}");
+        }
+        let shown =
+            |settings: Vec<Setting>| settings.into_iter().find(|s| s.name == "env_file").map(|s| (s.value, s.set));
+        let none = Overrides::default();
+        let c = Config::parse_with(&text, path, &Env::default(), &none).unwrap();
+        assert_eq!(shown(c.setup()), Some(("secrets/x.env".to_string(), true)));
+        assert_eq!(c.setup()[0].name, "env_file");
+        assert_eq!(setup_unchecked(&text, &Env::default(), &none)[0].name, "env_file");
+        let over = Overrides { env_file: Some("other.env".into()), ..Overrides::default() };
+        for text in [text.as_str(), MIN] {
+            let c = Config::parse_with(text, path, &Env::default(), &over).unwrap();
+            assert_eq!(shown(c.setup()), Some(("other.env".to_string(), true)));
+            assert_eq!(shown(setup_unchecked(text, &Env::default(), &over)), Some(("other.env".to_string(), true)));
+        }
+        assert_eq!(shown(Config::parse_with(MIN, path, &Env::default(), &none).unwrap().setup()), None);
+        assert!(Config::parse_with("env_file = 3\n", path, &Env::default(), &none).is_err());
+    }
+
+    /// `[otel]` and the `OTEL_*` variables give one collector: a variable replaces the file's endpoint and its
+    /// header of the same name, and nothing shows a header or a password.
+    #[test]
+    fn otel_settings() {
+        let token = Env::from_map(BTreeMap::from([("NAUTH_LOGFIRE_TOKEN".to_string(), "lf-zzqq".to_string())]));
+        let vars = |endpoint: Option<&str>, headers: Option<&str>| Overrides {
+            otel_env: OtelEnv {
+                endpoint: endpoint.map(str::to_string),
+                headers: headers.map(str::to_string),
+                service_name: None,
+            },
+            ..Overrides::default()
+        };
+        let none = Overrides::default();
+        let at = |otel: &str, env: &Env, over: &Overrides| {
+            Config::parse_with(&format!("{MIN}\n[otel]\n{otel}"), Path::new("nauth.toml"), env, over)
+        };
+        let shown = |c: &Config, name: &str| c.setup().into_iter().find(|s| s.name == name).map(|s| (s.value, s.set));
+        let headers = |c: &Config| -> Vec<(String, String)> { c.otel.clone().unwrap().headers.into_iter().collect() };
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+
+        // nothing set
+        let c = at("", &Env::default(), &none).unwrap();
+        assert!(c.otel.is_none() && c.logfire_token.is_none());
+        assert_eq!(c.service_name, "nauth");
+        assert_eq!(shown(&c, "otel.endpoint"), Some((NOT_SET.to_string(), false)));
+        assert_eq!(shown(&c, "otel.logfire_token"), Some((NOT_SET.to_string(), false)));
+
+        // the file
+        let file = "endpoint = \"https://u:pw-zzqq@otel.example.com\"\nheaders = { X-Key = \"hv-zzqq\", b = \"2\" }\n";
+        let c = at(file, &Env::default(), &none).unwrap();
+        assert_eq!(c.otel.as_ref().unwrap().endpoint, "https://u:pw-zzqq@otel.example.com");
+        assert_eq!(headers(&c), [pair("X-Key", "hv-zzqq"), pair("b", "2")]);
+        assert_eq!(shown(&c, "otel.endpoint"), Some(("https://u:***@otel.example.com/".to_string(), true)));
+        assert_eq!(shown(&c, "otel.headers"), Some(("X-Key, b".to_string(), true)));
+        let unchecked = setup_unchecked(&format!("{MIN}\n[otel]\n{file}"), &Env::default(), &none);
+        assert!(!format!("{c:?}{:?}{unchecked:?}", c.setup()).contains("zzqq"));
+
+        // the variables replace the endpoint and a header of the same name in any case, and add the others
+        let over = vars(Some(" http://127.0.0.1:4318 "), Some("x-key=a%20b, c = d=e ,,"));
+        let c = at(file, &Env::default(), &over).unwrap();
+        assert_eq!(c.otel.as_ref().unwrap().endpoint, "http://127.0.0.1:4318");
+        assert_eq!(headers(&c), [pair("b", "2"), pair("c", "d=e"), pair("x-key", "a b")]);
+        let names = |settings: Vec<Setting>| -> Vec<String> {
+            settings.into_iter().filter(|s| s.set && s.name.starts_with("otel.")).map(|s| s.name).collect()
+        };
+        let want = ["otel.endpoint", "otel.headers"];
+        assert_eq!(shown(&c, "otel.headers"), Some(("b, c, x-key".to_string(), true)));
+        assert_eq!(names(c.setup()), want);
+        let unchecked = setup_unchecked(&format!("{MIN}\n[otel]\n{file}"), &Env::default(), &over);
+        let listed = unchecked.iter().find(|s| s.name == "otel.headers").map(|s| s.value.as_str());
+        assert_eq!(listed, Some("b, c, x-key"));
+        assert_eq!(names(unchecked), want);
+        // with no file, and with empty variables
+        let c = at("", &Env::default(), &vars(Some("http://collector:4318"), None)).unwrap();
+        assert_eq!(c.otel.as_ref().unwrap().endpoint, "http://collector:4318");
+        assert_eq!(shown(&c, "otel.endpoint"), Some(("http://collector:4318".to_string(), true)));
+        let c = at(file, &Env::default(), &vars(Some("  "), Some(""))).unwrap();
+        assert_eq!(c.otel.as_ref().unwrap().endpoint, "https://u:pw-zzqq@otel.example.com");
+        // the variable's headers go nowhere without an endpoint
+        assert!(at("", &Env::default(), &vars(None, Some("a=b"))).unwrap().otel.is_none());
+        let unchecked = setup_unchecked(MIN, &Env::default(), &vars(None, Some("a=b")));
+        assert!(!unchecked.iter().any(|s| s.name.starts_with("otel.")), "{unchecked:?}");
+
+        // a caller's trace is continued only when the file says so, and `[tracing]` is no longer a section
+        assert_eq!(c.incoming_traceparent, IncomingTraceparent::Ignore);
+        let c = at("incoming_traceparent = \"respect\"\n", &Env::default(), &none).unwrap();
+        assert_eq!(c.incoming_traceparent, IncomingTraceparent::Respect);
+        assert_eq!(shown(&c, "otel.incoming_traceparent"), Some(("respect".to_string(), true)));
+        let old = format!("{MIN}\n[tracing]\nincoming_traceparent = \"respect\"\n");
+        assert!(Config::parse(&old, Path::new("nauth.toml"), &Env::default()).is_err());
+
+        // OTEL_SERVICE_NAME
+        let service = |name: &str| Overrides {
+            otel_env: OtelEnv { service_name: Some(name.to_string()), ..OtelEnv::default() },
+            ..Overrides::default()
+        };
+        assert_eq!(at("", &Env::default(), &service(" gateway ")).unwrap().service_name, "gateway");
+        assert_eq!(at("", &Env::default(), &service(" ")).unwrap().service_name, "nauth");
+
+        // the token, from the variable or the file, alone or with an endpoint
+        let c = at("", &token, &none).unwrap();
+        assert!(c.otel.is_none() && c.logfire_token.as_deref() == Some("lf-zzqq") && c.file_secrets().is_empty());
+        let c =
+            at("logfire_token = \"file-zzqq\"\nendpoint = \"https://logfire.example.com\"\n", &Env::default(), &none);
+        let c = c.unwrap();
+        assert_eq!(c.logfire_token.as_deref(), Some("file-zzqq"));
+        assert_eq!(c.file_secrets(), ["otel.logfire_token"]);
+        assert_eq!(shown(&c, "otel.logfire_token"), Some((MASK.to_string(), true)));
+        // an empty token in the file is no token
+        let c = at("logfire_token = \"\"\n", &Env::default(), &none).unwrap();
+        assert!(c.logfire_token.is_none() && c.file_secrets().is_empty());
+        assert_eq!(shown(&c, "otel.logfire_token"), Some((NOT_SET.to_string(), false)));
+
+        let refused = |otel: &str, env: &Env, over: &Overrides| at(otel, env, over).unwrap_err().to_string();
+        let http = "otel.endpoint must be an http:// or https:// URL";
+        for bad in ["otel.example.com", "ftp://otel.example.com", "https://", "file:///tmp/x", ""] {
+            assert_eq!(refused(&format!("endpoint = \"{bad}\"\n"), &Env::default(), &none), http, "{bad}");
+        }
+        let e = refused("", &Env::default(), &vars(Some("collector:4318"), None));
+        assert_eq!(e, "OTEL_EXPORTER_OTLP_ENDPOINT must be an http:// or https:// URL");
+        assert_eq!(refused("headers = { a = \"b\" }\n", &Env::default(), &none), "otel.headers needs otel.endpoint");
+        let pairs = "OTEL_EXPORTER_OTLP_HEADERS must be name=value pairs separated by commas";
+        for bad in ["zzqq", "=zzqq", "a=b,zzqq"] {
+            assert_eq!(refused(file, &Env::default(), &vars(None, Some(bad))), pairs, "{bad}");
+        }
+        // the token is the Authorization header, so the file and the variable may not set one beside it
+        let both = "otel.headers has an Authorization header, which the Logfire token sets";
+        let auth = "endpoint = \"https://otel.example.com\"\nheaders = { authorization = \"x\" }\n";
+        assert_eq!(refused(auth, &token, &none), both);
+        assert_eq!(refused(file, &token, &vars(None, Some("AUTHORIZATION=x"))), both);
+        assert!(at(auth, &Env::default(), &none).is_ok());
+        assert_eq!(
+            format!("{:?}", vars(Some("http://u:pw-zzqq@c:1"), Some("a=hv-zzqq")).otel_env).matches("zzqq").count(),
+            0
+        );
+        assert!(refused("token = \"x\"\n", &Env::default(), &none).contains("unknown field"));
+    }
+
+    /// A setting that is one of a few words lists them when it is given anything else, and does not repeat the
+    /// value.
+    #[test]
+    fn word_settings_list_their_words() {
+        for (section, key, wanted, good) in [
+            ("signup", "mode", "wanted \"invite\", \"organizations\", or \"open\"", ["invite", "open"]),
+            ("otel", "incoming_traceparent", "wanted \"ignore\" or \"respect\"", ["ignore", "respect"]),
+            ("pages", "theme", "wanted \"auto\", \"light\", or \"dark\"", ["light", "dark"]),
+        ] {
+            for bad in ["true", "1", "\"zzqq\"", "\"\"", "[\"open\"]", "{ open = true }", "\"Open\"", "\"domains\""] {
+                let text = format!("{MIN}[{section}]\n{key} = {bad}\n");
+                let e = Config::parse(&text, Path::new("nauth.toml"), &Env::default()).unwrap_err().to_string();
+                assert_eq!(e, format!("nauth.toml line 9: {wanted}"), "{key} = {bad}");
+            }
+            for word in good {
+                let text = format!("{MIN}[{section}]\n{key} = \"{word}\"\n");
+                assert!(Config::parse(&text, Path::new("nauth.toml"), &Env::default()).is_ok(), "{key} = {word}");
+            }
+        }
+    }
+
+    /// `login.github.read_orgs` is `off` unless the file says `all` or `public`, and `signup.github_orgs` needs
+    /// one of those and the `organizations` mode.
+    #[test]
+    fn github_orgs_settings() {
+        let env = Env::from_map(BTreeMap::from([
+            ("NAUTH_GOOGLE_CLIENT_SECRET".to_string(), "g".repeat(8)),
+            ("NAUTH_GITHUB_CLIENT_SECRET".to_string(), "h".repeat(8)),
+        ]));
+        let parse = |text: &str| Config::parse(&format!("{MIN}\n{text}"), Path::new("nauth.toml"), &env);
+        let shown = |c: &Config, name: &str| c.setup().into_iter().find(|s| s.name == name).map(|s| s.value);
+        let github = "[login.github]\nclient_id = \"gh\"\n";
+        let c = parse(github).unwrap();
+        assert!(c.github.as_ref().unwrap().read_orgs == ReadOrgs::Off && c.signup_github_orgs.is_empty());
+        assert_eq!(shown(&c, "login.github.read_orgs").as_deref(), Some("off"));
+        assert_eq!(shown(&c, "signup.github_orgs"), None);
+        let orgs = "[signup]\nmode = \"organizations\"\ngithub_orgs = [\"pydantic\"]\n";
+        for (value, want) in [("off", ReadOrgs::Off), ("public", ReadOrgs::Public), ("all", ReadOrgs::All)] {
+            let text = format!("{github}read_orgs = \"{value}\"\n");
+            let c = parse(&text).unwrap();
+            assert_eq!(c.github.as_ref().unwrap().read_orgs, want);
+            assert_eq!(shown(&c, "login.github.read_orgs").as_deref(), Some(value));
+            // either way of reading the organisations is enough for signup.github_orgs
+            assert_eq!(parse(&format!("{orgs}{text}")).is_ok(), want != ReadOrgs::Off, "{value}");
+        }
+        // the setting is one of the three words: not a boolean, another case, or the name it had before
+        let wanted = "nauth.toml line 11: wanted \"off\", \"all\", or \"public\"";
+        for bad in ["true", "\"All\"", "\"\"", "1", "[\"all\"]", "{ all = true }"] {
+            let e = parse(&format!("{github}read_orgs = {bad}\n")).unwrap_err().to_string();
+            assert_eq!(e, wanted, "{bad}");
+        }
+        assert!(parse(&format!("{github}read_org = true\n")).unwrap_err().to_string().contains("unknown field"));
+        let on = format!("{github}read_orgs = \"all\"\n");
+
+        let c =
+            parse(&format!("[signup]\nmode = \"organizations\"\ngithub_orgs = [\"Pydantic\", \"a-b\"]\n{on}")).unwrap();
+        assert_eq!(c.signup_github_orgs, ["pydantic", "a-b"]);
+        assert_eq!(shown(&c, "signup.github_orgs").as_deref(), Some("pydantic, a-b"));
+
+        let refused = |text: &str| parse(text).unwrap_err().to_string();
+        let needs = "signup.github_orgs needs [login.github] with read_orgs = \"all\" or \"public\"";
+        assert_eq!(refused(orgs), needs);
+        assert_eq!(refused(&format!("{orgs}{github}")), needs);
+        assert_eq!(refused(&format!("{orgs}{github}read_orgs = \"off\"\n")), needs);
+        for mode in ["invite", "open"] {
+            let text = format!("[signup]\nmode = \"{mode}\"\ngithub_orgs = [\"pydantic\"]\n{on}");
+            assert_eq!(refused(&text), "signup.github_orgs only applies to signup.mode = \"organizations\"");
+        }
+        assert_eq!(
+            refused("[signup]\nmode = \"organizations\"\n"),
+            "signup.mode = \"organizations\" needs signup.domains or signup.github_orgs"
+        );
+        for bad in ["", "-a", "a-", "a b", "a/b", "a.b", &"a".repeat(40)] {
+            let text = format!("[signup]\nmode = \"organizations\"\ngithub_orgs = [\"{bad}\"]\n{on}");
+            assert!(refused(&text).starts_with("signup.github_orgs: "), "{bad:?}");
+        }
+        assert!(
+            parse(&format!("[signup]\nmode = \"organizations\"\ngithub_orgs = [\"{}\"]\n{on}", "a".repeat(39))).is_ok()
+        );
+        let google = "[login.google]\nclient_id = \"abc\"\nread_orgs = \"all\"\n";
+        assert_eq!(refused(google), "login.google has no read_orgs: only login.github does");
     }
 
     #[test]
@@ -2075,6 +2937,10 @@ url = "memory://"
         let env = Env::from_map(BTreeMap::from([("NAUTH_STORE_ACCESS_KEY_ID".into(), "AK".into())]));
         let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
         assert_eq!(c.store_options, vec![("access_key_id".to_string(), "AK".to_string())]);
+        // store.url is not a secret that a variable replaces: it stays in the listing beside a variable of that name
+        let env = Env::from_map(BTreeMap::from([("NAUTH_STORE_URL".into(), "x".into())]));
+        let listed = setup_unchecked(MIN, &env, &Overrides::default());
+        assert!(listed.iter().any(|s| s.name == "store.url" && s.value == "memory://"), "{listed:?}");
     }
 
     #[test]

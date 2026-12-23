@@ -73,11 +73,12 @@ nauth finds a user by the verified email address a provider reports, and does no
 provider account it was.
 A GitHub account whose verified primary email is a user's address signs in as that user, whatever provider they used
 before.
-The Google Workspace domain (`hd`) is checked when `signup.mode = "domains"` creates a user, not at later sign-ins.
+With `signup.mode = "organizations"`, the Google Workspace domain (`hd`) is checked at every sign-in of a user that a
+sign-in created, and never for a user an admin added.
 An address that is given to someone else later belongs to the old user's record.
 
-**Potential impact: someone removed from the Workspace, or who receives a recycled address, signs in as the existing
-user until an admin deactivates it.**
+**Potential impact: a user an admin added who is removed from the Workspace, or someone who receives a recycled
+address, signs in as the existing user until an admin deactivates it.**
 
 ## A `nauth:links` client can act as any user
 
@@ -162,9 +163,9 @@ A header outside the list that the application or its framework trusts is forwar
 **Potential impact: an application that reads such a header takes the client's word for its address, host or
 method.**
 
-## `NAUTH_SECRET` is checked for length only
+## `NAUTH_SECRET` is checked for its prefix and length only
 
-nauth requires 32 characters and does not measure entropy.
+nauth requires `NAUTH_SECRET_` and 32 more characters, and does not measure their entropy.
 Every id nauth issues carries a 64-bit tag made with a key derived from the secret, and a client id can be had from
 the registration endpoint without a credential.
 So a guess at a weak secret can be tested offline.

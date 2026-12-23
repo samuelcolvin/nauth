@@ -18,7 +18,7 @@ use nauth::config::{Config, Env};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-pub const SECRET: &str = "a test secret that is long enough to be used";
+pub const SECRET: &str = "NAUTH_SECRET_a-test-secret-that-is-long-enough-to-be-used";
 
 /// The test upstream: `/echo` answers with what it received, `/sse` streams, `/ws` echoes WebSocket messages, and
 /// `/cacheable` and `/public/cacheable` answer with `Cache-Control: public`.

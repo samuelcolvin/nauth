@@ -86,7 +86,7 @@ pub struct Peer(pub SocketAddr);
 
 /// Handles one request from `peer`; every connection calls this for each request.
 /// Returns 503 when `limits.concurrency` requests are already in flight. Opens the `request` span, and continues
-/// the caller's trace when `tracing.incoming_traceparent = "respect"`.
+/// the caller's trace when `otel.incoming_traceparent = "respect"`.
 pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
     let Ok(permit) = app.limit.clone().try_acquire_owned() else {
         return plain(StatusCode::SERVICE_UNAVAILABLE, "too many concurrent requests");

@@ -12,7 +12,7 @@ fn nauth(dir: &Path, args: &[&str]) -> Output {
         .env_remove("NAUTH_CONFIG")
         .env_remove("PORT")
         .env("NO_COLOR", "1")
-        .env("NAUTH_SECRET", "x".repeat(40))
+        .env("NAUTH_SECRET", format!("NAUTH_SECRET_{}", "x".repeat(40)))
         .output()
         .unwrap()
 }
@@ -59,6 +59,140 @@ fn runs_without_a_configuration_file() {
     assert!(stderr(&o).contains("no upstream"), "{}", stderr(&o));
 }
 
+/// `check` reads the collector from the `OTEL_*` variables of its environment, and lists the names of the headers.
+#[test]
+fn otel_variables_are_read_from_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
+        .arg("check")
+        .current_dir(dir.path())
+        .env_remove("NAUTH_CONFIG")
+        .env_remove("PORT")
+        .env("NO_COLOR", "1")
+        .env("NAUTH_SECRET", format!("NAUTH_SECRET_{}", "x".repeat(40)))
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
+        .env("OTEL_EXPORTER_OTLP_HEADERS", "x-a=v-zzqq")
+        .env("OTEL_SERVICE_NAME", "gateway")
+        .output()
+        .unwrap();
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(o.status.success(), "{out}{err}");
+    let listed = |name: &str, value: &str| err.lines().any(|l| l.split_whitespace().eq([name, value]));
+    assert!(listed("endpoint", "http://127.0.0.1:9") && listed("headers", "x-a"), "{err}");
+    assert!(!format!("{out}{err}").contains("zzqq"), "{out}{err}");
+}
+
+/// `check` takes `NAUTH_SECRET` from `secret` in the file when no variable sets it, and warns that the file holds
+/// a secret without printing it. With the variable in the file that `-e` names, the file's value is not used and
+/// there is no warning.
+#[test]
+fn secret_from_the_file_is_used_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let in_file = format!("NAUTH_SECRET_file-zzqq-{}", "f".repeat(32));
+    std::fs::write(dir.path().join("nauth.toml"), format!("secret = \"{in_file}\"\n")).unwrap();
+    std::fs::write(dir.path().join("x.env"), format!("NAUTH_SECRET=NAUTH_SECRET_{}\n", "e".repeat(40))).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nauth"))
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("NAUTH_CONFIG")
+            .env_remove("NAUTH_SECRET")
+            .env_remove("PORT")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    let o = run(&["check"]);
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(o.status.success(), "{out}{err}");
+    assert!(err.contains("warning: the configuration file holds secrets (secret); "), "{err}");
+    assert!(err.lines().any(|l| l.split_whitespace().eq(["secret", "***"])), "{err}");
+    assert!(!err.contains("NAUTH_SECRET  ") && !format!("{out}{err}").contains("zzqq"), "{out}{err}");
+
+    let o = run(&["-e", "x.env", "check"]);
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(o.status.success(), "{out}{err}");
+    assert!(!err.contains("holds secrets"), "{err}");
+    assert!(err.contains("NAUTH_SECRET  ***"), "{err}");
+    // `reset-secret` is refused only under the secret that made the client, so the two runs did use different
+    // secrets; without `--confirm` it changes nothing
+    assert!(run(&["clients", "add", "svc"]).status.success());
+    let o = run(&["reset-secret"]);
+    assert!(!o.status.success() && stderr(&o).contains("nothing to reset"), "{}{}", stdout(&o), stderr(&o));
+    let o = run(&["-e", "x.env", "reset-secret"]);
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+}
+
+/// `env_file` in the configuration file names the file of `NAUTH_*` variables, relative to the configuration
+/// file and not to the working directory. `-e` replaces it, and a file that is named must exist.
+#[test]
+fn env_file_from_the_configuration_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("conf");
+    std::fs::create_dir(&conf).unwrap();
+    std::fs::write(conf.join("nauth.toml"), "env_file = \"x.env\"\n").unwrap();
+    std::fs::write(conf.join("x.env"), format!("NAUTH_SECRET=NAUTH_SECRET_{}\n", "e".repeat(40))).unwrap();
+    std::fs::write(dir.path().join("other.env"), format!("NAUTH_SECRET=NAUTH_SECRET_{}\n", "o".repeat(40))).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nauth"))
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("NAUTH_CONFIG")
+            .env_remove("NAUTH_SECRET")
+            .env_remove("PORT")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    let listed = |err: &str, name: &str, value: &str| err.lines().any(|l| l.split_whitespace().eq([name, value]));
+    let o = run(&["-c", "conf/nauth.toml", "check"]);
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(o.status.success(), "{out}{err}");
+    assert!(listed(&err, "env_file", "x.env") && listed(&err, "NAUTH_SECRET", "***"), "{err}");
+    // the secret of x.env made this client, so `reset-secret` is refused under it and not under the secret of
+    // other.env; without `--confirm` it changes nothing
+    assert!(run(&["-c", "conf/nauth.toml", "users", "add", "ada@example.com"]).status.success());
+    assert!(stdout(&run(&["-c", "conf/nauth.toml", "users", "list"])).contains("ada@example.com"));
+    assert!(run(&["-c", "conf/nauth.toml", "clients", "add", "svc"]).status.success());
+    let o = run(&["-c", "conf/nauth.toml", "reset-secret"]);
+    assert!(!o.status.success() && stderr(&o).contains("nothing to reset"), "{}{}", stdout(&o), stderr(&o));
+    let o = run(&["-c", "conf/nauth.toml", "-e", "other.env", "reset-secret"]);
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    let o = run(&["-c", "conf/nauth.toml", "-e", "other.env", "check"]);
+    assert!(o.status.success() && listed(&stderr(&o), "env_file", "other.env"), "{}", stderr(&o));
+
+    std::fs::write(conf.join("nauth.toml"), "env_file = \"missing.env\"\n").unwrap();
+    let o = run(&["-c", "conf/nauth.toml", "check"]);
+    assert!(!o.status.success() && stderr(&o).contains("missing.env"), "{}", stderr(&o));
+    // with none named, .env.nauth beside the configuration file is read when it is there, and only then
+    std::fs::write(conf.join("nauth.toml"), "").unwrap();
+    let unset = |o: &std::process::Output| {
+        !o.status.success() && stderr(o).contains("NAUTH_SECRET is not set") && !stderr(o).contains("env_file")
+    };
+    let o = run(&["-c", "conf/nauth.toml", "check"]);
+    assert!(unset(&o), "{}", stderr(&o));
+    // one in the working directory is not beside the configuration file
+    std::fs::write(dir.path().join(".env.nauth"), format!("NAUTH_SECRET=NAUTH_SECRET_{}\n", "w".repeat(40))).unwrap();
+    let o = run(&["-c", "conf/nauth.toml", "check"]);
+    assert!(unset(&o), "{}", stderr(&o));
+    std::fs::rename(conf.join("x.env"), conf.join(".env.nauth")).unwrap();
+    let o = run(&["-c", "conf/nauth.toml", "check"]);
+    let err = stderr(&o);
+    assert!(o.status.success() && listed(&err, "NAUTH_SECRET", "***"), "{err}");
+    assert!(err.lines().any(|l| l.trim_start().starts_with("env_file") && l.ends_with("conf/.env.nauth")), "{err}");
+    assert!(stdout(&run(&["-c", "conf/nauth.toml", "users", "list"])).contains("ada@example.com"));
+    // and with no configuration file, the one in the working directory
+    let o = run(&["check"]);
+    assert!(o.status.success() && stderr(&o).lines().any(|l| l.ends_with("/.env.nauth")), "{}", stderr(&o));
+    std::fs::rename(conf.join(".env.nauth"), conf.join("x.env")).unwrap();
+
+    // the file holds only nauth's variables, as one named with -e does
+    std::fs::write(conf.join("nauth.toml"), "env_file = \"x.env\"\n").unwrap();
+    std::fs::write(conf.join("x.env"), "PATH=/zzqq\n").unwrap();
+    let o = run(&["-c", "conf/nauth.toml", "check"]);
+    assert!(!o.status.success() && stderr(&o).contains("does not start with NAUTH_"), "{}", stderr(&o));
+}
+
 /// `--site-url` and `--store` replace the defaults, and a relative `--store` directory is under the working
 /// directory.
 #[test]
@@ -102,6 +236,65 @@ fn reads_the_file_when_there_is_one() {
     let o = nauth(dir.path(), &["check"]);
     assert!(!o.status.success());
     assert!(stderr(&o).contains("nauth.toml"), "{}", stderr(&o));
+}
+
+/// A `NAUTH_SECRET` written where nauth prints the value is masked in the listing and in the error, and
+/// `nauth secret` still prints the one it generates.
+#[test]
+fn a_secret_is_masked_wherever_it_is_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = format!("NAUTH_SECRET_zzqq{}", "s".repeat(40));
+    // in settings that are not secrets, one of them with the wrong type
+    let text =
+        format!("[pages]\nname = \"{secret}\"\n[login.google]\nclient_id = \"g\"\nselect_account = \"{secret}\"\n");
+    std::fs::write(dir.path().join("nauth.toml"), text).unwrap();
+    let o = nauth(dir.path(), &["check"]);
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(!o.status.success(), "{out}{err}");
+    assert!(err.contains("invalid type: string \"NAUTH_SECRET_***"), "{err}");
+    assert_eq!(err.matches("NAUTH_SECRET_***").count(), 3, "{err}");
+    assert!(!format!("{out}{err}").contains("zzqq"), "{out}{err}");
+
+    let o = nauth(dir.path(), &["secret"]);
+    let generated = stdout(&o);
+    let random = generated.trim_end().strip_prefix("NAUTH_SECRET_").unwrap_or_else(|| panic!("{generated}"));
+    assert_eq!(random.len(), 43, "{generated}");
+}
+
+/// With a new `NAUTH_SECRET`, `reset-secret --confirm` deletes the credentials of a store written under another
+/// and keeps its users. Without `--confirm` it changes nothing.
+#[test]
+fn reset_secret_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |secret: char, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nauth"))
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("NAUTH_CONFIG")
+            .env_remove("PORT")
+            .env("NO_COLOR", "1")
+            .env("NAUTH_SECRET", format!("NAUTH_SECRET_{}", secret.to_string().repeat(40)))
+            .output()
+            .unwrap()
+    };
+    assert!(run('a', &["users", "add", "ada@example.com"]).status.success());
+    assert!(run('a', &["tokens", "create", "ada@example.com", "--name", "ci"]).status.success());
+    let o = run('a', &["reset-secret", "--confirm"]);
+    assert!(!o.status.success() && stderr(&o).contains("there is nothing to reset"), "{}", stderr(&o));
+
+    let o = run('b', &["reset-secret"]);
+    let counted: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!((&counted["done"], &counted["users"], &counted["credentials"]), (&false.into(), &1.into(), &1.into()));
+    assert!(stderr(&o).contains("nothing was changed; run again with --confirm"), "{}", stderr(&o));
+    assert_ne!(stdout(&run('a', &["tokens", "list"])).trim(), "[]");
+
+    let o = run('b', &["reset-secret", "--confirm"]);
+    let done: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!((&done["done"], &done["users"], &done["credentials"]), (&true.into(), &1.into(), &1.into()));
+    assert!(!stderr(&o).contains("nothing was changed"), "{}", stderr(&o));
+    let o = run('b', &["users", "show", "ada@example.com"]);
+    assert!(o.status.success() && stdout(&o).contains("ada@example.com"), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&run('b', &["tokens", "list"])).trim(), "[]");
 }
 
 /// Starts `nauth serve` in `dir` with no `NAUTH_SECRET`, and returns what it printed on stderr up to and
@@ -157,9 +350,10 @@ fn serve_generates_a_secret() {
     assert!(first.contains("\nlistening on 127.0.0.1:"), "{first}");
     assert!(!first.contains("INFO") && !first.contains("nauth launch"), "{first}");
     let first = secret(&first);
-    // 43 letters and digits
-    assert_eq!(first.len(), 43, "{first}");
-    assert!(first.bytes().all(|b| b.is_ascii_alphanumeric()), "{first}");
+    // the prefix, then 43 letters and digits
+    let random = first.strip_prefix("NAUTH_SECRET_").unwrap_or_else(|| panic!("{first}"));
+    assert_eq!(random.len(), 43, "{first}");
+    assert!(random.bytes().all(|b| b.is_ascii_alphanumeric()), "{first}");
 
     // the secret is usable: the same store opens again under it
     let o = Command::new(env!("CARGO_BIN_EXE_nauth"))

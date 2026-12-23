@@ -32,6 +32,14 @@ pub struct User {
     pub family_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<String>,
+    /// the GitHub organisations the person belonged to at their last GitHub sign-in, lowercased and sorted;
+    /// `None` until a sign-in with `login.github.read_orgs` on has read them
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_orgs: Option<Vec<String>>,
+    /// true when a sign-in that `signup.mode` admitted created the user, and false when an admin added them. Such a
+    /// user must pass the rule of `signup.mode` again at every sign-in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_up: bool,
     pub active: bool,
     pub created: i64,
     pub updated: i64,
@@ -44,14 +52,14 @@ impl User {
     }
 }
 
-/// `emails/<hmac of email>`: which user has an email. Created only if absent.
+/// `emails/<SHA-256 of email>`: which user has an email. Created only if absent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmailIndex {
     pub user_id: String,
 }
 
 impl EmailIndex {
-    /// The store path of an email's index entry: `emails/<hmac>`.
+    /// The store path of an email's index entry: `emails/<hash>`, with the hash from `crypto::email_index`.
     pub fn path(hmac: &str) -> String {
         format!("emails/{hmac}")
     }

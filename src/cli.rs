@@ -1,7 +1,7 @@
 //! The `nauth` command line.
 //!
 //! `serve` runs the proxy and `check` validates the configuration, the certificate store and the object store.
-//! The other subcommands (`users`, `tokens`, `admins`, `clients`, `sessions`, `links`, `keys`, `sweep`) act on
+//! The other subcommands (`users`, `tokens`, `admins`, `clients`, `sessions`, `links`, `keys`, `sweep`, `reset-secret`) act on
 //! the object store directly through [`crate::ops::Ops`], without a running server.
 //! Records are printed as JSON and confirmations as a line of text. An error goes to stderr and the exit code
 //! is 1.
@@ -37,8 +37,9 @@ pub struct Cli {
     /// The object store's URL, in place of store.url; without either, the directory ./nauth-store
     #[arg(long, global = true, value_name = "URL")]
     pub store: Option<String>,
-    /// A .env file of NAUTH_* variables, read into nauth's configuration (not its environment)
-    #[arg(long, global = true)]
+    /// A file of NAUTH_* variables, read into nauth's configuration (not its environment) [default: .env.nauth
+    /// beside the configuration file, if it is there]
+    #[arg(long, short, global = true)]
     pub env_file: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
@@ -94,6 +95,12 @@ pub enum Command {
     Keys(KeysCmd),
     /// Remove expired keys, stale client registrations and retired signing keys (serve does this itself)
     Sweep,
+    /// After losing NAUTH_SECRET: delete every credential, client and signing key, which keeps the users
+    ResetSecret {
+        /// delete and rewrite; without it the command counts what it would delete and changes nothing
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -222,16 +229,34 @@ pub enum KeysCmd {
 
 pub const TEST_SECRET: &str = "a test secret that is long enough to be used";
 
-/// Writes a line of the CLI's output. The CLI's job is printing, so this is the one place it is allowed.
-#[allow(clippy::print_stdout)]
+/// Writes a line of the CLI's output, with any `NAUTH_SECRET` in it masked ([`crate::config::redact`]).
 pub fn out(line: &str) {
+    out_unmasked(&crate::config::redact(line));
+}
+
+/// Writes a line to stderr, with any `NAUTH_SECRET` in it masked ([`crate::config::redact`]).
+pub fn err(line: &str) {
+    err_unmasked(&crate::config::redact(line));
+}
+
+/// Writes a line to stdout as it is. Only for the secret that `nauth secret` has generated; everything else goes
+/// through [`out`]. The CLI's job is printing, so this and [`err_unmasked`] are the two places it is allowed.
+#[allow(clippy::print_stdout)]
+fn out_unmasked(line: &str) {
     println!("{line}");
 }
 
-/// Writes a line to stderr.
+/// Writes a line to stderr as it is. Only for the secret that `serve` has generated; everything else goes
+/// through [`err`].
 #[allow(clippy::print_stderr)]
-pub fn err(line: &str) {
+fn err_unmasked(line: &str) {
     eprintln!("{line}");
+}
+
+/// A new `NAUTH_SECRET`: [`crate::config::SECRET_PREFIX`], then 43 random letters and digits.
+fn new_secret() -> Result<zeroize::Zeroizing<String>, CliError> {
+    let random = zeroize::Zeroizing::new(crate::crypto::random_token().map_err(other)?);
+    Ok(zeroize::Zeroizing::new(format!("{}{}", crate::config::SECRET_PREFIX, *random)))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -277,11 +302,9 @@ pub fn error_text(message: &str, colour: bool) -> String {
 /// the configuration file, if there is one ([`crate::config::read`]).
 pub async fn run(cli: Cli) -> Result<(), CliError> {
     if let Command::Secret = cli.command {
-        let s = crate::crypto::random_token().map_err(other)?;
-        out(&s);
+        out_unmasked(&new_secret()?);
         return Ok(());
     }
-    let env = Env::load(cli.env_file.as_deref())?;
     let serve_args = match &cli.command {
         Command::Serve(a) | Command::Check(a) => Some(a),
         _ => None,
@@ -298,12 +321,19 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         // not a NAUTH_* variable: the platform sets it, as it does for any server. Every command reads it,
         // because the default site.url has the port in it.
         env_port: std::env::var("PORT").ok(),
+        otel_env: crate::config::OtelEnv::load(),
+        env_file: cli.env_file.clone(),
     };
     let file = crate::config::read(cli.config.as_deref())?;
     let source = file.as_ref().map_or_else(|| NO_FILE.to_string(), |(path, _)| path.display().to_string());
     let (path, text) = file.unwrap_or_else(|| (crate::config::DEFAULT_FILE.into(), String::new()));
     // absolute, so that a relative store.url gives a file:// URL with an absolute path
     let path = std::path::absolute(&path).unwrap_or(path);
+    // --env-file, or the file's env_file, which is relative to the configuration file, or .env.nauth beside it
+    let named = cli.env_file.clone().or_else(|| crate::config::env_file_of(&text, &path));
+    let found = if named.is_none() { crate::config::default_env_file(&path) } else { None };
+    let env = Env::load(named.as_deref().or(found.as_deref()))?;
+    let over = Overrides { env_file: over.env_file.or(found), ..over };
     let config = match Config::parse_with(&text, &path, &env, &over) {
         Ok(config) => config,
         Err(e) => {
@@ -316,10 +346,12 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::Serve(a) => {
             show_setup(&source, &config, a.show_all);
+            warn_of_file_secrets(&config);
             serve(config).await
         }
         Command::Check(a) => {
             show_setup(&source, &config, a.show_all);
+            warn_of_file_secrets(&config);
             let telemetry = crate::telemetry::init(&config).map_err(other)?;
             let result = check(&config).instrument(tracing::info_span!("nauth check")).await;
             telemetry.shutdown();
@@ -335,6 +367,13 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Links(c) => links(&config, c).await,
         Command::Sweep => {
             json(&crate::sweep::sweep(&ops(&config)?, crate::model::now()).await.map_err(other)?);
+            Ok(())
+        }
+        Command::ResetSecret { confirm } => {
+            json(&ops(&config)?.reset_secret(confirm).await.map_err(other)?);
+            if !confirm {
+                err("nothing was changed; run again with --confirm to delete these and keep the users");
+            }
             Ok(())
         }
     }
@@ -382,7 +421,7 @@ pub fn setup_text(source: &str, setup: &[Setting], colour: bool, show_all: bool)
     for s in shown {
         let (section, name) = split(&s.name);
         if name.is_empty() {
-            // a whole section with no value, such as `otel`
+            // a whole section with no value, such as `login.google`
             let _ = writeln!(out, "{} {}", paint("1", &section), paint("2", &s.value));
             current = section;
             continue;
@@ -455,8 +494,8 @@ fn generate_secret(config: &mut Config) -> Result<(), CliError> {
     if config.secret.is_some() {
         return Ok(());
     }
-    let secret = zeroize::Zeroizing::new(crate::crypto::random_token().map_err(other)?);
-    err(&secret_warning(&secret, colour()));
+    let secret = new_secret()?;
+    err_unmasked(&secret_warning(&secret, colour()));
     config.secret = Some(secret);
     Ok(())
 }
@@ -479,6 +518,25 @@ fn warning(message: &str) {
     tracing::warn!("{message}");
     let line = format!("warning: {message}");
     err(&if colour() { format!("\x1b[1;33m{line}\x1b[0m") } else { line });
+}
+
+/// What `serve` and `check` say when the configuration file supplied secrets, or `None` when it supplied none.
+/// It names the settings and never their values.
+fn file_secrets_warning(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| {
+        format!(
+            "the configuration file holds secrets ({}); a file is committed, copied and read more easily than a \
+             variable, so set the NAUTH_* variables instead",
+            names.join(", ")
+        )
+    })
+}
+
+/// Warns when the configuration file supplied secrets: see [`file_secrets_warning`].
+fn warn_of_file_secrets(config: &Config) {
+    if let Some(message) = file_secrets_warning(config.file_secrets()) {
+        warning(&message);
+    }
 }
 
 /// Whether the store is one that needs credentials: any but a directory or memory.
@@ -839,7 +897,8 @@ async fn launch(
             config.lifetimes.cache,
         )
         .await
-        .map_err(other)?,
+        .map_err(other)?
+        .with_github_orgs(config.github.as_ref().is_some_and(|p| p.read_orgs != crate::config::ReadOrgs::Off)),
     );
     let auth = Arc::new(Auth { ops: Ops::new(store, secrets), signer });
     tokio::spawn(crate::sweep::run(auth.ops.clone(), stop.clone()));
@@ -983,6 +1042,33 @@ mod tests {
         ] {
             assert_eq!(store_needs_credentials(url), needs, "{url}");
         }
+    }
+
+    /// `-e` is `--env-file`, before or after the command.
+    #[test]
+    fn env_file_short_flag() {
+        for args in [
+            &["nauth", "-e", "x.env", "check"][..],
+            &["nauth", "check", "-e", "x.env"],
+            &["nauth", "--env-file", "x.env", "check"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(cli.env_file.as_deref(), Some(std::path::Path::new("x.env")), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["nauth", "check"]).unwrap().env_file.is_none());
+    }
+
+    /// The warning about secrets in the file names each of them, and there is none without one.
+    #[test]
+    fn file_secrets_warning_text() {
+        assert_eq!(file_secrets_warning(&[]), None);
+        let names = ["secret".to_string(), "login.github.client_secret".to_string()];
+        let text = file_secrets_warning(&names).unwrap();
+        assert!(
+            text.starts_with("the configuration file holds secrets (secret, login.github.client_secret); "),
+            "{text}"
+        );
+        assert!(text.ends_with("set the NAUTH_* variables instead"), "{text}");
     }
 
     #[test]
