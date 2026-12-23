@@ -54,7 +54,7 @@ fn full() {
             compared += 1;
         }
     }
-    assert_eq!(compared, 18);
+    assert_eq!(compared, 20);
     assert!(full.contains(&("upstream.processes".into(), "1".into())));
     assert!(full.contains(&("pages.accent".into(), "#4f46e5".into())));
     assert!(full.contains(&("otel.headers".into(), "X-Tenant".into())));

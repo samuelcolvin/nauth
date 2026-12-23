@@ -40,11 +40,16 @@ impl Method {
         }
     }
     /// The provider's name in URLs.
-    fn slug(self) -> &'static str {
+    pub fn slug(self) -> &'static str {
         match self {
             Method::Google => "google",
             Method::Github => "github",
         }
+    }
+
+    /// The method with that [`Method::slug`].
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        [Method::Google, Method::Github].into_iter().find(|m| m.slug() == slug)
     }
 }
 
@@ -58,6 +63,9 @@ struct SignInState {
     verifier: String,
     next: String,
     exp: i64,
+    /// the sign-in asks Google for consent again, to be given a refresh token
+    #[serde(default)]
+    consent: bool,
 }
 
 /// What a provider says about the person.
@@ -76,6 +84,70 @@ pub struct Verified {
     pub github_orgs: Option<Vec<String>>,
 }
 
+/// Why a provider did not confirm a person.
+#[derive(Debug)]
+pub enum Failure {
+    /// The provider answered, and the answer is no: it no longer accepts the token, or what it says about the
+    /// person is not enough.
+    Refused(String),
+    /// There is no answer to go by: the provider could not be reached, limited the rate, or failed.
+    Unknown(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Refused(why) | Failure::Unknown(why) => f.write_str(why),
+        }
+    }
+}
+
+/// A provider's tokens for one person, kept encrypted in a user's `ProviderLink`. It has no `Debug`, because
+/// every field is a secret.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct ProviderTokens {
+    /// GitHub: the access token for its API
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    /// GitHub: when `access` expires, for an app whose tokens expire
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_expires: Option<i64>,
+    /// Google: the token that gets a new ID token. GitHub: the one that replaces an expired access token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<String>,
+}
+
+impl ProviderTokens {
+    /// The tokens to keep from a token endpoint's answer, or `None` when the answer lacks the one nauth needs
+    /// to ask again: Google's refresh token, GitHub's access token.
+    fn from_response(method: Method, t: &TokenResponse) -> Option<Self> {
+        match method {
+            Method::Google => Some(Self { refresh: Some(t.refresh_token.clone()?), ..Self::default() }),
+            Method::Github => Some(Self {
+                access: Some(t.access_token.clone()?),
+                access_expires: t.expires_in.map(|s| now().saturating_add(s)),
+                refresh: t.refresh_token.clone(),
+            }),
+        }
+    }
+
+    /// Encrypts the tokens for the record of `user_id`. The user and the provider are bound in, so the result
+    /// opens for no other user or provider.
+    pub fn seal(&self, secrets: &crate::crypto::Secrets, user_id: &str, method: Method) -> Result<String, OpError> {
+        let plain = zeroize::Zeroizing::new(serde_json::to_vec(self).unwrap_or_default());
+        secrets
+            .encrypt(Purpose::ProviderToken, &format!("{}:{user_id}", method.slug()), &plain)
+            .map_err(|e| OpError::Invalid(e.to_string()))
+    }
+
+    /// Reverses [`ProviderTokens::seal`]. `None` if `sealed` was not made for this user and provider under this
+    /// `NAUTH_SECRET`.
+    pub fn open(secrets: &crate::crypto::Secrets, user_id: &str, method: Method, sealed: &str) -> Option<Self> {
+        let plain = secrets.decrypt(Purpose::ProviderToken, &format!("{}:{user_id}", method.slug()), sealed).ok()?;
+        serde_json::from_slice(&plain).ok()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Refused {
     #[error("{0} is not allowed to sign in to this site. Ask its administrator to add you.")]
@@ -86,6 +158,28 @@ pub enum Refused {
     Unverified(&'static str),
     #[error(transparent)]
     Op(#[from] OpError),
+}
+
+/// Whether `signup.mode` admits what a provider says about a person. Asked of a new person, and of a user that a
+/// sign-in created at every sign-in and every later check.
+///
+/// # Arguments
+/// * `email` - the person's address, normalised
+pub fn passes(config: &Config, method: Method, email: &str, v: &Verified) -> bool {
+    let domain_ok = method == Method::Google
+        && v.hd.as_deref().is_some_and(|hd| {
+            // hd is Google's assertion of the Workspace; the email must also be in it
+            let hd = hd.to_ascii_lowercase();
+            config.signup_domains.iter().any(|d| d.eq_ignore_ascii_case(&hd))
+                && email.strip_suffix(hd.as_str()).is_some_and(|local| local.ends_with('@'))
+        });
+    let org_ok = method == Method::Github
+        && v.github_orgs.iter().flatten().any(|org| config.signup_github_orgs.iter().any(|o| o == org));
+    match config.signup_mode {
+        SignupMode::Invite => false,
+        SignupMode::Organizations => domain_ok || org_ok,
+        SignupMode::Open => true,
+    }
 }
 
 /// Decides whether a verified person may sign in, creating them when the sign-up mode allows.
@@ -101,21 +195,7 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
         return Err(Refused::Unverified(method.name()));
     }
     let email = crate::ops::normalise_email(&v.email)?;
-    let domain_ok = method == Method::Google
-        && v.hd.as_deref().is_some_and(|hd| {
-            // hd is Google's assertion of the Workspace; the email must also be in it
-            let hd = hd.to_ascii_lowercase();
-            config.signup_domains.iter().any(|d| d.eq_ignore_ascii_case(&hd))
-                && email.strip_suffix(hd.as_str()).is_some_and(|local| local.ends_with('@'))
-        });
-    let org_ok = method == Method::Github
-        && v.github_orgs.iter().flatten().any(|org| config.signup_github_orgs.iter().any(|o| o == org));
-    // whether `signup.mode` admits this sign-in: asked of a new person, and of a user that a sign-in created
-    let passes = match config.signup_mode {
-        SignupMode::Invite => false,
-        SignupMode::Organizations => domain_ok || org_ok,
-        SignupMode::Open => true,
-    };
+    let passes = passes(config, method, &email, v);
     if let Some(user) = ops.user_by_email(&email).await? {
         if !user.active {
             return Err(Refused::Inactive);
@@ -301,7 +381,7 @@ impl Login {
 }
 
 /// The configuration of a sign-in method, or `None` if it is not configured.
-fn provider(config: &Config, m: Method) -> Option<&Provider> {
+pub fn provider(config: &Config, m: Method) -> Option<&Provider> {
     match m {
         Method::Google => config.google.as_ref(),
         Method::Github => config.github.as_ref(),
@@ -363,7 +443,9 @@ fn login_page(s: &Shared, next: &str, message: Option<&str>, done: bool, status:
 
 /// `GET {paths.login}/{google,github}`: redirects to the provider's authorization page.
 /// The `state`, the nonce, the PKCE verifier and `next` are set in an encrypted cookie that lasts 10 minutes.
-pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
+/// `consent` makes Google ask for consent again, which is when it gives a refresh token to an application the
+/// person has already allowed.
+pub fn start(s: &Shared, method: Method, next: Option<&str>, consent: bool) -> Response<Body> {
     let Some(p) = provider(&s.config, method) else {
         return s.pages.error(StatusCode::NOT_FOUND, "Not available", "That sign-in method is not configured.");
     };
@@ -377,6 +459,7 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
         verifier,
         next: safe_next(next, &s.config.paths).to_string(),
         exp: now() + SIGNIN_TTL,
+        consent,
     };
     let Ok(sealed) =
         s.auth.ops.secrets.encrypt(Purpose::SignInState, SIGNIN_COOKIE, &serde_json::to_vec(&st).unwrap_or_default())
@@ -396,10 +479,15 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>) -> Response<Body> {
                 ("nonce", st.nonce.as_str()),
                 ("code_challenge", challenge.as_str()),
                 ("code_challenge_method", "S256"),
+                // a refresh token, with which nauth later asks Google whether the account still stands
+                ("access_type", "offline"),
             ];
             // without `prompt`, Google asks nothing of a person with one account who has signed in here before
-            if p.select_account {
-                params.push(("prompt", "select_account"));
+            match (p.select_account, consent) {
+                (true, true) => params.push(("prompt", "select_account consent")),
+                (true, false) => params.push(("prompt", "select_account")),
+                (false, true) => params.push(("prompt", "consent")),
+                (false, false) => {}
             }
             form_url(&p.authorize_url, &params)
         }
@@ -436,8 +524,15 @@ pub struct Callback {
 /// not it succeeded.
 pub async fn callback(s: &Shared, method: Method, q: Callback, headers: &HeaderMap) -> Response<Body> {
     let mut resp = callback_inner(s, method, q, headers).await;
-    // the sign-in state is used once, whatever happened
-    resp.headers_mut().append(header::SET_COOKIE, cookie(SIGNIN_COOKIE, "", 0));
+    // the sign-in state is used once, whatever happened; a sign-in that starts again has set a new one
+    let restarted = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|c| c.as_bytes().strip_prefix(SIGNIN_COOKIE.as_bytes()).is_some_and(|rest| rest.starts_with(b"=")));
+    if !restarted {
+        resp.headers_mut().append(header::SET_COOKIE, cookie(SIGNIN_COOKIE, "", 0));
+    }
     resp
 }
 
@@ -468,9 +563,17 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
     }
     let Some(code) = q.code else { return bad("The provider sent no code.") };
     let redirect_uri = s.config.site.url(&format!("{}/{}/callback", s.config.paths.login, method.slug()));
-    let verified = match method {
-        Method::Google => google(s, p, &code, &redirect_uri, &st).await,
-        Method::Github => github(s, p, &code, &redirect_uri, &st).await,
+    let tokens = exchange(&s.login, p, &code, &redirect_uri, &st.verifier).await;
+    let verified = match (method, &tokens) {
+        (_, Err(e)) => Err(e.clone()),
+        (Method::Google, Ok(t)) => match t.id_token.as_deref() {
+            Some(id_token) => google_verified(&s.login, p, id_token, Some(&st.nonce)).await,
+            None => Err("no id_token".into()),
+        },
+        (Method::Github, Ok(t)) => match t.access_token.as_deref() {
+            Some(access) => github_verified(&s.login, p, access).await.map_err(|e| e.to_string()),
+            None => Err("no access_token".into()),
+        },
     };
     let v = match verified {
         Ok(v) => v,
@@ -492,6 +595,25 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
         Err(e) => {
             tracing::info!(provider = method.slug(), reason = %e, "sign-in refused");
             return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", &e.to_string());
+        }
+    };
+    // No session without the provider's tokens: a user with none kept is never asked about again.
+    let kept = tokens.ok().and_then(|t| ProviderTokens::from_response(method, &t));
+    let user = match keep_link(&s.auth.ops, method, &user, kept).await {
+        Ok(Some(user)) => user,
+        // Google gives a refresh token at the first consent only, and nauth holds none that it accepts
+        Ok(None) if !st.consent => return start(s, method, Some(&st.next), true),
+        Ok(None) => {
+            tracing::warn!(provider = method.slug(), "the provider gave no refresh token after consent");
+            return bad("The provider did not give what nauth needs to keep you signed in. Please try again.");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "keeping the provider's tokens failed");
+            return s.pages.error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Sign-in failed",
+                "Something went wrong. Please try again.",
+            );
         }
     };
     let session = match s
@@ -523,17 +645,43 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
     r
 }
 
+/// A token endpoint's answer. It has no `Debug`, because it holds tokens.
 #[derive(Deserialize)]
-struct TokenResponse {
+pub struct TokenResponse {
     access_token: Option<String>,
     id_token: Option<String>,
+    refresh_token: Option<String>,
+    /// seconds until `access_token` expires
+    expires_in: Option<i64>,
     error: Option<String>,
+}
+
+/// Posts `form` to the provider's token endpoint. An answer that says the code or the refresh token is no longer
+/// accepted is `Failure::Refused`; no answer, or any other error, is `Failure::Unknown`.
+async fn token_request(login: &Login, p: &Provider, form: &[(&str, &str)]) -> Result<TokenResponse, Failure> {
+    let r = login
+        .http
+        .post(&p.token_url)
+        .header(header::ACCEPT, "application/json")
+        .form(form)
+        .send()
+        .await
+        .map_err(|e| Failure::Unknown(e.to_string()))?;
+    let status = r.status();
+    let t: TokenResponse = r.json().await.map_err(|e| Failure::Unknown(format!("token response ({status}): {e}")))?;
+    match t.error.as_deref() {
+        // Google's and GitHub's words for a code or a refresh token they no longer accept
+        Some(e @ ("invalid_grant" | "bad_refresh_token")) => Err(Failure::Refused(format!("token endpoint: {e}"))),
+        Some(e) => Err(Failure::Unknown(format!("token endpoint: {e}"))),
+        None if !status.is_success() => Err(Failure::Unknown(format!("token endpoint: {status}"))),
+        None => Ok(t),
+    }
 }
 
 /// Exchanges an authorization code for tokens at the provider's token endpoint, sending the client secret and
 /// the PKCE verifier.
 async fn exchange(
-    s: &Shared,
+    login: &Login,
     p: &Provider,
     code: &str,
     redirect_uri: &str,
@@ -547,21 +695,18 @@ async fn exchange(
         ("client_secret", &p.client_secret),
         ("code_verifier", verifier),
     ];
-    let r = s
-        .login
-        .http
-        .post(&p.token_url)
-        .header(header::ACCEPT, "application/json")
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let status = r.status();
-    let t: TokenResponse = r.json().await.map_err(|e| format!("token response ({status}): {e}"))?;
-    match &t.error {
-        Some(e) => Err(format!("token endpoint: {e}")),
-        None => Ok(t),
-    }
+    token_request(login, p, &form).await.map_err(|e| e.to_string())
+}
+
+/// Uses a refresh token at the provider's token endpoint.
+async fn refresh(login: &Login, p: &Provider, refresh_token: &str) -> Result<TokenResponse, Failure> {
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("client_id", &p.client_id),
+        ("client_secret", &p.client_secret),
+    ];
+    token_request(login, p, &form).await
 }
 
 #[derive(Deserialize)]
@@ -577,30 +722,23 @@ struct GoogleClaims {
     picture: Option<String>,
 }
 
-/// Verifies a Google sign-in. Exchanges the code, then checks the ID token: its signature against Google's
-/// keys, its issuer, audience and expiry, and its nonce against the one in the sign-in cookie.
-async fn google(
-    s: &Shared,
-    p: &Provider,
-    code: &str,
-    redirect_uri: &str,
-    st: &SignInState,
-) -> Result<Verified, String> {
-    let t = exchange(s, p, code, redirect_uri, &st.verifier).await?;
-    let id_token = t.id_token.ok_or("no id_token")?;
-    let header = crate::jwt::decode_header(&id_token)?;
+/// Verifies a Google ID token: its signature against Google's keys, its issuer, audience and expiry, and its
+/// nonce against `nonce`, the one in the sign-in cookie. An ID token from a refresh has no nonce, and `nonce` is
+/// then `None`.
+async fn google_verified(login: &Login, p: &Provider, id_token: &str, nonce: Option<&str>) -> Result<Verified, String> {
+    let header = crate::jwt::decode_header(id_token)?;
     if header.alg != "RS256" {
         return Err(format!("unexpected algorithm {:?}", header.alg));
     }
     let kid = header.kid.ok_or("no kid")?;
-    let jwk = s.login.google_keys.find(&s.login.http, &p.keys_url, &kid).await?;
+    let jwk = login.google_keys.find(&login.http, &p.keys_url, &kid).await?;
     let (Some(n), Some(e)) = (jwk["n"].as_str(), jwk["e"].as_str()) else { return Err("bad key".into()) };
     // Google uses both spellings of its issuer
     let bare = p.issuer.trim_start_matches("https://");
     let expect = crate::jwt::Expect { issuers: &[p.issuer.as_str(), bare], audience: &p.client_id, leeway: 60 };
-    let claims = crate::jwt::verify(&id_token, n, e, &expect, now())?;
+    let claims = crate::jwt::verify(id_token, n, e, &expect, now())?;
     let c: GoogleClaims = serde_json::from_value(claims).map_err(|e| format!("the ID token's claims: {e}"))?;
-    if !c.nonce.as_deref().is_some_and(|n| crate::crypto::eq(n, &st.nonce)) {
+    if nonce.is_some_and(|want| !c.nonce.as_deref().is_some_and(|n| crate::crypto::eq(n, want))) {
         return Err("nonce mismatch".into());
     }
     Ok(Verified {
@@ -652,42 +790,43 @@ fn login_for_path(login: &str) -> bool {
 const ORGS_PER_PAGE: usize = 100;
 const ORGS_PAGES: usize = 10;
 
-/// Verifies a GitHub sign-in. Exchanges the code, then reads the account's primary email from `/user/emails`,
-/// and the name and avatar from `/user`. With `login.github.read_orgs`, also reads the person's organisations:
-/// `all` reads the active memberships from `/user/memberships/orgs`, and `public` the public ones from
-/// `/users/{login}/orgs`. A failure there fails the sign-in.
-async fn github(
-    s: &Shared,
-    p: &Provider,
-    code: &str,
-    redirect_uri: &str,
-    st: &SignInState,
-) -> Result<Verified, String> {
-    let t = exchange(s, p, code, redirect_uri, &st.verifier).await?;
-    let token = t.access_token.ok_or("no access_token")?;
+/// What a GitHub API answer that is not a success means. A 5xx and a rate limit (429, or a 403 with the rate
+/// limit headers) say nothing about the person. Every other status is a refusal: 401 for a token GitHub no longer
+/// accepts, 403 for what the token may not read.
+fn github_failure(r: &reqwest::Response) -> Failure {
+    let status = r.status();
+    let limited = status == StatusCode::TOO_MANY_REQUESTS
+        || r.headers().contains_key(header::RETRY_AFTER)
+        || r.headers().get("x-ratelimit-remaining").is_some_and(|left| left == "0");
+    let why = format!("GitHub answered {status} to {}", r.url().path());
+    if status.is_server_error() || limited { Failure::Unknown(why) } else { Failure::Refused(why) }
+}
+
+/// Reads what GitHub says about the account that `token` is for: the primary email from `/user/emails`, and the
+/// name and avatar from `/user`. With `login.github.read_orgs`, also the person's organisations: `all` reads the
+/// active memberships from `/user/memberships/orgs`, and `public` the public ones from `/users/{login}/orgs`.
+/// A failure to read the email or the organisations is an error.
+async fn github_verified(login: &Login, p: &Provider, token: &str) -> Result<Verified, Failure> {
     let api = p.api_url.trim_end_matches('/');
-    let get = |path: &str| {
-        s.login
+    let get = async |path: &str| {
+        let r = login
             .http
             .get(format!("{api}{path}"))
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .header(header::ACCEPT, "application/vnd.github+json")
             .header("x-github-api-version", "2022-11-28")
             .send()
+            .await
+            .map_err(|e| Failure::Unknown(e.to_string()))?;
+        if r.status().is_success() { Ok(r) } else { Err(github_failure(&r)) }
     };
-    let emails: Vec<GithubEmail> = get("/user/emails")
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+    let unknown = |e: reqwest::Error| Failure::Unknown(e.to_string());
+    let emails: Vec<GithubEmail> = get("/user/emails").await?.json().await.map_err(unknown)?;
     // only the verified primary address counts
-    let primary = emails.into_iter().find(|e| e.primary).ok_or("no primary email")?;
-    let user: Option<GithubUser> = match get("/user").await {
-        Ok(r) if r.status().is_success() => r.json().await.ok(),
-        _ => None,
+    let primary = emails.into_iter().find(|e| e.primary).ok_or_else(|| Failure::Refused("no primary email".into()))?;
+    let (user, user_failure): (Option<GithubUser>, Option<Failure>) = match get("/user").await {
+        Ok(r) => (r.json().await.ok(), None),
+        Err(e) => (None, Some(e)),
     };
     // the list to read, up to its page parameters
     let list = match p.read_orgs {
@@ -696,25 +835,24 @@ async fn github(
         ReadOrgs::Public => {
             // GitHub lists only public memberships here, whatever the token; the login is the token's own account
             let login = user.as_ref().and_then(|u| u.login.as_deref()).filter(|login| login_for_path(login));
-            Some(format!("/users/{}/orgs?", login.ok_or("GitHub did not return the account's login")?))
+            let Some(login) = login else {
+                return Err(user_failure
+                    .unwrap_or_else(|| Failure::Refused("GitHub did not return the account's login".into())));
+            };
+            Some(format!("/users/{login}/orgs?"))
         }
     };
     let github_orgs = if let Some(list) = list {
         let mut orgs = Vec::new();
         for page in 1..=ORGS_PAGES {
-            let body = get(&format!("{list}per_page={ORGS_PER_PAGE}&page={page}"))
-                .await
-                .map_err(|e| e.to_string())?
-                .error_for_status()
-                .map_err(|e| e.to_string())?
-                .bytes()
-                .await
-                .map_err(|e| e.to_string())?;
+            let body =
+                get(&format!("{list}per_page={ORGS_PER_PAGE}&page={page}")).await?.bytes().await.map_err(unknown)?;
+            let bad = |e: serde_json::Error| Failure::Unknown(e.to_string());
             let (count, names): (usize, Vec<String>) = if p.read_orgs == ReadOrgs::All {
-                let items: Vec<GithubMembership> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                let items: Vec<GithubMembership> = serde_json::from_slice(&body).map_err(bad)?;
                 (items.len(), items.into_iter().filter(|m| m.state == "active").map(|m| m.organization.login).collect())
             } else {
-                let items: Vec<GithubOrg> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                let items: Vec<GithubOrg> = serde_json::from_slice(&body).map_err(bad)?;
                 (items.len(), items.into_iter().map(|org| org.login).collect())
             };
             let full = count >= ORGS_PER_PAGE;
@@ -723,7 +861,7 @@ async fn github(
                 break;
             }
             if page == ORGS_PAGES {
-                return Err("more organisations than nauth reads".into());
+                return Err(Failure::Refused("more organisations than nauth reads".into()));
             }
         }
         orgs.sort();
@@ -742,6 +880,122 @@ async fn github(
         picture: user.and_then(|u| u.avatar_url),
         github_orgs,
     })
+}
+
+/// Changes a user, trying again when another writer changed the record in between.
+async fn update_user_retrying<F>(ops: &Ops, id: &str, change: F) -> Result<User, OpError>
+where
+    F: Fn(&mut User) + Clone,
+{
+    let mut tries = 0;
+    loop {
+        let change = change.clone();
+        let done = ops
+            .update_user(id, move |u| {
+                change(u);
+                Ok(())
+            })
+            .await;
+        tries += 1;
+        match done {
+            Err(OpError::Conflict(_)) if tries < 3 => {}
+            other => return other,
+        }
+    }
+}
+
+/// Records a sign-in in the user's link to the provider: the tokens it gave, and that it confirmed the person now.
+///
+/// With no `tokens` (Google gave no refresh token), the link's tokens stay, and the result is `None` when the user
+/// has no link that could still work, so the caller has to get a refresh token.
+async fn keep_link(
+    ops: &Ops,
+    method: Method,
+    user: &User,
+    tokens: Option<ProviderTokens>,
+) -> Result<Option<User>, OpError> {
+    let sealed = match tokens {
+        Some(t) => Some(t.seal(&ops.secrets, &user.id, method)?),
+        None => {
+            let usable = user.providers.get(method.slug()).is_some_and(|link| {
+                !link.refused && ProviderTokens::open(&ops.secrets, &user.id, method, &link.sealed).is_some()
+            });
+            if !usable {
+                return Ok(None);
+            }
+            None
+        }
+    };
+    let at = now();
+    let user = update_user_retrying(ops, &user.id, move |u| {
+        let link = u.providers.entry(method.slug().to_string()).or_default();
+        if let Some(sealed) = &sealed {
+            link.sealed.clone_from(sealed);
+            link.refused = false;
+        }
+        link.checked = at;
+    })
+    .await?;
+    // the record read for the update may show that the link was refused, or the user deactivated, in between
+    let kept = user.active && user.providers.get(method.slug()).is_some_and(|link| !link.refused);
+    Ok(kept.then_some(user))
+}
+
+/// What asking a provider about a user gave.
+pub struct Asked {
+    /// the tokens that replace the ones in the link, when the provider issued new ones. They are kept whatever
+    /// `answer` is, because the provider no longer accepts the old ones.
+    pub rotated: Option<ProviderTokens>,
+    /// what the provider says about the person now
+    pub answer: Result<Verified, Failure>,
+}
+
+/// Asks a provider about the person behind a link, with the tokens kept at their sign-in.
+///
+/// Google: uses the refresh token, and reads the ID token that comes back. GitHub: replaces an access token that
+/// has expired, then reads the account as at sign-in.
+pub async fn ask(login: &Login, p: &Provider, method: Method, tokens: ProviderTokens) -> Asked {
+    match method {
+        Method::Google => {
+            let Some(refresh_token) = tokens.refresh.as_deref() else {
+                return Asked { rotated: None, answer: Err(Failure::Refused("no refresh token is kept".into())) };
+            };
+            match refresh(login, p, refresh_token).await {
+                Err(e) => Asked { rotated: None, answer: Err(e) },
+                Ok(t) => {
+                    let answer = match t.id_token.as_deref() {
+                        Some(id_token) => google_verified(login, p, id_token, None).await.map_err(Failure::Unknown),
+                        None => Err(Failure::Unknown("the refresh gave no id_token".into())),
+                    };
+                    // Google keeps the refresh token as it is, unless it sends another
+                    let rotated =
+                        t.refresh_token.clone().map(|r| ProviderTokens { refresh: Some(r), ..tokens.clone() });
+                    Asked { rotated, answer }
+                }
+            }
+        }
+        Method::Github => {
+            let expired = tokens.access_expires.is_some_and(|at| at <= now().saturating_add(60));
+            let (tokens, rotated) = match (expired, tokens.refresh.as_deref()) {
+                (true, Some(refresh_token)) => match refresh(login, p, refresh_token).await {
+                    Ok(t) => match ProviderTokens::from_response(method, &t) {
+                        Some(new) => (new.clone(), Some(new)),
+                        None => {
+                            let e = Failure::Unknown("the refresh gave no access_token".into());
+                            return Asked { rotated: None, answer: Err(e) };
+                        }
+                    },
+                    Err(e) => return Asked { rotated: None, answer: Err(e) },
+                },
+                _ => (tokens, None),
+            };
+            let answer = match tokens.access.as_deref() {
+                Some(access) => github_verified(login, p, access).await,
+                None => Err(Failure::Refused("no access token is kept".into())),
+            };
+            Asked { rotated, answer }
+        }
+    }
 }
 
 /// `POST {paths.logout}`: revokes the session in the cookie, deletes the cookie and redirects (303) to the sign-in

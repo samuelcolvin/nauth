@@ -782,7 +782,7 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
             let (Some(user_id), Some(family)) = (code.user_id.as_deref(), code.family.as_deref()) else {
                 return grant("bad code");
             };
-            if !matches!(s.auth.ops.user(user_id).await, Ok(Some(u)) if u.active) {
+            if s.auth.active_user(user_id, true).await.is_none() {
                 return grant("the user can no longer sign in");
             }
             issue_pair(&s, &caller.client, user_id, family, code.resource.clone(), &key).await
@@ -810,7 +810,7 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
             let (Some(user_id), Some(family)) = (old.user_id.as_deref(), old.family.as_deref()) else {
                 return grant("bad refresh token");
             };
-            if !matches!(s.auth.ops.user(user_id).await, Ok(Some(u)) if u.active) {
+            if s.auth.active_user(user_id, true).await.is_none() {
                 return grant("the user can no longer sign in");
             }
             // the used one goes; its record stays only to detect reuse until it would have expired
