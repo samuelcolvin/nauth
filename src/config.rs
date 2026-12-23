@@ -122,6 +122,8 @@ struct UpstreamFile {
     url: Option<String>,
     command: Option<Vec<String>>,
     processes: Option<usize>,
+    #[serde(default)]
+    websockets: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -886,6 +888,9 @@ pub struct Config {
     pub public_paths: Vec<String>,
     /// `None` when neither `[upstream]` nor `serve -- ...` names one, which only `serve` minds
     pub upstream: Option<Upstream>,
+    /// `upstream.websockets`: whether a WebSocket upgrade is passed to the upstream. After the upgrade nauth
+    /// copies bytes it does not read, so it is off unless the application needs it.
+    pub websockets: bool,
     pub store_url: String,
     pub store_options: Vec<(String, String)>,
     pub signup_mode: SignupMode,
@@ -921,6 +926,7 @@ impl std::fmt::Debug for Config {
             .field("listen", &self.listen)
             .field("public_paths", &self.public_paths)
             .field("upstream", &self.upstream)
+            .field("websockets", &self.websockets)
             .field("store_url", &self.store_url)
             .field("store_options", &self.store_options.iter().map(|(k, _)| k).collect::<Vec<_>>())
             .field("signup_mode", &self.signup_mode)
@@ -1034,6 +1040,8 @@ impl Config {
             check_public_path(p, &paths)?;
         }
 
+        // kept when the command line replaces the upstream: it says what the application needs, not where it is
+        let websockets = file.upstream.websockets;
         let upstream = resolve_upstream(file.upstream, over)?;
 
         let store_url = match &over.store {
@@ -1205,6 +1213,7 @@ impl Config {
             listen,
             public_paths: file.site.public_paths,
             upstream,
+            websockets,
             store_url,
             store_options,
             signup_mode: file.signup.mode,
@@ -1958,6 +1967,22 @@ url = "memory://"
         ] {
             assert!(with(site, listen, port, env_port).is_err(), "{site:?} {listen:?} {port:?} {env_port:?}");
         }
+    }
+
+    #[test]
+    fn websockets_off_unless_set() {
+        let parse = |text: &str, over: &Overrides| {
+            Config::parse_with(text, Path::new("nauth.toml"), &Env::default(), over).map(|c| c.websockets)
+        };
+        let none = Overrides::default();
+        assert!(!parse(MIN, &none).unwrap());
+        let on = MIN.replace("[upstream]\n", "[upstream]\nwebsockets = true\n");
+        assert!(parse(&on, &none).unwrap());
+        // the command line replaces where the upstream is, not what it needs
+        let over = Overrides { upstream: Some(vec!["http://127.0.0.1:7000".into()]), ..Overrides::default() };
+        assert!(parse(&on, &over).unwrap());
+        assert!(!parse(MIN, &over).unwrap());
+        assert!(parse(&MIN.replace("[upstream]\n", "[upstream]\nwebsockets = \"yes\"\n"), &none).is_err());
     }
 
     #[test]

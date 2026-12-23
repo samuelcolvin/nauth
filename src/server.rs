@@ -149,6 +149,11 @@ fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Bo
 /// [`crate::auth::Auth::proxy`]. The JWKS is served whatever the host, because a subprocess fetches it from
 /// nauth's loopback address.
 async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response<Body> {
+    // a client sends CONNECT with the server's address as the target, so the upstream would get no path at all,
+    // whatever path was checked here. nauth has no tunnel to offer, on any version of HTTP.
+    if req.method() == Method::CONNECT {
+        return plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
     let path = req.uri().path();
     if let Err(e) = crate::path::check(path) {
         return plain(StatusCode::BAD_REQUEST, &format!("bad request: {e}"));

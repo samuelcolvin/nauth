@@ -33,6 +33,8 @@ pub struct Proxy {
     client: Client<HttpConnector, Body>,
     upstreams: Arc<Upstreams>,
     timeout: Duration,
+    /// `upstream.websockets`: whether a WebSocket upgrade is passed on
+    websockets: bool,
 }
 
 pub struct Outgoing<'a> {
@@ -56,13 +58,17 @@ fn error(status: StatusCode, msg: &'static str) -> Response<Body> {
 }
 
 impl Proxy {
-    /// A proxy to `upstreams`. `timeout` bounds the wait for the upstream's response headers, not for the body.
-    pub fn new(upstreams: Arc<Upstreams>, timeout: Duration) -> Self {
+    /// A proxy to `upstreams`.
+    ///
+    /// # Arguments
+    /// * `timeout` - bounds the wait for the upstream's response headers, not for the body
+    /// * `websockets` - whether a WebSocket upgrade is passed on; without it one gets a 403
+    pub fn new(upstreams: Arc<Upstreams>, timeout: Duration, websockets: bool) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
         let client = Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector);
-        Self { client, upstreams, timeout }
+        Self { client, upstreams, timeout, websockets }
     }
 
     /// The targets this proxy forwards to.
@@ -72,13 +78,17 @@ impl Proxy {
 
     /// Sends `req` to the next healthy target and returns its response. [`headers::to_upstream`] rewrites the
     /// request headers and [`headers::to_client`] the response headers.
-    /// Returns 503 when no target is healthy, 504 when the upstream does not answer in time and 502 when the
-    /// request fails.
+    /// Returns 503 when no target is healthy, 504 when the upstream does not answer in time, 502 when the
+    /// request fails, and 403 for a WebSocket upgrade when `upstream.websockets` is off.
     pub async fn forward(&self, mut req: Request<Body>, out: Outgoing<'_>) -> Response<Body> {
+        let websocket = headers::is_websocket_upgrade(req.method(), req.headers());
+        // refused, not sent on as a plain GET: the client asked for a socket and would get a page
+        if websocket && !self.websockets {
+            return error(StatusCode::FORBIDDEN, "WebSockets are not enabled\n");
+        }
         let Some((host, port)) = self.upstreams.pick() else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "no upstream is available\n");
         };
-        let websocket = headers::is_websocket_upgrade(req.method(), req.headers());
         let client_upgrade = websocket.then(|| hyper::upgrade::on(&mut req));
         let slot = req.extensions().get::<crate::server::PermitSlot>().cloned();
 

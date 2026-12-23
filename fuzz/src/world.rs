@@ -358,6 +358,7 @@ pub fn check(request: &[u8], reply: &[u8]) {
 fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
     let target = &sent.target;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    assert_ne!(sent.method, "CONNECT", "a CONNECT reached the upstream, which gets it with no path: {target:?}");
     assert!(nauth::path::check(path).is_ok(), "a path nauth refuses reached the upstream: {target:?}");
     assert!(!has_auth_param(query), "an auth parameter reached the upstream: {target:?}");
     for secret in w.withheld(input) {
@@ -380,6 +381,8 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
                 assert!(!contains(input, value), "the client's own identity header reached the upstream");
                 jwt = Some(value);
             }
+            // upstream.websockets is not set, so no request may ask the upstream to switch protocol
+            "upgrade" => panic!("Upgrade reached the upstream with upstream.websockets off: {value:?}"),
             "host" | "x-forwarded-host" => assert_eq!(value, HOST.as_bytes(), "{name}"),
             "x-forwarded-for" => assert_eq!(value, b"127.0.0.1", "{name}"),
             "x-forwarded-proto" => assert_eq!(value, b"http", "{name}"),
@@ -410,7 +413,7 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
             // a browser on another origin says so in one of these, and may not change anything with the cookie
             let site = sent.header("sec-fetch-site");
             let origin = sent.header("origin");
-            let changes = !(read || sent.method == "OPTIONS") || sent.header("upgrade").is_some();
+            let changes = !(read || sent.method == "OPTIONS");
             if changes && (site.is_some() || origin.is_some()) {
                 assert!(
                     site == Some(b"same-origin") || origin == Some(SITE.as_bytes()),

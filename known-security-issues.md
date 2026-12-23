@@ -38,7 +38,7 @@ nauth's own short answers are not affected.
 nauth has no limit on the number of connections, per client or in total.
 An idle HTTP/1 connection is closed after `limits.header_timeout`, but an idle HTTP/2 connection whose client
 answers pings stays open, and an open WebSocket has no idle timeout.
-Open WebSockets count against `limits.concurrency`.
+WebSockets are passed on only with `upstream.websockets`, and open ones count against `limits.concurrency`.
 nauth also has no rate limits on any endpoint.
 The README says to put connection and rate limits in the load balancer or CDN.
 

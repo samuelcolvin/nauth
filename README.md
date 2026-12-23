@@ -43,7 +43,9 @@ nauth serve -- http://127.0.0.1:9000         # an application that is already ru
 ```
 
 Everything after `--` is the upstream, and it is a URL when it starts with `http://` or `https://`.
-It replaces `[upstream]` in the file, which can then be left out, and `--processes` replaces `upstream.processes`.
+It replaces `url` or `command` under `[upstream]` in the file, which can then be left out, and `--processes` replaces
+`upstream.processes`.
+`upstream.websockets` is read from the file either way.
 
 The address to bind can be given there too, with `--listen 127.0.0.1:9000` or `--port 9000` (before the `--`).
 `--port`, like `site.port` in the file, binds that port on every address, `0.0.0.0`.
@@ -162,9 +164,14 @@ A request to one of nauth's own endpoints may have a body of at most 64 KiB, whi
 nauth does not time out a client that reads a response from the application slowly or not at all: that request
 counts until the connection closes, so let the load balancer limit it.
 
-WebSockets and streaming responses (server-sent events) pass through unbuffered.
-Only a WebSocket upgrade (a `GET` with no body) is passed on; any other `Upgrade`, such as `h2c`, is removed, since
-after the upstream switches protocol nauth sees nothing more of what is sent.
+Streaming responses (server-sent events) pass through unbuffered.
+WebSockets pass through only with `websockets = true` under `[upstream]`; without it a WebSocket upgrade gets a 403
+and the application is not asked.
+After the upstream switches protocol nauth sees nothing more of what is sent, so the setting is off by default, and
+only a WebSocket upgrade (a `GET` with no body, over HTTP/1.1) is ever passed on.
+Any other `Upgrade`, such as `h2c`, is removed and the request goes on as a plain one.
+A `CONNECT` request gets a 405 on every version of HTTP: its target is an address and not a path, so the
+application would get a request with no path, whatever path nauth had checked.
 A request signed in by the session cookie that could change something (any method but `GET`, `HEAD` and `OPTIONS`,
 and any WebSocket) is refused when the browser says it came from another origin (`Sec-Fetch-Site` or `Origin`).
 `SameSite=Lax` alone lets a page on a sibling subdomain post a form with the cookie.
@@ -307,6 +314,7 @@ public_paths = ["/public/", "/healthz"] # "/x/" matches under it; "/x" matches /
 [upstream]
 command = ["uv", "run", "server.py"]   # or: url = "http://127.0.0.1:9000"
 processes = 2
+websockets = true                      # pass WebSocket upgrades to the application; off by default
 
 [store]
 url = "s3://my-bucket/nauth"           # gs://..., az://..., file:///var/lib/nauth

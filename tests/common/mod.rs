@@ -143,6 +143,9 @@ pub async fn nauth_with(upstream: &str, public: &[&str], extra: &str, mut env: B
     let addr = listener.local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let origin = format!("http://127.0.0.1:{}", addr.port());
+    // the test upstream has a WebSocket route, so the upgrade is on unless the test sets it
+    let upstream =
+        if upstream.contains("websockets") { upstream.to_string() } else { format!("{upstream}\nwebsockets = true") };
     let text = format!(
         "[site]\nurl = \"{origin}\"\nlisten = \"{addr}\"\npublic_paths = {public:?}\n\
          [upstream]\n{upstream}\n[store]\nurl = \"file://{}\"\n{extra}\n",
