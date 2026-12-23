@@ -112,6 +112,8 @@ theme = "auto"
 logo = "https://example.com/logo.svg"
 # fetched at start and served under paths.static, or a public path; unset by default
 favicon = "https://example.com/favicon.png"
+# the "Secured by nauth" link at the foot of nauth's pages; false removes it; default value `true`
+secured_by = true
 # templates here replace the built-in ones of the same name; unset by default
 dir = "./pages"
 

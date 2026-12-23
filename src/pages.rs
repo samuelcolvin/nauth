@@ -105,6 +105,8 @@ pub struct Pages {
     favicon: Option<Favicon>,
     /// what the pages' `<link rel="icon">` names: the fetched favicon under `paths.static`, or the path
     favicon_href: Option<String>,
+    /// `pages.secured_by`: whether `base.html` ends with the "Secured by nauth" link
+    secured_by: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -197,6 +199,7 @@ impl Pages {
             },
             favicon,
             favicon_href,
+            secured_by: config.secured_by,
         };
         let providers = minijinja::Value::from(minijinja::value::Serde(Vec::<Provider>::new()));
         pages.render("login.html", minijinja::context! { providers, message => "", done => false })?;
@@ -209,7 +212,7 @@ impl Pages {
     }
 
     /// Renders the template `name` with `ctx`, plus what every page gets: the site name, the sign-in heading and
-    /// subheading, the logo, the theme, the favicon's address, and the login, static and OAuth paths.
+    /// subheading, the logo, the theme, the favicon's address, `secured_by`, and the login, static and OAuth paths.
     fn render(&self, name: &str, ctx: minijinja::Value) -> Result<String, PagesError> {
         let base = minijinja::context! {
             site_name => self.site_name.as_str(),
@@ -218,6 +221,7 @@ impl Pages {
             logo => self.logo.as_deref(),
             theme => self.theme,
             favicon => self.favicon_href.as_deref(),
+            secured_by => self.secured_by,
             login_path => self.login_path.as_str(),
             static_path => self.static_path.as_str(),
             oauth_path => self.oauth_path.as_str(),
@@ -291,6 +295,7 @@ mod tests {
             theme: Theme::Auto,
             logo: None,
             favicon: None,
+            secured_by: true,
             dir: None,
         }
     }
@@ -307,6 +312,28 @@ mod tests {
         assert!(html.contains("&lt;b&gt;"));
         assert!(!html.contains("<b>"));
         assert!(html.contains("Secured by nauth"));
+    }
+
+    /// Every page ends with the "Secured by nauth" link, and none has it or an empty footer with
+    /// `pages.secured_by = false`.
+    #[test]
+    fn secured_by_link() {
+        let consent = || minijinja::context! { client_name => "x", email => "x", redirect_host => "x", request => "x" };
+        let login = || {
+            let providers = minijinja::Value::from(minijinja::value::Serde(Vec::<Provider>::new()));
+            minijinja::context! { providers, message => "", done => false }
+        };
+        for shown in [true, false] {
+            let mut c = cfg();
+            c.secured_by = shown;
+            let p = Pages::load(&c, &Paths::default(), None).unwrap();
+            for (name, ctx) in [("error.html", error_ctx()), ("login.html", login()), ("consent.html", consent())] {
+                let html = p.render(name, ctx).unwrap();
+                assert_eq!(html.matches("Secured by nauth").count(), usize::from(shown), "{name}");
+                assert_eq!(html.matches("<footer>").count(), usize::from(shown), "{name}");
+                assert_eq!(html.contains("github.com/samuelcolvin/nauth"), shown, "{name}");
+            }
+        }
     }
 
     #[test]

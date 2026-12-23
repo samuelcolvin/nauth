@@ -430,6 +430,7 @@ struct PagesFile {
     theme: Theme,
     logo: Option<String>,
     favicon: Option<String>,
+    secured_by: Option<bool>,
     dir: Option<PathBuf>,
 }
 
@@ -877,7 +878,7 @@ fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 44] = [
+const ORDER: [&str; 45] = [
     "env_file",
     "secret",
     "site.url",
@@ -911,6 +912,7 @@ const ORDER: [&str; 44] = [
     "pages.theme",
     "pages.logo",
     "pages.favicon",
+    "pages.secured_by",
     "pages.dir",
     "limits.header_bytes",
     "limits.header_timeout",
@@ -1110,6 +1112,8 @@ pub struct Pages {
     pub logo: Option<String>,
     /// a URL, fetched once at start and served under `paths.static`, or a public path on the site, only linked
     pub favicon: Option<String>,
+    /// whether the pages end with the "Secured by nauth" link; true unless the file says false
+    pub secured_by: bool,
     pub dir: Option<PathBuf>,
 }
 
@@ -1544,6 +1548,7 @@ impl Config {
             theme: file.pages.theme,
             logo: file.pages.logo,
             favicon: file.pages.favicon,
+            secured_by: file.pages.secured_by.unwrap_or(true),
             dir: file.pages.dir.map(|d| base.join(d)),
         };
 
@@ -1718,6 +1723,7 @@ impl Config {
         add("pages.theme", format!("{:?}", self.pages.theme).to_lowercase());
         add("pages.logo", self.pages.logo.clone().unwrap_or_else(|| NOT_SET.to_string()));
         add("pages.favicon", self.pages.favicon.clone().unwrap_or_else(|| NOT_SET.to_string()));
+        add("pages.secured_by", self.pages.secured_by.to_string());
         add("pages.dir", self.pages.dir.as_ref().map_or_else(|| NOT_SET.to_string(), |d| d.display().to_string()));
         let m = &self.limits;
         add("limits.header_bytes", m.header_bytes.to_string());
@@ -1882,6 +1888,20 @@ url = "memory://"
         assert_eq!(c.lifetimes.identity_jwt, Duration::from_secs(60));
         assert_eq!(c.listen.port(), 8080);
         assert_eq!(c.signup_mode, SignupMode::Invite);
+    }
+
+    /// `pages.secured_by` is true unless the file says false, and only a boolean is accepted.
+    #[test]
+    fn pages_secured_by() {
+        let c = parse(MIN).unwrap();
+        assert!(c.pages.secured_by);
+        assert!(c.setup().iter().any(|s| s.name == "pages.secured_by" && s.value == "true" && !s.set));
+        for (value, want) in [("true", true), ("false", false)] {
+            let c = parse(&format!("{MIN}[pages]\nsecured_by = {value}\n")).unwrap();
+            assert_eq!(c.pages.secured_by, want);
+            assert!(c.setup().iter().any(|s| s.name == "pages.secured_by" && s.value == value && s.set), "{value}");
+        }
+        assert!(parse(&format!("{MIN}[pages]\nsecured_by = \"no\"\n")).is_err());
     }
 
     /// `pages.theme` is `auto` unless the file says `light` or `dark`, and any other value is refused.
@@ -2170,6 +2190,7 @@ url = "memory://"
             ("pages.theme", "auto"),
             ("pages.logo", NOT_SET),
             ("pages.favicon", NOT_SET),
+            ("pages.secured_by", "true"),
             ("limits.header_bytes", "32768"),
             ("limits.header_timeout", "10s"),
             ("paths.static", "/auth/static"),
