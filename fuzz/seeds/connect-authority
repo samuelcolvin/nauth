@@ -1,0 +1,6 @@
+>CONNECT fuzz.example:80 HTTP/1.1
+Host: fuzz.example
+
+GET /private HTTP/1.1
+Host: fuzz.example
+

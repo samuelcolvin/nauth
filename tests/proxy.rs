@@ -143,6 +143,60 @@ async fn websocket_proxied() {
     n.shutdown().await;
 }
 
+/// Without `upstream.websockets` an upgrade is refused and the upstream is not asked: nauth does not read what a
+/// WebSocket carries, so an application gets one only when its operator says it has them.
+#[tokio::test]
+async fn websocket_refused_unless_enabled() {
+    let up = upstream().await;
+    // the helper turns websockets on when a test does not set it; `websockets_off_unless_set` in src/config.rs
+    // checks that leaving the key out is the same as false
+    for (setting, allowed) in [("websockets = false", false), ("websockets = true", true)] {
+        let n = nauth(&format!("url = \"http://{up}\"\n{setting}"), "").await;
+        let host = format!("127.0.0.1:{}", n.addr.port());
+        let c = format!(
+            "GET /ws HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        let r = raw(n.addr, c.as_bytes()).await;
+        let expected = if allowed { "101" } else { "403" };
+        assert!(status_line(&r).contains(expected), "{setting:?}: {r}");
+        // a request that asks for no upgrade is not affected
+        let plain = format!("GET /echo HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        assert!(status_line(&raw(n.addr, plain.as_bytes()).await).contains("200"));
+        n.shutdown().await;
+    }
+}
+
+/// CONNECT over HTTP/2. A plain CONNECT has an authority and no path, and is refused like the HTTP/1.1 one. The
+/// extended CONNECT of RFC 8441, which carries a path and is how a WebSocket starts on HTTP/2, is not offered:
+/// nauth does not send the setting that lets a client use it.
+#[tokio::test]
+async fn connect_refused_over_http2() {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let up = upstream().await;
+    let n = nauth_for(up).await;
+    let host = format!("127.0.0.1:{}", n.addr.port());
+    let stream = tokio::net::TcpStream::connect(n.addr).await.unwrap();
+    let (mut send, conn) =
+        hyper::client::conn::http2::handshake::<_, _, String>(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+
+    let get = http::Request::get(format!("http://{host}/echo")).body(String::new()).unwrap();
+    assert_eq!(send.send_request(get).await.unwrap().status(), 200, "the connection speaks HTTP/2");
+
+    let plain = http::Request::connect(host.as_str()).body(String::new()).unwrap();
+    let r = send.send_request(plain).await;
+    assert_eq!(r.as_ref().map(http::Response::status).ok(), Some(http::StatusCode::METHOD_NOT_ALLOWED), "{r:?}");
+
+    let mut extended = http::Request::connect(format!("http://{host}/ws")).body(String::new()).unwrap();
+    extended.extensions_mut().insert(hyper::ext::Protocol::from_static("websocket"));
+    let r = send.send_request(extended).await;
+    assert!(r.is_err(), "nauth took an extended CONNECT: {r:?}");
+    n.shutdown().await;
+}
+
 /// Only WebSocket is upgraded: after a 101 nauth only copies bytes, so an `h2c` upgrade on a public path would let
 /// any number of requests through to the upstream unseen. Other upgrades go as plain requests.
 #[tokio::test]
@@ -184,6 +238,13 @@ async fn odd_request_targets_refused() {
     assert!(status_line(&raw(n.addr, c.as_bytes()).await).contains("400"));
     let c = format!("CONNECT {host} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     assert!(!status_line(&raw(n.addr, c.as_bytes()).await).contains("200"));
+    // CONNECT with a path: an HTTP client sends CONNECT with the upstream's address as the target, so the upstream
+    // would get a request with no path, whatever path nauth checked
+    for target in ["/public/x", "/echo", host.as_str()] {
+        let c = format!("CONNECT {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let r = raw(n.addr, c.as_bytes()).await;
+        assert!(status_line(&r).contains("405"), "CONNECT {target}: {r}");
+    }
     // absolute form naming the site is the same request as the plain path
     let c = format!("GET http://{host}/echo HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     assert!(status_line(&raw(n.addr, c.as_bytes()).await).contains("200"));

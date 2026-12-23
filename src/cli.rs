@@ -858,7 +858,7 @@ async fn launch(
             (u, Some(done))
         }
     };
-    let proxy = Proxy::new(upstreams, config.limits.upstream_timeout);
+    let proxy = Proxy::new(upstreams, config.limits.upstream_timeout, config.websockets);
     let config = Arc::new(config);
     let http = crate::tls::http_client().map_err(other)?;
     // a favicon that cannot be fetched is a warning: nauth still starts, and its pages have no favicon.
