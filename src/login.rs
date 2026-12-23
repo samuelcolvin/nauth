@@ -198,6 +198,14 @@ pub fn same_origin(h: &HeaderMap, origin: &str) -> bool {
     }
 }
 
+/// Whether the browser says the request loads a page in a tab or window: `Sec-Fetch-Mode: navigate` and
+/// `Sec-Fetch-Dest: document`. A script's `fetch` sends `cors` and `empty`, and cannot set either header.
+/// A header that is absent passes, so a browser that sends no fetch metadata still works.
+pub fn page_load(h: &HeaderMap) -> bool {
+    let is = |name: &str, want: &str| h.get(name).is_none_or(|v| v == want);
+    is("sec-fetch-mode", "navigate") && is("sec-fetch-dest", "document")
+}
+
 /// A `Set-Cookie` value with `Path=/; Secure; HttpOnly; SameSite=Lax`. A `max_age` of 0 deletes the cookie.
 pub fn cookie(name: &str, value: &str, max_age: i64) -> HeaderValue {
     let v = format!("{name}={value}; Max-Age={max_age}; Path=/; Secure; HttpOnly; SameSite=Lax");
@@ -818,6 +826,33 @@ mod tests {
         );
         // nauth has nothing under /.nauth, so it is the application's
         assert_eq!(safe_next(Some("/.nauth/x")), "/.nauth/x");
+    }
+
+    #[test]
+    fn page_loads() {
+        let h = |pairs: &[(&'static str, &'static str)]| {
+            pairs.iter().map(|(k, v)| (http::HeaderName::from_static(k), HeaderValue::from_static(v))).collect()
+        };
+        let loads: [&[(&str, &str)]; 4] = [
+            &[],
+            &[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")],
+            &[("sec-fetch-mode", "navigate")],
+            &[("sec-fetch-dest", "document")],
+        ];
+        for pairs in loads {
+            assert!(page_load(&h(pairs)), "{pairs:?}");
+        }
+        let scripts: [&[(&str, &str)]; 6] = [
+            &[("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")],
+            &[("sec-fetch-mode", "same-origin"), ("sec-fetch-dest", "empty")],
+            &[("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "document")],
+            &[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "iframe")],
+            &[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "empty")],
+            &[("sec-fetch-dest", "empty")],
+        ];
+        for pairs in scripts {
+            assert!(!page_load(&h(pairs)), "{pairs:?}");
+        }
     }
 
     #[test]

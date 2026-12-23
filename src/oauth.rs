@@ -365,12 +365,18 @@ async fn signed_in(s: &Shared, headers: &HeaderMap, fresh: bool) -> Option<(crat
 /// `GET {paths.login}/oauth/authorize`: validates the request, sends a browser that is not signed in to the login
 /// page, and otherwise shows the consent page.
 /// An invalid request gets an error page here and is never redirected to the client.
+/// 403 for a request the browser says is not a page load, such as a script's `fetch`.
 pub async fn authorize(
     State(s): State<Shared>,
     Query(q): Query<AuthorizeParams>,
     headers: HeaderMap,
     uri: http::Uri,
 ) -> Response<Body> {
+    // The application's pages have this page's origin, so a script in one of them could fetch this page, read
+    // the form and submit it. A script cannot make its `fetch` look like a page load.
+    if !crate::login::page_load(&headers) {
+        return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", "This page must be opened in the browser.");
+    }
     let page_error = |msg: &str| s.pages.error(StatusCode::BAD_REQUEST, "Cannot continue", msg);
     // until the client and redirect URI are known good, errors are shown here, never redirected
     let Some(client_id) = q.client_id.as_deref() else { return page_error("The request names no client.") };
@@ -457,13 +463,15 @@ pub struct Decision {
 
 /// `POST {paths.login}/oauth/authorize`: the consent form's submission. On `allow` it issues an authorization code
 /// valid for 60 seconds and redirects to the client with it; otherwise it redirects with `access_denied`.
-/// The submission must come from this site, within 10 minutes, in the session that was shown the page.
+/// The submission must come from this site, as a form submission and not a script's `fetch`, within 10 minutes,
+/// in the session that was shown the page.
 pub async fn decide(
     State(s): State<Shared>,
     headers: HeaderMap,
     axum::Form(f): axum::Form<Decision>,
 ) -> Response<Body> {
-    if !crate::login::same_origin(&headers, &s.config.site.origin) {
+    // `page_load` refuses a script on the application's pages, which is same-origin: see `authorize`
+    if !crate::login::same_origin(&headers, &s.config.site.origin) || !crate::login::page_load(&headers) {
         return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", "This must come from this site's own page.");
     }
     let Some(req) = s
