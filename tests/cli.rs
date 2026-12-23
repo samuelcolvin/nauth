@@ -59,6 +59,29 @@ fn runs_without_a_configuration_file() {
     assert!(stderr(&o).contains("no upstream"), "{}", stderr(&o));
 }
 
+/// `check` reads the collector from the `OTEL_*` variables of its environment, and lists the names of the headers.
+#[test]
+fn otel_variables_are_read_from_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
+        .arg("check")
+        .current_dir(dir.path())
+        .env_remove("NAUTH_CONFIG")
+        .env_remove("PORT")
+        .env("NO_COLOR", "1")
+        .env("NAUTH_SECRET", format!("NAUTH_SECRET_{}", "x".repeat(40)))
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
+        .env("OTEL_EXPORTER_OTLP_HEADERS", "x-a=v-zzqq")
+        .env("OTEL_SERVICE_NAME", "gateway")
+        .output()
+        .unwrap();
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(o.status.success(), "{out}{err}");
+    let listed = |name: &str, value: &str| err.lines().any(|l| l.split_whitespace().eq([name, value]));
+    assert!(listed("endpoint", "http://127.0.0.1:9") && listed("headers", "x-a"), "{err}");
+    assert!(!format!("{out}{err}").contains("zzqq"), "{out}{err}");
+}
+
 /// `check` takes `NAUTH_SECRET` from `secret` in the file when no variable sets it, and warns that the file holds
 /// a secret without printing it. With the variable in the file that `-e` names, the file's value is not used and
 /// there is no warning.

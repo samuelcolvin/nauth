@@ -153,7 +153,7 @@ async fn idp() -> Idp {
         let Some(p) = st.tokens.get(&t).cloned() else {
             return axum::http::StatusCode::UNAUTHORIZED.into_response();
         };
-        if login != "ada" || q.contains_key("state") {
+        if login != p.login.as_deref().unwrap_or("ada") || q.contains_key("state") {
             return axum::http::StatusCode::NOT_FOUND.into_response();
         }
         if p.orgs_fail {
@@ -471,6 +471,9 @@ async fn github_orgs_public() {
     let o = sign_in(&n, &idp, "github", public("ada@example.com", &["zed"]), "/").await;
     assert_eq!(o.resp.status(), 403);
     assert_eq!(n.ops().find_user("ada@example.com").await.unwrap().github_orgs, Some(vec!["zed".to_string()]));
+    // a login may have a hyphen and an underscore
+    let managed = Person { login: Some("Ada-L_corp".into()), ..public("eve@example.com", &["pydantic"]) };
+    assert!(sign_in(&n, &idp, "github", managed, "/").await.session.is_some());
     // nobody signs in when the list cannot be read, or the login is not one to put in a path
     let users = n.ops().list_users().await.unwrap().len();
     let failing = Person { orgs_fail: true, ..public("bea@example.com", &["pydantic"]) };
@@ -1053,6 +1056,41 @@ async fn signed_up_user_must_pass_the_current_rule() {
     }
     // a refusal deactivates nobody
     assert!(ops.list_users().await.unwrap().iter().all(|u| u.active));
+}
+
+/// A sign-in that reads the organisations the user's record already lists writes nothing, and neither does a
+/// Google sign-in, which reads none. A sign-in that reads other organisations replaces the list.
+#[tokio::test]
+async fn unchanged_organisations_are_not_written_again() {
+    use nauth::login::{Method, Verified, admit};
+    let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n[signup]\nmode = \"open\"\n";
+    let env = nauth::config::Env::from_map(BTreeMap::new());
+    let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
+    let ops =
+        nauth::ops::Ops::new(nauth::store::Store::memory(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+    let with = |orgs: Option<&[&str]>| Verified {
+        email: "ada@example.com".into(),
+        email_verified: true,
+        github_orgs: orgs.map(|o| o.iter().map(|s| (*s).to_string()).collect()),
+        ..Verified::default()
+    };
+    let same = with(Some(&["pydantic"]));
+    admit(&ops, &config, Method::Github, &same).await.unwrap();
+    // once more, so that the cache holds the user and the index entry
+    admit(&ops, &config, Method::Github, &same).await.unwrap();
+    // `update_user` reads the record from the store, so no read means no write
+    let reads = ops.store.reads();
+    let user = admit(&ops, &config, Method::Github, &same).await.unwrap();
+    assert_eq!(user.github_orgs, Some(vec!["pydantic".to_string()]));
+    let user = admit(&ops, &config, Method::Google, &with(None)).await.unwrap();
+    assert_eq!(user.github_orgs, Some(vec!["pydantic".to_string()]));
+    assert_eq!(ops.store.reads(), reads);
+
+    let user = admit(&ops, &config, Method::Github, &with(Some(&["zed"]))).await.unwrap();
+    assert_eq!(user.github_orgs, Some(vec!["zed".to_string()]));
+    assert!(ops.store.reads() > reads);
+    let user = admit(&ops, &config, Method::Github, &with(Some(&[]))).await.unwrap();
+    assert_eq!(user.github_orgs, Some(vec![]));
 }
 
 /// An instance remembers an address it found unknown for 5 seconds. A user added elsewhere in that time is found

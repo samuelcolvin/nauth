@@ -2754,7 +2754,10 @@ url = "memory://"
         let want = ["otel.endpoint", "otel.headers"];
         assert_eq!(shown(&c, "otel.headers"), Some(("b, c, x-key".to_string(), true)));
         assert_eq!(names(c.setup()), want);
-        assert_eq!(names(setup_unchecked(&format!("{MIN}\n[otel]\n{file}"), &Env::default(), &over)), want);
+        let unchecked = setup_unchecked(&format!("{MIN}\n[otel]\n{file}"), &Env::default(), &over);
+        let listed = unchecked.iter().find(|s| s.name == "otel.headers").map(|s| s.value.as_str());
+        assert_eq!(listed, Some("b, c, x-key"));
+        assert_eq!(names(unchecked), want);
         // with no file, and with empty variables
         let c = at("", &Env::default(), &vars(Some("http://collector:4318"), None)).unwrap();
         assert_eq!(c.otel.as_ref().unwrap().endpoint, "http://collector:4318");
@@ -2791,6 +2794,10 @@ url = "memory://"
         assert_eq!(c.logfire_token.as_deref(), Some("file-zzqq"));
         assert_eq!(c.file_secrets(), ["otel.logfire_token"]);
         assert_eq!(shown(&c, "otel.logfire_token"), Some((MASK.to_string(), true)));
+        // an empty token in the file is no token
+        let c = at("logfire_token = \"\"\n", &Env::default(), &none).unwrap();
+        assert!(c.logfire_token.is_none() && c.file_secrets().is_empty());
+        assert_eq!(shown(&c, "otel.logfire_token"), Some((NOT_SET.to_string(), false)));
 
         let refused = |otel: &str, env: &Env, over: &Overrides| at(otel, env, over).unwrap_err().to_string();
         let http = "otel.endpoint must be an http:// or https:// URL";
@@ -2905,6 +2912,10 @@ url = "memory://"
         let env = Env::from_map(BTreeMap::from([("NAUTH_STORE_ACCESS_KEY_ID".into(), "AK".into())]));
         let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
         assert_eq!(c.store_options, vec![("access_key_id".to_string(), "AK".to_string())]);
+        // store.url is not a secret that a variable replaces: it stays in the listing beside a variable of that name
+        let env = Env::from_map(BTreeMap::from([("NAUTH_STORE_URL".into(), "x".into())]));
+        let listed = setup_unchecked(MIN, &env, &Overrides::default());
+        assert!(listed.iter().any(|s| s.name == "store.url" && s.value == "memory://"), "{listed:?}");
     }
 
     #[test]
