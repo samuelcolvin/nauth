@@ -67,6 +67,20 @@ missing from the list is accepted.
 **Potential impact: a person who clicks Allow on a page they did not start gives the registering party an access
 token and a 30-day refresh chain as themselves.**
 
+## A script on the application's pages can open the consent page and click Allow
+
+The application's pages and nauth's Allow page have the same origin.
+nauth refuses the page and its form to a script's `fetch`, which the browser marks with `Sec-Fetch-Mode` and
+`Sec-Fetch-Dest`.
+A script can still open the page in a new window, which is a page load, and then read and submit the form in that
+window, because the browser lets a page script a window of its own origin.
+A browser that sends neither header is not checked.
+The script registers the client itself, with its own redirect URI.
+Signing out does not end the grant.
+
+**Potential impact: a cross-site scripting bug in the application gives the attacker an access token and a refresh
+chain as the person, which last after the person signs out and until an admin revokes them.**
+
 ## A person is identified by email address alone
 
 nauth finds a user by the verified email address a provider reports, and does not record which provider or which

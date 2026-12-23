@@ -424,6 +424,56 @@ async fn authorize_refusals() {
     n.shutdown().await;
 }
 
+/// The application's pages have the consent page's origin. A script in one of them must not be able to fetch the
+/// page, read its form and submit it: both requests must be page loads when the browser says what they are.
+#[tokio::test]
+async fn consent_is_not_for_a_script_on_the_site() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let client_id = register(&n).await;
+    let s = session(&n, "ada@example.com").await;
+    let (_, challenge) = pkce();
+    let cookie = format!("__Host-nauth={s}");
+    let get = |mode: &'static str, dest: &'static str| {
+        client()
+            .get(authorize_url(&n, &client_id, &challenge, ""))
+            .header("cookie", &cookie)
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", mode)
+            .header("sec-fetch-dest", dest)
+            .send()
+    };
+    // what `fetch` sends, with and without `mode: "same-origin"`, and a page in a frame
+    for (mode, dest) in [("cors", "empty"), ("same-origin", "empty"), ("no-cors", "empty"), ("navigate", "iframe")] {
+        let r = get(mode, dest).await.unwrap();
+        assert_eq!(r.status(), 403, "{mode} {dest}");
+        assert!(!r.text().await.unwrap().contains("name=\"request\""), "{mode} {dest}: the form was sent");
+    }
+    let r = get("navigate", "document").await.unwrap();
+    assert_eq!(r.status(), 200);
+    let req = hidden_request(&r.text().await.unwrap());
+
+    let post = |mode: &'static str, dest: &'static str| {
+        client()
+            .post(n.url("/auth/login/oauth/authorize"))
+            .header("cookie", &cookie)
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", mode)
+            .header("sec-fetch-dest", dest)
+            .form(&[("request", req.as_str()), ("decision", "allow")])
+            .send()
+    };
+    for (mode, dest) in [("cors", "empty"), ("same-origin", "empty"), ("navigate", "iframe")] {
+        let r = post(mode, dest).await.unwrap();
+        assert_eq!(r.status(), 403, "{mode} {dest}");
+        assert!(r.headers().get("location").is_none(), "{mode} {dest}: a code was issued");
+    }
+    let r = post("navigate", "document").await.unwrap();
+    assert_eq!(r.status(), 302);
+    assert!(query(r.headers()["location"].to_str().unwrap()).contains_key("code"));
+    n.shutdown().await;
+}
+
 #[tokio::test]
 async fn registration_rules() {
     let up = upstream().await;

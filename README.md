@@ -276,6 +276,9 @@ Its redirect URIs are `https`, `http` on loopback, or an application's own schem
 A redirect URI on the site itself is refused, and so is a scheme the browser or the operating system handles, such
 as `javascript:`, `file:`, `smb:` or `mailto:`.
 Every authorization shows an Allow page naming the client and the host it will redirect to, and nothing is remembered.
+The page and its form answer 403 to a request the browser marks as anything but a page load
+(`Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`), so a script on the application's pages cannot fetch
+the page and submit the form.
 A malformed authorization request gets an error page, never a redirect, so nauth cannot be used as an open
 redirector by a client anyone can register.
 A client with scopes always gets a token limited to them.
