@@ -328,6 +328,13 @@ async fn odd_request_targets_refused() {
         let r = raw(n.addr, c.as_bytes()).await;
         assert!(status_line(&r).contains("405"), "CONNECT {target}: {r}");
     }
+    // TRACE: the test upstream answers every method with the headers it received, as a TRACE handler would
+    for target in ["/public/x", "/echo"] {
+        let c = format!("TRACE {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let r = raw(n.addr, c.as_bytes()).await;
+        assert!(status_line(&r).contains("405"), "TRACE {target}: {r}");
+        assert!(!r.contains("x-forwarded-for"), "TRACE {target} reached the upstream: {r}");
+    }
     // absolute form naming the site is the same request as the plain path
     let c = format!("GET http://{host}/echo HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     assert!(status_line(&raw(n.addr, c.as_bytes()).await).contains("200"));

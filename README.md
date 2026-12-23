@@ -181,6 +181,8 @@ only a WebSocket upgrade (a `GET` with no body, over HTTP/1.1) is ever passed on
 Any other `Upgrade`, such as `h2c`, is removed and the request goes on as a plain one.
 A `CONNECT` request gets a 405 on every version of HTTP: its target is an address and not a path, so the
 application would get a request with no path, whatever path nauth had checked.
+A `TRACE` request gets a 405 too: an application that implements it answers with the request it received, which
+holds the identity JWT and the application's `HttpOnly` cookies.
 A request signed in by the session cookie that could change something (any method but `GET`, `HEAD` and `OPTIONS`,
 and any WebSocket) is refused when the browser says it came from another origin (`Sec-Fetch-Site` or `Origin`).
 `SameSite=Lax` alone lets a page on a sibling subdomain post a form with the cookie.
