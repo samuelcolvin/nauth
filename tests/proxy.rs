@@ -31,9 +31,6 @@ async fn forwards_and_rewrites_headers() {
             ("x-forwarded-host", "evil.example"),
             ("forwarded", "for=6.6.6.6"),
             ("nauth-jwt-assertion", "forged"),
-            ("remote-user", "admin"),
-            ("x-auth-request-email", "admin@example.com"),
-            ("x-middleware-subrequest", "middleware"),
             ("cookie", "app=1; __Host-nauth=nauth_session_x; other=2"),
             ("traceparent", "00-11111111111111111111111111111111-2222222222222222-01"),
         ],
@@ -46,9 +43,6 @@ async fn forwards_and_rewrites_headers() {
     assert_eq!(h["x-forwarded-proto"][0], "http");
     assert!(h.get("forwarded").is_none());
     assert!(h.get("nauth-jwt-assertion").is_none());
-    for gone in ["remote-user", "x-auth-request-email", "x-middleware-subrequest"] {
-        assert!(h.get(gone).is_none(), "{gone}");
-    }
     assert_eq!(h["cookie"][0], "app=1; other=2");
     assert_ne!(
         h.get("traceparent").and_then(|t| t[0].as_str()),

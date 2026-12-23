@@ -25,8 +25,7 @@ use nauth::model::Cred;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    NEVER_FORWARDED, has_auth_param, has_nauth_cookie, kept_from_shared_caches, nauth_public, never_forwarded_prefix,
-    sets_nauth_cookie,
+    NEVER_FORWARDED, has_auth_param, has_nauth_cookie, kept_from_shared_caches, nauth_public, sets_nauth_cookie,
     upstream_views,
 };
 
@@ -371,7 +370,6 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
     for (name, value) in &sent.headers {
         assert!(!NEVER_FORWARDED.contains(&name.as_str()), "{name} reached the upstream");
         assert!(!name.contains('_'), "{name} reached the upstream");
-        assert!(!never_forwarded_prefix(name), "{name} reached the upstream");
         for secret in w.withheld(input) {
             assert!(!contains(value, secret.as_bytes()), "a secret reached the upstream in {name}");
         }

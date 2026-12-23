@@ -272,25 +272,6 @@ proptest! {
         }
     }
 
-    /// No header whose name starts as a forwarding header, or as another authenticating proxy's identity header, reaches
-    /// the upstream as the client sent it.
-    #[test]
-    fn prefixed_headers_never_reach_the_upstream(
-        prefix in prop::sample::select(
-            &["x-forwarded-", "x-auth-request-", "x-goog-authenticated-user-", "x-amzn-oidc-", "x-ms-client-principal"][..]
-        ),
-        rest in "[a-z0-9-]{0,12}",
-    ) {
-        let name = format!("{prefix}{rest}");
-        let mut h = HeaderMap::new();
-        h.append(http::HeaderName::from_bytes(name.as_bytes()).unwrap(), HeaderValue::from_static("the client's"));
-        to_upstream(&mut h, &forwarding());
-        // nauth sets three of the forwarding headers itself, to its own values
-        prop_assert!(h.get_all(&name).iter().all(|v| v != "the client's"), "{name} was forwarded");
-        let ours = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"].contains(&name.as_str());
-        prop_assert_eq!(h.contains_key(&name), ours, "{}", name);
-    }
-
     /// The upstream cannot set a cookie the browser would store under nauth's name.
     #[test]
     fn upstream_cannot_set_nauth_cookies(v in pieces(COOKIE, 8)) {

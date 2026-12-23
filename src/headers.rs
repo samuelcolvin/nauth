@@ -18,12 +18,7 @@ pub const COOKIE_NAME: &str = "__Host-nauth";
 /// (`X-Original-URI`, `X-Original-Method`), method overrides (Express, Rails, Laravel and others), host overrides,
 /// and the client address headers that servers and client-address libraries read when `X-Forwarded-For` holds a
 /// private address. A link is limited to its methods, so a GET link must not become a POST.
-///
-/// The last seven are headers that an application may trust from a proxy other than nauth: the person's name from
-/// Apache, nginx or Grafana's auth proxy (`Remote-User`, `X-Remote-User`, `X-WebAuth-User`), the assertions of
-/// Cloudflare Access and Google IAP, the header by which Next.js skips its middleware, and Envoy's record of the
-/// path before a rewrite.
-const OVERRIDES: [&str; 29] = [
+const OVERRIDES: [&str; 22] = [
     "x-original-url",
     "x-rewrite-url",
     "x-original-uri",
@@ -46,20 +41,7 @@ const OVERRIDES: [&str; 29] = [
     "x-host",
     "x-original-host",
     "x-http-host-override",
-    "remote-user",
-    "x-remote-user",
-    "x-webauth-user",
-    "cf-access-jwt-assertion",
-    "x-goog-iap-jwt-assertion",
-    "x-middleware-subrequest",
-    "x-envoy-original-path",
 ];
-
-/// The start of the names of headers that only a proxy in front should set. Every header whose name starts with
-/// one is removed: `X-Forwarded-*`, and the headers in which oauth2-proxy (`X-Auth-Request-*`), Google IAP, an AWS
-/// load balancer and Azure App Service name the person who signed in.
-const PREFIXES: [&str; 5] =
-    ["x-forwarded-", "x-auth-request-", "x-goog-authenticated-user-", "x-amzn-oidc-", "x-ms-client-principal"];
 
 /// Hop-by-hop headers (RFC 9110 section 7.6.1), plus the proxy ones that have no business at an origin.
 const HOP_BY_HOP: [&str; 9] = [
@@ -199,8 +181,8 @@ pub struct Forwarding<'a> {
 /// Rewrites a client's request headers for the upstream.
 ///
 /// Removes hop-by-hop headers, `Authorization`, nauth's cookies, and the headers only nauth or a proxy sets:
-/// `Forwarded`, the identity header, `traceparent`, `tracestate`, those in `OVERRIDES`, any name that starts with
-/// one of `PREFIXES` and any name with an underscore. Then sets `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For`, and the
+/// `Forwarded`, `X-Forwarded-*`, the identity header, `traceparent`, `tracestate`, those in `OVERRIDES` and any
+/// name with an underscore. Then sets `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For`, and the
 /// identity JWT and `traceparent` when `f` has them.
 pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     remove_hop_by_hop(headers);
@@ -210,9 +192,9 @@ pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     headers.remove(JWT_HEADER);
     headers.remove("traceparent");
     headers.remove("tracestate");
-    // trust no forwarding header, and no other proxy's identity header, whoever sent it
+    // trust no forwarding header, whoever sent it
     let forwarded: Vec<HeaderName> =
-        headers.keys().filter(|k| PREFIXES.iter().any(|p| k.as_str().starts_with(p))).cloned().collect();
+        headers.keys().filter(|k| k.as_str().starts_with("x-forwarded-")).cloned().collect();
     for k in forwarded {
         headers.remove(k);
     }
@@ -579,47 +561,6 @@ mod tests {
             assert!(m.get(n).is_none(), "{n}");
         }
         assert_eq!(m.get("x-custom").unwrap(), "kept");
-    }
-
-    /// An application that was behind another authenticating proxy may still read that proxy's identity header.
-    #[test]
-    fn identity_headers_of_other_proxies_removed() {
-        let names = [
-            "remote-user",
-            "x-remote-user",
-            "x-webauth-user",
-            "cf-access-jwt-assertion",
-            "x-goog-iap-jwt-assertion",
-            "x-middleware-subrequest",
-            "x-envoy-original-path",
-            "x-auth-request-user",
-            "x-auth-request-email",
-            "x-auth-request-access-token",
-            "x-goog-authenticated-user-email",
-            "x-goog-authenticated-user-id",
-            "x-amzn-oidc-data",
-            "x-amzn-oidc-identity",
-            "x-amzn-oidc-accesstoken",
-            "x-ms-client-principal",
-            "x-ms-client-principal-name",
-            "x-ms-client-principal-id",
-        ];
-        let mut m = HeaderMap::new();
-        for n in names {
-            m.insert(n, HeaderValue::from_static("admin@example.com"));
-        }
-        // names that only look like them stay
-        let kept = ["x-auth-request", "x-amzn-trace-id", "x-goog-api-client", "x-ms-request-id", "x-remote-user-agent"];
-        for n in kept {
-            m.insert(n, HeaderValue::from_static("kept"));
-        }
-        to_upstream(&mut m, &fwd());
-        for n in names {
-            assert!(m.get(n).is_none(), "{n}");
-        }
-        for n in kept {
-            assert_eq!(m.get(n).unwrap(), "kept", "{n}");
-        }
     }
 
     #[test]

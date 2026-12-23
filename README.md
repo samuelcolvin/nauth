@@ -118,12 +118,6 @@ The client address headers are `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `Cl
 The host headers are `X-Host`, `X-Original-Host` and `X-HTTP-Host-Override`.
 The path and method headers are `X-Original-URL`, `X-Rewrite-URL`, `X-Original-URI`, `X-Original-Method`,
 `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override`.
-It removes the headers in which other authenticating proxies name the person, which an application that was behind
-one may still read: `Remote-User`, `X-Remote-User`, `X-WebAuth-User`, `Cf-Access-Jwt-Assertion`,
-`X-Goog-IAP-JWT-Assertion`, and every header whose name starts with `X-Auth-Request-`,
-`X-Goog-Authenticated-User-`, `X-Amzn-Oidc-` or `X-MS-Client-Principal`.
-It removes `X-Middleware-Subrequest`, with which a request skips the middleware of some Next.js versions, and
-`X-Envoy-Original-Path`.
 A `_method` parameter in a query or form is the application's to refuse.
 It then sets `X-Forwarded-Proto` and `X-Forwarded-Host` from `site.url`, `X-Forwarded-For` to the connection's
 address, and `traceparent`.
