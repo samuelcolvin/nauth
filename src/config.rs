@@ -72,6 +72,33 @@ fn span(s: &str) -> Span {
     Span::parse(s).unwrap_or(Span(Duration::from_secs(60)))
 }
 
+/// What a value of `NAUTH_SECRET` starts with. `nauth secret` gives it, [`Config::secret`] requires it, and
+/// [`redact`] finds a secret by it in a line that is about to be printed.
+pub const SECRET_PREFIX: &str = "NAUTH_SECRET_";
+
+/// `text` with [`MASK`] in place of what follows each [`SECRET_PREFIX`], up to the next space or control
+/// character. The CLI prints every line through this, so that a `NAUTH_SECRET` in a setting or an error message
+/// is not shown wherever in the configuration it was written.
+pub fn redact(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(SECRET_PREFIX) {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find(SECRET_PREFIX) {
+            let (before, after) = rest.split_at(at + SECRET_PREFIX.len());
+            let end = after.find(|c: char| c.is_whitespace() || c.is_control()).unwrap_or(after.len());
+            out.push_str(before);
+            if end > 0 {
+                out.push_str(MASK);
+            }
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        out.into()
+    } else {
+        text.into()
+    }
+}
+
 /// A secret from the file. `Debug` shows [`MASK`], and a value that is not a string is refused without being
 /// repeated in the error.
 #[derive(Clone)]
@@ -94,6 +121,26 @@ impl<'de> Deserialize<'de> for Hidden {
         match Raw::deserialize(d)? {
             Raw::Text(text) => Ok(Hidden(text)),
             Raw::Other(_) => Err(serde::de::Error::custom("a secret must be a string")),
+        }
+    }
+}
+
+/// `otel.headers`: the name and value of each header. Anything but a table of strings is refused without being
+/// repeated in the error, because a header's value is a credential.
+#[derive(Debug, Default)]
+struct Headers(BTreeMap<String, Hidden>);
+
+impl<'de> Deserialize<'de> for Headers {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Table(BTreeMap<String, Hidden>),
+            Other(serde::de::IgnoredAny),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Table(headers) => Ok(Headers(headers)),
+            Raw::Other(_) => Err(serde::de::Error::custom("otel.headers must be a table of strings")),
         }
     }
 }
@@ -290,7 +337,7 @@ struct OtelFile {
     logfire_token: Option<Hidden>,
     endpoint: Option<String>,
     #[serde(default)]
-    headers: BTreeMap<String, Hidden>,
+    headers: Headers,
     #[serde(default)]
     incoming_traceparent: IncomingTraceparent,
 }
@@ -515,14 +562,14 @@ fn resolve_otel(file: OtelFile, env: &OtelEnv, token: bool) -> Result<Option<Ote
     let from_env = set_value(env.endpoint.as_ref());
     let name = if from_env.is_some() { "OTEL_EXPORTER_OTLP_ENDPOINT" } else { "otel.endpoint" };
     match from_env.map(str::to_string).or(file.endpoint) {
-        None if file.headers.is_empty() => Ok(None),
+        None if file.headers.0.is_empty() => Ok(None),
         None => Err(invalid("otel.headers needs otel.endpoint")),
         Some(endpoint) => {
             let http = Url::parse(&endpoint).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
             if !http {
                 return Err(invalid(format!("{name} must be an http:// or https:// URL")));
             }
-            let mut headers: BTreeMap<String, String> = file.headers.into_iter().map(|(k, v)| (k, v.0)).collect();
+            let mut headers: BTreeMap<String, String> = file.headers.0.into_iter().map(|(k, v)| (k, v.0)).collect();
             for (name, value) in otel_header_pairs(env.headers.as_deref().unwrap_or_default())? {
                 headers.retain(|k, _| !k.eq_ignore_ascii_case(&name));
                 headers.insert(name, value);
@@ -865,16 +912,29 @@ pub fn setup_unchecked(text: &str, env: &Env, over: &Overrides) -> Vec<Setting> 
     if let Some(endpoint) = set_value(over.otel_env.endpoint.as_ref()) {
         values.insert("otel.endpoint".into(), endpoint.to_string());
     }
+    // otel.headers is listed as the names of the headers, and as a mask when it is not a table
+    let headers = table.get("otel").and_then(|otel| otel.get("headers"));
+    let mut names: Vec<String> =
+        headers.and_then(toml::Value::as_table).into_iter().flatten().map(|(k, _)| k.clone()).collect();
     if values.contains_key("otel.endpoint") {
         for (name, _) in otel_header_pairs(over.otel_env.headers.as_deref().unwrap_or_default()).unwrap_or_default() {
-            values.retain(|k, _| !k.strip_prefix("otel.headers.").is_some_and(|h| h.eq_ignore_ascii_case(&name)));
-            values.insert(format!("otel.headers.{name}"), MASK.into());
+            names.retain(|k| !k.eq_ignore_ascii_case(&name));
+            names.push(name);
         }
+    }
+    names.sort();
+    values.retain(|name, _| name != "otel.headers" && !name.starts_with("otel.headers."));
+    if headers.is_some_and(|h| !h.is_table()) {
+        values.insert("otel.headers".into(), MASK.into());
+    } else if !names.is_empty() {
+        values.insert("otel.headers".into(), names.join(", "));
     }
     // a variable replaces the file's secret, and is listed under its own name
     values.retain(|name, _| secret_variable(name).is_none_or(|variable| env.get(&variable).is_none()));
     for (name, value) in &mut values {
-        if is_secret_name(name) {
+        if name == "otel.headers" {
+            // the names of the headers, or the mask, from above
+        } else if is_secret_name(name) {
             *value = MASK.into();
         } else if matches!(name.as_str(), "store.url" | "upstream.url" | "otel.endpoint") {
             *value = mask_url(value);
@@ -910,12 +970,15 @@ fn is_github_login(name: &str) -> bool {
         && !name.ends_with('-')
 }
 
-/// Whether a setting of the file, named as [`Config::setup`] names it, holds a secret.
+/// Whether a setting of the file, named as [`Config::setup`] names it, holds a secret. A name under a secret
+/// counts too: `secret.value` is what `secret = { value = "..." }` gives.
 fn is_secret_name(name: &str) -> bool {
-    matches!(name, "secret" | "otel.logfire_token")
-        || name.ends_with(".client_secret")
+    let mut parts = name.split('.');
+    let first = parts.next().unwrap_or_default();
+    first == "secret"
         || name.strip_prefix("store.").is_some_and(|option| option != "url")
-        || name.starts_with("otel.headers.")
+        || name.strip_prefix("otel.").is_some_and(|rest| rest.split('.').next() == Some("logfire_token"))
+        || parts.any(|part| part == "client_secret")
 }
 
 /// The variable that replaces a secret of the file, for the secrets [`Config::setup`] lists by the variable.
@@ -1463,7 +1526,9 @@ impl Config {
         if let Some(o) = &otel {
             // from the OTEL_* variables when not from the file
             given.insert("otel.endpoint".into());
-            given.extend(o.headers.keys().map(|name| format!("otel.headers.{name}")));
+            if !o.headers.is_empty() {
+                given.insert("otel.headers".into());
+            }
         }
 
         Ok(Self {
@@ -1564,8 +1629,9 @@ impl Config {
         match &self.otel {
             Some(o) => {
                 add("otel.endpoint", mask_url(&o.endpoint));
-                for name in o.headers.keys() {
-                    add(&format!("otel.headers.{name}"), MASK.to_string());
+                // the names of the headers and never a value
+                if !o.headers.is_empty() {
+                    add("otel.headers", o.headers.keys().map(String::as_str).collect::<Vec<_>>().join(", "));
                 }
             }
             None => add("otel.endpoint", NOT_SET.to_string()),
@@ -1615,12 +1681,15 @@ impl Config {
     }
 
     /// `NAUTH_SECRET`, required for anything that reads or writes the store.
+    /// It must be [`SECRET_PREFIX`] and at least 32 more characters, so that [`redact`] recognises it.
     pub fn secret(&self) -> Result<&str, ConfigError> {
         let s = self.secret.as_ref().ok_or_else(|| invalid("NAUTH_SECRET is not set"))?;
-        if s.len() < 32 {
-            Err(invalid("NAUTH_SECRET must be at least 32 characters; generate one with `nauth secret`"))
-        } else {
+        if s.strip_prefix(SECRET_PREFIX).is_some_and(|rest| rest.len() >= 32) {
             Ok(s)
+        } else {
+            Err(invalid(
+                "NAUTH_SECRET must be NAUTH_SECRET_ followed by at least 32 characters; generate one with `nauth secret`",
+            ))
         }
     }
 
@@ -2019,7 +2088,7 @@ url = "memory://"
             ("lifetimes.cache", "0s"),
             ("otel.logfire_token", NOT_SET),
             ("otel.endpoint", "http://otel:4318"),
-            ("otel.headers.Authorization", MASK),
+            ("otel.headers", "Authorization"),
             ("otel.incoming_traceparent", "ignore"),
             ("pages.name", "app.example.com"),
             ("pages.heading", "Sign in"),
@@ -2089,7 +2158,7 @@ url = "memory://"
                 "login.github.client_id",
                 "lifetimes.cache",
                 "otel.endpoint",
-                "otel.headers.Authorization",
+                "otel.headers",
                 "paths.static",
                 "env.NAUTH_SECRET",
                 "env.NAUTH_STORE_REGION",
@@ -2145,7 +2214,7 @@ url = "memory://"
             ("lifetimes.cache", "30s"),
             ("otel.logfire_token", MASK),
             ("otel.endpoint", "http://u:***@otel:4318/"),
-            ("otel.headers.X-Key", MASK),
+            ("otel.headers", "X-Key"),
             ("paths.static", "/s"),
             ("env.NAUTH_SECRET", MASK),
             ("env.NAUTH_STORE_REGION", MASK),
@@ -2342,24 +2411,101 @@ url = "memory://"
         assert_eq!(c.google.unwrap().client_secret, "s");
     }
 
+    /// A secret is `NAUTH_SECRET_` and at least 32 more characters. The error does not repeat the value.
     #[test]
-    fn secret_length() {
-        let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "short".into())]));
-        let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
-        assert!(c.secret().is_err());
-        // 32 characters is the shortest accepted
-        for (len, ok) in [(31, false), (32, true), (40, true)] {
-            let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "x".repeat(len))]));
-            let c = Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap();
-            assert_eq!(c.secret().is_ok(), ok, "{len}");
+    fn secret_form() {
+        let secret = |value: String| {
+            let env = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), value)]));
+            Config::parse(MIN, Path::new("nauth.toml"), &env).unwrap()
+        };
+        for (len, ok) in [(0, false), (31, false), (32, true), (40, true)] {
+            assert_eq!(secret(format!("{SECRET_PREFIX}{}", "x".repeat(len))).secret().is_ok(), ok, "{len}");
         }
+        // the prefix is required, at the start and in this case
+        for bad in ["short".to_string(), "zzqq".repeat(20), format!("x{SECRET_PREFIX}{}", "zzqq".repeat(10))] {
+            let e = secret(bad.clone()).secret().unwrap_err().to_string();
+            let want = "NAUTH_SECRET must be NAUTH_SECRET_ followed by at least 32 characters; generate one with \
+                        `nauth secret`";
+            assert_eq!(e, want, "{bad}");
+            // the message is printed as it is: its own `NAUTH_SECRET_` has a space after it
+            assert_eq!(redact(&e), e);
+        }
+        let lower = format!("nauth_secret_{}", "x".repeat(40));
+        assert!(secret(lower).secret().is_err());
+    }
+
+    /// What follows each `NAUTH_SECRET_` is masked up to the next space or control character, and nothing else is.
+    #[test]
+    fn redact_masks_a_secret() {
+        for same in ["", "no secret", "export NAUTH_SECRET=abc", "NAUTH_SECRET_", "NAUTH_SECRET_ x", "NAUTH_SECRET_\n"]
+        {
+            assert!(matches!(redact(same), std::borrow::Cow::Borrowed(_)) || redact(same) == same, "{same:?}");
+            assert_eq!(redact(same), same, "{same:?}");
+        }
+        for (text, want) in [
+            ("NAUTH_SECRET_abc", "NAUTH_SECRET_***"),
+            ("export NAUTH_SECRET=NAUTH_SECRET_abc", "export NAUTH_SECRET=NAUTH_SECRET_***"),
+            ("string \"NAUTH_SECRET_a\", expected a map", "string \"NAUTH_SECRET_*** expected a map"),
+            ("a NAUTH_SECRET_b-c.d/é\tNAUTH_SECRET_e\nf", "a NAUTH_SECRET_***\tNAUTH_SECRET_***\nf"),
+            ("\x1b[33mNAUTH_SECRET_abc\x1b[0m", "\x1b[33mNAUTH_SECRET_***\x1b[0m"),
+            ("NAUTH_SECRET_NAUTH_SECRET_abc x", "NAUTH_SECRET_*** x"),
+            ("NAUTH_SECRET_ NAUTH_SECRET_abc", "NAUTH_SECRET_ NAUTH_SECRET_***"),
+        ] {
+            assert_eq!(redact(text), want, "{text:?}");
+        }
+    }
+
+    /// A secret written with the wrong type is not repeated: not by the listing of a refused configuration and not
+    /// by the error.
+    #[test]
+    fn mistyped_secrets_are_not_shown() {
+        let path = Path::new("nauth.toml");
+        let otel = "[otel]\nendpoint = \"https://otel.example.com\"\n";
+        for (text, name, error) in [
+            (format!("secret = {{ value = \"v-zzqq\" }}\n{MIN}"), "secret.value", "a secret must be a string"),
+            (format!("secret = [\"v-zzqq\"]\n{MIN}"), "secret", "a secret must be a string"),
+            (
+                format!("{MIN}{otel}headers = \"Authorization=v-zzqq\"\n"),
+                "otel.headers",
+                "otel.headers must be a table of strings",
+            ),
+            (format!("{MIN}{otel}headers = [\"v-zzqq\"]\n"), "otel.headers", "otel.headers must be a table of strings"),
+            (
+                format!("{MIN}{otel}headers = {{ a = 1, b = [\"v-zzqq\"] }}\n"),
+                "otel.headers",
+                "otel.headers must be a table of strings",
+            ),
+            (
+                format!("{MIN}{otel}logfire_token = {{ a = \"v-zzqq\" }}\n"),
+                "otel.logfire_token.a",
+                "a secret must be a string",
+            ),
+            (
+                format!("{MIN}[login.github]\nclient_id = \"h\"\nclient_secret = {{ a = \"v-zzqq\" }}\n"),
+                "login.github.client_secret.a",
+                "a secret must be a string",
+            ),
+        ] {
+            let e = Config::parse(&text, path, &Env::default()).unwrap_err().to_string();
+            assert!(e.ends_with(error) && !e.contains("zzqq"), "{e}");
+            let listed = setup_unchecked(&text, &Env::default(), &Overrides::default());
+            assert!(listed.iter().any(|s| s.name == name), "{name} in {listed:?}");
+            assert!(!format!("{listed:?}").contains("zzqq"), "{listed:?}");
+        }
+        // a table of headers is listed by its names
+        let listed = setup_unchecked(
+            &format!("{MIN}{otel}headers = {{ a = 1, b = [\"v-zzqq\"] }}\n"),
+            &Env::default(),
+            &Overrides::default(),
+        );
+        assert!(listed.iter().any(|s| s.name == "otel.headers" && s.value == "a, b"), "{listed:?}");
     }
 
     /// The file may hold every secret. A `NAUTH_*` variable replaces the file's value, and the listing names a
     /// secret where it came from and never shows it.
     #[test]
     fn secrets_from_the_file() {
-        let root = format!("root-zzqq-{}", "x".repeat(32));
+        let root = format!("{SECRET_PREFIX}root-zzqq-{}", "x".repeat(32));
         let s3 = MIN.replace("memory://", "s3://bucket/nauth");
         let text = format!(
             "secret = \"{root}\"\n{s3}\naccess_key_id = \"ak-zzqq\"\nregion = \"r-zzqq\"\n\
@@ -2395,7 +2541,7 @@ url = "memory://"
 
         // a variable replaces the file's value, and that secret is then listed as the variable
         let env = Env::from_map(BTreeMap::from([
-            ("NAUTH_SECRET".to_string(), "e".repeat(32)),
+            ("NAUTH_SECRET".to_string(), format!("{SECRET_PREFIX}{}", "e".repeat(32))),
             ("NAUTH_STORE_REGION".to_string(), "env-region".to_string()),
             ("NAUTH_STORE_TOKEN".to_string(), "env-token".to_string()),
             ("NAUTH_GOOGLE_CLIENT_SECRET".to_string(), "env-g".to_string()),
@@ -2403,7 +2549,7 @@ url = "memory://"
             ("NAUTH_LOGFIRE_TOKEN".to_string(), "env-lf".to_string()),
         ]));
         let c = Config::parse(&text, path, &env).unwrap();
-        assert_eq!(c.secret().unwrap(), "e".repeat(32));
+        assert_eq!(c.secret().unwrap(), format!("{SECRET_PREFIX}{}", "e".repeat(32)));
         let options: Vec<(&str, &str)> = c.store_options.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!(options, [("access_key_id", "ak-zzqq"), ("region", "env-region"), ("token", "env-token")]);
         assert_eq!(c.google.as_ref().unwrap().client_secret, "env-g");
@@ -2528,7 +2674,7 @@ url = "memory://"
         assert_eq!(c.otel.as_ref().unwrap().endpoint, "https://u:pw-zzqq@otel.example.com");
         assert_eq!(headers(&c), [pair("X-Key", "hv-zzqq"), pair("b", "2")]);
         assert_eq!(shown(&c, "otel.endpoint"), Some(("https://u:***@otel.example.com/".to_string(), true)));
-        assert_eq!(shown(&c, "otel.headers.X-Key"), Some((MASK.to_string(), true)));
+        assert_eq!(shown(&c, "otel.headers"), Some(("X-Key, b".to_string(), true)));
         let unchecked = setup_unchecked(&format!("{MIN}\n[otel]\n{file}"), &Env::default(), &none);
         assert!(!format!("{c:?}{:?}{unchecked:?}", c.setup()).contains("zzqq"));
 
@@ -2540,7 +2686,8 @@ url = "memory://"
         let names = |settings: Vec<Setting>| -> Vec<String> {
             settings.into_iter().filter(|s| s.set && s.name.starts_with("otel.")).map(|s| s.name).collect()
         };
-        let want = ["otel.endpoint", "otel.headers.b", "otel.headers.c", "otel.headers.x-key"];
+        let want = ["otel.endpoint", "otel.headers"];
+        assert_eq!(shown(&c, "otel.headers"), Some(("b, c, x-key".to_string(), true)));
         assert_eq!(names(c.setup()), want);
         assert_eq!(names(setup_unchecked(&format!("{MIN}\n[otel]\n{file}"), &Env::default(), &over)), want);
         // with no file, and with empty variables

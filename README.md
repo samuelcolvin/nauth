@@ -132,7 +132,7 @@ The upstream cannot set a cookie named `__Host-nauth*`, nor one with no name who
 Every key has the form `nauth_<kind>_<id><secret>`.
 After the kind a key is 75 letters and digits: the id is the first 32, and the secret is the other 43, which is 256
 random bits.
-`nauth secret` prints a value of the same form as the secret.
+`nauth secret` prints `NAUTH_SECRET_` and a value of the same form as the secret.
 The store holds the record at `cred/<kind>/<id>.json` with an HMAC of the secret, keyed from `NAUTH_SECRET`.
 Someone who can read the store gets no usable key.
 Someone who can write it cannot make a key, nor publish a signing key (the JWKS is made from the private keys, which
@@ -281,6 +281,7 @@ nauth sessions list|revoke
 nauth links create|list|revoke
 nauth keys list|rotate
 nauth sweep
+nauth reset-secret [--confirm]      # after losing NAUTH_SECRET
 ```
 
 Over HTTP, an admin exchanges its client id and secret at `/auth/login/oauth/token` (`grant_type=client_credentials`)
@@ -408,6 +409,21 @@ A file named with `-c` or `NAUTH_CONFIG` must exist.
 `serve` also starts without `NAUTH_SECRET`: it generates one and prints it once on stderr, on the line after a
 warning.
 Set that value as `NAUTH_SECRET` for the next run and for the other commands, which do not generate one.
+The value starts with `NAUTH_SECRET_`, as one from `nauth secret` does, and nauth refuses a `NAUTH_SECRET` that does
+not start with it or has fewer than 32 characters after it.
+In every line nauth prints, it replaces what follows `NAUTH_SECRET_`, up to the next space, with `***`.
+So a secret in the wrong setting of `nauth.toml` is not shown in the list of settings or in an error.
+The only lines printed without this are the output of `nauth secret` and the secret that `serve` generates.
+
+If you lose `NAUTH_SECRET`, set a new one and run `nauth reset-secret --confirm`.
+It deletes every session, token, link, OAuth grant, client and signing key, because only the lost secret could use
+them, and keeps the users: who is added, who is deactivated and who signed up.
+Everyone signs in again, tokens and clients have to be created again, and `serve` makes a new signing key.
+Without `--confirm` the command prints how many of each it would delete and changes nothing.
+It refuses to run when the secret it is given made anything in the store, so it cannot empty a store whose secret
+is not lost.
+A user's email is indexed under the SHA-256 of the address, without a key, so the index does not depend on the
+secret. Someone who can list the store's object names can test a guess at an address against it.
 A run with another secret cannot read the signing keys in the store and stops with an error, and no key made
 under the first secret is valid under it.
 The warning is not sent to the traces, but anything that collects nauth's stderr gets the secret, so set
@@ -446,13 +462,13 @@ A value may be in single quotes, taken as written, or double quotes, with `\n`, 
 Nothing is expanded, so a `$` in a secret is read as written.
 The variables:
 
-| Variable                     | For                                                            |
-| ---------------------------- | -------------------------------------------------------------- |
-| `NAUTH_SECRET`               | key hashing, signing-key encryption, sign-in state (32+ chars) |
-| `NAUTH_STORE_*`              | the store's credentials, e.g. `NAUTH_STORE_ACCESS_KEY_ID`      |
-| `NAUTH_GOOGLE_CLIENT_SECRET` | Google sign-in                                                 |
-| `NAUTH_GITHUB_CLIENT_SECRET` | GitHub sign-in                                                 |
-| `NAUTH_LOGFIRE_TOKEN`        | sending nauth's traces to Logfire, see [Traces](#traces)       |
+| Variable                     | For                                                       |
+| ---------------------------- | --------------------------------------------------------- |
+| `NAUTH_SECRET`               | key hashing, signing-key encryption, sign-in state        |
+| `NAUTH_STORE_*`              | the store's credentials, e.g. `NAUTH_STORE_ACCESS_KEY_ID` |
+| `NAUTH_GOOGLE_CLIENT_SECRET` | Google sign-in                                            |
+| `NAUTH_GITHUB_CLIENT_SECRET` | GitHub sign-in                                            |
+| `NAUTH_LOGFIRE_TOKEN`        | sending nauth's traces to Logfire, see [Traces](#traces)  |
 
 `nauth.toml` can hold each of these secrets, for a deployment that cannot set variables.
 Avoid it where you can: the file is committed, copied and read more easily than a variable, and the other
@@ -468,6 +484,7 @@ A variable replaces the file's value, and `serve` and `check` warn about each se
 | `logfire_token` in `[otel]`                                  | `NAUTH_LOGFIRE_TOKEN`        |
 
 An error about `nauth.toml` gives the number of the line and not its text, because the line may hold a secret.
+It can quote a value that has the wrong type, so only `NAUTH_SECRET` is certain to be masked in it.
 
 The store's settings are keys of `[store]` beside `url`.
 Each has the name of its `NAUTH_STORE_*` variable without the prefix, in lower case.
@@ -490,6 +507,8 @@ headers = { X-Tenant = "example" }               # sent with every export
 - With both, traces go to `endpoint` with the token as `Authorization: Bearer`, which is how a self-hosted Logfire
   is set. `headers` may then not set `Authorization`.
 - With neither, traces go nowhere.
+
+`serve` and `check` list `headers` as the names of the headers and never print a value.
 
 The token is `NAUTH_LOGFIRE_TOKEN`, or `logfire_token` in `[otel]`.
 `incoming_traceparent = "respect"` in `[otel]` continues the trace that a request's `traceparent` header names; by

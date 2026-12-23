@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nauth::config::{Config, Env, MASK, NOT_SET, Upstream};
+use nauth::config::{Config, Env, NOT_SET, Upstream};
 
 fn load(name: &str, env: &[&str]) -> Config {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(name);
@@ -57,5 +57,5 @@ fn full() {
     assert_eq!(compared, 18);
     assert!(full.contains(&("upstream.processes".into(), "1".into())));
     assert!(full.contains(&("pages.accent".into(), "#4f46e5".into())));
-    assert!(full.contains(&("otel.headers.X-Tenant".into(), MASK.into())));
+    assert!(full.contains(&("otel.headers".into(), "X-Tenant".into())));
 }

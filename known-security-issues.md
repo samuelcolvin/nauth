@@ -162,9 +162,9 @@ A header outside the list that the application or its framework trusts is forwar
 **Potential impact: an application that reads such a header takes the client's word for its address, host or
 method.**
 
-## `NAUTH_SECRET` is checked for length only
+## `NAUTH_SECRET` is checked for its prefix and length only
 
-nauth requires 32 characters and does not measure entropy.
+nauth requires `NAUTH_SECRET_` and 32 more characters, and does not measure their entropy.
 Every id nauth issues carries a 64-bit tag made with a key derived from the secret, and a client id can be had from
 the registration endpoint without a credential.
 So a guess at a weak secret can be tested offline.

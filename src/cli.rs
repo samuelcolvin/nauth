@@ -1,7 +1,7 @@
 //! The `nauth` command line.
 //!
 //! `serve` runs the proxy and `check` validates the configuration, the certificate store and the object store.
-//! The other subcommands (`users`, `tokens`, `admins`, `clients`, `sessions`, `links`, `keys`, `sweep`) act on
+//! The other subcommands (`users`, `tokens`, `admins`, `clients`, `sessions`, `links`, `keys`, `sweep`, `reset-secret`) act on
 //! the object store directly through [`crate::ops::Ops`], without a running server.
 //! Records are printed as JSON and confirmations as a line of text. An error goes to stderr and the exit code
 //! is 1.
@@ -95,6 +95,12 @@ pub enum Command {
     Keys(KeysCmd),
     /// Remove expired keys, stale client registrations and retired signing keys (serve does this itself)
     Sweep,
+    /// After losing NAUTH_SECRET: delete every credential, client and signing key, which keeps the users
+    ResetSecret {
+        /// delete and rewrite; without it the command counts what it would delete and changes nothing
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -223,16 +229,34 @@ pub enum KeysCmd {
 
 pub const TEST_SECRET: &str = "a test secret that is long enough to be used";
 
-/// Writes a line of the CLI's output. The CLI's job is printing, so this is the one place it is allowed.
-#[allow(clippy::print_stdout)]
+/// Writes a line of the CLI's output, with any `NAUTH_SECRET` in it masked ([`crate::config::redact`]).
 pub fn out(line: &str) {
+    out_unmasked(&crate::config::redact(line));
+}
+
+/// Writes a line to stderr, with any `NAUTH_SECRET` in it masked ([`crate::config::redact`]).
+pub fn err(line: &str) {
+    err_unmasked(&crate::config::redact(line));
+}
+
+/// Writes a line to stdout as it is. Only for the secret that `nauth secret` has generated; everything else goes
+/// through [`out`]. The CLI's job is printing, so this and [`err_unmasked`] are the two places it is allowed.
+#[allow(clippy::print_stdout)]
+fn out_unmasked(line: &str) {
     println!("{line}");
 }
 
-/// Writes a line to stderr.
+/// Writes a line to stderr as it is. Only for the secret that `serve` has generated; everything else goes
+/// through [`err`].
 #[allow(clippy::print_stderr)]
-pub fn err(line: &str) {
+fn err_unmasked(line: &str) {
     eprintln!("{line}");
+}
+
+/// A new `NAUTH_SECRET`: [`crate::config::SECRET_PREFIX`], then 43 random letters and digits.
+fn new_secret() -> Result<zeroize::Zeroizing<String>, CliError> {
+    let random = zeroize::Zeroizing::new(crate::crypto::random_token().map_err(other)?);
+    Ok(zeroize::Zeroizing::new(format!("{}{}", crate::config::SECRET_PREFIX, *random)))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -278,8 +302,7 @@ pub fn error_text(message: &str, colour: bool) -> String {
 /// the configuration file, if there is one ([`crate::config::read`]).
 pub async fn run(cli: Cli) -> Result<(), CliError> {
     if let Command::Secret = cli.command {
-        let s = crate::crypto::random_token().map_err(other)?;
-        out(&s);
+        out_unmasked(&new_secret()?);
         return Ok(());
     }
     let serve_args = match &cli.command {
@@ -344,6 +367,13 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Links(c) => links(&config, c).await,
         Command::Sweep => {
             json(&crate::sweep::sweep(&ops(&config)?, crate::model::now()).await.map_err(other)?);
+            Ok(())
+        }
+        Command::ResetSecret { confirm } => {
+            json(&ops(&config)?.reset_secret(confirm).await.map_err(other)?);
+            if !confirm {
+                err("nothing was changed; run again with --confirm to delete these and keep the users");
+            }
             Ok(())
         }
     }
@@ -464,8 +494,8 @@ fn generate_secret(config: &mut Config) -> Result<(), CliError> {
     if config.secret.is_some() {
         return Ok(());
     }
-    let secret = zeroize::Zeroizing::new(crate::crypto::random_token().map_err(other)?);
-    err(&secret_warning(&secret, colour()));
+    let secret = new_secret()?;
+    err_unmasked(&secret_warning(&secret, colour()));
     config.secret = Some(secret);
     Ok(())
 }

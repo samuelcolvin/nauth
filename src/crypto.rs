@@ -1,6 +1,6 @@
 //! Keys derived from `NAUTH_SECRET` with HKDF, and the operations that use them: hashing the secret part of a
-//! key, tagging ids, indexing emails by HMAC, and encrypting signing keys and sign-in state with AES-256-GCM.
-//! Also random bytes, the PKCE challenge and constant-time string comparison.
+//! key, tagging ids, and encrypting signing keys and sign-in state with AES-256-GCM.
+//! Also the email index name, random bytes, the PKCE challenge and constant-time string comparison.
 //!
 //! Every primitive comes from `aws-lc-rs`; nothing cryptographic is written here.
 
@@ -22,7 +22,6 @@ pub enum CryptoError {
 /// The keys nauth derives from `NAUTH_SECRET` with HKDF (RFC 5869), one per purpose.
 pub struct Secrets {
     hash: hmac::Key,
-    email: hmac::Key,
     signing_key: aead::LessSafeKey,
     state: aead::LessSafeKey,
     id_tag: hmac::Key,
@@ -72,18 +71,16 @@ pub enum Purpose {
 }
 
 impl Secrets {
-    /// Derives the five keys from `root` (`NAUTH_SECRET`) with HKDF-SHA-256 and the salt `nauth v1`.
+    /// Derives the four keys from `root` (`NAUTH_SECRET`) with HKDF-SHA-256 and the salt `nauth v1`.
     pub fn new(root: &str) -> Result<Self, CryptoError> {
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"nauth v1");
         let prk = salt.extract(root.as_bytes());
         let hash = derive(&prk, b"nauth key hash")?;
-        let email = derive(&prk, b"nauth email index")?;
         let signing_key = derive(&prk, b"nauth signing key encryption")?;
         let state = derive(&prk, b"nauth sign-in state")?;
         let id_tag = derive(&prk, b"nauth id tag")?;
         Ok(Self {
             hash: hmac::Key::new(hmac::HMAC_SHA256, hash.as_ref()),
-            email: hmac::Key::new(hmac::HMAC_SHA256, email.as_ref()),
             signing_key: aead_key(&signing_key)?,
             state: aead_key(&state)?,
             id_tag: hmac::Key::new(hmac::HMAC_SHA256, id_tag.as_ref()),
@@ -147,14 +144,6 @@ impl Secrets {
         constant_time::verify_slices_are_equal(&self.tag(kind, random), tag.as_bytes()).is_ok()
     }
 
-    /// The email index key: an HMAC, so the store does not list email addresses in object names.
-    /// `email` is hashed as it is, so the caller passes it through `ops::normalise_email` first. Lowercasing here
-    /// would give two addresses that normalise differently (`É@x.com`, `é@x.com`) the same index entry.
-    pub fn email_index(&self, email: &str) -> String {
-        let tag = hmac::sign(&self.email, email.as_bytes());
-        B64.encode(tag.as_ref())
-    }
-
     /// The AES key for a purpose.
     fn key(&self, purpose: Purpose) -> &aead::LessSafeKey {
         match purpose {
@@ -198,6 +187,19 @@ impl Secrets {
         buf.truncate(len);
         Ok(buf)
     }
+}
+
+/// The name of an email's index entry: the SHA-256 of the address as 64 hex digits. No key goes into it, so the
+/// index does not depend on `NAUTH_SECRET`, and anyone who can list the store can test a guess at an address.
+/// `email` is hashed as it is, so the caller passes it through `ops::normalise_email` first. Lowercasing here
+/// would give two addresses that normalise differently (`É@x.com`, `é@x.com`) the same index entry.
+pub fn email_index(email: &str) -> String {
+    use std::fmt::Write as _;
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, email.as_bytes());
+    digest.as_ref().iter().fold(String::with_capacity(64), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
 }
 
 /// `n` bytes from the operating system's random source.
@@ -251,7 +253,7 @@ fn random_alphanumeric(len: usize) -> Result<String, CryptoError> {
     Err(CryptoError::Random)
 }
 
-/// [`TOKEN_LEN`] random letters and digits: `NAUTH_SECRET`, the secret of a key, and the `state`, `nonce` and
+/// [`TOKEN_LEN`] random letters and digits: `NAUTH_SECRET` after its prefix, the secret of a key, and the `state`, `nonce` and
 /// PKCE verifier of a sign-in. No other character, so that a terminal selects the whole of it as one word.
 pub fn random_token() -> Result<String, CryptoError> {
     random_alphanumeric(TOKEN_LEN)

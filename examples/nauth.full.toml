@@ -9,7 +9,7 @@ env_file = ".env.nauth"
 
 # every key nauth uses is derived from this secret. It MUST be kept secret; unset by default
 # WARNING: not recommended here in production, instead put NAUTH_SECRET in .env.nauth or set that environment variable
-secret = "replace-with-the-output-of-nauth-secret"
+secret = "NAUTH_SECRET_replace-with-the-output-of-nauth-secret"
 
 [site]
 # the public address of the site; default value `http://localhost:<port>`

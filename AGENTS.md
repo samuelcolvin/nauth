@@ -40,6 +40,8 @@ Rules the code already follows, which a change must not weaken:
 - The site's scheme and host come from the configuration, never from a request header.
 - No endpoint or command accepts a secret chosen by the caller. nauth generates every secret and shows it once.
 - Comparisons against a secret are constant time (`crypto::eq`, `Secrets::verify_secret`).
+- The CLI prints through `cli::out` and `cli::err`, which mask what follows `NAUTH_SECRET_` (`config::redact`).
+  Only the secret nauth has just generated is printed unmasked.
 
 ## Commands
 

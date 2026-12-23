@@ -445,14 +445,16 @@ mod crypto {
         assert_eq!(format!("{:?}", s()), "Secrets(..)");
     }
 
+    /// The index name is the SHA-256 of the address in lower-case hex, with no key in it.
     #[test]
-    fn email_index_stable_and_keyed() {
-        let a = s();
-        assert_eq!(a.email_index("ada@example.com"), a.email_index("ada@example.com"));
-        assert_ne!(a.email_index("ada@example.com"), a.email_index("bob@example.com"));
-        assert_eq!(a.email_index("ada@example.com").len(), 43);
-        let b = Secrets::new("a different secret, also long enough to use").unwrap();
-        assert_ne!(a.email_index("ada@example.com"), b.email_index("ada@example.com"));
+    fn email_index_is_an_unkeyed_hash() {
+        use nauth::crypto::email_index;
+        // the digest `printf ada@example.com | shasum -a 256` gives
+        assert_eq!(email_index("ada@example.com"), "b5fc85e55755f9e0d030a10ab4429b6b2944855f9a0d60077fe832becbc41d72");
+        assert_ne!(email_index("ada@example.com"), email_index("bob@example.com"));
+        let name = email_index("");
+        assert_eq!(name.len(), 64);
+        assert!(name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{name}");
     }
 
     #[test]
@@ -527,12 +529,12 @@ mod crypto {
     #[test]
     fn email_index_hashes_the_address_as_given() {
         // the caller normalises: two addresses that normalise differently must not share an index entry
-        let s = s();
+        let s = nauth::crypto::email_index;
         let norm = |e: &str| nauth::ops::normalise_email(e).unwrap();
-        assert_eq!(s.email_index(&norm("Ada@Example.com ")), s.email_index("ada@example.com"));
-        assert_ne!(s.email_index(&norm("\u{c9}ric@x.com")), s.email_index(&norm("\u{e9}ric@x.com")));
-        assert_ne!(s.email_index(&norm("\u{212a}ate@x.com")), s.email_index(&norm("kate@x.com")));
-        assert_ne!(s.email_index("Ada@example.com"), s.email_index("ada@example.com"));
+        assert_eq!(s(&norm("Ada@Example.com ")), s("ada@example.com"));
+        assert_ne!(s(&norm("\u{c9}ric@x.com")), s(&norm("\u{e9}ric@x.com")));
+        assert_ne!(s(&norm("\u{212a}ate@x.com")), s(&norm("kate@x.com")));
+        assert_ne!(s("Ada@example.com"), s("ada@example.com"));
     }
 
     #[test]

@@ -52,14 +52,14 @@ impl User {
     }
 }
 
-/// `emails/<hmac of email>`: which user has an email. Created only if absent.
+/// `emails/<SHA-256 of email>`: which user has an email. Created only if absent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmailIndex {
     pub user_id: String,
 }
 
 impl EmailIndex {
-    /// The store path of an email's index entry: `emails/<hmac>`.
+    /// The store path of an email's index entry: `emails/<hash>`, with the hash from `crypto::email_index`.
     pub fn path(hmac: &str) -> String {
         format!("emails/{hmac}")
     }

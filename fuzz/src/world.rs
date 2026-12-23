@@ -29,7 +29,7 @@ use crate::{
     upstream_views,
 };
 
-const SECRET: &str = "a fuzzing secret that is long enough to use";
+const SECRET: &str = "NAUTH_SECRET_a-fuzzing-secret-that-is-long-enough-to-use";
 const HOST: &str = "fuzz.example";
 const SITE: &str = "http://fuzz.example";
 const PROBE: &[u8] = b"GET /.well-known/jwks.json HTTP/1.1\r\nHost: fuzz.example\r\nConnection: close\r\n\r\n";
