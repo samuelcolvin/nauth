@@ -22,11 +22,11 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many locks the users share: two users with the same lock are asked about one after the other.
 const LOCKS: usize = 64;
 /// How long one instance has to replace a link's tokens before another may try, in seconds.
-const CLAIM_SECS: i64 = 60;
+const CLAIM_SECS: i64 = 300;
 
 /// Marks a link as having its tokens replaced from `at`, and returns whether this caller may replace them.
 /// It may not when the link's tokens are no longer `read`, the ones the caller holds, or when another caller
-/// marked the link less than a minute ago.
+/// marked the link less than five minutes ago.
 pub fn claim(link: &mut ProviderLink, read: &str, at: i64) -> bool {
     let free = link.sealed == read && link.rotating.is_none_or(|since| at.saturating_sub(since) >= CLAIM_SECS);
     if free {
@@ -359,17 +359,17 @@ mod tests {
         assert_eq!(at(&[(500, false)]), Standing::Confirmed);
     }
 
-    /// A link is claimed by the first caller that holds its current tokens, and again only a minute later.
+    /// A link is claimed by the first caller that holds its current tokens, and again only five minutes later.
     #[test]
     fn claims() {
         let link = |rotating| ProviderLink { sealed: "now".into(), rotating, ..ProviderLink::default() };
         let mut free = link(None);
         assert!(claim(&mut free, "now", 1000));
         assert_eq!(free.rotating, Some(1000));
-        assert!(!claim(&mut free, "now", 1059));
+        assert!(!claim(&mut free, "now", 1299));
         assert_eq!(free.rotating, Some(1000));
-        assert!(claim(&mut free, "now", 1060));
-        assert_eq!(free.rotating, Some(1060));
+        assert!(claim(&mut free, "now", 1300));
+        assert_eq!(free.rotating, Some(1300));
         // tokens that another instance has replaced are not this caller's to use
         for rotating in [None, Some(1000), Some(0)] {
             let mut replaced = link(rotating);

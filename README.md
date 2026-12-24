@@ -214,7 +214,7 @@ That covers the session cookie, static tokens, OAuth access and refresh tokens, 
 - GitHub: nauth reads the account's primary email and organisations again, as at sign-in, and the identity JWT then
   lists the organisations it read.
   GitHub accepts a refresh token once, so an instance first marks the user's record with a conditional write, and
-  the others leave the token alone for a minute.
+  the others leave the token alone for five minutes.
 
 The answer must give the user's address as verified, and a user that a sign-in created must still pass `signup.mode`.
 What happens next depends on the answer:
