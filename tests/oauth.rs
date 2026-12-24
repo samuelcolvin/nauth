@@ -487,6 +487,9 @@ async fn registration_rules() {
         // on this site: the consent page would show the site's own host, and the code would go to the application
         json!({"redirect_uris": [format!("{}/callback", n.origin)]}),
         json!({"redirect_uris": [REDIRECT, format!("{}/", n.origin)]}),
+        // a host that ends with a dot: this site's own host with one added is the same site to a browser
+        json!({"redirect_uris": [format!("http://127.0.0.1.:{}/callback", n.addr.port())]}),
+        json!({"redirect_uris": ["https://claude.ai./api/mcp/auth_callback"]}),
         json!({"redirect_uris": ["https://a.com/cb", 5]}),
         json!({"redirect_uris": ["https://a.com/cb"], "grant_types": ["client_credentials"]}),
         json!("x"),

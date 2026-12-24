@@ -177,10 +177,15 @@ const OTHER_HANDLERS: [&str; 30] = [
 ];
 
 /// Redirect URIs a client may register: https, loopback http (RFC 8252 section 7.3), or a private-use scheme
-/// (section 7.1). Never one that runs or reads something in the browser.
+/// (section 7.1). Never one that runs or reads something in the browser, and never a host that ends with a dot.
 pub fn redirect_uri_ok(u: &str) -> bool {
     let Ok(url) = url::Url::parse(u) else { return false };
     if url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() || u.len() > 2000 {
+        return false;
+    }
+    // `app.example.com.` is the same host as `app.example.com` to DNS and a different one to `resource_ok`, so the
+    // site itself with a dot added would pass as another site
+    if url.host_str().is_some_and(|host| host.ends_with('.')) {
         return false;
     }
     match url.scheme() {
@@ -964,6 +969,10 @@ mod tests {
             "https://user:pw@example.com/cb",
             "https://user@example.com/cb",
             "https://:pw@example.com/cb",
+            "https://example.com./cb",
+            "https://example.com.:8443/cb",
+            "http://localhost.:5000/cb",
+            "cursor://anysphere.cursor-retrieval./oauth/callback",
             "my+app:/cb",
             "not a url",
             "Foo_Bar:/x",

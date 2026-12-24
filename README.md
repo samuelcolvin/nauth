@@ -275,6 +275,8 @@ A registered client is always public and can never hold a scope.
 Its redirect URIs are `https`, `http` on loopback, or an application's own scheme (`cursor://`, `com.example.app:/`).
 A redirect URI on the site itself is refused, and so is a scheme the browser or the operating system handles, such
 as `javascript:`, `file:`, `smb:` or `mailto:`.
+A redirect URI whose host ends with a dot (`https://app.example.com./`) is refused too: it names the same host as
+the one without the dot, so it would otherwise let the site's own host be registered.
 Every authorization shows an Allow page naming the client and the host it will redirect to, and nothing is remembered.
 The page and its form answer 403 to a request the browser marks as anything but a page load
 (`Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`), so a script on the application's pages cannot fetch
