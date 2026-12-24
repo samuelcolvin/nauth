@@ -40,6 +40,8 @@ struct Person {
     no_refresh: bool,
     /// GitHub's access token expires after this many seconds, and comes with a refresh token
     expiring: Option<i64>,
+    /// Google replaces the refresh token each time it is used, and no longer accepts the one before
+    rotating: bool,
 }
 
 #[derive(Default)]
@@ -59,6 +61,8 @@ struct IdpState {
     down: bool,
     /// how many tokens were issued, which numbers the next one
     issued: usize,
+    /// how many requests the token endpoint got, whatever it answered
+    token_requests: usize,
 }
 
 #[derive(Clone)]
@@ -138,6 +142,7 @@ async fn idp() -> Idp {
     }
     async fn token(State((st, k)): State<S>, Form(f): Form<BTreeMap<String, String>>) -> axum::response::Response {
         let mut st = st.lock().unwrap();
+        st.token_requests += 1;
         if st.down {
             return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
@@ -155,7 +160,15 @@ async fn idp() -> Idp {
                 }
                 (true, None) => axum::Json(json!({"error": "bad_refresh_token"})).into_response(),
                 (false, Some(person)) => {
-                    axum::Json(json!({"access_token": "ya29", "id_token": id_token(&k, &person, None)})).into_response()
+                    let mut answer = json!({"access_token": "ya29", "id_token": id_token(&k, &person, None)});
+                    if person.rotating {
+                        st.refresh.remove(&presented);
+                        st.issued += 1;
+                        let next = format!("1//rt-{}", st.issued);
+                        st.refresh.insert(next.clone(), person);
+                        answer["refresh_token"] = json!(next);
+                    }
+                    axum::Json(answer).into_response()
                 }
                 (false, None) => {
                     (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "invalid_grant"}))).into_response()
@@ -1312,9 +1325,11 @@ async fn google_refusal_ends_every_key() {
     let link = n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].clone();
     assert!(!link.refused && !link.sealed.is_empty() && !link.sealed.contains("1//rt-"));
 
-    // while Google confirms the account, nothing changes, and each check uses the refresh token once
+    // while Google confirms the account, nothing changes, and requests that arrive together ask Google once
     tokio::time::sleep(AFTER_RECHECK).await;
-    assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (200, 200));
+    let together = futures_util::future::join_all((0..6).map(|_| with_session(&n, &session))).await;
+    assert_eq!(together, [200; 6]);
+    assert_eq!(with_token(&n, &token).await, 200);
     assert_eq!(idp.state.lock().unwrap().refreshes, 1);
     assert!(n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].checked >= link.checked);
 
@@ -1370,13 +1385,20 @@ async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     let idp = idp().await;
     let n = site_rechecking(&idp, "", "").await;
     let ada = add_user(&n, "ada@example.com").await;
+    add_user(&n, "bob@example.com").await;
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let bob = Person { email: "bob@example.com".into(), ..ada_person() };
+    let bobs = sign_in(&n, &idp, "google", bob, "/").await.session.unwrap();
     let token = n.ops().create_token("ada@example.com", "t", None).await.unwrap().key;
     idp.state.lock().unwrap().down = true;
+    let before = idp.state.lock().unwrap().token_requests;
     tokio::time::sleep(AFTER_RECHECK).await;
-    assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (200, 200));
-    // the two requests asked once between them
-    assert_eq!(idp.state.lock().unwrap().refreshes, 0, "a 500 is not counted as a use");
+    // Google is asked once for each person, and not again by their next requests
+    for _ in 0..2 {
+        assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (200, 200));
+        assert_eq!(with_session(&n, &bobs).await, 200);
+    }
+    assert_eq!(idp.state.lock().unwrap().token_requests - before, 2);
     tokio::time::sleep(std::time::Duration::from_millis(2900)).await;
     assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (401, 401));
     let user = n.ops().user(&ada.id).await.unwrap().unwrap();
@@ -1428,8 +1450,27 @@ async fn github_expiring_tokens_are_refreshed() {
         tokio::time::sleep(AFTER_RECHECK).await;
         assert_eq!(with_session(&n, &session).await, 200);
         assert_eq!(idp.state.lock().unwrap().refreshes, used);
+        assert_eq!(n.ops().find_user("ada@example.com").await.unwrap().providers["github"].rotating, None);
     }
-    // a refresh token GitHub no longer has is a refusal
+    // while another instance is replacing the tokens, this one does not use the refresh token, and learns nothing
+    let mark = |n: &Nauth, provider: &'static str| {
+        let ops = n.ops();
+        async move {
+            let id = ops.find_user("ada@example.com").await.unwrap().id;
+            let at = nauth::model::now();
+            ops.update_user_retrying(&id, |u| u.providers.get_mut(provider).unwrap().rotating = Some(at))
+                .await
+                .unwrap();
+        }
+    };
+    mark(&n, "github").await;
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    assert_eq!(idp.state.lock().unwrap().refreshes, 2);
+    let user = n.ops().find_user("ada@example.com").await.unwrap();
+    assert!(user.providers["github"].rotating.is_some());
+    // once the mark is gone, a refresh token GitHub no longer has is a refusal
+    n.ops().update_user_retrying(&user.id, |u| u.providers.get_mut("github").unwrap().rotating = None).await.unwrap();
     idp.state.lock().unwrap().refresh.clear();
     tokio::time::sleep(AFTER_RECHECK).await;
     assert_eq!(with_session(&n, &session).await, 401);
@@ -1485,5 +1526,45 @@ async fn one_confirming_provider_is_enough() {
     assert_eq!(with_session(&n, &session).await, 401);
     let user = n.ops().user(&ada.id).await.unwrap().unwrap();
     assert!(user.providers["google"].refused && user.providers["github"].refused);
+    n.shutdown().await;
+}
+
+/// A refresh token that Google replaces when it is used is kept in place of the one before: the second check
+/// works only with the new one. A mark that an instance is replacing the tokens does not hold up Google, whose
+/// refresh token can be used more than once.
+#[tokio::test]
+async fn google_refresh_token_replaced() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let person = Person { rotating: true, ..ada_person() };
+    let session = sign_in(&n, &idp, "google", person, "/").await.session.unwrap();
+    for used in 1..=2 {
+        tokio::time::sleep(AFTER_RECHECK).await;
+        assert_eq!(with_session(&n, &session).await, 200);
+        assert_eq!(idp.state.lock().unwrap().refreshes, used);
+    }
+    let at = nauth::model::now();
+    n.ops()
+        .update_user_retrying(&ada.id, |u| u.providers.get_mut("google").unwrap().rotating = Some(at))
+        .await
+        .unwrap();
+    idp.state.lock().unwrap().refresh.clear();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 401);
+    n.shutdown().await;
+}
+
+/// While GitHub answers 500, nothing about the person is learnt, and their keys work.
+#[tokio::test]
+async fn github_outage_is_not_a_refusal() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "github", member("ada@example.com", &[]), "/").await.session.unwrap();
+    idp.state.lock().unwrap().down = true;
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    assert!(!n.ops().find_user("ada@example.com").await.unwrap().providers["github"].refused);
     n.shutdown().await;
 }

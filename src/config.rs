@@ -1905,6 +1905,27 @@ url = "memory://"
         c.setup().into_iter().map(|s| (s.name, s.value)).collect()
     }
 
+    /// `lifetimes.recheck_limit` may equal `lifetimes.recheck`, and may not be shorter.
+    #[test]
+    fn recheck_limit_not_below_recheck() {
+        let with = |recheck: &str, limit: &str| {
+            parse(&format!("{MIN}[lifetimes]\nrecheck = \"{recheck}\"\nrecheck_limit = \"{limit}\"\n"))
+        };
+        let c = with("10m", "10m").unwrap();
+        assert_eq!(
+            (c.lifetimes.recheck, c.lifetimes.recheck_limit),
+            (Duration::from_secs(600), Duration::from_secs(600))
+        );
+        assert!(with("10m", "3h").is_ok());
+        let e = with("10m", "9m").unwrap_err().to_string();
+        assert!(e.contains("lifetimes.recheck_limit must be at least lifetimes.recheck"), "{e}");
+        let c = parse(MIN).unwrap();
+        assert_eq!(
+            (c.lifetimes.recheck, c.lifetimes.recheck_limit),
+            (Duration::from_secs(3600), Duration::from_secs(7200))
+        );
+    }
+
     #[test]
     fn minimal() {
         let c = parse(MIN).unwrap();

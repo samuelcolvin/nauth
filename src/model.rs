@@ -60,6 +60,10 @@ pub struct ProviderLink {
     /// set when the provider refused the person or the tokens; only a new sign-in with the provider clears it
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
+    /// when an instance began to replace the tokens with a refresh token that the provider accepts once, so that
+    /// no other instance uses it too; cleared when the answer is written
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotating: Option<i64>,
 }
 
 impl User {
