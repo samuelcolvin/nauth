@@ -362,6 +362,28 @@ impl Ops {
         Ok(user)
     }
 
+    /// [`Ops::update_user`] for a change that cannot fail, made up to three times when another writer changed the
+    /// record in between. `change` runs once for each try, on the record as the store then has it.
+    pub async fn update_user_retrying<F>(&self, id: &str, change: F) -> Result<User, OpError>
+    where
+        F: Fn(&mut User) + Send + Sync,
+    {
+        let mut last = OpError::Conflict("the user changed; try again".into());
+        for _ in 0..3 {
+            let tried = self
+                .update_user(id, |u| {
+                    change(u);
+                    Ok(())
+                })
+                .await;
+            match tried {
+                Err(e @ OpError::Conflict(_)) => last = e,
+                other => return other,
+            }
+        }
+        Err(last)
+    }
+
     /// Deletes a user: revokes every key they hold, then deletes the record and the email index entry.
     pub async fn delete_user(&self, id: &str) -> Result<(), OpError> {
         let Some(user) = self.user(id).await? else { return Err(OpError::NotFound(format!("user {id}"))) };

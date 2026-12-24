@@ -673,7 +673,6 @@ async fn token_request(login: &Login, p: &Provider, form: &[(&str, &str)]) -> Re
         // Google's and GitHub's words for a code or a refresh token they no longer accept
         Some(e @ ("invalid_grant" | "bad_refresh_token")) => Err(Failure::Refused(format!("token endpoint: {e}"))),
         Some(e) => Err(Failure::Unknown(format!("token endpoint: {e}"))),
-        None if !status.is_success() => Err(Failure::Unknown(format!("token endpoint: {status}"))),
         None => Ok(t),
     }
 }
@@ -786,20 +785,18 @@ fn login_for_path(login: &str) -> bool {
     (1..=100).contains(&login.len()) && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// How many memberships GitHub returns in one page, and how many pages [`github`] reads before it gives up.
+/// How many memberships GitHub returns in one page, and how many pages [`github_verified`] reads before it gives up.
 const ORGS_PER_PAGE: usize = 100;
 const ORGS_PAGES: usize = 10;
 
-/// What a GitHub API answer that is not a success means. A 5xx and a rate limit (429, or a 403 with the rate
-/// limit headers) say nothing about the person. Every other status is a refusal: 401 for a token GitHub no longer
-/// accepts, 403 for what the token may not read.
-fn github_failure(r: &reqwest::Response) -> Failure {
-    let status = r.status();
-    let limited = status == StatusCode::TOO_MANY_REQUESTS
-        || r.headers().contains_key(header::RETRY_AFTER)
-        || r.headers().get("x-ratelimit-remaining").is_some_and(|left| left == "0");
-    let why = format!("GitHub answered {status} to {}", r.url().path());
-    if status.is_server_error() || limited { Failure::Unknown(why) } else { Failure::Refused(why) }
+/// Whether a GitHub API answer that is not a success says nothing about the person: a 5xx, or a rate limit, which
+/// is a 429, a `Retry-After` header, or no requests left in `X-RateLimit-Remaining`.
+/// Every other status is a refusal: 401 for a token GitHub no longer accepts, 403 for what the token may not read.
+fn github_says_nothing(status: StatusCode, headers: &HeaderMap) -> bool {
+    status.is_server_error()
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || headers.contains_key(header::RETRY_AFTER)
+        || headers.get("x-ratelimit-remaining").is_some_and(|left| left == "0")
 }
 
 /// Reads what GitHub says about the account that `token` is for: the primary email from `/user/emails`, and the
@@ -818,7 +815,14 @@ async fn github_verified(login: &Login, p: &Provider, token: &str) -> Result<Ver
             .send()
             .await
             .map_err(|e| Failure::Unknown(e.to_string()))?;
-        if r.status().is_success() { Ok(r) } else { Err(github_failure(&r)) }
+        let why = format!("GitHub answered {} to {}", r.status(), r.url().path());
+        if r.status().is_success() {
+            Ok(r)
+        } else if github_says_nothing(r.status(), r.headers()) {
+            Err(Failure::Unknown(why))
+        } else {
+            Err(Failure::Refused(why))
+        }
     };
     let unknown = |e: reqwest::Error| Failure::Unknown(e.to_string());
     let emails: Vec<GithubEmail> = get("/user/emails").await?.json().await.map_err(unknown)?;
@@ -882,32 +886,10 @@ async fn github_verified(login: &Login, p: &Provider, token: &str) -> Result<Ver
     })
 }
 
-/// Changes a user, trying again when another writer changed the record in between.
-async fn update_user_retrying<F>(ops: &Ops, id: &str, change: F) -> Result<User, OpError>
-where
-    F: Fn(&mut User) + Clone,
-{
-    let mut tries = 0;
-    loop {
-        let change = change.clone();
-        let done = ops
-            .update_user(id, move |u| {
-                change(u);
-                Ok(())
-            })
-            .await;
-        tries += 1;
-        match done {
-            Err(OpError::Conflict(_)) if tries < 3 => {}
-            other => return other,
-        }
-    }
-}
-
 /// Records a sign-in in the user's link to the provider: the tokens it gave, and that it confirmed the person now.
 ///
 /// With no `tokens` (Google gave no refresh token), the link's tokens stay, and the result is `None` when the user
-/// has no link that could still work, so the caller has to get a refresh token.
+/// has no link, or one that Google has refused, so the caller has to get a refresh token.
 async fn keep_link(
     ops: &Ops,
     method: Method,
@@ -916,29 +898,27 @@ async fn keep_link(
 ) -> Result<Option<User>, OpError> {
     let sealed = match tokens {
         Some(t) => Some(t.seal(&ops.secrets, &user.id, method)?),
-        None => {
-            let usable = user.providers.get(method.slug()).is_some_and(|link| {
-                !link.refused && ProviderTokens::open(&ops.secrets, &user.id, method, &link.sealed).is_some()
-            });
-            if !usable {
-                return Ok(None);
-            }
-            None
-        }
+        None if user.providers.get(method.slug()).is_some_and(|link| !link.refused) => None,
+        None => return Ok(None),
     };
     let at = now();
-    let user = update_user_retrying(ops, &user.id, move |u| {
+    ops.update_user_retrying(&user.id, move |u| {
         let link = u.providers.entry(method.slug().to_string()).or_default();
         if let Some(sealed) = &sealed {
             link.sealed.clone_from(sealed);
             link.refused = false;
+            link.rotating = None;
         }
         link.checked = at;
     })
-    .await?;
-    // the record read for the update may show that the link was refused, or the user deactivated, in between
-    let kept = user.active && user.providers.get(method.slug()).is_some_and(|link| !link.refused);
-    Ok(kept.then_some(user))
+    .await
+    .map(Some)
+}
+
+/// Whether asking with these tokens starts by using the refresh token: GitHub's access token has expired, or
+/// does within a minute. GitHub accepts a refresh token once, so only one instance may do this.
+pub fn access_expired(tokens: &ProviderTokens) -> bool {
+    tokens.refresh.is_some() && tokens.access_expires.is_some_and(|at| at <= now().saturating_add(60))
 }
 
 /// What asking a provider about a user gave.
@@ -975,8 +955,7 @@ pub async fn ask(login: &Login, p: &Provider, method: Method, tokens: ProviderTo
             }
         }
         Method::Github => {
-            let expired = tokens.access_expires.is_some_and(|at| at <= now().saturating_add(60));
-            let (tokens, rotated) = match (expired, tokens.refresh.as_deref()) {
+            let (tokens, rotated) = match (access_expired(&tokens), tokens.refresh.as_deref()) {
                 (true, Some(refresh_token)) => match refresh(login, p, refresh_token).await {
                     Ok(t) => match ProviderTokens::from_response(method, &t) {
                         Some(new) => (new.clone(), Some(new)),
@@ -1106,6 +1085,24 @@ mod tests {
         ];
         for pairs in scripts {
             assert!(!page_load(&h(pairs)), "{pairs:?}");
+        }
+    }
+
+    /// A 5xx and each sign of a rate limit say nothing about the person; any other failure is GitHub's refusal.
+    #[test]
+    fn github_answers() {
+        let with = |name: &'static str, value: &'static str| {
+            HeaderMap::from_iter([(http::HeaderName::from_static(name), HeaderValue::from_static(value))])
+        };
+        let none = HeaderMap::new();
+        for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY, StatusCode::TOO_MANY_REQUESTS] {
+            assert!(github_says_nothing(status, &none), "{status}");
+        }
+        assert!(github_says_nothing(StatusCode::FORBIDDEN, &with("retry-after", "60")));
+        assert!(github_says_nothing(StatusCode::FORBIDDEN, &with("x-ratelimit-remaining", "0")));
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
+            assert!(!github_says_nothing(status, &none), "{status}");
+            assert!(!github_says_nothing(status, &with("x-ratelimit-remaining", "4999")), "{status}");
         }
     }
 

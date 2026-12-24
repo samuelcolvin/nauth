@@ -116,6 +116,8 @@ GitHub does not list an organisation for a token that lacks a current SAML singl
 when the organisation restricts OAuth apps and has not approved nauth's.
 A person who withdraws nauth's access at Google or GitHub, or whose primary GitHub address changes, is refused in
 the same way.
+GitHub accepts a refresh token once: an instance that stops between using one and writing the new tokens to the
+store loses them, and on a `file://` store two instances can use the same one.
 
 **Potential impact: a current member loses their sessions, static tokens and OAuth grants, and has to sign in and
 create the tokens again.**
