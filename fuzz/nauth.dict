@@ -64,6 +64,7 @@
 "DELETE "
 "OPTIONS "
 "PUT "
+"TRACE "
 "Sec-Fetch-Site: cross-site\x0d\x0a"
 "Sec-Fetch-Site: same-origin\x0d\x0a"
 "Sec-Fetch-Mode: navigate\x0d\x0a"

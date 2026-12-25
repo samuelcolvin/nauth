@@ -1,5 +1,5 @@
 //! Keys derived from `NAUTH_SECRET` with HKDF, and the operations that use them: hashing the secret part of a
-//! key, tagging ids, and encrypting signing keys and sign-in state with AES-256-GCM.
+//! key, tagging ids, and encrypting signing keys with AES-256-GCM and sign-in state with AES-256-GCM-SIV.
 //! Also the email index name, random bytes, the PKCE challenge and constant-time string comparison.
 //!
 //! Every primitive comes from `aws-lc-rs`; nothing cryptographic is written here.
@@ -56,9 +56,9 @@ fn derive(prk: &hkdf::Prk, label: &'static [u8]) -> Result<Zeroizing<[u8; 32]>, 
     Ok(out)
 }
 
-/// An AES-256-GCM key from 32 bytes.
-fn aead_key(bytes: &[u8; 32]) -> Result<aead::LessSafeKey, CryptoError> {
-    let k = aead::UnboundKey::new(&aead::AES_256_GCM, bytes).map_err(|_| CryptoError::Derive)?;
+/// A key for `algorithm` from 32 bytes.
+fn aead_key(algorithm: &'static aead::Algorithm, bytes: &[u8; 32]) -> Result<aead::LessSafeKey, CryptoError> {
+    let k = aead::UnboundKey::new(algorithm, bytes).map_err(|_| CryptoError::Derive)?;
     Ok(aead::LessSafeKey::new(k))
 }
 
@@ -77,12 +77,16 @@ impl Secrets {
         let prk = salt.extract(root.as_bytes());
         let hash = derive(&prk, b"nauth key hash")?;
         let signing_key = derive(&prk, b"nauth signing key encryption")?;
-        let state = derive(&prk, b"nauth sign-in state")?;
+        // the label names the cipher, so this key is never the one an earlier version used with AES-256-GCM
+        let state = derive(&prk, b"nauth sign-in state siv")?;
         let id_tag = derive(&prk, b"nauth id tag")?;
         Ok(Self {
             hash: hmac::Key::new(hmac::HMAC_SHA256, hash.as_ref()),
-            signing_key: aead_key(&signing_key)?,
-            state: aead_key(&state)?,
+            signing_key: aead_key(&aead::AES_256_GCM, &signing_key)?,
+            // Anyone can ask for a sign-in state, as often as they like, and each one is sealed under a random
+            // nonce. With AES-GCM two that share a nonce give away the authentication key; with AES-GCM-SIV they
+            // show only whether the two plaintexts are equal.
+            state: aead_key(&aead::AES_256_GCM_SIV, &state)?,
             id_tag: hmac::Key::new(hmac::HMAC_SHA256, id_tag.as_ref()),
         })
     }
@@ -152,7 +156,8 @@ impl Secrets {
         }
     }
 
-    /// Encrypts with AES-256-GCM under the key for `purpose` and a random nonce. Returns
+    /// Encrypts under the key for `purpose` and a random nonce: with AES-256-GCM for a signing key, which the store
+    /// holds, and with AES-256-GCM-SIV for sign-in state. Returns
     /// base64url(nonce || ciphertext || tag).
     /// `context` is authenticated but not encrypted: [`Secrets::decrypt`] fails unless it gets the same `context`.
     pub fn encrypt(&self, purpose: Purpose, context: &str, plaintext: &[u8]) -> Result<String, CryptoError> {

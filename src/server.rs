@@ -151,7 +151,10 @@ fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Bo
 async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response<Body> {
     // a client sends CONNECT with the server's address as the target, so the upstream would get no path at all,
     // whatever path was checked here. nauth has no tunnel to offer, on any version of HTTP.
-    if req.method() == Method::CONNECT {
+    //
+    // An upstream that implements TRACE answers with the request it received, which holds the identity JWT and
+    // the application's HttpOnly cookies. If you need this, let us know and we can add a switch.
+    if req.method() == Method::CONNECT || req.method() == Method::TRACE {
         return plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     let path = req.uri().path();

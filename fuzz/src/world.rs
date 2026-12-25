@@ -359,6 +359,7 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
     let target = &sent.target;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     assert_ne!(sent.method, "CONNECT", "a CONNECT reached the upstream, which gets it with no path: {target:?}");
+    assert_ne!(sent.method, "TRACE", "a TRACE reached the upstream, which may answer with the headers it got");
     assert!(nauth::path::check(path).is_ok(), "a path nauth refuses reached the upstream: {target:?}");
     assert!(!has_auth_param(query), "an auth parameter reached the upstream: {target:?}");
     for secret in w.withheld(input) {
