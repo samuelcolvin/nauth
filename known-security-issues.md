@@ -94,6 +94,45 @@ An address that is given to someone else later belongs to the old user's record.
 **Potential impact: a user an admin added who is removed from the Workspace, or someone who receives a recycled
 address, signs in as the existing user until an admin deactivates it.**
 
+## A person who leaves keeps access until the next check
+
+nauth asks Google or GitHub about a person again only once their last confirmation is older than `lifetimes.recheck`
+(1 hour), and only when one of their keys is used.
+While a provider gives no answer, the keys work until `lifetimes.recheck_limit` (2 hours) after the last
+confirmation.
+A user who has never signed in, or who last signed in before nauth kept provider tokens, is never asked about.
+A person who has signed in with both providers is kept by either one.
+What Google and GitHub do with a suspended account's tokens is not in their documentation: nauth treats a refused
+token as a refusal of the person, and an account whose tokens a provider still honours is not noticed.
+
+**Potential impact: a person whose account is disabled, or who leaves the organisation or the Workspace domain, acts
+as the user for up to `lifetimes.recheck`, or `lifetimes.recheck_limit` while the provider is unreachable, and
+without limit if nauth holds no provider tokens for them.**
+
+## A provider's refusal can be wrong
+
+nauth deletes everything a person holds when no provider confirms them.
+GitHub does not list an organisation for a token that lacks a current SAML single sign-on authorisation for it, or
+when the organisation restricts OAuth apps and has not approved nauth's.
+A person who withdraws nauth's access at Google or GitHub, or whose primary GitHub address changes, is refused in
+the same way.
+GitHub accepts a refresh token once: an instance that stops between using one and writing the new tokens to the
+store loses them, and on a `file://` store two instances can use the same one.
+
+**Potential impact: a current member loses their sessions, static tokens and OAuth grants, and has to sign in and
+create the tokens again.**
+
+## The store holds provider tokens
+
+Each user's record holds the provider's tokens from their sign-in, encrypted with AES-256-GCM-SIV under a key derived
+from `NAUTH_SECRET`.
+Google's refresh token gets ID tokens for nauth's client and nothing else.
+GitHub's access token reads the person's profile and email addresses, and their organisation memberships with
+`read_orgs = "all"`.
+
+**Potential impact: someone with the store's contents and `NAUTH_SECRET`, who can already forge any credential for
+the site, can also read those details at GitHub until the person withdraws nauth's access.**
+
 ## A `nauth:links` client can act as any user
 
 A service client with the `nauth:links` scope can create a link for any user, on any path including `/` with

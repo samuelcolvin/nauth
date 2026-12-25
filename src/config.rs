@@ -300,6 +300,10 @@ struct LifetimesFile {
     cache: CacheSpan,
     #[serde(default = "d_link_max")]
     link_max: Span,
+    #[serde(default = "d_recheck")]
+    recheck: Span,
+    #[serde(default = "d_recheck_limit")]
+    recheck_limit: Span,
 }
 
 fn d_session() -> Span {
@@ -335,6 +339,12 @@ fn d_cache() -> CacheSpan {
 fn d_link_max() -> Span {
     span("7d")
 }
+fn d_recheck() -> Span {
+    span("1h")
+}
+fn d_recheck_limit() -> Span {
+    span("2h")
+}
 
 impl Default for LifetimesFile {
     fn default() -> Self {
@@ -345,6 +355,8 @@ impl Default for LifetimesFile {
             identity_jwt: d_jwt(),
             cache: d_cache(),
             link_max: d_link_max(),
+            recheck: d_recheck(),
+            recheck_limit: d_recheck_limit(),
         }
     }
 }
@@ -878,7 +890,7 @@ fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 45] = [
+const ORDER: [&str; 47] = [
     "env_file",
     "secret",
     "site.url",
@@ -901,6 +913,8 @@ const ORDER: [&str; 45] = [
     "lifetimes.identity_jwt",
     "lifetimes.cache",
     "lifetimes.link_max",
+    "lifetimes.recheck",
+    "lifetimes.recheck_limit",
     "otel.logfire_token",
     "otel.endpoint",
     "otel.headers",
@@ -1092,6 +1106,10 @@ pub struct Lifetimes {
     pub identity_jwt: Duration,
     pub cache: Duration,
     pub link_max: Duration,
+    /// how long a provider's confirmation of a person lasts before nauth asks the provider again
+    pub recheck: Duration,
+    /// how long after the last confirmation a person's keys still work while the provider cannot be reached
+    pub recheck_limit: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -1505,9 +1523,14 @@ impl Config {
             identity_jwt: l.identity_jwt.0,
             cache: l.cache.0,
             link_max: l.link_max.0,
+            recheck: l.recheck.0,
+            recheck_limit: l.recheck_limit.0,
         };
         if lifetimes.identity_jwt > Duration::from_secs(3600) {
             return Err(invalid("lifetimes.identity_jwt must be at most 1h"));
+        }
+        if lifetimes.recheck_limit < lifetimes.recheck {
+            return Err(invalid("lifetimes.recheck_limit must be at least lifetimes.recheck"));
         }
 
         let accent = file.pages.accent.unwrap_or_else(|| "#4f46e5".into());
@@ -1704,6 +1727,8 @@ impl Config {
         add("lifetimes.identity_jwt", span_text(l.identity_jwt));
         add("lifetimes.cache", span_text(l.cache));
         add("lifetimes.link_max", span_text(l.link_max));
+        add("lifetimes.recheck", span_text(l.recheck));
+        add("lifetimes.recheck_limit", span_text(l.recheck_limit));
         add("otel.logfire_token", masked(self.logfire_token.is_some()));
         match &self.otel {
             Some(o) => {
@@ -1878,6 +1903,27 @@ url = "memory://"
     /// The name and value of each line of [`Config::setup`].
     fn pairs(c: &Config) -> Vec<(String, String)> {
         c.setup().into_iter().map(|s| (s.name, s.value)).collect()
+    }
+
+    /// `lifetimes.recheck_limit` may equal `lifetimes.recheck`, and may not be shorter.
+    #[test]
+    fn recheck_limit_not_below_recheck() {
+        let with = |recheck: &str, limit: &str| {
+            parse(&format!("{MIN}[lifetimes]\nrecheck = \"{recheck}\"\nrecheck_limit = \"{limit}\"\n"))
+        };
+        let c = with("10m", "10m").unwrap();
+        assert_eq!(
+            (c.lifetimes.recheck, c.lifetimes.recheck_limit),
+            (Duration::from_secs(600), Duration::from_secs(600))
+        );
+        assert!(with("10m", "3h").is_ok());
+        let e = with("10m", "9m").unwrap_err().to_string();
+        assert!(e.contains("lifetimes.recheck_limit must be at least lifetimes.recheck"), "{e}");
+        let c = parse(MIN).unwrap();
+        assert_eq!(
+            (c.lifetimes.recheck, c.lifetimes.recheck_limit),
+            (Duration::from_secs(3600), Duration::from_secs(7200))
+        );
     }
 
     #[test]

@@ -199,9 +199,44 @@ A user that a sign-in created must pass the rule again at every sign-in, with th
 So a person who leaves the organisation or the Workspace domain is refused the next time they sign in, as is every
 such user once `mode` is `invite`.
 A user added with `nauth users add` or the admin API is never asked.
-A refusal ends nothing the person already holds: their sessions and tokens last until they expire, and
-`nauth users deactivate` revokes them at once.
 Users made before nauth recorded how a user was created count as added by an admin.
+
+### Asking the provider again
+
+A sign-in is not the only time nauth asks.
+It keeps the provider's tokens from each sign-in, encrypted in the user's record: Google's refresh token, and GitHub's
+access token with its refresh token when the GitHub app's tokens expire.
+Once a person's last confirmation is older than `lifetimes.recheck` (1 hour), the next request with any of their
+keys makes nauth ask the provider again.
+That covers the session cookie, static tokens, OAuth access and refresh tokens, and links.
+
+- Google: nauth uses the refresh token and reads the ID token that comes back.
+- GitHub: nauth reads the account's primary email and organisations again, as at sign-in, and the identity JWT then
+  lists the organisations it read.
+  GitHub accepts a refresh token once, so an instance first marks the user's record with a conditional write, and
+  the others leave the token alone for five minutes.
+
+The answer must give the user's address as verified, and a user that a sign-in created must still pass `signup.mode`.
+What happens next depends on the answer:
+
+- The provider confirms the person: their keys work for another `lifetimes.recheck`.
+- The provider refuses the token, as Google does for a disabled account and for one that has withdrawn nauth's
+  access, or its answer no longer passes: nauth deletes every session, token, link and OAuth grant the person holds.
+  A token made for them afterwards does not work until they sign in again.
+- The provider gives no answer (it cannot be reached, answers 5xx or limits the rate): nothing changes while the last
+  confirmation is younger than `lifetimes.recheck_limit` (2 hours).
+  After that the person's keys are refused and kept, and they work again at the provider's next confirmation.
+
+A person who has signed in with both Google and GitHub keeps their keys while either confirms them.
+A user who has never signed in, such as one made with `nauth users add` for a static token, has no provider to ask
+and is not checked, and neither is a user whose last sign-in was with a version of nauth that kept no tokens.
+A service client's own tokens have no user and are not checked.
+
+Google gives a refresh token only the first time a person allows an application.
+When a sign-in brings none and nauth holds none that works, nauth sends the person to Google once more with
+`prompt=consent`, and Google asks them to allow nauth again.
+If a sign-in method is removed from the configuration, the people who last signed in with it are refused after
+`lifetimes.recheck_limit`, until they sign in with a method that is configured.
 
 Both methods sign in the user with that email, and only verified emails count.
 The user is matched by email alone, not by Google or GitHub account, so whoever controls a verified address at either
@@ -224,8 +259,8 @@ next click from signing the same person in.
 
 nauth keeps the names in lower case on the user, and the identity JWT lists them as `github_orgs`.
 `signup.github_orgs` needs `"all"` or `"public"`.
-The list is as old as the person's last GitHub sign-in: someone who leaves an organisation keeps the old list
-until they sign in again.
+The list is as old as nauth's last answer from GitHub about the person, which is at most `lifetimes.recheck` while
+they use the site (see "Asking the provider again").
 A sign-in fails when GitHub does not return the organisations, or returns 1000 or more.
 With `"all"`, GitHub lists an organisation that restricts OAuth apps only once an owner has approved the app, so
 its members are refused until then.
@@ -381,6 +416,8 @@ refresh_token = "30d"
 identity_jwt = "60s"
 cache = "30s"                           # how long a change takes to reach other instances
 link_max = "7d"
+recheck = "1h"                          # how long a provider's word on a person lasts before nauth asks again
+recheck_limit = "2h"                    # how long their keys work while the provider gives no answer
 
 [pages]
 name = "Example"                        # the site's name on nauth's pages; the default is the site's host
@@ -448,6 +485,7 @@ The only lines printed without this are the output of `nauth secret` and the sec
 If you lose `NAUTH_SECRET`, set a new one and run `nauth reset-secret --confirm`.
 It deletes every session, token, link, OAuth grant, client and signing key, because only the lost secret could use
 them, and keeps the users: who is added, who is deactivated and who signed up.
+It also deletes the provider tokens kept in each user's record, so nobody is asked about again until they sign in.
 Everyone signs in again, tokens and clients have to be created again, and `serve` makes a new signing key.
 Without `--confirm` the command prints how many of each it would delete and changes nothing.
 It refuses to run when the secret it is given made anything in the store, so it cannot empty a store whose secret
