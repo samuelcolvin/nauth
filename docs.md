@@ -1202,6 +1202,8 @@ If the authority gives no window, nauth orders two thirds of the way through the
 Before nauth stores what the authority sent, it checks that the certificate is for the key nauth made for that order,
 names the site's host and has not expired, and it keeps only the certificates, eight at most.
 nauth makes a new key for every order, and reads at most 1 MiB of any response from the authority.
+If the store refuses the write of a new certificate, nauth tries again every 2 seconds, ten times in all.
+A certificate that is still not stored after that is lost, and another order starts 15 minutes later.
 An order that fails is logged and recorded in `error` in the object, and nauth tries again after 5 minutes, then 10,
 doubling up to 6 hours.
 nauth keeps serving the certificate it has until that certificate expires.

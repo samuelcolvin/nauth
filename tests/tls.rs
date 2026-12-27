@@ -22,6 +22,20 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 const HOST: &str = "site.test";
+
+/// What nauth logged, when the test installed this as the log's writer.
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 const PAST: (&str, &str) = ("2020-01-01T00:00:00Z", "2020-01-02T00:00:00Z");
 const FUTURE: (&str, &str) = ("2090-01-01T00:00:00Z", "2090-01-02T00:00:00Z");
 
@@ -42,6 +56,8 @@ struct Ca {
     challenge_sniffing: Option<String>,
     /// bytes of padding in the directory, for an answer larger than nauth reads
     padding: usize,
+    /// run when an order is finalized, which is just before nauth writes the certificate to the store
+    on_finalize: Option<Box<dyn Fn() + Send>>,
     renewal_questions: u32,
     window: (&'static str, &'static str),
 }
@@ -117,6 +133,7 @@ async fn acme_stub(plain: SocketAddr) -> (SocketAddr, Shared) {
         challenge_body: None,
         challenge_sniffing: None,
         padding: 0,
+        on_finalize: None,
         renewal_questions: 0,
         window: FUTURE,
     }));
@@ -210,6 +227,9 @@ async fn acme_stub(plain: SocketAddr) -> (SocketAddr, Shared) {
                 csr.params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
                 let mut ca = ca.lock().unwrap();
                 assert_eq!(ca.orders[n].0, Some(true), "finalized before the challenge passed");
+                if let Some(hook) = &ca.on_finalize {
+                    hook();
+                }
                 let leaf = csr.signed_by(&ca.issuer).unwrap().pem();
                 ca.orders[n].1 = Some(format!("{leaf}{}", ca.root_pem));
                 answer(StatusCode::OK, None, &order_json(&ca, &base(&headers), n))
@@ -357,6 +377,15 @@ fn state(store: &Path) -> Option<TlsState> {
 
 #[tokio::test]
 async fn certificate_ordered_stored_served_and_renewed() {
+    // nextest runs each test in its own process, so this test owns the log
+    let log = Capture::default();
+    let writer = log.clone();
+    let capturing = tracing_subscriber::fmt()
+        .with_env_filter("nauth=trace,instant_acme=trace")
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .try_init()
+        .is_ok();
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
     std::fs::create_dir_all(&store).unwrap();
@@ -451,6 +480,24 @@ async fn certificate_ordered_stored_served_and_renewed() {
     .await;
     assert_eq!(renewed_state.window, Some((3_786_912_000, 3_786_998_400)));
     assert_eq!(counts(&ca), (1, 2));
+
+    // two orders and several renewal questions are in the log, and no key is
+    assert!(capturing, "another log subscriber was installed before this test's");
+    let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).to_string();
+    assert!(logged.contains("got a certificate") && logged.contains("created an account"), "{logged}");
+    let secrets = nauth::crypto::Secrets::new(common::SECRET).unwrap();
+    let open = |context: &str, sealed: &str| {
+        String::from_utf8(secrets.decrypt(nauth::crypto::Purpose::Tls, context, sealed).unwrap().to_vec()).unwrap()
+    };
+    let key_pem = open(HOST, &renewed_state.cert.as_ref().unwrap().key_sealed);
+    let key_line = key_pem.lines().nth(1).unwrap();
+    let account: Value =
+        serde_json::from_str(&open(nauth::acme::ACCOUNT_CONTEXT, &renewed_state.account.unwrap())).unwrap();
+    let account_key = account["key_pkcs8"].as_str().unwrap();
+    assert!(key_line.len() >= 40 && account_key.len() >= 40);
+    for secret in [key_line, account_key, "PRIVATE KEY", &common::SECRET[13..]] {
+        assert!(!logged.contains(secret), "the log has {secret:?}");
+    }
 
     for instance in [one, two] {
         instance.stop.cancel();
@@ -679,4 +726,36 @@ fn issued_certificates_are_checked() {
     // eight certificates at most
     assert!(check_issued(&format!("{cert}{}", second.repeat(7)), &key, HOST, at).is_ok());
     refused(&format!("{cert}{}", second.repeat(8)), &key, HOST, at, "9 certificates");
+}
+
+/// The store refuses the write of a new certificate, as a store that is briefly unreachable does. nauth tries again
+/// and keeps the certificate, where giving up would lose it and need a second order.
+#[cfg(unix)]
+#[tokio::test]
+async fn certificate_kept_when_the_store_refuses_the_first_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let plain = free_port().await;
+    let (acme, ca) = acme_stub(plain).await;
+    let ca_pem = ca.lock().unwrap().root_pem.clone();
+    // from the moment the order is finalized, the record's directory cannot be written for a second
+    let record_dir = store.join("tls");
+    ca.lock().unwrap().on_finalize = Some(Box::new(move || {
+        let mode = |mode| std::fs::set_permissions(&record_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o500);
+        let record_dir = record_dir.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            std::fs::set_permissions(&record_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        });
+    }));
+    let (one, origin) = start(&store, acme, plain, None).await;
+    first_certificate(&store, &ca_pem, one.https, &origin).await;
+    let stored = eventually("the certificate in the store", async || state(&store).filter(|s| s.cert.is_some())).await;
+    assert!(stored.ordering.is_none() && stored.challenges.is_empty());
+    assert_eq!(counts(&ca), (1, 1));
+    one.stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(40), one.done).await;
 }

@@ -66,8 +66,11 @@ const CHAIN_LIMIT: usize = 8;
 const ASK_AGAIN_MAX: i64 = 86_400;
 /// The most characters of an authority's error that nauth keeps in the record.
 const ERROR_LIMIT: usize = 500;
+/// How many times nauth tries to write a certificate it has just been issued, and how long it waits between tries.
+const KEEP_TRIES: usize = 10;
+const KEEP_WAIT: Duration = Duration::from_secs(2);
 /// The context the ACME account's credentials are encrypted with.
-const ACCOUNT_CONTEXT: &str = "acme account";
+pub const ACCOUNT_CONTEXT: &str = "acme account";
 
 /// The context a challenge's answer is encrypted with. The answer itself begins with the challenge's token.
 pub const CHALLENGE_CONTEXT: &str = "acme challenge";
@@ -584,17 +587,7 @@ impl Acme {
         let written = match &issued {
             Ok(cert) => {
                 tracing::info!(host = %cert.host, not_after = cert.not_after, "got a certificate");
-                self.update(|s| {
-                    *s = TlsState {
-                        account: s.account.take(),
-                        account_directory: s.account_directory.take(),
-                        account_url: s.account_url.take(),
-                        cert: Some(cert.clone()),
-                        ..TlsState::default()
-                    };
-                    true
-                })
-                .await
+                self.keep(cert).await
             }
             Err(e) => {
                 tracing::error!(error = %e, "ordering a certificate failed");
@@ -618,6 +611,32 @@ impl Acme {
                 claimed
             }
         }
+    }
+
+    /// Writes a certificate nauth has just been issued to the record. A certificate that is not stored is lost,
+    /// and the order that replaces it counts against the authority's limits, so when the store refuses the write
+    /// nauth tries again every 2 seconds, ten times in all.
+    async fn keep(&self, cert: &TlsCert) -> Result<Option<TlsState>, StoreError> {
+        let write = || {
+            self.update(|s| {
+                *s = TlsState {
+                    account: s.account.take(),
+                    account_directory: s.account_directory.take(),
+                    account_url: s.account_url.take(),
+                    cert: Some(cert.clone()),
+                    ..TlsState::default()
+                };
+                true
+            })
+        };
+        let mut written = write().await;
+        for _ in 1..KEEP_TRIES {
+            let Err(e) = &written else { break };
+            tracing::warn!(error = %e, "writing the new certificate failed; trying again");
+            tokio::time::sleep(KEEP_WAIT).await;
+            written = write().await;
+        }
+        written
     }
 
     /// Runs one order with the authority for `tls.host`: publishes the answer to each `http-01` challenge in the
