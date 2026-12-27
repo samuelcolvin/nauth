@@ -73,8 +73,9 @@ What is still open is in [`known-security-issues.md`](../known-security-issues.m
   Checking the `tls-acme` branch against them led to these changes there: the certificate an authority sends is
   checked before it is stored, responses from the authority are limited to 1 MiB, the renewal question honours
   `Retry-After`, the challenge answer has `nosniff`, and the account URL is recorded for a CAA `accounturi` record.
-  Open after the check: no jitter in the backoff, no account key rollover, no log test for the TLS key, and the items
-  under HTTPS in `known-security-issues.md`.
+  A refused write of a new certificate is now tried again, and a test checks the log for the TLS keys.
+  Open after the check: no jitter in the backoff, no account key rollover, and the items under HTTPS in
+  `known-security-issues.md`.
 - **Unbounded resource use.** Body, session, registration and rate-limit exhaustion, especially in MCP transports and
   gateways.
 
