@@ -3,8 +3,11 @@
 Security findings published in 2026 for projects that do what nauth does, or that nauth sits in front of or is built
 on. Each finding has its own file in this directory, giving what happened, how it relates to nauth, and references.
 
-3155 findings: 264 critical, 1127 high, 1212 medium, 383 low and 169
-with no published severity. Against nauth, 447 are rated high relevance, 878 medium and 1830 low.
+3348 findings: 275 critical, 1168 high, 1243 medium, 394 low and 268
+with no published severity. Against nauth, 459 are rated high relevance, 964 medium and 1925 low.
+
+The 193 findings in the category `acme-tls` are from every year, not only 2026: ACME clients, servers that get
+their own certificates, certificate authorities and TLS termination. They were added when nauth gained `tls.acme`.
 
 ## How this was gathered
 
@@ -15,6 +18,15 @@ Research agents searched, per group of projects:
 - the CISA Known Exploited Vulnerabilities feed;
 - vendor bulletins, release notes and changelogs;
 - Hacker News (Algolia search), blogs and conference write-ups.
+
+The `acme-tls` findings were gathered the same way by four research agents: ACME clients; servers, proxies and
+libraries with a built-in ACME client; the ACME protocol, domain validation and certificate authority incidents; and
+the Rust TLS stack with TLS termination in other proxies.
+Each agent was told to record only what a page it fetched says, and to write `unknown` for a value the page does not
+give. Findings with neither a CVE nor an advisory id have a slug, and many of those are issue reports, RFC sections or
+incident write-ups, not confirmed vulnerabilities.
+Their "Relevance to nauth" notes describe the `tls-acme` branch (pull request 24), one note per vulnerability class,
+written after checking that branch for the class.
 
 Caveats:
 
@@ -52,6 +64,17 @@ What is still open is in [`known-security-issues.md`](../known-security-issues.m
 - **JWT verification.** Algorithm confusion, claim type confusion (jsonwebtoken GHSA-4gj5-m54m-9gq6), empty HMAC keys,
   unknown `crit`.
   nauth verifies Google ID tokens with its own `src/jwt.rs` and no longer depends on jsonwebtoken.
+- **ACME and TLS termination** (`acme-tls`). The classes that recur: a challenge token used as a file path or passed
+  to a shell (lego CVE-2026-40611, acme.sh CVE-2023-38198); a responder that answers any token (the 2018 HTTP-01 XSS);
+  issuance for a name a request chose (autocert without a `HostPolicy`, Caddy on-demand TLS); private keys in readable
+  files or logs; no timeout on the challenge responder or the TLS handshake (Traefik CVE-2023-47124, tls-listener
+  RUSTSEC-2024-0341); a retry loop with no backoff (mod_md CVE-2025-55753, Let's Encrypt's "zombie clients"); trusting
+  what the authority sends (RFC 8555 section 11.4); and a redirect built from the `Host` header.
+  Checking the `tls-acme` branch against them led to these changes there: the certificate an authority sends is
+  checked before it is stored, responses from the authority are limited to 1 MiB, the renewal question honours
+  `Retry-After`, the challenge answer has `nosniff`, and the account URL is recorded for a CAA `accounturi` record.
+  Open after the check: no jitter in the backoff, no account key rollover, no log test for the TLS key, and the items
+  under HTTPS in `known-security-issues.md`.
 - **Unbounded resource use.** Body, session, registration and rate-limit exhaustion, especially in MCP transports and
   gateways.
 
@@ -506,6 +529,18 @@ What is still open is in [`known-security-issues.md`](../known-security-issues.m
 | [CVE-2026-155626](netlify-cve-2026-155626.md) | Netlify (GoTrue) | 2026-12-18 | unknown | account pre-hijacking | GoTrue confirms an attacker-pre-registered account on OAuth/SAML login without clearing the attacker's passwo… |
 | [TS-2026-018](tailscale-ts-2026-018.md) | Tailscale | 2026-11-12 | unknown | auth bypass | Kubernetes API proxy fell back to client X-Forwarded-For when peer lookup failed allowing node impersonation |
 | [teleport-18-9-2-aws-x-forwarded-host-ssrf](teleport-18-9-2-aws-x-forwarded-host-ssrf.md) | teleport | 2026-06-26 | unknown | SSRF | Teleport AWS app access trusted a client X-Forwarded-Host header, letting a crafted value send IAM-signed AWS… |
+| [acme-http-01-reflected-xss-2018](acme-http-01-responders-acme-http-01-reflected-xss-2018.md) | ACME HTTP-01 responders (hosting providers, stateless responders) | 2018-09-04 | unknown | reflected XSS, content sniffing, stateless challenge responder | Hosting providers answered /.well-known/acme-challenge/KEY1 with KEY1.KEY2 for any KEY1, which reflected atta… |
+| [acme-rfc8555-pem-chain-key-substitution](acme-protocol-acme-rfc8555-pem-chain-key-substitution.md) | ACME protocol (RFC 8555) | 2019-03 | unknown | malicious CA response, key replacement | RFC 8555 section 11.4 warns that a malicious ACME server can put a private key in the PEM certificate respons… |
+| [acme-rfc8555-token-entropy-naive-responder](acme-protocol-acme-rfc8555-token-entropy-naive-responder.md) | ACME protocol (RFC 8555) | 2019-03 | unknown | challenge response reuse, stateless responder | RFC 8555 section 11.3 requires 128 bits of entropy in the token so a client cannot influence it and so a resp… |
+| [acmetool-issue-157](acmetool-issue-157.md) | acmetool (hlandau/acme) | 2016-04-12 | unknown | unbounded response body read (memory exhaustion) | acmetool's OCSP checking had the same unbounded ioutil.ReadAll on an HTTP response body as lego issue 56. |
+| [CVE-2025-55753](apache-mod-md-cve-2025-55753.md) | Apache mod_md | 2025-12-05 | high | integer overflow in the renewal backoff | After about 30 days of failed renewals the mod_md backoff timer overflowed to 0 and renewal was retried witho… |
+| [certbot-nginx-redirect-host-header-2018](certbot-nginx-redirect-host-header-2018.md) | certbot (nginx plugin) | 2018-01-26 | unknown | redirect built from the Host header (cache poisoning) | The HTTP to HTTPS redirect that the nginx plugin wrote used $host, so a request with a forged Host header was… |
+| [CVE-2021-39242](haproxy-cve-2021-39242.md) | HAProxy | 2021-08-17 | unknown | Host and :authority mismatch | A mismatch between Host and authority is mishandled, leading to an attacker-controlled HTTP Host header. |
+| [hsts-absent-first-request-interception](http-strict-transport-security-hsts-absent-first-request-interception.md) | HTTP Strict Transport Security | unknown | unknown | plain-HTTP downgrade (SSL stripping) | A valid certificate does not protect a visitor whose first request goes over plain HTTP: a network attacker c… |
+| [lego-issue-56](lego-issue-56.md) | lego (xenolf/lego) | 2015-12-18 | unknown | unbounded response body read (memory exhaustion) | GetOCSPForCert read the issuer certificate response with ioutil.ReadAll, so a network attacker could exhaust … |
+| [letsencrypt-zombie-clients-rate-limits-2025](let-s-encrypt-letsencrypt-zombie-clients-rate-limits-2025.md) | Let's Encrypt / Boulder | 2025-01-30 | unknown | rate limiting, misbehaving clients | About half of all order attempts at Let's Encrypt came from clients that almost never succeeded, so the CA no… |
+| [GHSA-7cq8-3jwj-3pcf](linkerd-ghsa-7cq8-3jwj-3pcf.md) | Linkerd | 2026-09-28 | high | case-sensitive host matching | HTTP route hostname matching is case-sensitive at runtime, so a mixed-case Host header misses a hostname-spec… |
+| [CVE-2024-52003](traefik-cve-2024-52003.md) | Traefik | 2024-11-29 | low | open redirect from client-supplied forwarded header | A client-supplied X-Forwarded-Prefix header makes the dashboard redirect to an absolute URL. |
 
 ## All findings by category
 
@@ -519,6 +554,7 @@ What is still open is in [`known-security-issues.md`](../known-security-issues.m
 - [Crates in nauth's Cargo.lock](#crates-in-nauths-cargolock) (49)
 - [Commercial and closed-source products](#commercial-and-closed-source-products) (199)
 - [Cross-cutting research](#cross-cutting-research) (30)
+- [ACME, certificate authorities and TLS termination](#acme-certificate-authorities-and-tls-termination) (193)
 
 ### Identity-aware proxies and identity providers
 
@@ -3744,3 +3780,203 @@ What is still open is in [`known-security-issues.md`](../known-security-issues.m
 | [CVE-2026-73420, CVE-2026-134838](research-unicode-email-normalisation-2026.md) | Unicode email normalisation/matching: NextAuth.js (Auth.js), Weblate | 2026-08-13 | critical | medium | Validating an email before NFKC let a fullwidth @ redirect magic links; locale-… |
 | [web-cache-deception-path-confusion-2026](research-web-cache-deception-path-confusion-2026.md) | Web cache deception via cache/origin path parsing differentials (CDNs and caches in front of origins) | 2026-08-18 | unknown | low | Cache deception still works via delimiter, encoded-slash and newline/null key-t… |
 | [CVE-2026-69243](research-websocket-upgrade-smuggling.md) | WebSocket upgrade request smuggling (aiohttp server) | 2026-08-03 | medium | medium | A WebSocket upgrade request carrying a body made the parser switch protocols ea… |
+
+### ACME, certificate authorities and TLS termination
+
+193 findings from every year: ACME clients (certbot, acme.sh, lego and others), servers with a built-in ACME client (Caddy, Traefik, autocert, mod_md, cert-manager), ACME servers, Let's Encrypt incidents, attacks on domain validation, and the Rust TLS stack.
+
+| Finding | Project | Date | Sev | Rel | Summary |
+| --- | --- | --- | --- | --- | --- |
+| [acme-dns-01-credential-exposure-2018](acme-clients-using-dns-01-acme-dns-01-credential-exposure-2018.md) | ACME clients using DNS-01 | 2018-02-26 | unknown | low | DNS-01 automation puts DNS API credentials on the machine that renews certifica… |
+| [acme-http-01-reflected-xss-2018](acme-http-01-responders-acme-http-01-reflected-xss-2018.md) | ACME HTTP-01 responders (hosting providers, stateless responders) | 2018-09-04 | unknown | high | Hosting providers answered /.well-known/acme-challenge/KEY1 with KEY1.KEY2 for … |
+| [acme-duplicate-signature-key-selection-2015](acme-protocol-acme-duplicate-signature-key-selection-2015.md) | ACME protocol (pre-RFC draft) / Let's Encrypt | 2015-12-02 | unknown | low | An attacker could pick an account key under which the victim's published challe… |
+| [acme-rfc8555-account-key-compromise](acme-protocol-acme-rfc8555-account-key-compromise.md) | ACME protocol (RFC 8555) | 2019-03 | unknown | medium | RFC 8555 section 11.1 states that a stolen account key is worse than a stolen c… |
+| [acme-rfc8555-dns-forgery](acme-protocol-acme-rfc8555-dns-forgery.md) | ACME protocol (RFC 8555) | 2019-03 | unknown | medium | RFC 8555 sections 10.2 and 11.2 name DNS as the common point of failure: forged… |
+| [acme-rfc8555-http-01-shared-webroot-and-redirects](acme-protocol-acme-rfc8555-http-01-shared-webroot-and-redirects.md) | ACME protocol (RFC 8555) | 2019-03 | unknown | medium | RFC 8555 section 10.2 warns that anyone who can write under .well-known, the ho… |
+| [acme-rfc8555-pem-chain-key-substitution](acme-protocol-acme-rfc8555-pem-chain-key-substitution.md) | ACME protocol (RFC 8555) | 2019-03 | unknown | high | RFC 8555 section 11.4 warns that a malicious ACME server can put a private key … |
+| [acme-rfc8555-ssrf-validation](acme-protocol-acme-rfc8555-ssrf-validation.md) | ACME protocol (RFC 8555) | 2019-03 | unknown | low | RFC 8555 section 10.4 describes how HTTP-01 validation lets any client make the… |
+| [acme-rfc8555-token-entropy-naive-responder](acme-protocol-acme-rfc8555-token-entropy-naive-responder.md) | ACME protocol (RFC 8555) | 2019-03 | unknown | high | RFC 8555 section 11.3 requires 128 bits of entropy in the token so a client can… |
+| [acme-caa-accounturi-validationmethods-rfc8657](acme-protocol-acme-caa-accounturi-validationmethods-rfc8657.md) | ACME protocol (RFC 8657) | 2019-11 | unknown | medium | RFC 8657 adds accounturi and validationmethods parameters to CAA so that only o… |
+| [acme-ari-rfc9773](acme-protocol-acme-ari-rfc9773.md) | ACME protocol (RFC 9773) | 2023-03-23 | unknown | medium | ACME Renewal Information lets the CA tell each client when to renew a certifica… |
+| [tls-sni-01-shared-hosting-2018](acme-tls-sni-01-challenge-tls-sni-01-shared-hosting-2018.md) | ACME TLS-SNI-01 challenge (certbot apache and nginx plugins, other clients) | 2018-01-11 | unknown | low | On shared hosting a customer could answer a TLS-SNI-01 challenge for another cu… |
+| [acme-tiny-issue-262](acme-tiny-issue-262.md) | acme-tiny | 2021-07-04 | unknown | medium | A reporter suggested the challenge token could reach os.path.join, open and os.… |
+| [acme-tiny-pr-40](acme-tiny-pr-40.md) | acme-tiny | 2015-12-11 | unknown | medium | acme-tiny called urlopen without a verifying SSL context, and older Python vers… |
+| [acme.sh-issue-1123](acme-sh-issue-1123.md) | acme.sh | 2017-11-28 | unknown | medium | Installing a key with --key-file copied it to the destination with world-readab… |
+| [acme.sh-issue-3127](acme-sh-issue-3127.md) | acme.sh | 2020-08-21 | unknown | medium | Generated certificate and account private keys were written world-readable (064… |
+| [acme.sh-issue-4971](acme-sh-issue-4971.md) | acme.sh | 2024-01-29 | unknown | medium | The _isIPv4 check split its argument unquoted, so a name such as *.*.*.* was gl… |
+| [acme.sh-pr-7172](acme-sh-pr-7172.md) | acme.sh (cleverreach deploy hook) | 2026-08-04 | high | medium | deploy/cleverreach.sh logged the OAuth access token with _debug instead of _sec… |
+| [CVE-2025-32111, GHSA-qwj8-22qg-x6qf](acme-sh-cve-2025-32111.md) | acme.sh (Docker image build) | 2025-04-04 | high | low | The workflow that builds the acme.sh Docker image ran actions/checkout without … |
+| [CVE-2023-38198](acme-sh-cve-2023-38198.md) | acme.sh / HiCA (ACME CA) | 2023-06-08 | unknown | medium | The HiCA certificate authority returned challenge values containing shell comma… |
+| [acmetool-issue-25](acmetool-issue-25.md) | acmetool | 2015-12-07 | unknown | low | The author questioned whether storing challenge files under /var/run/acme/acme-… |
+| [acmetool-issue-157](acmetool-issue-157.md) | acmetool (hlandau/acme) | 2016-04-12 | unknown | high | acmetool's OCSP checking had the same unbounded ioutil.ReadAll on an HTTP respo… |
+| [CVE-2021-3618](alpaca-cve-2021-3618.md) | ALPACA (nginx, vsftpd, sendmail) | 2022-03-23 | unknown | low | ALPACA redirects a TLS connection from one service to another that has a compat… |
+| [alwaysdata-shared-well-known-report-2026](alwaysdata-shared-well-known-report-2026.md) | alwaysdata (shared hosting, HTTP-01) | 2026-04-26 | high | medium | A researcher reported that a tenant who could write to a shared /.well-known/ac… |
+| [CVE-2018-8011](apache-mod-md-cve-2018-8011.md) | Apache mod_md | 2018-07-18 | high | medium | A crafted HTTP request made the mod_md challenge handler dereference a NULL poi… |
+| [CVE-2025-55753](apache-mod-md-cve-2025-55753.md) | Apache mod_md | 2025-12-05 | high | high | After about 30 days of failed renewals the mod_md backoff timer overflowed to 0… |
+| [CVE-2022-25377](appwrite-cve-2022-25377.md) | Appwrite | 2024-02-22 | high | medium | Appwrite's ACME challenge endpoint read any local file through ../ in the reque… |
+| [GHSA-xv35-xp83-5wrf](aws-lc-rs-ghsa-xv35-xp83-5wrf.md) | aws-lc-rs (AWS-LC) | 2026-11-23 | medium | medium | StreamingDecryptingKey can write past the minimum accepted output buffer when d… |
+| [axum-server-first-read-no-timeout](axum-server-first-read-no-timeout.md) | axum-server (hyper-util auto connection) | 2026-02-23 | unknown | medium | axum-server issue 183: the read that detects the HTTP version has no timeout, s… |
+| [cabf-sc-067-mpic-2024](cabf-sc-067-mpic-2024.md) | CA/Browser Forum Baseline Requirements | 2024-07 | unknown | medium | Ballot SC-067 requires publicly trusted CAs to perform domain validation and CA… |
+| [caddyserver/caddy#5036](caddyserver-caddy-5036.md) | Caddy | 2022-09-13 | unknown | medium | An on_demand_tls 'ask' URL that expands to an empty string was treated as if no… |
+| [caddyserver/caddy#6188](caddyserver-caddy-6188.md) | Caddy | 2024-03-22 | unknown | medium | Scanners that read CT logs and probe subdomains of each new certificate cause o… |
+| [CVE-2018-19148, GHSA-jf2w-mq6r-56v8](caddy-cve-2018-19148.md) | Caddy | 2018-11-10 | low | low | Caddy served the certificate of a randomly chosen site when a request matched n… |
+| [CVE-2018-21246](caddy-cve-2018-21246.md) | Caddy | 2022-10-06 | critical | low | Caddy before 0.10.13 mishandles TLS client authentication because it lacks a St… |
+| [caddy-on-demand-tls-unrestricted](caddy-on-demand-tls-unrestricted.md) | Caddy / certmagic | unknown | unknown | medium | On-demand TLS without an 'ask' endpoint or permission module obtains a certific… |
+| [CVE-2026-25518, GHSA-gx3x-vq4p-mhhv](cert-manager-cve-2026-25518.md) | cert-manager | 2026-02-02 | medium | low | A crafted DNS response cached during DNS-01 processing made cert-manager-contro… |
+| [CVE-2026-62290, GHSA-8rvj-mm4h-c258](cert-manager-cve-2026-62290.md) | cert-manager | 2026-06-25 | high | low | A namespace user could create an ACME Challenge resource directly and make cert… |
+| [certbot-issue-1473](certbot-issue-1473.md) | certbot | 2015-11-12 | unknown | medium | Private keys in /etc/letsencrypt/archive/<domain>/privkeyN.pem were created wit… |
+| [certbot-issue-6985](certbot-issue-6985.md) | certbot (apache plugin) | 2019-04-23 | unknown | low | certbot renew started Apache when an administrator had deliberately stopped it. |
+| [certbot-auto-path-permissions-2019](certbot-auto-path-permissions-2019.md) | certbot (certbot-auto script) | 2019-04-24 | unknown | low | The documented certbot-auto setup could leave the script, which a root cron job… |
+| [certbot-nginx-redirect-host-header-2018](certbot-nginx-redirect-host-header-2018.md) | certbot (nginx plugin) | 2018-01-26 | unknown | high | The HTTP to HTTPS redirect that the nginx plugin wrote used $host, so a request… |
+| [GHSA-9qv6-9g6h-3x7x](certbot-ghsa-9qv6-9g6h-3x7x.md) | Certbot (used by Nginx Proxy Manager and others) | 2026-11-20 | high | low | Certbot running as root could be made to chown and chmod an arbitrary file by t… |
+| [certificate-transparency-hostname-exposure](certificate-transparency-hostname-exposure.md) | Certificate Transparency | unknown | unknown | low | Every certificate Let's Encrypt issues is submitted to certificate transparency… |
+| [cloudflare-acme-challenge-path-waf-bypass-2025](cloudflare-acme-challenge-path-waf-bypass-2025.md) | Cloudflare (HTTP-01 challenge path handling) | 2026-01-19 | unknown | medium | Cloudflare's edge disabled WAF features for requests to the ACME challenge path… |
+| [CVE-2026-50149](contour-cve-2026-50149.md) | Contour (Envoy control plane) | 2026-07-02 | medium | low | Requests with no SNI or an unrecognised SNI bypass JWT verification on virtual … |
+| [CVE-2026-18369](dogtag-pki-acme-responder-cve-2026-18369.md) | Dogtag PKI ACME responder | 2026-07-30 | medium | low | Dogtag's HTTP-01 validator accepted IP literals as dns identifiers and followed… |
+| [CVE-2026-45405, GHSA-j6qq-xg73-ghqg](dokku-cve-2026-45405.md) | Dokku | 2026-06-26 | high | low | certs:add and git:from-archive extracted user-supplied archives without checkin… |
+| [trackjs-dangling-dns-takeover-2026](domain-validation-in-practice-trackjs-dangling-dns-takeover-2026.md) | Domain validation in practice (dangling DNS) | 2026-09 | unknown | medium | A record created around 2013 still pointed at a destroyed droplet's IP address;… |
+| [bamboozling-ca-bgp-2018](domain-validation-research-bamboozling-ca-bgp-2018.md) | Domain validation research | 2018-08 | unknown | medium | A network attacker can hijack the route between a CA and a domain with BGP and … |
+| [cloud-strife-stale-dns-ip-reuse-2018](domain-validation-research-cloud-strife-stale-dns-ip-reuse-2018.md) | Domain validation research | 2018-07-16 | unknown | medium | A stale DNS record pointing at a freed cloud IP address lets whoever is next al… |
+| [lets-downgrade-lets-encrypt-2021](domain-validation-research-lets-downgrade-lets-encrypt-2021.md) | Domain validation research | 2021 | unknown | medium | An off-path attacker could reduce Let's Encrypt's multi-vantage-point validatio… |
+| [CVE-2022-34831](ejbca-acme-server-cve-2022-34831.md) | EJBCA ACME server | 2022-09-14 | critical | low | EJBCA issued certificates containing dnsNames that were in the finalize CSR but… |
+| [CVE-2020-15104](envoy-cve-2020-15104.md) | Envoy | 2020-07-08 | medium | low | A wildcard DNS SAN was allowed to match multiple subdomain labels. |
+| [CVE-2020-8660](envoy-cve-2020-8660.md) | Envoy | 2020-03-03 | medium | low | A client using only TLS 1.3 was not recognised as TLS by the TLS inspector, so … |
+| [CVE-2021-28683](envoy-cve-2021-28683.md) | Envoy | 2021-04-15 | high | low | Envoy crashes when a peer sends a TLS alert with an unknown code. |
+| [CVE-2022-21654](envoy-cve-2022-21654.md) | Envoy | 2022-02-22 | high | low | Envoy allows mTLS session re-use without re-validation after certificate valida… |
+| [CVE-2022-21656](envoy-cve-2022-21656.md) | Envoy | 2022-02-22 | low | low | SAN matching ignores the SAN type, so a DNS name encoded in an rfc822Name or UR… |
+| [CVE-2022-21657](envoy-cve-2022-21657.md) | Envoy | 2022-02-22 | low | low | Envoy does not restrict peer certificates to those with the serverAuth or clien… |
+| [CVE-2024-32475](envoy-cve-2024-32475.md) | Envoy | 2024-04-18 | high | low | With auto_sni on an upstream TLS cluster, a host/:authority header longer than … |
+| [CVE-2025-66220](envoy-cve-2025-66220.md) | Envoy | 2025-12-03 | medium | low | The mTLS matcher match_typed_subject_alt_names treats an OTHERNAME SAN with an … |
+| [CVE-2026-121434](froxlor-cve-2026-121434.md) | Froxlor | 2026-11-03 | medium | low | Customers could overwrite a Let's Encrypt managed certificate and key through t… |
+| [CVE-2026-100714](froxlor-cve-2026-100714.md) | Froxlor (acme.sh integration) | 2026-09-26 | critical | low | The system.letsencryptchallengepath setting was concatenated unescaped into the… |
+| [CVE-2026-10303](getssl-cve-2026-10303.md) | getssl | 2026-06-16 | high | medium | getssl used the ACME challenge token in file paths without validating it agains… |
+| [getssl-issue-314](getssl-issue-314.md) | getssl | 2017-08-05 | unknown | medium | Combined files that hold the private key and certificates were created with def… |
+| [getssl-issue-687](getssl-issue-687.md) | getssl | 2021-07-27 | unknown | medium | Uploads over ftpes:// ran curl with --insecure, so the FTP server's certificate… |
+| [GO-2021-0154](go-crypto-go-2021-0154.md) | Go crypto/tls | 2022-05-25 | unknown | low | With SessionTicketsDisabled set and client certificate authentication on, a cli… |
+| [GO-2023-1570](go-crypto-go-2023-1570.md) | Go crypto/tls | 2023-02-16 | unknown | low | Large TLS handshake records make the peer panic when it constructs its response… |
+| [GO-2025-4008](go-crypto-go-2025-4008.md) | Go crypto/tls | 2025-10-29 | unknown | low | The error from a failed ALPN negotiation contains the unescaped ALPN protocols … |
+| [GO-2026-4337](go-crypto-go-2026-4337.md) | Go crypto/tls | 2026-02-05 | critical | low | A resumed handshake can succeed although ClientCAs or RootCAs changed between t… |
+| [GO-2026-4340](go-crypto-go-2026-4340.md) | Go crypto/tls | 2026-01-28 | unknown | low | TLS 1.3 handshake messages in records that span an encryption level boundary ma… |
+| [GO-2025-4175](go-crypto-go-2025-4175.md) | Go crypto/x509 | 2025-12-02 | unknown | low | An excluded DNS subdomain constraint does not restrict a wildcard SAN in the le… |
+| [autocert-nil-hostpolicy](golang-org-autocert-nil-hostpolicy.md) | golang.org/x/crypto/acme/autocert | unknown | unknown | medium | A Manager with a nil HostPolicy requests a certificate for any SNI name a clien… |
+| [CVE-2022-30636, GO-2024-2961](golang-org-cve-2022-30636.md) | golang.org/x/crypto/acme/autocert | 2024-07-02 | high | medium | On Windows, autocert's HTTP-01 handler let a request path with backslashes read… |
+| [golang/go#71199](golang-org-golang-go-71199.md) | golang.org/x/crypto/acme/autocert | 2025-01-09 | low | medium | Manager.GetCertificate probed the cache for challenge requests before checking … |
+| [golang/go#80119](golang-org-golang-go-80119.md) | golang.org/x/crypto/acme/autocert | 2026-06-23 | low | medium | Concurrent GetCertificate calls for the same name raced on certState.locked in … |
+| [CVE-2019-12276](grandnode-cve-2019-12276.md) | GrandNode | 2019-06-05 | high | medium | GrandNode's LetsEncrypt controller returned any file named in the fileName para… |
+| [CVE-2021-39242](haproxy-cve-2021-39242.md) | HAProxy | 2021-08-17 | unknown | high | A mismatch between Host and authority is mishandled, leading to an attacker-con… |
+| [CVE-2024-49214](haproxy-cve-2024-49214.md) | HAProxy | 2024-10-14 | unknown | low | QUIC in HAProxy allows opening a 0-RTT session with a spoofed IP address, bypas… |
+| [haproxy commit 19d02b81f095](haproxy-acme-haproxy-commit-19d02b81f095.md) | HAProxy ACME | 2026-08-06 | low | medium | HAProxy wrote a newly generated ACME account key with the process umask, usuall… |
+| [CVE-2026-93416](haproxy-openmanager-cve-2026-93416.md) | HAProxy OpenManager | 2026-12-10 | medium | low | The ACME test-connection endpoint requested any directory URL an administrator … |
+| [CVE-2026-105818](hashicorp-vault-pki-acme-server-cve-2026-105818.md) | HashiCorp Vault PKI ACME server | 2026-10-07 | medium | low | Under the default directory policy Vault's ACME server issued certificates cont… |
+| [CVE-2026-114472](hmailserver-cve-2026-114472.md) | hMailServer (Progressive Robot) | 2026-10-21 | low | medium | The HTTP-01 responder on port 80 served one connection at a time, so idle conne… |
+| [hsts-absent-first-request-interception](http-strict-transport-security-hsts-absent-first-request-interception.md) | HTTP Strict Transport Security | unknown | unknown | high | A valid certificate does not protect a visitor whose first request goes over pl… |
+| [RUSTSEC-2016-0002](hyper-rustsec-2016-0002.md) | hyper | 2016-05-09 | medium | medium | hyper on Windows did not verify the hostname when making HTTPS requests (CVE-20… |
+| [GHSA-8x3q-h44v-5jrc](josepy-ghsa-8x3q-h44v-5jrc.md) | josepy (JOSE library used by certbot and the python acme library) | 2026-12-15 | high | low | JWS.verify(key) returned True for a JWS that contained no signatures. |
+| [GHSA-9vrr-mv4r-2xhg](josepy-ghsa-9vrr-mv4r-2xhg.md) | josepy (JOSE library used by certbot and the python acme library) | 2026-12-15 | high | low | Parsing an RSA JWK that includes the private exponent d reconstructs the privat… |
+| [CVE-2025-54799, GHSA-q82r-2j7m-9rv4](lego-cve-2025-54799.md) | lego (ACME library used by Traefik) | 2025-08-06 | low | medium | lego did not require HTTPS when talking to a CA as an ACME client. |
+| [CVE-2026-40611, GHSA-qqx8-2xmm-jrv8](lego-cve-2026-40611.md) | lego (ACME library used by Traefik) | 2026-04-15 | high | medium | The webroot HTTP-01 provider joined the ACME token into a file path without val… |
+| [lego-issue-56](lego-issue-56.md) | lego (xenolf/lego) | 2015-12-18 | unknown | high | GetOCSPForCert read the issuer certificate response with ioutil.ReadAll, so a n… |
+| [CVE-2026-70666, GHSA-xpmj-wjcp-6pww](lemur-cve-2026-70666.md) | Lemur (ACME client plugin) | 2026-08-18 | high | low | Lemur's ACME client followed the newNonce, newOrder, authorization and finalize… |
+| [CVE-2026-71303, GHSA-v5rc-cpwc-cfpr](lemur-cve-2026-71303.md) | Lemur (ACME client plugin) | 2026-08-18 | high | low | The ACME directory host allowlist added for CVE-2026-55166 was not applied when… |
+| [acme-revocation-authority-lets-encrypt](let-s-encrypt-acme-revocation-authority-lets-encrypt.md) | Let's Encrypt / Boulder | unknown | unknown | medium | A Let's Encrypt certificate can be revoked by the account that issued it, by an… |
+| [letsencrypt-45-day-and-authorization-reuse-2025](let-s-encrypt-letsencrypt-45-day-and-authorization-reuse-2025.md) | Let's Encrypt / Boulder | 2025-12-02 | unknown | medium | Let's Encrypt is cutting certificate lifetime from 90 to 45 days and the period… |
+| [letsencrypt-90-days-plus-one-second-2021](let-s-encrypt-letsencrypt-90-days-plus-one-second-2021.md) | Let's Encrypt / Boulder | 2021-06-09 | unknown | medium | Boulder set notAfter exactly 2160 hours after notBefore, which under RFC 5280's… |
+| [letsencrypt-caa-case-sensitive-tag-2018](let-s-encrypt-letsencrypt-caa-case-sensitive-tag-2018.md) | Let's Encrypt / Boulder | 2018-05-18 | unknown | low | Boulder matched CAA property tags case-sensitively, so a record whose tag was n… |
+| [letsencrypt-caa-misissuance-2017](let-s-encrypt-letsencrypt-caa-misissuance-2017.md) | Let's Encrypt / Boulder | 2017-09-09 | unknown | low | Let's Encrypt issued two certificates that Andrew Ayer reported as contrary to … |
+| [letsencrypt-caa-rechecking-2020](let-s-encrypt-letsencrypt-caa-rechecking-2020.md) | Let's Encrypt / Boulder | 2020-02-29 | unknown | medium | A Go loop-variable bug made Boulder recheck CAA for one name N times instead of… |
+| [letsencrypt-crl-missing-revoked-serials-2026](let-s-encrypt-letsencrypt-crl-missing-revoked-serials-2026.md) | Let's Encrypt / Boulder | 2026-06-03 | unknown | low | Stalled database replicas that reported no lag made Let's Encrypt publish CRLs … |
+| [letsencrypt-debian-weak-ec-keys-2022](let-s-encrypt-letsencrypt-debian-weak-ec-keys-2022.md) | Let's Encrypt / Boulder | 2022-09-06 | unknown | medium | Let's Encrypt issued two certificates for elliptic curve keys produced by the b… |
+| [letsencrypt-dns-persist-01-2026](let-s-encrypt-letsencrypt-dns-persist-01-2026.md) | Let's Encrypt / Boulder | 2026-02-18 | unknown | medium | dns-persist-01 replaces a per-order DNS challenge with a standing TXT record th… |
+| [letsencrypt-duplicate-serials-2023](let-s-encrypt-letsencrypt-duplicate-serials-2023.md) | Let's Encrypt / Boulder | 2023-06-15 | unknown | low | During a rolling restart, precertificates and final certificates were produced … |
+| [letsencrypt-early-crl-removal-2025](let-s-encrypt-letsencrypt-early-crl-removal-2025.md) | Let's Encrypt / Boulder | 2025-03-18 | unknown | low | A missing minus sign made Boulder apply a 24-hour lookback in the wrong directi… |
+| [letsencrypt-expiration-emails-end-2025](let-s-encrypt-letsencrypt-expiration-emails-end-2025.md) | Let's Encrypt / Boulder | 2025-01-22 | unknown | low | Let's Encrypt stopped sending certificate expiration emails on 2025-06-04, so a… |
+| [letsencrypt-google-tg-2017](let-s-encrypt-letsencrypt-google-tg-2017.md) | Let's Encrypt / Boulder | 2017-11-02 | unknown | medium | An attacker who compromised the .tg registry changed NS records and obtained a … |
+| [letsencrypt-http-01-validation-rules](let-s-encrypt-letsencrypt-http-01-validation-rules.md) | Let's Encrypt / Boulder | unknown | unknown | medium | Let's Encrypt starts HTTP-01 on port 80, follows up to 10 redirects, accepts on… |
+| [letsencrypt-invalid-idn-2025](let-s-encrypt-letsencrypt-invalid-idn-2025.md) | Let's Encrypt / Boulder | 2025-05-14 | unknown | low | Let's Encrypt issued a certificate for a punycode label that encodes U+200E LEF… |
+| [letsencrypt-key-compromise-revocation-gap-2020](let-s-encrypt-letsencrypt-key-compromise-revocation-gap-2020.md) | Let's Encrypt / Boulder | 2020-03-26 | unknown | low | Revoking a certificate for keyCompromise through the ACME API did not block the… |
+| [letsencrypt-key-reuse-revocation-dos-2021](let-s-encrypt-letsencrypt-key-reuse-revocation-dos-2021.md) | Let's Encrypt / Boulder | 2021-11-23 | unknown | medium | An account that proved control only of a certificate's hostnames could revoke i… |
+| [letsencrypt-keycompromise-blocking-2024](let-s-encrypt-letsencrypt-keycompromise-blocking-2024.md) | Let's Encrypt / Boulder | 2024-03-21 | unknown | low | A feature flag let keyCompromise revocations succeed without blocking the key o… |
+| [letsencrypt-multi-perspective-validation-2020](let-s-encrypt-letsencrypt-multi-perspective-validation-2020.md) | Let's Encrypt / Boulder | 2020-02-19 | unknown | medium | Let's Encrypt began validating from several network perspectives, so that a BGP… |
+| [letsencrypt-ocsp-cdn-wrong-response-2019](let-s-encrypt-letsencrypt-ocsp-cdn-wrong-response-2019.md) | Let's Encrypt / Boulder | 2019-08-27 | unknown | low | The CDN in front of Let's Encrypt's OCSP responders returned a valid OCSP respo… |
+| [letsencrypt-ocsp-end-2025](let-s-encrypt-letsencrypt-ocsp-end-2025.md) | Let's Encrypt / Boulder | 2024-12-05 | unknown | low | Let's Encrypt ended OCSP in 2025 and publishes revocation through CRLs, because… |
+| [letsencrypt-six-day-certificates-2025](let-s-encrypt-letsencrypt-six-day-certificates-2025.md) | Let's Encrypt / Boulder | 2025-01-16 | unknown | medium | Let's Encrypt offers six-day certificates that carry no OCSP or CRL URL, and ce… |
+| [letsencrypt-tls-alpn-01-2022](let-s-encrypt-letsencrypt-tls-alpn-01-2022.md) | Let's Encrypt / Boulder | 2022-01-25 | unknown | low | Boulder's TLS-ALPN-01 validation did not enforce TLS 1.2 and accepted an obsole… |
+| [letsencrypt-tls-alpn-01-extra-san-2022](let-s-encrypt-letsencrypt-tls-alpn-01-extra-san-2022.md) | Let's Encrypt / Boulder | 2022-01-29 | unknown | low | Boulder accepted a TLS-ALPN-01 challenge certificate that carried an extra subj… |
+| [letsencrypt-tls-sni-01-2018](let-s-encrypt-letsencrypt-tls-sni-01-2018.md) | Let's Encrypt / Boulder | 2018-01-10 | unknown | low | On hosts where many customers share one IP address and may upload certificates … |
+| [letsencrypt-tls-sni-01-end-of-life-2019](let-s-encrypt-letsencrypt-tls-sni-01-end-of-life-2019.md) | Let's Encrypt / Boulder | 2018-10-08 | unknown | low | Let's Encrypt removed TLS-SNI-01 for all accounts on 2019-03-13 after a staging… |
+| [letsencrypt-unreviewed-boulder-code-2025](let-s-encrypt-letsencrypt-unreviewed-boulder-code-2025.md) | Let's Encrypt / Boulder | 2025-06-18 | unknown | low | A Boulder release was tagged from a developer's local branch and ran in product… |
+| [letsencrypt-zombie-clients-rate-limits-2025](let-s-encrypt-letsencrypt-zombie-clients-rate-limits-2025.md) | Let's Encrypt / Boulder | 2025-01-30 | unknown | high | About half of all order attempts at Let's Encrypt came from clients that almost… |
+| [jabber-ru-mitm-2023](let-s-encrypt-jabber-ru-mitm-2023.md) | Let's Encrypt / domain validation in practice | 2023-10-20 | unknown | medium | An attacker positioned in the hosting providers' networks obtained Let's Encryp… |
+| [letsencrypt-tls-sni-01-shared-hosting-2018](let-s-encrypt-boulder-letsencrypt-tls-sni-01-shared-hosting-2018.md) | Let's Encrypt Boulder / ACME TLS-SNI-01 challenge | 2018-01-10 | unknown | low | On shared hosting where users can upload certificates for arbitrary names, an a… |
+| [GHSA-7cq8-3jwj-3pcf](linkerd-ghsa-7cq8-3jwj-3pcf.md) | Linkerd | 2026-09-28 | high | high | HTTP route hostname matching is case-sensitive at runtime, so a mixed-case Host… |
+| [lua-resty-auto-ssl-issue-64](lua-resty-auto-ssl-issue-64.md) | lua-resty-auto-ssl | 2017-05-06 | unknown | medium | When the dehydrated hook failed, nginx's error log received a shell trace that … |
+| [lua-resty-auto-ssl-pr-175](lua-resty-auto-ssl-pr-175.md) | lua-resty-auto-ssl | 2019-05-01 | unknown | low | Several shell commands were called with arguments that were not properly escape… |
+| [CVE-2026-55166](netflix-lemur-cve-2026-55166.md) | Netflix Lemur | 2026-08-18 | critical | low | Authenticated users could set an ACME authority's acme_url to any destination a… |
+| [CVE-2014-3616](nginx-cve-2014-3616.md) | nginx | 2014-12-08 | unknown | low | With a shared ssl_session_cache or ssl_session_ticket_key for several servers, … |
+| [CVE-2025-23419](nginx-cve-2025-23419.md) | nginx | 2025-02-05 | medium | low | When several server blocks share an IP address and port, session resumption can… |
+| [nginx-acme v0.4.2: state file permissions](nginx-native-acme-module-nginx-acme-v0-4-2-state-file-permissions.md) | nginx native ACME module (nginx/nginx-acme) | 2026-11-09 | unknown | medium | Before 0.4.2 nginx-acme protected only the state directory, not the state files… |
+| [CVE-2024-39935](nginx-proxy-manager-cve-2024-39935.md) | Nginx Proxy Manager | 2024-07-04 | high | low | An authenticated user with certificate permissions could inject OS commands thr… |
+| [CVE-2024-46256](nginx-proxy-manager-cve-2024-46256.md) | Nginx Proxy Manager | 2024-09-27 | critical | low | requestLetsEncryptSsl in Nginx Proxy Manager 2.11.3 allowed command injection t… |
+| [CVE-2024-46257](nginx-proxy-manager-cve-2024-46257.md) | Nginx Proxy Manager | 2024-09-27 | medium | low | requestLetsEncryptSslWithDnsChallenge in Nginx Proxy Manager 2.11.3 allowed com… |
+| [CVE-2026-40519](nginx-proxy-manager-cve-2026-40519.md) | Nginx Proxy Manager | 2026-06-08 | high | low | A stored dns_provider_credentials value was interpolated into a shell command t… |
+| [CVE-2026-50892](nginx-proxy-manager-cve-2026-50892.md) | Nginx Proxy Manager | 2026-06-15 | medium | medium | The Let's Encrypt certificate download endpoint let authenticated attackers obt… |
+| [acme-companion-issue-1035](nginx-proxy-acme-companion-issue-1035.md) | nginx-proxy/acme-companion (Docker image) | 2023-06-10 | unknown | low | The image shipped acme.sh 2.9.0, which predates the fix for the HiCA remote cod… |
+| [CVE-2026-115363, GHSA-3237-j65r-m5rp](openbao-cve-2026-115363.md) | OpenBao (ACME client for its own TLS listener) | 2026-10-01 | low | medium | The sys/config/state/sanitized endpoint returned the ACME external account bind… |
+| [CVE-2025-62513, GHSA-ghfh-fmx4-26h8](openbao-pki-acme-server-cve-2025-62513.md) | OpenBao PKI ACME server | 2025-10-22 | medium | medium | A regression left raw HTTP bodies unredacted in the audit log, which leaked ACM… |
+| [CVE-2026-104092, GHSA-x8fg-h69x-p28f](openbao-pki-acme-server-cve-2026-104092.md) | OpenBao PKI ACME server | 2026-09-23 | high | low | OpenBao's ACME server did not check the certificate's SANs against the complete… |
+| [lua-resty-auto-ssl 0.11.0: private keys in error log](openresty-lua-resty-auto-ssl-lua-resty-auto-ssl-0-11-0-private-keys-in-error-log.md) | OpenResty lua-resty-auto-ssl | 2017-06-18 | unknown | medium | Certificate private keys could be written to nginx's error log when an unexpect… |
+| [lua-resty-auto-ssl-allow-domain-true](openresty-lua-resty-auto-ssl-lua-resty-auto-ssl-allow-domain-true.md) | OpenResty lua-resty-auto-ssl | unknown | unknown | medium | An allow_domain function that returns true for every name lets bogus SNI hostna… |
+| [RUSTSEC-2016-0001](openssl-rustsec-2016-0001.md) | openssl (rust-openssl) | 2016-11-05 | high | medium | rust-openssl before 0.9.0 had certificate verification off by default and no ho… |
+| [RUSTSEC-2023-0044](openssl-rustsec-2023-0044.md) | openssl (rust-openssl) | 2023-06-20 | medium | low | X509VerifyParamRef::set_host reads past the buffer when given an empty string (… |
+| [RUSTSEC-2025-0004](openssl-rustsec-2025-0004.md) | openssl (rust-openssl) | 2025-02-02 | medium | low | ssl::select_next_proto can return a slice into the server buffer with the lifet… |
+| [RUSTSEC-2022-0014](openssl-src-rustsec-2022-0014.md) | openssl-src (OpenSSL) | 2022-03-15 | high | low | BN_mod_sqrt() can loop for ever on a non-prime modulus, reachable when parsing … |
+| [CVE-2026-123025, GHSA-g9hg-38vq-jvh9](opnsense-os-acme-client-plugin-cve-2026-123025.md) | OPNsense os-acme-client plugin | 2026-11-05 | critical | low | The Google Cloud DNS validation module interpolated account and project fields … |
+| [CVE-2019-12347](pfsense-acme-package-cve-2019-12347.md) | pfSense ACME package | 2019-05-29 | medium | low | The Name and Description fields of acme_accountkeys_edit.php stored script that… |
+| [CVE-2020-21219](pfsense-acme-package-cve-2020-21219.md) | pfSense ACME package | 2022-12-15 | medium | low | The RootFolder field of acme_certificate_edit.php allowed cross-site scripting. |
+| [CVE-2020-21487](pfsense-acme-package-cve-2020-21487.md) | pfSense ACME package | 2023-04-04 | critical | low | The RootFolder field of acme_certificates.php allowed cross-site scripting. |
+| [GHSA-78m5-6mqx-vrvm](posh-acme-ghsa-78m5-6mqx-vrvm.md) | Posh-ACME | 2026-12-19 | high | medium | Posh-ACME did not check that HTTP-01 tokens use only base64url characters, so a… |
+| [posh-acme-pr-713](posh-acme-pr-713.md) | Posh-ACME | 2026-11-14 | unknown | medium | Several code paths wrote DNS plugin credentials to the debug stream in clear te… |
+| [RUSTSEC-2025-0009](ring-rustsec-2025-0009.md) | ring | 2025-03-06 | medium | medium | Some AES functions in ring panic when overflow checking is enabled; a crafted Q… |
+| [RUSTSEC-2025-0010](ring-rustsec-2025-0010.md) | ring | 2025-03-05 | unknown | medium | ring versions before 0.17 are unmaintained. |
+| [RUSTSEC-2024-0336](rustls-rustsec-2024-0336.md) | rustls | 2024-04-19 | high | medium | ConnectionCommon::complete_io never terminates when a close_notify alert arrive… |
+| [RUSTSEC-2024-0399](rustls-rustsec-2024-0399.md) | rustls | 2024-11-22 | medium | medium | Acceptor::accept panics when the received ClientHello is fragmented (CVE-2024-1… |
+| [RUSTSEC-2025-0134](rustls-pemfile-rustsec-2025-0134.md) | rustls-pemfile | 2025-11-28 | unknown | medium | rustls-pemfile is unmaintained; its repository has been archived since August 2… |
+| [RUSTSEC-2023-0053](rustls-webpki-rustsec-2023-0053.md) | rustls-webpki | 2023-08-22 | high | low | rustls-webpki spends CPU time exponential in the number of candidate certificat… |
+| [GHSA-857q-xmph-p2v5](s2n-tls-ghsa-857q-xmph-p2v5.md) | s2n-tls | 2024-08-09 | medium | low | Calling s2n_connection_set_config() before s2n_connection_set_client_auth_type(… |
+| [GHSA-p7fh-jw2q-8j43](s2n-tls-ghsa-p7fh-jw2q-8j43.md) | s2n-tls | 2024-07-19 | high | low | Under multi-threaded use of one s2n_config, a session ticket may be encrypted s… |
+| [simp_le-pr-34](simp-le-pr-34.md) | simp_le (kuba/simp_le) | 2015-12-05 | unknown | medium | Key files written by simp_le could be world-readable. |
+| [startencrypt-domain-validation-2016](startcom-startencrypt-startencrypt-domain-validation-2016.md) | StartCom StartEncrypt (ACME-like client and CA API) | 2016-06-30 | unknown | medium | StartCom's validation let the requester choose the URL that proved control and … |
+| [CVE-2026-40097, GHSA-9qq8-cgcv-qmc9](step-ca-cve-2026-40097.md) | step-ca (smallstep certificates) | 2026-04-10 | low | low | An AK certificate with an empty Extended Key Usage sequence made step-ca index … |
+| [GHSA-7hr8-6hv6-mvhw](step-ca-ghsa-7hr8-6hv6-mvhw.md) | step-ca (smallstep certificates) | 2026-12-22 | critical | low | With TPM attestation, step-ca accepted any requested permanent identifier when … |
+| [CVE-2025-44005](step-ca-cve-2025-44005.md) | step-ca (smallstep/certificates) | 2025-12-03 | critical | low | step-ca's ACME and SCEP provisioners accepted an unexpected provisioner token w… |
+| [GHSA-cvxh-5228-pcvh](step-ca-ghsa-cvxh-5228-pcvh.md) | step-ca (smallstep/certificates) | 2026-12-23 | high | low | step-ca checked that an account owned a device-attest-01 challenge but not that… |
+| [GHSA-jp6w-hg94-2qv9](step-ca-ghsa-jp6w-hg94-2qv9.md) | step-ca (smallstep/certificates) | 2026-12-22 | medium | low | step-ca buffered the whole body of any ACME POST before checking the signature,… |
+| [GHSA-w789-wj6h-rww4](step-ca-ghsa-w789-wj6h-rww4.md) | step-ca (smallstep/certificates) | 2026-12-22 | high | low | step-ca read the whole http-01 response body without a size limit and followed … |
+| [CVE-2026-79766](termix-cve-2026-79766.md) | Termix | 2026-09-24 | critical | low | Domain and email values stored through the ACME settings API were interpolated … |
+| [RUSTSEC-2026-0009](time-rustsec-2026-0009.md) | time | 2026-02-05 | medium | medium | Parsing attacker-supplied input with the RFC 2822 format can exhaust the stack … |
+| [alpaca-cross-protocol-2021](tls-alpaca-cross-protocol-2021.md) | TLS (application layer protocol confusion) | 2021-06-09 | unknown | low | ALPACA redirects a browser's HTTPS connection to another TLS service that prese… |
+| [CVE-2024-28854, GHSA-2qph-qpvm-2qf7, RUSTSEC-2024-0341](tls-listener-cve-2024-28854.md) | tls-listener (Rust) | 2024-03-15 | high | medium | The default limit of 64 concurrent handshakes with a 10 second timeout let a cl… |
+| [RUSTSEC-2020-0019](tokio-rustls-rustsec-2020-0019.md) | tokio-rustls | 2020-05-19 | high | medium | tokio-rustls reads buffer without limit because process_new_packets is not call… |
+| [CVE-2018-15598](traefik-cve-2018-15598.md) | Traefik | 2018-08-21 | high | medium | With --api enabled and no authentication, Traefik 1.6 exposed its configuration… |
+| [CVE-2020-9321, GHSA-7h6j-2268-fhcm](traefik-cve-2020-9321.md) | Traefik | 2020-03-16 | high | medium | Traefik did not remove certificate contents from provider configuration before … |
+| [CVE-2022-23632](traefik-cve-2022-23632.md) | Traefik | 2022-02-16 | high | low | A request whose host is written as an FQDN with a trailing dot skips the router… |
+| [CVE-2022-46153](traefik-cve-2022-46153.md) | Traefik | 2022-12-08 | medium | low | A router whose TLSOption is malformed is exposed with an empty TLSOption, so mT… |
+| [CVE-2023-47124, GHSA-8g85-whqh-cr2f](traefik-cve-2023-47124.md) | Traefik | 2023-12-04 | medium | medium | The 50 second delay Traefik allowed for solving an HTTP-01 challenge could be u… |
+| [CVE-2024-39321](traefik-cve-2024-39321.md) | Traefik | 2024-07-04 | high | low | IP allow-lists can be bypassed with HTTP/3 early data requests in QUIC 0-RTT ha… |
+| [CVE-2024-52003](traefik-cve-2024-52003.md) | Traefik | 2024-11-29 | low | high | A client-supplied X-Forwarded-Prefix header makes the dashboard redirect to an … |
+| [traefik-acme-json-permissions](traefik-acme-json-permissions.md) | Traefik | unknown | unknown | medium | Traefik refuses to use acme.json, which holds its ACME account and certificates… |
+| [CVE-2024-35255, GHSA-rvj4-q8q5-8grf](traefik-cve-2024-35255.md) | Traefik (ACME DNS provider dependency) | 2024-06-20 | medium | low | Traefik shipped Azure Identity libraries affected by CVE-2024-35255, which the … |
+| [trustasia-litessl-acme-authorization-reuse-2026](trustasia-litessl-acme-authorization-reuse-2026.md) | TrustAsia LiteSSL (ACME CA) | 2026-01-21 | unknown | medium | A TrustAsia release stopped filtering stored domain validations by ACME account… |
+| [trustico-private-keys-2018](trustico-private-keys-2018.md) | Trustico / DigiCert (reseller key custody) | 2018-03-02 | unknown | medium | A reseller that had kept customers' private keys emailed about 23,000 of them t… |
+| [uacme-issue-64](uacme-issue-64.md) | uacme (uacme.sh hook script) | 2023-02-15 | unknown | medium | The example hook uacme.sh built a file path from the server-supplied token and … |
+| [CVE-2026-160447](vaultls-acme-server-cve-2026-160447.md) | VaulTLS ACME server | 2026-12-27 | medium | low | The ACME revoke-cert handler let anyone revoke another party's certificate by s… |
+| [RUSTSEC-2023-0052](webpki-rustsec-2023-0052.md) | webpki | 2023-08-22 | high | low | webpki spends CPU time exponential in the number of candidate certificates when… |
+| [win-acme-issue-2227](win-acme-issue-2227.md) | win-acme | 2022-10-17 | unknown | medium | Cached private keys in the ProgramData win-acme directory were protected only b… |
+| [CVE-2023-7046, GHSA-wp5p-62cp-gpq5](wp-encryption-cve-2023-7046.md) | WP Encryption (WordPress ACME client plugin) | 2024-04-09 | high | medium | The plugin left TLS private key files where unauthenticated visitors could retr… |
+| [CVE-2026-15786, GHSA-wm9c-p6mf-fr7c](wp-encryption-cve-2026-15786.md) | WP Encryption (WordPress ACME client plugin) | 2026-07-23 | medium | medium | An administrator could read arbitrary files through the imploded parameter. |
+| [CVE-2026-3829, GHSA-59q9-p5gj-c577](wp-encryption-cve-2026-3829.md) | WP Encryption (WordPress ACME client plugin) | 2026-05-14 | medium | low | Subscribers could reset the SSL setup state and change plugin options. |
+| [CVE-2026-108064](wp-encryption-cve-2026-108064.md) | WP Encryption (WordPress plugin) | 2026-10-14 | medium | medium | An unauthenticated request made the plugin overwrite the site's certificate pri… |
+| [zerossl-acme-revocations-2021](zerossl-acme-revocations-2021.md) | ZeroSSL (ACME CA) | 2021-06-03 | unknown | medium | ZeroSSL's ACME API degraded in early June 2021 and ZeroSSL announced that ACME-… |
+| [zerossl-web-key-generation-2021](zerossl-web-key-generation-2021.md) | ZeroSSL (Sectigo reseller) | 2021-03-19 | unknown | medium | ZeroSSL's web interface generated subscribers' private keys in the browser and … |
+| [klayswap-bgp-hijack-zerossl-2022](zerossl-klayswap-bgp-hijack-zerossl-2022.md) | ZeroSSL / domain validation in practice | 2022-03-09 | unknown | medium | Attackers hijacked the IP prefixes of a host with BGP, passed HTTP-based domain… |
+| [CVE-2026-105304, GHSA-w5fw-j7jw-8977](zoraxy-cve-2026-105304.md) | Zoraxy | 2026-11-24 | high | low | Zoraxy forwarded any request whose URI contained /.well-known/acme-challenge to… |
