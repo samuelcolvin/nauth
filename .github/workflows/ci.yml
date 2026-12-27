@@ -191,7 +191,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    timeout-minutes: 60
+    # one mutant at a time, each with a build and the tests that reach it
+    timeout-minutes: 120
 
     # Each runner builds and tests the unmutated tree, about 2 minutes, and then a share of the mutants.
     strategy:

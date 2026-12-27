@@ -39,11 +39,20 @@ use crate::store::{Store, StoreError};
 const ORDER_LEASE: i64 = 900;
 /// How long an order may take before this instance gives it up.
 const ORDER_TIMEOUT: Duration = Duration::from_secs(300);
-/// How long an instance answers challenges from the record it last read.
+/// How long an instance answers challenges from the record it last read, unless `tls.check` is shorter.
 const CHALLENGE_MEMO: Duration = Duration::from_secs(5);
+
+/// How long an instance answers challenges from the record it last read: 5 seconds, or `check` when that is
+/// shorter, since `check` is how often the record is read for everything else.
+pub fn challenge_memo(check: Duration) -> Duration {
+    CHALLENGE_MEMO.min(check)
+}
+
 /// How long the instance that orders waits after writing the challenge's answer, before it tells the authority to
-/// check: longer than [`CHALLENGE_MEMO`], so every instance has read the answer.
-const CHALLENGE_WAIT: Duration = Duration::from_secs(6);
+/// check: a second longer than [`challenge_memo`], so every instance has read the answer.
+pub fn challenge_wait(check: Duration) -> Duration {
+    challenge_memo(check) + Duration::from_secs(1)
+}
 /// How often an instance with no certificate reads the record.
 const NO_CERT_POLL: Duration = Duration::from_secs(15);
 /// The wait after the first failed order, in seconds. It doubles with each failure, up to [`BACKOFF_MAX`].
@@ -316,7 +325,7 @@ impl Acme {
             return None;
         }
         let mut memo = self.challenges.lock().await;
-        if memo.0.is_none_or(|read| read.elapsed() >= CHALLENGE_MEMO) {
+        if memo.0.is_none_or(|read| read.elapsed() >= challenge_memo(self.tls.check)) {
             match self.read().await {
                 Ok((state, _)) => memo.1 = state.challenges,
                 Err(e) => tracing::error!(error = %e, "reading the TLS state failed"),
@@ -561,9 +570,9 @@ impl Acme {
             })
             .await
             .map_err(|e| e.to_string())?;
-            // this instance answers at once; the others read the record within `CHALLENGE_MEMO`
+            // this instance answers at once; the others read the record within `challenge_memo`
             *self.challenges.lock().await = (Some(Instant::now()), answers);
-            tokio::time::sleep(CHALLENGE_WAIT).await;
+            tokio::time::sleep(challenge_wait(self.tls.check)).await;
             let mut authorizations = order.authorizations();
             while let Some(authorization) = authorizations.next().await {
                 let mut authorization = authorization.map_err(text)?;
@@ -685,6 +694,14 @@ mod tests {
         // with no certificate in memory the record is read every 15 seconds, or every check when that is shorter
         assert_eq!(next_wait(&state(Some(1500), None), false, 1000, hour), Duration::from_secs(15));
         assert_eq!(next_wait(&state(None, None), false, 1000, short), short);
+    }
+
+    #[test]
+    fn challenge_times() {
+        let secs = Duration::from_secs;
+        assert_eq!((challenge_memo(secs(3600)), challenge_wait(secs(3600))), (secs(5), secs(6)));
+        assert_eq!((challenge_memo(secs(5)), challenge_wait(secs(5))), (secs(5), secs(6)));
+        assert_eq!((challenge_memo(secs(2)), challenge_wait(secs(2))), (secs(2), secs(3)));
     }
 
     #[test]

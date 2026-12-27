@@ -1190,6 +1190,7 @@ minutes for that order before one of them starts another.
 The authority's request can reach any instance: the instance that orders writes the answer to the store, encrypted,
 and waits 6 seconds before it tells the authority to check, and an instance asked for a challenge reads the store at
 most once in 5 seconds.
+(With a `tls.check` under 5 seconds, which only a test has, the two times are `tls.check` and a second more.)
 
 Every `tls.check`, one instance asks the authority when to renew the certificate
 ([RFC 9773](https://www.rfc-editor.org/rfc/rfc9773)).

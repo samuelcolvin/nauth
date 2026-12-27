@@ -33,6 +33,9 @@ struct Ca {
     accounts: u32,
     /// per order: whether the challenge passed, and the certificate once finalized
     orders: Vec<(Option<bool>, Option<String>)>,
+    /// when the last order was made, and how long after it nauth said the challenge was ready
+    ordered: std::time::Instant,
+    ready_after: Option<Duration>,
     /// the body the last challenge request got
     challenge_body: Option<String>,
     renewal_questions: u32,
@@ -105,6 +108,8 @@ async fn acme_stub(plain: SocketAddr) -> (SocketAddr, Shared) {
         plain,
         accounts: 0,
         orders: Vec::new(),
+        ordered: std::time::Instant::now(),
+        ready_after: None,
         challenge_body: None,
         renewal_questions: 0,
         window: FUTURE,
@@ -137,6 +142,7 @@ async fn acme_stub(plain: SocketAddr) -> (SocketAddr, Shared) {
                 assert_eq!(payload(&body)["identifiers"], json!([{"type": "dns", "value": HOST}]));
                 let mut ca = ca.lock().unwrap();
                 ca.orders.push((None, None));
+                ca.ordered = std::time::Instant::now();
                 // a new certificate has a new window
                 ca.window = FUTURE;
                 let (base, n) = (base(&headers), ca.orders.len() - 1);
@@ -165,7 +171,11 @@ async fn acme_stub(plain: SocketAddr) -> (SocketAddr, Shared) {
         .route(
             "/chall/{n}",
             post(|State(ca): State<Shared>, UrlPath(n): UrlPath<usize>, headers: HeaderMap| async move {
-                let plain = ca.lock().unwrap().plain;
+                let plain = {
+                    let mut ca = ca.lock().unwrap();
+                    ca.ready_after = Some(ca.ordered.elapsed());
+                    ca.plain
+                };
                 let url = format!("http://{plain}/.well-known/acme-challenge/token_{n}");
                 let got = common::client().get(url).send().await.unwrap();
                 let (status, body) = (got.status(), got.text().await.unwrap());
@@ -326,6 +336,10 @@ async fn certificate_ordered_stored_served_and_renewed() {
     {
         let ca = ca.lock().unwrap();
         assert!(!ca.challenge_body.as_ref().unwrap().ends_with('\n'));
+        // nauth waited before it said the challenge was ready, for an instance that had yet to read the answer:
+        // `tls.check` is a second here, so the wait is two
+        let ready_after = ca.ready_after.unwrap();
+        assert!((Duration::from_secs(2)..Duration::from_secs(4)).contains(&ready_after), "{ready_after:?}");
     }
 
     // the store holds the certificate, and neither private key in the clear
@@ -430,7 +444,7 @@ async fn failed_order_is_recorded_and_not_repeated() {
     forged.challenges.insert("token_7".into(), "token_7.their-account-key-thumbprint".into());
     std::fs::write(store.join("tls/state.json"), serde_json::to_vec(&forged).unwrap()).unwrap();
     // no second order while the wait lasts, though the record is read again in that time
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(ca.lock().unwrap().orders.len(), 1);
     assert_eq!(state(&store).unwrap(), forged);
     // nauth read the forged challenge and does not answer it, because nauth did not seal it
