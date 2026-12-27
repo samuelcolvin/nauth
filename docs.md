@@ -1197,7 +1197,11 @@ Every `tls.check`, one instance asks the authority when to renew the certificate
 nauth picks a random time in the window the authority suggests and orders the next certificate then, or at once when
 the window has begun, which is how the authority has a certificate replaced early.
 A certificate is not replaced within one `tls.check` of being issued.
+nauth does not ask again before the time the authority's `Retry-After` gives, up to a day.
 If the authority gives no window, nauth orders two thirds of the way through the certificate's life.
+Before nauth stores what the authority sent, it checks that the certificate is for the key nauth made for that order,
+names the site's host and has not expired, and it keeps only the certificates, eight at most.
+nauth makes a new key for every order, and reads at most 1 MiB of any response from the authority.
 An order that fails is logged and recorded in `error` in the object, and nauth tries again after 5 minutes, then 10,
 doubling up to 6 hours.
 nauth keeps serving the certificate it has until that certificate expires.
@@ -1207,6 +1211,16 @@ authority's own time.
 A TLS handshake must finish within `limits.header_timeout`.
 nauth offers TLS 1.3 and 1.2, and HTTP/2 and HTTP/1.1.
 nauth sends no `Strict-Transport-Security` header; the application can send one.
+
+Any certificate authority will issue for the site's name to whoever answers on port 80 of its address.
+A CAA record in the site's DNS limits that to one authority and one account ([RFC 8657](https://www.rfc-editor.org/rfc/rfc8657)):
+
+```
+app.example.com.  CAA 0 issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/1234567890; validationmethods=http-01"
+```
+
+The account's URL is `account_url` in `tls/state.json`, and nauth logs it when it creates the account.
+`nauth reset-secret` deletes the account, so the record needs the new URL afterwards.
 
 ### Traces
 

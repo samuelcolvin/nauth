@@ -443,6 +443,9 @@ URL, with a link's credential if it has one, and can send the browser to another
 A certificate authority issues a certificate for the site's name to whoever answers its HTTP request on port 80 of
 the address the name resolves to.
 nauth does not publish or check CAA records, and does not watch certificate transparency logs.
+[`docs.md`](docs.md) shows the CAA record that limits issuance to nauth's account; only the owner of the DNS zone can add
+it.
+Certificate transparency logs also publish the site's host name.
 
 **Potential impact: someone who controls the site's DNS, or the route to its address, for the length of one check
 can get a certificate for the site from any authority, with or without nauth.**

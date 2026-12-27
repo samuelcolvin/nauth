@@ -58,6 +58,14 @@ const NO_CERT_POLL: Duration = Duration::from_secs(15);
 /// The wait after the first failed order, in seconds. It doubles with each failure, up to [`BACKOFF_MAX`].
 const BACKOFF_FIRST: i64 = 300;
 const BACKOFF_MAX: i64 = 6 * 3600;
+/// The most bytes nauth reads of one response from the authority.
+const RESPONSE_LIMIT: usize = 1_048_576;
+/// The most certificates nauth keeps of the chain the authority sends.
+const CHAIN_LIMIT: usize = 8;
+/// The longest `Retry-After` nauth honors when it asks for the renewal window, in seconds.
+const ASK_AGAIN_MAX: i64 = 86_400;
+/// The most characters of an authority's error that nauth keeps in the record.
+const ERROR_LIMIT: usize = 500;
 /// The context the ACME account's credentials are encrypted with.
 const ACCOUNT_CONTEXT: &str = "acme account";
 
@@ -74,6 +82,9 @@ pub struct TlsState {
     /// the directory URL of the certificate authority the account is with
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_directory: Option<String>,
+    /// the account's URL at the authority, which is not a secret: a CAA record's `accounturi` names it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert: Option<TlsCert>,
     /// while an order is open: what to answer at `/.well-known/acme-challenge/<token>`, by token
@@ -85,6 +96,9 @@ pub struct TlsState {
     /// when the certificate authority was last asked when to renew the certificate
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<i64>,
+    /// the authority is not asked again before this time, which its last answer's `Retry-After` gave
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_after: Option<i64>,
     /// the renewal window the authority suggested then, as its start and end
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<(i64, i64)>,
@@ -136,13 +150,13 @@ pub enum Step {
 
 /// The step a state calls for at `at`. A certificate is ordered when there is none for `host` that is still
 /// valid, or its renewal time has come, unless an order failed and its wait is not over. Otherwise the authority
-/// is asked once every `check` seconds.
+/// is asked once every `check` seconds, and not before the time its last `Retry-After` gave.
 pub fn next_step(state: &TlsState, host: &str, at: i64, check: i64) -> Step {
     let usable = state.cert.as_ref().is_some_and(|c| c.host == host && c.not_after > at);
     let due = state.renew_at.is_some_and(|t| t <= at);
     if !usable || due {
         if state.retry_at.is_some_and(|t| t > at) { Step::Wait } else { Step::Order }
-    } else if state.checked.is_none_or(|t| at.saturating_sub(t) >= check) {
+    } else if state.checked.is_none_or(|t| at.saturating_sub(t) >= check) && state.ask_after.is_none_or(|t| t <= at) {
         Step::Ask
     } else {
         Step::Wait
@@ -174,6 +188,73 @@ pub fn next_wait(state: &TlsState, has_cert: bool, at: i64, check: Duration) -> 
         next.map_or(check, |t| Duration::from_secs(u64::try_from(t - at).unwrap_or(0)).clamp(floor, check))
     } else {
         NO_CERT_POLL.min(check)
+    }
+}
+
+/// When the authority may next be asked for the renewal window, given the `Retry-After` of its last answer in
+/// seconds. A wait of more than a day is taken as a day, so one bad answer cannot stop the asking.
+pub fn ask_after(at: i64, retry_after: u64) -> i64 {
+    at.saturating_add(i64::try_from(retry_after).unwrap_or(ASK_AGAIN_MAX).min(ASK_AGAIN_MAX))
+}
+
+/// The first 500 characters of an error, which may be text the authority sent.
+pub fn error_text(error: &str) -> String {
+    error.chars().take(ERROR_LIMIT).collect()
+}
+
+/// Encodes certificates as PEM, 64 characters to a line.
+fn chain_pem(chain: &[CertificateDer<'_>]) -> String {
+    use base64::Engine;
+    let mut out = String::new();
+    for cert in chain {
+        out.push_str("-----BEGIN CERTIFICATE-----\n");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(cert.as_ref());
+        for line in encoded.as_bytes().chunks(64) {
+            out.push_str(&String::from_utf8_lossy(line));
+            out.push('\n');
+        }
+        out.push_str("-----END CERTIFICATE-----\n");
+    }
+    out
+}
+
+/// What nauth keeps of the chain an authority sent for an order: the certificates as PEM, and when the first one
+/// begins and stops being valid.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Issued {
+    pub chain_pem: String,
+    pub not_before: i64,
+    pub not_after: i64,
+}
+
+/// Checks what the authority sent before nauth stores it (RFC 8555 section 11.4): the first certificate must be
+/// for `key_pem`, the key nauth made for the order, must name `host`, and must not have expired. Only the
+/// `CERTIFICATE` blocks are kept, eight at most, so nothing else the authority sent reaches the store.
+pub fn check_issued(sent_pem: &str, key_pem: &str, host: &str, at: i64) -> Result<Issued, String> {
+    let chain = chain_of(sent_pem)?;
+    if chain.len() > CHAIN_LIMIT {
+        return Err(format!("the authority sent {} certificates", chain.len()));
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|e| e.to_string())?;
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).map_err(|e| e.to_string())?;
+    CertifiedKey::new(chain.clone(), signer)
+        .keys_match()
+        .map_err(|_| "the certificate is not for the key nauth made for the order".to_string())?;
+    let (_, leaf) = x509_parser::parse_x509_certificate(chain[0].as_ref()).map_err(|e| e.to_string())?;
+    let alternatives = leaf.subject_alternative_name().map_err(|e| e.to_string())?;
+    let named = alternatives.is_some_and(|san| {
+        san.value.general_names.iter().any(|name| match name {
+            x509_parser::extensions::GeneralName::DNSName(dns) => dns.eq_ignore_ascii_case(host),
+            _ => false,
+        })
+    });
+    let (not_before, not_after) = (leaf.validity().not_before.timestamp(), leaf.validity().not_after.timestamp());
+    if !named {
+        Err(format!("the certificate does not name {host}"))
+    } else if not_after <= at {
+        Err("the certificate has already expired".to_string())
+    } else {
+        Ok(Issued { chain_pem: chain_pem(&chain), not_before, not_after })
     }
 }
 
@@ -242,7 +323,10 @@ impl instant_acme::HttpClient for AcmeHttp {
             };
             let request = client.request(parts.method, &parts.uri.to_string()).headers(parts.headers).body(body);
             let sent = client.send(request, None).await.map_err(|e| other(e.into()))?;
-            Ok(BytesResponse::from(http::Response::from(sent)))
+            // the authority's answers are small; one that is not is refused before it is held in memory
+            let (parts, body) = http::Response::from(sent).into_parts();
+            let body = http_body_util::Limited::new(body, RESPONSE_LIMIT);
+            Ok(BytesResponse::from(http::Response::from_parts(parts, body)))
         })
     }
 }
@@ -252,12 +336,6 @@ fn chain_of(pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
     let chain: Vec<_> =
         CertificateDer::pem_slice_iter(pem.as_bytes()).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
     if chain.is_empty() { Err("the authority sent no certificate".into()) } else { Ok(chain) }
-}
-
-/// When a certificate begins and stops being valid, in Unix seconds.
-fn validity(cert: &CertificateDer<'_>) -> Result<(i64, i64), String> {
-    let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref()).map_err(|e| e.to_string())?;
-    Ok((parsed.validity().not_before.timestamp(), parsed.validity().not_after.timestamp()))
 }
 
 /// Orders, renews and loads the certificate of one site. One per process, shared by the TLS listener, the plain
@@ -413,15 +491,17 @@ impl Acme {
                 builder.create(&new, self.tls.directory.clone(), None).await.map_err(|e| e.to_string())?;
             let json = zeroize::Zeroizing::new(serde_json::to_vec(&credentials).map_err(|e| e.to_string())?);
             let sealed = self.secrets.encrypt(Purpose::Tls, ACCOUNT_CONTEXT, &json).map_err(|e| e.to_string())?;
-            let directory = self.tls.directory.clone();
+            let (directory, url) = (self.tls.directory.clone(), account.id().to_string());
             self.update(|s| {
                 s.account = Some(sealed.clone());
                 s.account_directory = Some(directory.clone());
+                s.account_url = Some(url.clone());
                 true
             })
             .await
             .map_err(|e| e.to_string())?;
-            tracing::info!(directory = %self.tls.directory, "created an account with the certificate authority");
+            // the URL is what a CAA record's `accounturi` names (RFC 8657)
+            tracing::info!(directory = %self.tls.directory, account = %url, "created an account with the authority");
             Ok(account)
         }
     }
@@ -445,15 +525,17 @@ impl Acme {
                 }
                 s.checked = Some(at);
                 match &window {
-                    Ok(window) => {
+                    Ok((window, retry_after)) => {
                         s.window = Some(*window);
                         s.renew_at = Some(renew_at(*window, s.renew_at, at, random, earliest));
+                        s.ask_after = Some(ask_after(at, *retry_after));
                         s.error = None;
                     }
                     Err(e) => {
                         s.window = None;
                         s.renew_at = Some(renew_without_window(cert.not_before, cert.not_after));
-                        s.error = Some(e.clone());
+                        s.ask_after = None;
+                        s.error = Some(error_text(e));
                     }
                 }
                 true
@@ -469,13 +551,15 @@ impl Acme {
         }
     }
 
-    /// The renewal window the authority suggests for a certificate (RFC 9773), as its start and end.
-    async fn window(&self, state: &TlsState, cert: &TlsCert) -> Result<(i64, i64), String> {
+    /// The renewal window the authority suggests for a certificate (RFC 9773), as its start and end, and the
+    /// `Retry-After` of the answer in seconds.
+    async fn window(&self, state: &TlsState, cert: &TlsCert) -> Result<((i64, i64), u64), String> {
         let chain = chain_of(&cert.chain_pem)?;
         let id = CertificateIdentifier::try_from(&chain[0])?;
         let account = self.account(state).await?;
-        let (info, _) = account.renewal_info(&id).await.map_err(|e| e.to_string())?;
-        Ok((info.suggested_window.start.unix_timestamp(), info.suggested_window.end.unix_timestamp()))
+        let (info, retry_after) = account.renewal_info(&id).await.map_err(|e| e.to_string())?;
+        let window = (info.suggested_window.start.unix_timestamp(), info.suggested_window.end.unix_timestamp());
+        Ok((window, retry_after.as_secs()))
     }
 
     /// Orders a certificate, if a conditional write makes this the instance that may, and writes the certificate
@@ -504,6 +588,7 @@ impl Acme {
                     *s = TlsState {
                         account: s.account.take(),
                         account_directory: s.account_directory.take(),
+                        account_url: s.account_url.take(),
                         cert: Some(cert.clone()),
                         ..TlsState::default()
                     };
@@ -518,7 +603,7 @@ impl Acme {
                     s.challenges.clear();
                     s.failures = s.failures.saturating_add(1);
                     s.retry_at = Some(at.saturating_add(backoff(s.failures)));
-                    s.error = Some(e.clone());
+                    s.error = Some(error_text(e));
                     true
                 })
                 .await
@@ -589,9 +674,8 @@ impl Acme {
             return Err(format!("the order is {status:?}, so the authority could not check {}", self.tls.host));
         }
         let key_pem = zeroize::Zeroizing::new(order.finalize().await.map_err(text)?);
-        let chain_pem = order.poll_certificate(&retry).await.map_err(text)?;
-        let chain = chain_of(&chain_pem)?;
-        let (not_before, not_after) = validity(&chain[0])?;
+        let sent = order.poll_certificate(&retry).await.map_err(text)?;
+        let Issued { chain_pem, not_before, not_after } = check_issued(&sent, &key_pem, &self.tls.host, now())?;
         let key_sealed =
             self.secrets.encrypt(Purpose::Tls, &self.tls.host, key_pem.as_bytes()).map_err(|e| e.to_string())?;
         Ok(TlsCert { host: self.tls.host.clone(), chain_pem, key_sealed, not_before, not_after, issued: now() })
@@ -640,6 +724,11 @@ mod tests {
         assert_eq!(step(&checked(Some(901))), Step::Wait);
         // a wait after a failed order does not stop the asking
         assert_eq!(step(&failed(2000, checked(None))), Step::Ask);
+        // the authority's Retry-After does, until its time comes
+        let told = |ask_after| TlsState { ask_after: Some(ask_after), ..checked(Some(900)) };
+        assert_eq!(step(&told(1001)), Step::Wait);
+        assert_eq!(step(&told(1000)), Step::Ask);
+        assert_eq!(step(&TlsState { ask_after: Some(999), ..checked(Some(901)) }), Step::Wait);
     }
 
     #[test]
@@ -694,6 +783,21 @@ mod tests {
         // with no certificate in memory the record is read every 15 seconds, or every check when that is shorter
         assert_eq!(next_wait(&state(Some(1500), None), false, 1000, hour), Duration::from_secs(15));
         assert_eq!(next_wait(&state(None, None), false, 1000, short), short);
+    }
+
+    #[test]
+    fn asking_again() {
+        assert_eq!(ask_after(1000, 0), 1000);
+        assert_eq!(ask_after(1000, 21_600), 22_600);
+        assert_eq!(ask_after(1000, 86_400), 87_400);
+        assert_eq!(ask_after(1000, 86_401), 87_400);
+        assert_eq!(ask_after(1000, u64::MAX), 87_400);
+    }
+
+    #[test]
+    fn error_texts() {
+        assert_eq!(error_text("the order is Invalid"), "the order is Invalid");
+        assert_eq!(error_text(&"é".repeat(501)), "é".repeat(500));
     }
 
     #[test]

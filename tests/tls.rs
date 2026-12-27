@@ -17,6 +17,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use nauth::acme::TlsState;
 use nauth::config::{Config, Env};
+use rustls::pki_types::pem::PemObject;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -36,8 +37,11 @@ struct Ca {
     /// when the last order was made, and how long after it nauth said the challenge was ready
     ordered: std::time::Instant,
     ready_after: Option<Duration>,
-    /// the body the last challenge request got
+    /// the body the last challenge request got, and its `X-Content-Type-Options`
     challenge_body: Option<String>,
+    challenge_sniffing: Option<String>,
+    /// bytes of padding in the directory, for an answer larger than nauth reads
+    padding: usize,
     renewal_questions: u32,
     window: (&'static str, &'static str),
 }
@@ -111,6 +115,8 @@ async fn acme_stub(plain: SocketAddr) -> (SocketAddr, Shared) {
         ordered: std::time::Instant::now(),
         ready_after: None,
         challenge_body: None,
+        challenge_sniffing: None,
+        padding: 0,
         renewal_questions: 0,
         window: FUTURE,
     }));
@@ -118,9 +124,11 @@ async fn acme_stub(plain: SocketAddr) -> (SocketAddr, Shared) {
     let app = Router::new()
         .route(
             "/directory",
-            get(|headers: HeaderMap| async move {
+            get(|State(ca): State<Shared>, headers: HeaderMap| async move {
                 let base = base(&headers);
+                let padding = ca.lock().unwrap().padding;
                 Json(json!({
+                    "padding": "x".repeat(padding),
                     "newNonce": format!("{base}/nonce"),
                     "newAccount": format!("{base}/account"),
                     "newOrder": format!("{base}/order"),
@@ -178,8 +186,10 @@ async fn acme_stub(plain: SocketAddr) -> (SocketAddr, Shared) {
                 };
                 let url = format!("http://{plain}/.well-known/acme-challenge/token_{n}");
                 let got = common::client().get(url).send().await.unwrap();
+                let sniffing = got.headers().get("x-content-type-options").map(|v| v.to_str().unwrap().to_string());
                 let (status, body) = (got.status(), got.text().await.unwrap());
                 let mut ca = ca.lock().unwrap();
+                ca.challenge_sniffing = sniffing;
                 // the key authorization: the token, a dot, and the thumbprint of the account key, with no newline
                 let thumbprint = body.strip_prefix(&format!("token_{n}.")).unwrap_or_default();
                 ca.orders[n].0 = Some(status == 200 && thumbprint.len() == 43);
@@ -221,7 +231,7 @@ async fn acme_stub(plain: SocketAddr) -> (SocketAddr, Shared) {
                 ca.renewal_questions += 1;
                 let body = json!({"suggestedWindow": {"start": ca.window.0, "end": ca.window.1}});
                 let mut r = Json(body).into_response();
-                r.headers_mut().insert("retry-after", HeaderValue::from_static("21600"));
+                r.headers_mut().insert("retry-after", HeaderValue::from_static("2"));
                 r
             }),
         )
@@ -251,6 +261,17 @@ struct Instance {
 /// * `origin` - `site.url`; `None` makes it `https://site.test` on the port this instance listens on
 /// * `plain` - `tls.redirect_listen`
 async fn start(store: &Path, acme: SocketAddr, plain: SocketAddr, origin: Option<&str>) -> (Instance, String) {
+    start_with(store, acme, plain, origin, "").await
+}
+
+/// [`start`] with `limits` as the body of the `[limits]` table.
+async fn start_with(
+    store: &Path,
+    acme: SocketAddr,
+    plain: SocketAddr,
+    origin: Option<&str>,
+    limits: &str,
+) -> (Instance, String) {
     common::log_to_test_output();
     let upstream = common::upstream().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -259,7 +280,7 @@ async fn start(store: &Path, acme: SocketAddr, plain: SocketAddr, origin: Option
     let text = format!(
         "[site]\nurl = \"{origin}\"\nlisten = \"{https}\"\naccess = [\"open:/*\"]\n\
          [upstream]\nurl = \"http://{upstream}\"\n[store]\nurl = \"file://{}\"\n\
-         [lifetimes]\ncache = \"1s\"\n\
+         [lifetimes]\ncache = \"1s\"\n[limits]\n{limits}\n\
          [tls]\nacme = true\ndirectory = \"http://{acme}/directory\"\ncontact = \"Admin@Site.Test\"\n\
          redirect_listen = \"{plain}\"\ncheck = \"1s\"\n",
         store.display()
@@ -298,15 +319,30 @@ async fn served(ca_pem: &str, addr: SocketAddr, origin: &str) -> Option<Vec<u8>>
     Some(info.peer_certificate().unwrap().to_vec())
 }
 
-/// Polls `f` every 100 ms until it gives a value, for up to 40 seconds.
+/// Polls `f` every 100 ms until it gives a value, for up to 20 seconds.
 async fn eventually<T, F: AsyncFn() -> Option<T>>(what: &str, f: F) -> T {
-    for _ in 0..400 {
+    for _ in 0..200 {
         if let Some(value) = f().await {
             return value;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("never happened: {what}");
+}
+
+/// The certificate the instance at `addr` serves once its first order is over. Panics as soon as the record says
+/// the order failed, and after ten seconds with no certificate, so a broken order fails the test quickly.
+async fn first_certificate(store: &Path, ca_pem: &str, addr: SocketAddr, origin: &str) -> Vec<u8> {
+    // an order takes two to three seconds here; ten is the limit
+    for _ in 0..100 {
+        let failed = state(store).filter(|s| s.failures > 0);
+        assert!(failed.is_none(), "the order failed: {:?}", failed.and_then(|s| s.error));
+        if let Some(der) = served(ca_pem, addr, origin).await {
+            return der;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no certificate was served: {:?}", state(store));
 }
 
 /// How many accounts and orders the authority has made.
@@ -330,12 +366,12 @@ async fn certificate_ordered_stored_served_and_renewed() {
     let (one, origin) = start(&store, acme, plain, None).await;
 
     // nauth orders a certificate and serves HTTPS with it
-    let first =
-        eventually("HTTPS with the first certificate", async || served(&ca_pem, one.https, &origin).await).await;
+    let first = first_certificate(&store, &ca_pem, one.https, &origin).await;
     assert_eq!(counts(&ca), (1, 1));
     {
         let ca = ca.lock().unwrap();
         assert!(!ca.challenge_body.as_ref().unwrap().ends_with('\n'));
+        assert_eq!(ca.challenge_sniffing.as_deref(), Some("nosniff"));
         // nauth waited before it said the challenge was ready, for an instance that had yet to read the answer:
         // `tls.check` is a second here, so the wait is two
         let ready_after = ca.ready_after.unwrap();
@@ -351,6 +387,7 @@ async fn certificate_ordered_stored_served_and_renewed() {
     assert!(cert.chain_pem.starts_with("-----BEGIN CERTIFICATE-----"));
     assert!(cert.not_before < cert.issued && cert.issued < cert.not_after);
     assert!(stored.account.is_some());
+    assert_eq!(stored.account_url.as_deref(), Some(format!("http://{acme}/account/1").as_str()));
     assert_eq!(stored.account_directory.as_deref(), Some(format!("http://{acme}/directory").as_str()));
     // an order that is over leaves no challenge and no mark
     assert!(stored.challenges.is_empty() && stored.ordering.is_none() && stored.error.is_none());
@@ -358,6 +395,10 @@ async fn certificate_ordered_stored_served_and_renewed() {
     // the authority is asked when to renew, and its window is recorded
     let asked = eventually("a renewal question", async || state(&store).filter(|s| s.checked.is_some())).await;
     let window = asked.window.unwrap();
+    // the answer's Retry-After, two seconds here, is when the authority may be asked again; nauth gets it as the
+    // time left, which is a little under two seconds
+    let again = asked.ask_after.unwrap() - asked.checked.unwrap();
+    assert!((1..=2).contains(&again), "{again}");
     assert_eq!(window, (3_786_912_000, 3_786_998_400));
     assert!((window.0..=window.1).contains(&asked.renew_at.unwrap()));
     // and again each `tls.check`, with no new order
@@ -522,4 +563,120 @@ async fn challenges_are_read_again_after_five_seconds() {
     assert_eq!(acme.challenge("token_1").await.as_deref(), Some("token_1.thumb"));
     tokio::time::advance(Duration::from_millis(100)).await;
     assert_eq!(acme.challenge("token_1").await, None);
+}
+
+/// A directory larger than nauth reads from the authority is refused, and the failure is recorded.
+#[tokio::test]
+async fn oversized_answer_from_the_authority_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let plain = free_port().await;
+    let (acme, ca) = acme_stub(plain).await;
+    // valid JSON, so only its size is wrong
+    ca.lock().unwrap().padding = 1024 * 1024;
+    let (one, _) = start(&store, acme, plain, None).await;
+    let failed = eventually("a failed order in the store", async || state(&store).filter(|s| s.failures == 1)).await;
+    assert!(failed.cert.is_none() && failed.account.is_none());
+    assert!(failed.error.unwrap().chars().count() <= 500);
+    assert_eq!(counts(&ca), (0, 0));
+    one.stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(40), one.done).await;
+}
+
+/// How long the server takes to close a connection that the client leaves alone.
+async fn closed_after<S: tokio::io::AsyncReadExt + Unpin>(mut stream: S) -> Duration {
+    let start = std::time::Instant::now();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(6), stream.read_to_end(&mut buf)).await;
+    start.elapsed()
+}
+
+/// A client that connects and sends nothing, or stops part way, is disconnected after `limits.header_timeout`: on
+/// the HTTPS listener before and after the TLS handshake, and on the plain listener.
+#[tokio::test]
+async fn silent_connections_are_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let plain = free_port().await;
+    let (acme, ca) = acme_stub(plain).await;
+    let ca_pem = ca.lock().unwrap().root_pem.clone();
+    let (one, origin) = start_with(&store, acme, plain, None, "header_timeout = \"1s\"").await;
+    first_certificate(&store, &ca_pem, one.https, &origin).await;
+
+    let limit = Duration::from_secs(4);
+
+    // no TLS handshake
+    let waited = closed_after(tokio::net::TcpStream::connect(one.https).await.unwrap()).await;
+    assert!(waited < limit, "a connection with no handshake was held for {waited:?}");
+
+    // a handshake and then nothing
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls::pki_types::CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let tcp = tokio::net::TcpStream::connect(one.https).await.unwrap();
+    let tls = connector.connect(HOST.try_into().unwrap(), tcp).await.unwrap();
+    let waited = closed_after(tls).await;
+    assert!(waited < limit, "a connection with a handshake and no request was held for {waited:?}");
+
+    // the plain listener
+    let waited = closed_after(tokio::net::TcpStream::connect(one.plain).await.unwrap()).await;
+    assert!(waited < limit, "a plain connection with no request was held for {waited:?}");
+
+    one.stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(40), one.done).await;
+}
+
+/// A certificate and its key for `names`, valid from `from` days ago for `days` days.
+fn issued(names: &[&str], from: i64, days: i64) -> (String, String) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(names.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(from);
+    params.not_after = params.not_before + time::Duration::days(days);
+    (params.self_signed(&key).unwrap().pem(), key.serialize_pem())
+}
+
+/// What the authority sends is checked before it is stored: the certificate is for the key of the order and for
+/// the site's name, and has not expired, and only the certificates are kept.
+#[test]
+fn issued_certificates_are_checked() {
+    use nauth::acme::check_issued;
+    let at = nauth::clock::now();
+    let (cert, key) = issued(&["other.test", "Site.Test"], 1, 90);
+    let (second, other_key) = issued(&[HOST], 1, 90);
+
+    let kept = check_issued(&cert, &key, HOST, at).unwrap();
+    assert_eq!(kept.chain_pem, cert.replace("\r\n", "\n"));
+    assert!(kept.not_before < at && at < kept.not_after);
+    assert_eq!(kept.not_after - kept.not_before, 90 * 86400);
+    // the rest of a chain is kept, and anything that is not a certificate is not
+    let sent = format!("junk\n{cert}{other_key}{second}trailing\n");
+    assert_eq!(check_issued(&sent, &key, HOST, at).unwrap().chain_pem, format!("{cert}{second}").replace("\r\n", "\n"));
+
+    let refused = |sent: &str, key: &str, host: &str, at: i64, why: &str| {
+        let e = check_issued(sent, key, host, at).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(&cert, &other_key, HOST, at, "not for the key");
+    refused(&format!("{second}{cert}"), &key, HOST, at, "not for the key");
+    refused(&cert, &key, "elsewhere.test", at, "does not name elsewhere.test");
+    refused(&cert, &key, "test", at, "does not name test");
+    refused(&cert, &key, HOST, kept.not_after, "expired");
+    assert!(check_issued(&cert, &key, HOST, kept.not_after - 1).is_ok());
+    refused("", &key, HOST, at, "no certificate");
+    refused(&key, &key, HOST, at, "no certificate");
+    refused(&cert, "", HOST, at, "");
+    // eight certificates at most
+    assert!(check_issued(&format!("{cert}{}", second.repeat(7)), &key, HOST, at).is_ok());
+    refused(&format!("{cert}{}", second.repeat(8)), &key, HOST, at, "9 certificates");
 }

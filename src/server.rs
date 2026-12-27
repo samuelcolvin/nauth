@@ -584,6 +584,8 @@ async fn plain_request<B>(app: &App, acme: &crate::acme::Acme, req: Request<B>, 
                 let mut r = Response::new(Body::from(answer));
                 r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
                 r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                // never a page: a browser sent to this URL must not render the answer
+                r.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
                 r
             }
             None => plain(StatusCode::NOT_FOUND, "not found"),
