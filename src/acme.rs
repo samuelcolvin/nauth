@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -26,6 +26,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::clock::{now, secs};
@@ -51,10 +52,8 @@ const BACKOFF_MAX: i64 = 6 * 3600;
 /// The context the ACME account's credentials are encrypted with.
 const ACCOUNT_CONTEXT: &str = "acme account";
 
-/// The context a challenge's answer is encrypted with.
-fn challenge_context(token: &str) -> String {
-    format!("acme challenge:{token}")
-}
+/// The context a challenge's answer is encrypted with. The answer itself begins with the challenge's token.
+pub const CHALLENGE_CONTEXT: &str = "acme challenge";
 
 /// `tls/state.json`: the HTTPS certificate and everything nauth knows about getting the next one. One record, so
 /// that instances agree on it through conditional writes. Only `tls.acme` makes it.
@@ -155,6 +154,18 @@ pub fn renew_at(window: (i64, i64), chosen: Option<i64>, at: i64, random: u64, e
         }
     };
     wanted.max(earliest)
+}
+
+/// How long [`Acme::check`] waits before it runs again: `check`, or less when the renewal or the end of a wait
+/// after a failed order comes sooner, but at least a minute. With no certificate in memory, 15 seconds.
+pub fn next_wait(state: &TlsState, has_cert: bool, at: i64, check: Duration) -> Duration {
+    if has_cert {
+        let next = [state.renew_at, state.retry_at].into_iter().flatten().filter(|t| *t > at).min();
+        let floor = Duration::from_mins(1).min(check);
+        next.map_or(check, |t| Duration::from_secs(u64::try_from(t - at).unwrap_or(0)).clamp(floor, check))
+    } else {
+        NO_CERT_POLL.min(check)
+    }
 }
 
 /// When to renew a certificate the authority suggested no window for: two thirds through its life.
@@ -294,17 +305,7 @@ impl Acme {
             state = self.order(state).await;
             self.load(&state);
         }
-        let at = now();
-        if self.resolver.issued().is_none() {
-            NO_CERT_POLL.min(self.tls.check)
-        } else {
-            // sooner than `tls.check` when the renewal, or the end of a wait after a failure, comes first
-            let next = [state.renew_at, state.retry_at].into_iter().flatten().filter(|t| *t > at).min();
-            let floor = Duration::from_secs(60).min(self.tls.check);
-            next.map_or(self.tls.check, |t| {
-                Duration::from_secs(u64::try_from(t - at).unwrap_or(0)).clamp(floor, self.tls.check)
-            })
-        }
+        next_wait(&state, self.resolver.issued().is_some(), now(), self.tls.check)
     }
 
     /// The answer to the authority's `http-01` request for `token`, from the record as read at most
@@ -322,7 +323,7 @@ impl Acme {
             }
             memo.0 = Some(Instant::now());
         }
-        let answer = self.secrets.decrypt(Purpose::Tls, &challenge_context(token), memo.1.get(token)?).ok()?;
+        let answer = self.secrets.decrypt(Purpose::Tls, CHALLENGE_CONTEXT, memo.1.get(token)?).ok()?;
         String::from_utf8(answer.to_vec()).ok()
     }
 
@@ -549,11 +550,7 @@ impl Acme {
             }
             let sealed = self
                 .secrets
-                .encrypt(
-                    Purpose::Tls,
-                    &challenge_context(&challenge.token),
-                    challenge.key_authorization().as_str().as_bytes(),
-                )
+                .encrypt(Purpose::Tls, CHALLENGE_CONTEXT, challenge.key_authorization().as_str().as_bytes())
                 .map_err(|e| e.to_string())?;
             answers.insert(challenge.token.clone(), sealed);
         }
@@ -660,6 +657,34 @@ mod tests {
         assert_eq!(renew_at((100, 50), None, 99, 12345, 0), 100);
         assert_eq!(renew_without_window(1000, 1900), 1600);
         assert_eq!(renew_without_window(0, 90 * 86400), 60 * 86400);
+    }
+
+    #[test]
+    fn waits() {
+        let hour = Duration::from_hours(1);
+        let state = |renew_at, retry_at| TlsState { renew_at, retry_at, ..TlsState::default() };
+        let wait = |renew_at, retry_at| next_wait(&state(renew_at, retry_at), true, 1000, hour).as_secs();
+        // nothing ahead, or nothing ahead that is still to come
+        assert_eq!(wait(None, None), 3600);
+        assert_eq!(wait(Some(1000), Some(999)), 3600);
+        // the sooner of the two times, when it is less than a check away and more than a minute
+        assert_eq!(wait(Some(1500), None), 500);
+        assert_eq!(wait(None, Some(1500)), 500);
+        assert_eq!(wait(Some(1500), Some(1400)), 400);
+        assert_eq!(wait(Some(1400), Some(1500)), 400);
+        assert_eq!(wait(Some(999), Some(1500)), 500);
+        assert_eq!(wait(Some(1001), None), 60);
+        assert_eq!(wait(Some(1060), None), 60);
+        assert_eq!(wait(Some(1061), None), 61);
+        assert_eq!(wait(Some(4600), None), 3600);
+        assert_eq!(wait(Some(9000), None), 3600);
+        // a check shorter than a minute is its own floor
+        let short = Duration::from_secs(10);
+        assert_eq!(next_wait(&state(Some(1001), None), true, 1000, short), short);
+        assert_eq!(next_wait(&state(Some(1005), None), true, 1000, short), short);
+        // with no certificate in memory the record is read every 15 seconds, or every check when that is shorter
+        assert_eq!(next_wait(&state(Some(1500), None), false, 1000, hour), Duration::from_secs(15));
+        assert_eq!(next_wait(&state(None, None), false, 1000, short), short);
     }
 
     #[test]

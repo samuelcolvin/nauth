@@ -402,3 +402,110 @@ async fn certificate_ordered_stored_served_and_renewed() {
         let _ = tokio::time::timeout(Duration::from_secs(40), instance.done).await;
     }
 }
+
+#[tokio::test]
+async fn failed_order_is_recorded_and_not_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    // the authority's request goes to a port where nothing answers the challenge as nauth would
+    let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wrong = elsewhere.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(elsewhere, Router::new()).await.unwrap() });
+    let (acme, ca) = acme_stub(wrong).await;
+    let ca_pem = ca.lock().unwrap().root_pem.clone();
+    let (one, origin) = start(&store, acme, free_port().await, None).await;
+
+    let failed = eventually("a failed order in the store", async || state(&store).filter(|s| s.failures == 1)).await;
+    assert!(failed.cert.is_none() && failed.challenges.is_empty() && failed.ordering.is_none());
+    assert!(failed.error.unwrap().contains("Invalid"));
+    let wait = failed.retry_at.unwrap() - nauth::clock::now();
+    assert!((290..=300).contains(&wait), "{wait}");
+    // with no certificate the handshake fails, and the plain listener still redirects
+    assert!(served(&ca_pem, one.https, &origin).await.is_none());
+    let r = common::client().get(format!("http://{}/x", one.plain)).send().await.unwrap();
+    assert_eq!(r.status(), 308);
+    // someone who can write to the store adds a challenge of their own, in the clear
+    let mut forged = state(&store).unwrap();
+    forged.challenges.insert("token_7".into(), "token_7.their-account-key-thumbprint".into());
+    std::fs::write(store.join("tls/state.json"), serde_json::to_vec(&forged).unwrap()).unwrap();
+    // no second order while the wait lasts, though the record is read again in that time
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(ca.lock().unwrap().orders.len(), 1);
+    assert_eq!(state(&store).unwrap(), forged);
+    // nauth read the forged challenge and does not answer it, because nauth did not seal it
+    let url = format!("http://{}/.well-known/acme-challenge/token_7", one.plain);
+    assert_eq!(common::client().get(url).send().await.unwrap().status(), 404);
+
+    one.stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(40), one.done).await;
+}
+
+/// An [`nauth::acme::Acme`] on a memory store, with an authority that is never asked.
+fn acme_on(store: &nauth::store::Store) -> (nauth::acme::Acme, Arc<nauth::crypto::Secrets>) {
+    let tls = nauth::config::Tls {
+        host: HOST.into(),
+        directory: "http://127.0.0.1:9/directory".into(),
+        contact: None,
+        redirect_listen: ([127, 0, 0, 1], 80).into(),
+        check: Duration::from_hours(1),
+    };
+    let secrets = Arc::new(nauth::crypto::Secrets::new(common::SECRET).unwrap());
+    let http = nauth::outbound::Http::new(nauth::tls::http_client().unwrap(), false);
+    (nauth::acme::Acme::new(tls, store.clone(), secrets.clone(), http), secrets)
+}
+
+/// A check loads the certificate of the record into memory, and says which certificate that is.
+#[tokio::test]
+async fn check_loads_the_stored_certificate() {
+    let store = nauth::store::Store::memory();
+    let (acme, secrets) = acme_on(&store);
+    assert_eq!(acme.resolver().issued(), None);
+
+    let key = rcgen::KeyPair::generate().unwrap();
+    let chain_pem = rcgen::CertificateParams::new(vec![HOST.to_string()]).unwrap().self_signed(&key).unwrap().pem();
+    let key_sealed = secrets.encrypt(nauth::crypto::Purpose::Tls, HOST, key.serialize_pem().as_bytes()).unwrap();
+    let at = nauth::clock::now();
+    let cert = nauth::acme::TlsCert {
+        host: HOST.into(),
+        chain_pem,
+        key_sealed,
+        not_before: at - 60,
+        not_after: at + 86400,
+        issued: at - 30,
+    };
+    // asked a moment ago and not due, so the check has nothing to send the authority
+    let stored = TlsState { cert: Some(cert), checked: Some(at), renew_at: Some(at + 600), ..TlsState::default() };
+    store.create(TlsState::PATH, &stored).await.unwrap();
+    let wait = acme.check().await;
+    assert_eq!(acme.resolver().issued(), Some(at - 30));
+    assert!((Duration::from_secs(590)..=Duration::from_secs(600)).contains(&wait), "{wait:?}");
+    assert_eq!(store.get_fresh::<TlsState>(TlsState::PATH).await.unwrap().unwrap().0, stored);
+}
+
+/// An instance answers challenges from the record as it read it up to 5 seconds ago, so the store is read at most
+/// once in that time however many requests come.
+#[tokio::test(start_paused = true)]
+async fn challenges_are_read_again_after_five_seconds() {
+    let store = nauth::store::Store::memory();
+    let (acme, secrets) = acme_on(&store);
+    assert_eq!(acme.challenge("token_1").await, None);
+
+    let sealed =
+        secrets.encrypt(nauth::crypto::Purpose::Tls, nauth::acme::CHALLENGE_CONTEXT, b"token_1.thumb").unwrap();
+    let state = TlsState { challenges: BTreeMap::from([("token_1".to_string(), sealed)]), ..TlsState::default() };
+    store.create(TlsState::PATH, &state).await.unwrap();
+    tokio::time::advance(Duration::from_millis(4900)).await;
+    assert_eq!(acme.challenge("token_1").await, None);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert_eq!(acme.challenge("token_1").await.as_deref(), Some("token_1.thumb"));
+    assert_eq!(acme.challenge("token_2").await, None);
+
+    // and a record that no longer has the challenge stops the answer after the same time
+    let (_, version) = store.get_fresh::<TlsState>(TlsState::PATH).await.unwrap().unwrap();
+    store.update(TlsState::PATH, &TlsState::default(), version).await.unwrap();
+    tokio::time::advance(Duration::from_millis(4900)).await;
+    assert_eq!(acme.challenge("token_1").await.as_deref(), Some("token_1.thumb"));
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert_eq!(acme.challenge("token_1").await, None);
+}
