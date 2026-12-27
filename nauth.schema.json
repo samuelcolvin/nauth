@@ -785,6 +785,35 @@
       },
       "type": "object"
     },
+    "tls": {
+      "additionalProperties": false,
+      "description": "HTTPS served by nauth itself. Leave the table out when a load balancer in front of nauth terminates TLS.",
+      "properties": {
+        "acme": {
+          "default": false,
+          "description": "Serve HTTPS on `site.listen` with a certificate from an ACME certificate authority, which means agreeing to its\nterms of service. It needs an https `site.url` with a DNS name, and port 80 of that name must reach\n`redirect_listen`.",
+          "type": "boolean"
+        },
+        "check": {
+          "description": "How often nauth asks the authority when to renew, and reads the certificate from the store. Default: `6h`.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        },
+        "contact": {
+          "description": "The email address that the certificate authority may write to about the certificate.",
+          "type": "string"
+        },
+        "directory": {
+          "description": "The ACME directory of the certificate authority. Default: `https://acme-v02.api.letsencrypt.org/directory`.",
+          "type": "string"
+        },
+        "redirect_listen": {
+          "description": "The address for plain HTTP, where nauth answers the authority's challenge and redirects the rest to `site.url`.\nDefault: port 80 on the address of `site.listen`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "upstream": {
       "additionalProperties": false,
       "description": "The application that nauth forwards requests to. Leave the table out to give it on the command line, as in\n`nauth serve -- uv run server.py`.",

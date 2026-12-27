@@ -187,6 +187,9 @@ struct FileConfig {
     /// Limits on requests, connections and client registrations.
     #[serde(default)]
     limits: LimitsFile,
+    /// HTTPS served by nauth itself. Leave the table out when a load balancer in front of nauth terminates TLS.
+    #[serde(default)]
+    tls: TlsFile,
     /// The paths of nauth's own endpoints.
     #[serde(default)]
     paths: PathsFile,
@@ -220,6 +223,90 @@ struct SiteFile {
     /// the application: a browser gets a page with `pages.unauthorized_message`, and people sign in only to allow an
     /// OAuth app or to accept an invitation. Default: true.
     login_page: Option<bool>,
+}
+
+/// `[tls]`: nauth serves HTTPS itself, with a certificate it gets from an ACME certificate authority.
+#[derive(Debug, Deserialize, Default)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct TlsFile {
+    /// Serve HTTPS on `site.listen` with a certificate from an ACME certificate authority, which means agreeing to its
+    /// terms of service. It needs an https `site.url` with a DNS name, and port 80 of that name must reach
+    /// `redirect_listen`.
+    #[serde(default)]
+    acme: bool,
+    /// The ACME directory of the certificate authority. Default: `https://acme-v02.api.letsencrypt.org/directory`.
+    directory: Option<String>,
+    /// The email address that the certificate authority may write to about the certificate.
+    contact: Option<String>,
+    /// The address for plain HTTP, where nauth answers the authority's challenge and redirects the rest to `site.url`.
+    /// Default: port 80 on the address of `site.listen`.
+    redirect_listen: Option<String>,
+    /// How often nauth asks the authority when to renew, and reads the certificate from the store. Default: `6h`.
+    check: Option<Span>,
+}
+
+/// The directory of Let's Encrypt, the certificate authority nauth uses unless `tls.directory` names another.
+pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
+
+/// `[tls]` with `acme = true`: how nauth gets the certificate it serves HTTPS with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tls {
+    /// the name the certificate is for: the host of `site.url`, without a port
+    pub host: String,
+    /// the ACME directory URL of the certificate authority
+    pub directory: String,
+    /// the address the certificate authority may write to about the certificate
+    pub contact: Option<String>,
+    /// the plain HTTP listener, which answers the authority's challenge and redirects everything else to HTTPS
+    pub redirect_listen: SocketAddr,
+    /// how often nauth asks the authority when to renew
+    pub check: Duration,
+}
+
+/// Checks `[tls]` against the site and the address nauth listens on. `None` when `tls.acme` is off.
+fn resolve_tls(file: TlsFile, site: &Site, listen: SocketAddr) -> Result<Option<Tls>, ConfigError> {
+    let others = file.directory.is_some() || file.contact.is_some() || file.redirect_listen.is_some();
+    if !file.acme {
+        return if others || file.check.is_some() {
+            Err(invalid("tls: directory, contact, redirect_listen and check need acme = true"))
+        } else {
+            Ok(None)
+        };
+    }
+    if !site.https {
+        return Err(invalid("tls.acme needs site.url to be https"));
+    }
+    // a certificate authority issues for a public DNS name, and checks it over HTTP on port 80
+    let site_url = Url::parse(&site.origin).map_err(|e| invalid(format!("site.url: {e}")))?;
+    let host = match site_url.host() {
+        Some(url::Host::Domain(name)) if name.contains('.') && !name.ends_with('.') => name.to_ascii_lowercase(),
+        _ => return Err(invalid("tls.acme needs site.url to have a DNS name, not an address or a single label")),
+    };
+    let directory = file.directory.unwrap_or_else(|| LETS_ENCRYPT.to_string());
+    let d = Url::parse(&directory).map_err(|e| invalid(format!("tls.directory {directory:?}: {e}")))?;
+    let loopback = match d.host() {
+        Some(url::Host::Domain(name)) => name == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if d.scheme() != "https" && !(d.scheme() == "http" && loopback) {
+        return Err(invalid("tls.directory must be https, or http on loopback"));
+    }
+    let contact = match file.contact {
+        Some(c) => Some(crate::gateway::manage::normalize_email(&c).map_err(|e| invalid(format!("tls.contact: {e}")))?),
+        None => None,
+    };
+    let redirect_listen = match file.redirect_listen {
+        Some(l) => l.parse().map_err(|e| invalid(format!("tls.redirect_listen {l:?}: {e}")))?,
+        None => SocketAddr::new(listen.ip(), 80),
+    };
+    if redirect_listen == listen {
+        return Err(invalid("tls.redirect_listen must not be the address nauth serves HTTPS on"));
+    }
+    let check = file.check.map_or(Duration::from_hours(6), |s| s.0);
+    Ok(Some(Tls { host, directory, contact, redirect_listen, check }))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1099,7 +1186,7 @@ pub(crate) fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 60] = [
+const ORDER: [&str; 65] = [
     "env_file",
     "secret",
     "site.url",
@@ -1160,6 +1247,11 @@ const ORDER: [&str; 60] = [
     "limits.concurrency",
     "limits.registered_clients",
     "paths.prefix",
+    "tls.acme",
+    "tls.directory",
+    "tls.contact",
+    "tls.redirect_listen",
+    "tls.check",
 ];
 
 /// The settings that a configuration sets, read from its text without validating it: what `serve` and `check`
@@ -1520,6 +1612,8 @@ pub struct Config {
     pub pages: Pages,
     pub limits: Limits,
     pub paths: Paths,
+    /// `[tls]` with `acme = true`: nauth serves HTTPS on `listen`. `None` when it serves plain HTTP.
+    pub tls: Option<Tls>,
     /// `--env-file`, or `env_file` as the file gives it: the file that variables were also read from
     pub env_file: Option<PathBuf>,
     /// `NAUTH_SECRET`; checked when the config is loaded for anything that touches the store
@@ -1879,6 +1973,8 @@ impl Config {
             registered_clients: lf.registered_clients,
         };
 
+        let tls = resolve_tls(file.tls, &site, listen)?;
+
         let secret = match (env.get("NAUTH_SECRET"), file.secret) {
             (Some(v), _) => Some(zeroize::Zeroizing::new(v.to_string())),
             (None, Some(h)) if !h.0.is_empty() => {
@@ -1964,6 +2060,7 @@ impl Config {
             pages,
             limits,
             paths,
+            tls,
             secret,
             file_secrets,
             given,
@@ -2085,6 +2182,13 @@ impl Config {
         add("limits.concurrency", m.concurrency.to_string());
         add("limits.registered_clients", m.registered_clients.to_string());
         add("paths.prefix", self.paths.prefix.clone());
+        add("tls.acme", self.tls.is_some().to_string());
+        if let Some(tls) = &self.tls {
+            add("tls.directory", tls.directory.clone());
+            add("tls.contact", tls.contact.clone().unwrap_or_else(|| NOT_SET.to_string()));
+            add("tls.redirect_listen", tls.redirect_listen.to_string());
+            add("tls.check", span_text(tls.check));
+        }
         // a secret the file supplied is listed above under its name in the file, and not here
         if !in_file("secret") {
             add("env.NAUTH_SECRET", masked(self.secret.is_some()));
@@ -3655,5 +3759,89 @@ url = "memory://"
         let text = MIN.replace("memory://", "file://data");
         let c = Config::parse(&text, Path::new("/srv/app/nauth.toml"), &Env::default()).unwrap();
         assert_eq!(c.store_url, "file:///srv/app/data");
+    }
+
+    #[test]
+    fn tls_settings() {
+        let parse = |site: &str, tls: &str| {
+            let text = format!("{}\n[tls]\n{tls}\n", MIN.replace("https://app.example.com", site));
+            Config::parse(&text, Path::new("nauth.toml"), &Env::default())
+        };
+        let site = "https://app.example.com";
+        // off unless asked for
+        assert_eq!(parse(site, "").unwrap().tls, None);
+        assert_eq!(parse(site, "acme = false").unwrap().tls, None);
+        let setup = |c: &Config| c.setup().into_iter().filter(|s| s.name.starts_with("tls.")).collect::<Vec<_>>();
+        let off = setup(&parse(site, "").unwrap());
+        assert_eq!(off.len(), 1);
+        assert_eq!((off[0].name.as_str(), off[0].value.as_str(), off[0].set), ("tls.acme", "false", false));
+
+        let defaults = parse(site, "acme = true").unwrap();
+        let want = Tls {
+            host: "app.example.com".into(),
+            directory: "https://acme-v02.api.letsencrypt.org/directory".into(),
+            contact: None,
+            redirect_listen: ([0, 0, 0, 0], 80).into(),
+            check: Duration::from_hours(6),
+        };
+        assert_eq!(defaults.tls, Some(want));
+        let listed: Vec<(String, String, bool)> =
+            setup(&defaults).into_iter().map(|s| (s.name, s.value, s.set)).collect();
+        let row = |name: &str, value: &str, set: bool| (name.to_string(), value.to_string(), set);
+        assert_eq!(
+            listed,
+            [
+                row("tls.acme", "true", true),
+                row("tls.directory", "https://acme-v02.api.letsencrypt.org/directory", false),
+                row("tls.contact", NOT_SET, false),
+                row("tls.redirect_listen", "0.0.0.0:80", false),
+                row("tls.check", "6h", false),
+            ]
+        );
+
+        let all = "acme = true\ndirectory = \"https://acme-staging-v02.api.letsencrypt.org/directory\"\n\
+                   contact = \" Ops@Example.com\"\nredirect_listen = \"127.0.0.1:8081\"\ncheck = \"1h\"";
+        let want = Tls {
+            host: "app.example.com".into(),
+            directory: "https://acme-staging-v02.api.letsencrypt.org/directory".into(),
+            contact: Some("ops@example.com".into()),
+            redirect_listen: ([127, 0, 0, 1], 8081).into(),
+            check: Duration::from_secs(3600),
+        };
+        assert_eq!(parse("https://App.Example.com:8443", all).unwrap().tls, Some(want));
+        // the plain listener is on the address nauth listens on, unless set
+        let local = MIN.replace("[upstream]", "listen = \"127.0.0.1:8443\"\n[upstream]") + "[tls]\nacme = true\n";
+        let config = Config::parse(&local, Path::new("nauth.toml"), &Env::default()).unwrap();
+        assert_eq!(config.tls.unwrap().redirect_listen, SocketAddr::from(([127, 0, 0, 1], 80)));
+        // a test authority on loopback may be plain HTTP
+        for directory in ["http://127.0.0.1:14000/dir", "http://localhost:14000/dir", "http://[::1]:14000/dir"] {
+            let tls = parse(site, &format!("acme = true\ndirectory = \"{directory}\"")).unwrap().tls.unwrap();
+            assert_eq!(tls.directory, directory);
+        }
+
+        let refused = |site: &str, tls: &str, why: &str| {
+            let e = parse(site, tls).err().unwrap_or_else(|| panic!("{site} {tls:?} is accepted")).to_string();
+            assert!(e.contains(why), "{site} {tls:?}: {e}");
+        };
+        // the other settings mean nothing without acme
+        for other in ["directory = \"https://ca.example/dir\"", "contact = \"a@b.example\"", "check = \"1h\""] {
+            refused(site, other, "need acme = true");
+            refused(site, &format!("acme = false\n{other}"), "need acme = true");
+        }
+        refused(site, "redirect_listen = \"0.0.0.0:80\"", "need acme = true");
+        // an authority issues for a DNS name, served over HTTPS
+        refused("http://app.example.com", "acme = true", "site.url to be https");
+        for no_name in ["https://127.0.0.1", "https://[::1]", "https://localhost", "https://intranet:8443"] {
+            refused(no_name, "acme = true", "DNS name");
+        }
+        for directory in ["http://ca.example/dir", "http://127.0.0.1.example/dir", "ftp://127.0.0.1/dir"] {
+            refused(site, &format!("acme = true\ndirectory = \"{directory}\""), "tls.directory must be https");
+        }
+        refused(site, "acme = true\ndirectory = \"directory\"", "tls.directory");
+        refused(site, "acme = true\ncontact = \"nobody\"", "tls.contact");
+        refused(site, "acme = true\nredirect_listen = \"localhost\"", "tls.redirect_listen");
+        refused(site, "acme = true\nredirect_listen = \"0.0.0.0:8080\"", "must not be the address");
+        refused(site, "acme = true\ncheck = \"0s\"", "more than zero");
+        refused(site, "acme = true\nkey = \"key.pem\"", "unknown field");
     }
 }

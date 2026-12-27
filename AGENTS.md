@@ -68,6 +68,9 @@ Risks to consider in every change:
 - a single-use code or refresh token used twice, including by two instances at once
 - a response that tells a caller why a credential was refused
 - a request that holds a concurrency permit or memory without limit
+- the plain HTTP listener of `tls.acme` doing more than answer an ACME challenge, serve the JWKS to loopback and
+  redirect: it must never forward a request or read a credential
+- the HTTPS private key or the ACME account key leaving nauth unencrypted, in the store or in a log
 
 Rules the code already follows, which a change must not weaken:
 
@@ -152,6 +155,15 @@ would take as many requests or has just failed.
 So a record nauth reads for each request must be read through `Store::get`, `get_versioned` or `get_holding`.
 `User::revocations` ends all of a user's grants in one write: a grant works only while its number is the user's.
 `sweep` runs once a day on one instance, and nothing may depend on it having run.
+
+With `tls.acme`, `server::accept` does a TLS handshake on each connection with the certificate that `acme::Resolver`
+holds, and `server::serve_plain` listens on `tls.redirect_listen`.
+`acme::Acme` orders and renews the certificate through `instant-acme`, which sends its requests with
+`outbound::Http`.
+Everything `acme::Acme` knows is one record, `tls/state.json` (`acme::TlsState`), and an instance orders only after a
+conditional write of that record.
+The decisions are pure functions (`acme::next_step`, `acme::renew_at`, `acme::claim_order`), which the unit tests
+cover; `tests/tls.rs` runs nauth against a stub ACME server.
 
 Every credential has the form `nauth_<kind>_<id><secret>` (`keys`), in letters and digits.
 The secret is the last 43, and the key's own id the 32 before it.

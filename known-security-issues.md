@@ -40,6 +40,8 @@ An idle HTTP/1 connection is closed after `limits.header_timeout`, but an idle H
 answers pings stays open, and an open WebSocket has no idle timeout.
 WebSockets are passed on only with `upstream.websockets`, and open ones count against `limits.concurrency`.
 nauth also has no rate limits on any endpoint.
+With `tls.acme` there is no load balancer in front of nauth: a connection that never finishes its TLS handshake is
+closed after `limits.header_timeout`, and the plain HTTP listener has the same absence of connection limits.
 [`docs.md`](docs.md) says to put connection and rate limits in the load balancer or CDN.
 
 **Potential impact: exposed without a load balancer, nauth can be made to run out of file descriptors or memory, or
@@ -409,3 +411,38 @@ It can read nauth's environment from the operating system and use whatever the m
 
 **Potential impact: an application that an attacker controls can obtain `NAUTH_SECRET` and the object store
 credentials.**
+
+## The store holds the HTTPS private key
+
+With `tls.acme`, `tls/state.json` in the store holds the certificate's private key and the key of nauth's account
+with the certificate authority, each encrypted with AES-256-GCM under a key derived from `NAUTH_SECRET`.
+Every instance needs the private key, so it cannot stay on one machine.
+The rest of the object is not authenticated.
+Someone who can write to the store can delete the object, or change the certificate or the times in it, so that
+nauth serves no usable certificate, or orders certificates until the authority's rate limit refuses the site's name.
+They cannot have nauth answer an ACME challenge of their own, because nauth answers only what it encrypted.
+
+**Potential impact: someone with the store's contents and `NAUTH_SECRET` can impersonate the site to anyone whose
+traffic they can intercept, until the certificate expires or is revoked. Someone who can write to the store can take
+HTTPS down.**
+
+## A request over plain HTTP is redirected after it was sent in the clear
+
+With `tls.acme`, the plain HTTP listener answers with a redirect to the HTTPS site.
+The request has already crossed the network by then, with its path and query, which hold the credential when the
+URL is a temporary link (`?auth=`).
+nauth sends no `Strict-Transport-Security` header, so a browser makes the plain request again the next time it is
+given an `http://` URL, and someone on the network path can answer it in nauth's place.
+The session cookie is not sent over plain HTTP.
+
+**Potential impact: someone on the network path of a person who follows an `http://` URL of the site reads the
+URL, with a link's credential if it has one, and can send the browser to another site.**
+
+## The certificate authority decides who holds the site's name
+
+A certificate authority issues a certificate for the site's name to whoever answers its HTTP request on port 80 of
+the address the name resolves to.
+nauth does not publish or check CAA records, and does not watch certificate transparency logs.
+
+**Potential impact: someone who controls the site's DNS, or the route to its address, for the length of one check
+can get a certificate for the site from any authority, with or without nauth.**

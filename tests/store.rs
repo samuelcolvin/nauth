@@ -486,6 +486,7 @@ mod ops {
         admins(&old).add("root", Access::ReadWrite, PrivateKey::generate().unwrap().public()).await.unwrap();
         let minute = Duration::from_secs(60);
         nauth::gateway::identity::rotate(&old.store, &old.secrets, minute, minute).await.unwrap();
+        old.store.create(nauth::acme::TlsState::PATH, &nauth::acme::TlsState::default()).await.unwrap();
         // tokens of a sign-in, which only the old secret opens
         let link =
             nauth::gateway::model::ProviderLink { sealed: "sealed".into(), checked: 1, refused: false, rotating: None };
@@ -510,13 +511,13 @@ mod ops {
         let o = Ops::new(old.store.clone(), Arc::new(Secrets::new(&secret).unwrap()));
         // the path of a user's record has no key in it
         assert_eq!(o.current_user(&id_of("ada@example.com")).await.unwrap().id, ada.id);
-        let want = SecretReset { done: false, users: 2, credentials: 3, admins: 1, apps: 1, signing_keys: 1 };
+        let want = SecretReset { done: false, users: 2, credentials: 3, admins: 1, apps: 1, signing_keys: 1, tls: 1 };
         assert_eq!(reset_secret(&o, false).await.unwrap(), want);
         assert_eq!(o.store.list("").await.unwrap(), before);
         assert_eq!(o.current_user(&ada.id).await.unwrap().link, Some(link));
 
         assert_eq!(reset_secret(&o, true).await.unwrap(), SecretReset { done: true, ..want });
-        for prefix in ["tokens", "index", "apps", "admins", "grants", "invitations"] {
+        for prefix in ["tokens", "index", "apps", "admins", "grants", "invitations", "tls"] {
             assert_eq!(o.store.list(prefix).await.unwrap(), Vec::<String>::new(), "{prefix}");
         }
         assert!(o.store.get_fresh::<nauth::gateway::model::SigningKeys>("signing-keys.json").await.unwrap().is_none());

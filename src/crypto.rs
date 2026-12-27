@@ -26,6 +26,7 @@ pub struct Secrets {
     signing_key: aead::LessSafeKey,
     state: aead::LessSafeKey,
     provider: aead::LessSafeKey,
+    tls: aead::LessSafeKey,
     id_tag: hmac::Key,
 }
 
@@ -74,10 +75,12 @@ pub enum Purpose {
     /// under random nonces and a key that never changes, and a repeated nonce there shows only whether two
     /// plaintexts are equal.
     ProviderToken,
+    /// the private key of the HTTPS certificate, and the ACME account's key, in the store
+    Tls,
 }
 
 impl Secrets {
-    /// Derives the five keys from `root` (`NAUTH_SECRET`) with HKDF-SHA-256 and the salt `nauth v1`.
+    /// Derives the six keys from `root` (`NAUTH_SECRET`) with HKDF-SHA-256 and the salt `nauth v1`.
     pub fn new(root: &str) -> Result<Self, CryptoError> {
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"nauth v1");
         let prk = salt.extract(root.as_bytes());
@@ -86,6 +89,7 @@ impl Secrets {
         // the label names the cipher, so this key is never the one an earlier version used with AES-256-GCM
         let state = derive(&prk, b"nauth sign-in state siv")?;
         let provider = derive(&prk, b"nauth provider token")?;
+        let tls = derive(&prk, b"nauth tls key encryption")?;
         let id_tag = derive(&prk, b"nauth id tag")?;
         Ok(Self {
             hash: hmac::Key::new(hmac::HMAC_SHA256, hash.as_ref()),
@@ -95,6 +99,7 @@ impl Secrets {
             // show only whether the two plaintexts are equal.
             state: aead_key(&aead::AES_256_GCM_SIV, &state)?,
             provider: aead_key(&aead::AES_256_GCM_SIV, &provider)?,
+            tls: aead_key(&aead::AES_256_GCM, &tls)?,
             id_tag: hmac::Key::new(hmac::HMAC_SHA256, id_tag.as_ref()),
         })
     }
@@ -162,11 +167,12 @@ impl Secrets {
             Purpose::SigningKey => &self.signing_key,
             Purpose::SignInState => &self.state,
             Purpose::ProviderToken => &self.provider,
+            Purpose::Tls => &self.tls,
         }
     }
 
-    /// Encrypts under the key for `purpose` and a random nonce: with AES-256-GCM for a signing key, and with
-    /// AES-256-GCM-SIV for sign-in state and a provider's tokens. Returns
+    /// Encrypts under the key for `purpose` and a random nonce: with AES-256-GCM for a signing key and the TLS keys, and
+    /// with AES-256-GCM-SIV for sign-in state and a provider's tokens. Returns
     /// base64url(nonce || ciphertext || tag).
     /// `context` is authenticated but not encrypted: [`Secrets::decrypt`] fails unless it gets the same `context`.
     pub fn encrypt(&self, purpose: Purpose, context: &str, plaintext: &[u8]) -> Result<String, CryptoError> {

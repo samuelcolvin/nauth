@@ -193,3 +193,19 @@ registered_clients = 10000
 [paths]
 # nauth answers every path under this one itself: `/login`, `/logout`, `/static` and `/admin`; default value `/auth`
 prefix = "/auth"
+
+# nauth serves HTTPS on site.listen with a certificate it gets and renews itself, and plain HTTP on
+# redirect_listen. Leave the table out when a load balancer in front of nauth terminates TLS
+[tls]
+# get the certificate from an ACME certificate authority, which means agreeing to its terms of service;
+# needs an https site.url with a DNS name, and port 80 of that name to reach redirect_listen; default value `false`
+acme = true
+# the ACME directory of the certificate authority; default value `https://acme-v02.api.letsencrypt.org/directory`
+directory = "https://acme-v02.api.letsencrypt.org/directory"
+# where the certificate authority may write about the certificate; unset by default
+contact = "ops@example.com"
+# plain HTTP: answers the authority's challenge and redirects the rest to site.url;
+# default value port 80 on the address of site.listen
+redirect_listen = "0.0.0.0:80"
+# how often nauth asks the authority when to renew, and reads the certificate from the store; default value `6h`
+check = "6h"

@@ -144,7 +144,7 @@ pub async fn nauth_private(upstream_addr: SocketAddr, extra: &str) -> Nauth {
 }
 
 /// Sends nauth's log to the test's captured output, which nextest prints when the test fails.
-fn log_to_test_output() {
+pub fn log_to_test_output() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "nauth=info".into()))
         .with_test_writer()

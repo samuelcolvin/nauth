@@ -1,6 +1,8 @@
 //! Outbound TLS: the start-up check that the operating system's certificate store is not empty, and the
 //! `reqwest` client used for Google, GitHub and other outbound requests.
 //! Certificates come from the system store, never from a list compiled into the binary.
+//!
+//! Inbound TLS: [`acceptor`], which serves the certificate that [`crate::acme`] keeps.
 
 /// Fails with a clear message when the system store is empty, as in a minimal container image. Without this,
 /// building any HTTPS client panics ("No CA certificates were loaded from the system").
@@ -45,4 +47,17 @@ fn builder() -> reqwest::ClientBuilder {
         .user_agent(concat!("nauth/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
+}
+
+/// The TLS side of nauth's listener, with `tls.acme`: TLS 1.2 and 1.3 from aws-lc-rs with rustls's default cipher
+/// suites, the certificate that `resolver` holds at the time of each handshake, and HTTP/2 and HTTP/1.1 offered
+/// by ALPN. Until there is a certificate, handshakes fail.
+pub fn acceptor(resolver: std::sync::Arc<crate::acme::Resolver>) -> Result<tokio_rustls::TlsAcceptor, rustls::Error> {
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)))
 }
