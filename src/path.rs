@@ -19,7 +19,7 @@ pub enum PathError {
     EncodedSeparator,
     #[error("the path has a ;, which some servers cut a segment at")]
     Semicolon,
-    #[error("the path is percent-encoded twice, and some servers decode it only once")]
+    #[error("the path is percent-encoded twice, and some servers decode it twice")]
     EncodedTwice,
     #[error("the path has a backslash")]
     Backslash,
@@ -127,7 +127,8 @@ pub fn check_ambiguous(path: &str) -> Result<(), PathError> {
         // Tomcat, Jetty and Spring drop `;params` from a segment before routing, and most others do not
         Err(PathError::Semicolon)
     } else if once.windows(3).any(|w| w[0] == b'%' && hex(w[1]).is_some() && hex(w[2]).is_some()) {
-        // an upstream that decodes twice reads `%2561`, or `%25%36%31`, as `a`, and one that decodes once as `%61`
+        // `%2561`, or `%25%36%31`, is the text `%61`: RFC 3986 section 2.4 allows one decoding. Some upstreams, or a
+        // proxy and an upstream together, decode twice and read `a`
         Err(PathError::EncodedTwice)
     } else {
         Ok(())

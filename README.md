@@ -523,6 +523,7 @@ A path that no entry matches needs a credential, so with no `access` the whole a
 
 A path with a `;` (or `%3B`), or one that is percent-encoded twice, such as `/%2561ccount`, gets a 400 everywhere on the
 site, with a credential or without.
+The response is `bad request: ambiguous_url`, and nauth logs the reason.
 Servers disagree about which page such a path names: Tomcat reads `/account;a=1/x` as `/account/x`, and most others do
 not.
 If the application has such URLs, allow them with `ambiguous_url_error = false` under `[site]`.

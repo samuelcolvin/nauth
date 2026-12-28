@@ -92,7 +92,7 @@ async fn a_private_part_of_an_open_site() {
         assert_eq!(get(&n, path, None).await.status(), 400, "{path}");
         let r = get(&n, path, Some(&t)).await;
         assert_eq!(r.status(), 400, "{path}");
-        assert!(r.text().await.unwrap().contains("ambiguous_url_error = false"), "{path}");
+        assert_eq!(r.text().await.unwrap().trim(), "bad request: ambiguous_url", "{path}");
     }
     n.shutdown().await;
 }

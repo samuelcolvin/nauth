@@ -37,8 +37,8 @@ fn segments(path: &str) -> Vec<String> {
     let path = twice.split(['?', '#']).next().unwrap_or_default();
     path.split('/')
         .map(|s| s.split(';').next().unwrap_or_default())
-        // not `str::to_lowercase`, which writes a sigma differently at the end of a word, so a prefix would not match
-        .map(|s| s.chars().flat_map(char::to_lowercase).collect())
+        // by way of upper case, which makes one letter of the two forms of a lower-case sigma
+        .map(|s| s.chars().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect())
         .collect()
 }
 
@@ -270,6 +270,8 @@ mod tests {
             "/a./B%20cd",
             // the sigma ends the word in the entry and not here
             "/%CE%B1%CF%83%CE%B1",
+            // the final form of a lower-case sigma
+            "/%CE%B1%CF%82",
         ];
         for (paths, entries) in [
             (&account[..], &["/account/*"][..]),

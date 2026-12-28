@@ -208,8 +208,8 @@ With either setting it does not model an upstream that normalises Unicode before
 `／`), or that trims trailing dots and spaces from a segment as Windows does.
 With such an upstream, a path under an `open:` prefix or a link's prefix could be routed outside it.
 
-The entries of `site.access` ignore letter case, spaces and dots at the end of a segment, and what follows an encoded `?`
-or `#`.
+The entries of `site.access` ignore letter case, percent-encoding, spaces and dots at the end of a segment, and what
+follows an encoded `?` or `#`.
 An application that gives such spellings pages of their own has them opened together: `open:/public/*` also opens
 `/Public/x`, and `open:/healthz` also opens `/healthz%3F/x`.
 With `site.ambiguous_url_error` false the entries also ignore `;params` and a second percent-encoding, so `open:/public/*`
