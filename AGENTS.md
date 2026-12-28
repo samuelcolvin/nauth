@@ -106,9 +106,9 @@ An id carries a tag that only this `NAUTH_SECRET` can make, so an id nauth did n
 the store.
 
 A user's record keeps the provider's tokens from each sign-in, encrypted (`model::ProviderLink`).
-`recheck::Rechecker::confirm` runs in `Auth::active_user`, which every key that names a user passes through, and asks
+`recheck::Rechecker::confirm` runs in `Auth::confirmed_user`, which every key that names a user passes through, and asks
 the provider about the person again once `lifetimes.recheck` has passed.
-Code that accepts a user's key by another route must call `Auth::active_user` too.
+Code that accepts a user's key by another route must call `Auth::confirmed_user` too.
 
 `ops::Ops` holds the operations on users, credentials and clients.
 The CLI and the admin API both call it, so a new operation goes there and not in a handler.
