@@ -273,6 +273,10 @@ async fn readmit(
         |u: &User| sealed.is_some() || u.providers.get(method.slug()).is_some_and(|link: &ProviderLink| !link.refused);
     // it runs again on the current record when that is not the one in `read`, so it checks what it is given
     let change = |u: &mut User| {
+        // deactivated or given another address since it was cached: `v` is not about this user
+        if !u.active || u.email != email {
+            return;
+        }
         // fill in what the user record lacks; never overwrite what an admin set
         u.name = u.name.take().or_else(|| v.name.clone());
         u.given_name = u.given_name.take().or_else(|| v.given_name.clone());
@@ -280,7 +284,7 @@ async fn readmit(
         u.picture = u.picture.take().or_else(|| v.picture.clone());
         // the provider is the only source of these, so the newest reading replaces the last
         u.github_orgs = v.github_orgs.clone().or_else(|| u.github_orgs.take());
-        if u.active && u.email == email && admitted(u) && linked(u) {
+        if admitted(u) && linked(u) {
             let link = u.providers.entry(method.slug().to_string()).or_default();
             if let Some(sealed) = &sealed {
                 link.sealed.clone_from(sealed);
@@ -292,7 +296,7 @@ async fn readmit(
     };
     let mut changed = read.0.clone();
     change(&mut changed);
-    let user = if changed == read.0 { changed } else { ops.update_user_from(read, change).await? };
+    let user = if changed == read.0 { changed } else { ops.update_user_from(&read.0.id.clone(), read, change).await? };
     if !user.active {
         // deactivated since this instance cached them
         Err(Refused::Inactive)

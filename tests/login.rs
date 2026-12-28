@@ -1382,6 +1382,7 @@ async fn signing_in_and_out_reads_the_store_as_little_as_possible() {
         let user = admitted.user;
         let kept = ProviderTokens::open(&ops.secrets, &user.id, Method::Github, &user.providers["github"].sealed);
         assert_eq!(kept.unwrap().access.as_deref(), Some(access));
+        assert!(nauth::model::now() - user.providers["github"].checked < 60);
         let cred = Cred { user_id: Some(user.id.clone()), ..Cred::default() };
         let key = ops.issue(Kind::Session, cred, None).await.unwrap();
         // the first request finds what the sign-in wrote
@@ -1431,7 +1432,7 @@ async fn a_refused_sign_in_stores_no_tokens() {
     assert_eq!(ops.user(&user.id).await.unwrap().unwrap().providers, user.providers);
 }
 
-/// A sign-in that starts from a cached user gives no link to one whose address was changed elsewhere since.
+/// A sign-in that starts from a cached user changes nothing for one whose address was changed elsewhere since.
 #[tokio::test]
 async fn user_whose_address_changed_while_cached_is_not_signed_in() {
     use nauth::login::{Method, ProviderTokens, Refused, Verified};
@@ -1456,9 +1457,12 @@ async fn user_whose_address_changed_while_cached_is_not_signed_in() {
     });
     moved.await.unwrap();
     let tokens = ProviderTokens { access: Some("t".into()), ..ProviderTokens::default() };
+    let v = Verified { github_orgs: Some(vec!["pydantic".into()]), name: Some("Ada".into()), ..v };
     let e = nauth::login::admit(&serving, &config, Method::Github, &v, Some(&tokens)).await.unwrap_err();
     assert!(matches!(e, Refused::Op(_)), "{e:?}");
-    assert!(other.user(&added.id).await.unwrap().unwrap().providers.is_empty());
+    // nothing that the provider said about the address before went to the user who no longer has it
+    let user = other.user(&added.id).await.unwrap().unwrap();
+    assert_eq!((user.name, user.github_orgs, user.providers.len()), (None, None, 0));
 }
 
 /// The status of a request for a private path with that session cookie.

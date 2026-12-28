@@ -6,11 +6,12 @@
 //! only if the record is unchanged since it was read. [`Store::consume`] uses those to make a record single use,
 //! and [`Store::probe`] checks at start that the backend enforces them.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt as _, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
 use serde::Serialize;
@@ -145,10 +146,47 @@ pub struct Store {
     found: Cache<(Bytes, Version)>,
     missing: Cache<()>,
     cache: bool,
-    /// how many writes and deletes have finished, for [`Store::wrote`]
-    writes: Arc<std::sync::Mutex<u64>>,
+    /// the paths that this instance is writing or deleting now
+    writes: Arc<std::sync::Mutex<HashMap<String, Writers>>>,
     /// requests that read the object store (GET and LIST), for tests and diagnostics
     reads: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// The writes and deletes of one path that are under way.
+#[derive(Default)]
+struct Writers {
+    running: usize,
+    /// two of them ran at the same time, so which one the store has last is not known
+    overlap: bool,
+}
+
+/// A write or delete under way. When it is dropped, also because the request that made it was cancelled, the cache
+/// holds `record`, or nothing for the path.
+struct Writing<'a> {
+    store: &'a Store,
+    path: &'a str,
+    /// what the store now has at the path; not kept when another write of the path overlapped this one
+    record: Option<(Bytes, Version)>,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        // held to the end, so that a write that begins after this one changes the caches after it
+        let mut writes = self.store.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut overlap = false;
+        if let Some(here) = writes.get_mut(self.path) {
+            overlap = here.overlap;
+            here.running -= 1;
+            if here.running == 0 {
+                writes.remove(self.path);
+            }
+        }
+        self.store.missing.remove(self.path);
+        match self.record.take().filter(|_| !overlap && self.store.cache) {
+            Some(record) => self.store.found.insert(self.path, record),
+            None => self.store.found.remove(self.path),
+        }
+    }
 }
 
 impl std::fmt::Debug for Store {
@@ -234,25 +272,13 @@ impl Store {
         }
     }
 
-    /// How many writes and deletes have finished. Read before a write begins, for [`Store::wrote`].
-    fn finished(&self) -> u64 {
-        *self.writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Called after every write and delete of `path`: the cache then holds `record`, or nothing for the path.
-    ///
-    /// The record is not kept when another write finished since this one began, at `began` finished writes. The
-    /// other may have been to the same path and later, such as one that made the user inactive.
-    fn wrote(&self, path: &str, began: u64, record: Option<(Bytes, Version)>) {
-        // held to the end, so that the caches change in the order the writes are counted
-        let mut finished = self.writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let alone = *finished == began;
-        *finished += 1;
-        self.missing.remove(path);
-        match record.filter(|_| alone && self.cache) {
-            Some(record) => self.found.insert(path, record),
-            None => self.found.remove(path),
-        }
+    /// Called before every write and delete of `path`. The caches change when the result is dropped.
+    fn begin<'a>(&'a self, path: &'a str) -> Writing<'a> {
+        let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let here = writes.entry(path.to_string()).or_default();
+        here.overlap |= here.running > 0;
+        here.running += 1;
+        Writing { store: self, path, record: None }
     }
 
     /// How many requests have read the object store (GET and LIST) through this store and its clones.
@@ -338,13 +364,13 @@ impl Store {
     /// Writes `bytes` under the condition `mode`. The cache then holds them, or nothing for `path` when the write
     /// failed, `bytes` is an empty marker, or the store gave no version to update against.
     async fn put_mode(&self, path: &str, bytes: Bytes, mode: PutMode) -> Result<(), StoreError> {
-        let began = self.finished();
+        let mut writing = self.begin(path);
         let payload = PutPayload::from(bytes.clone());
         let r = self.inner.put_opts(&Path::from(path), payload, PutOptions::from(mode)).await;
         // mutants-equivalent: `&& with ||` also caches markers, which nothing reads
         let version = r.as_ref().ok().filter(|r| !bytes.is_empty() && (r.e_tag.is_some() || r.version.is_some()));
         let version = version.map(|r| Version(UpdateVersion { e_tag: r.e_tag.clone(), version: r.version.clone() }));
-        self.wrote(path, began, version.map(|v| (bytes, v)));
+        writing.record = version.map(|v| (bytes, v));
         r.map(|_| ()).map_err(map)
     }
 
@@ -372,23 +398,50 @@ impl Store {
 
     /// Deletes the object at `path`. Deleting a path that holds nothing is not an error.
     pub async fn delete(&self, path: &str) -> Result<(), StoreError> {
-        let began = self.finished();
-        let r = self.inner.delete(&Path::from(path)).await;
-        self.wrote(path, began, None);
-        match r {
+        let _writing = self.begin(path);
+        match self.inner.delete(&Path::from(path)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(map(e)),
         }
     }
 
-    /// Deletes a record that [`Store::consume`] may have claimed, then the marker that a claim makes on a local
-    /// directory. No other store has the marker.
-    pub async fn delete_consumed(&self, path: &str) -> Result<(), StoreError> {
-        self.delete(path).await?;
+    /// Deletes a key's record and the `markers` that index it, in one request where the store has one for that.
+    ///
+    /// A request for several objects can delete some of them only. When the record is left, its markers are written
+    /// again, because revoking all of a user's keys finds them by the markers.
+    pub async fn delete_indexed(&self, path: &str, markers: &[String]) -> Result<(), StoreError> {
         if self.local {
+            self.delete(path).await?;
+            // the marker that a claim makes ([`Store::consume`]), on a local directory only
             let _ = self.delete(&format!("{path}.used")).await;
+            for marker in markers {
+                self.delete(marker).await?;
+            }
+            return Ok(());
         }
-        Ok(())
+        let paths = || std::iter::once(path).chain(markers.iter().map(String::as_str));
+        let writing: Vec<_> = paths().map(|p| self.begin(p)).collect();
+        let locations: Vec<_> = paths().map(|p| Ok(Path::from(p))).collect();
+        // the results are in the order of the paths
+        let results: Vec<Result<(), StoreError>> = self
+            .inner
+            .delete_stream(futures_util::stream::iter(locations).boxed())
+            .map(|r| match r {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+                Err(e) => Err(map(e)),
+            })
+            .collect()
+            .await;
+        drop(writing);
+        if matches!(results.first(), Some(Err(_))) {
+            for marker in markers {
+                match self.create_marker(marker).await {
+                    Ok(()) | Err(StoreError::AlreadyExists) => {}
+                    Err(e) => tracing::error!(error = %e, "writing the index of a key that was not deleted failed"),
+                }
+            }
+        }
+        results.into_iter().collect()
     }
 
     /// Every path under `prefix`, relative to the store.
@@ -512,6 +565,9 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::future::BoxFuture;
+    use futures_util::stream::BoxStream;
+
     use super::*;
 
     #[tokio::test]
@@ -520,6 +576,141 @@ mod tests {
         let s = Store::open("memory://", &[], Duration::from_secs(1)).unwrap();
         s.probe().await.unwrap();
         assert!(!s.local);
+    }
+
+    /// A store that counts the requests to delete, and refuses to delete a path that contains `keep`.
+    #[derive(Debug)]
+    struct Keeping {
+        inner: Arc<object_store::memory::InMemory>,
+        keep: &'static str,
+        deletes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl std::fmt::Display for Keeping {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Keeping")
+        }
+    }
+
+    // what `async_trait` makes of the trait's `async fn`s, which is how it declares them
+    impl ObjectStore for Keeping {
+        fn put_opts<'a, 'b, 't>(
+            &'a self,
+            path: &'b Path,
+            payload: PutPayload,
+            options: PutOptions,
+        ) -> BoxFuture<'t, object_store::Result<object_store::PutResult>>
+        where
+            'a: 't,
+            'b: 't,
+            Self: 't,
+        {
+            self.inner.put_opts(path, payload, options)
+        }
+
+        fn put_multipart_opts<'a, 'b, 't>(
+            &'a self,
+            path: &'b Path,
+            options: object_store::PutMultipartOptions,
+        ) -> BoxFuture<'t, object_store::Result<Box<dyn object_store::MultipartUpload>>>
+        where
+            'a: 't,
+            'b: 't,
+            Self: 't,
+        {
+            self.inner.put_multipart_opts(path, options)
+        }
+
+        fn get_opts<'a, 'b, 't>(
+            &'a self,
+            path: &'b Path,
+            options: object_store::GetOptions,
+        ) -> BoxFuture<'t, object_store::Result<object_store::GetResult>>
+        where
+            'a: 't,
+            'b: 't,
+            Self: 't,
+        {
+            self.inner.get_opts(path, options)
+        }
+
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.deletes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (inner, keep) = (self.inner.clone(), self.keep);
+            paths
+                .then(move |path| {
+                    let inner = inner.clone();
+                    async move {
+                        let path = path?;
+                        if path.as_ref().contains(keep) {
+                            let source = "kept".into();
+                            Err(object_store::Error::Generic { store: "Keeping", source })
+                        } else {
+                            inner.delete(&path).await.map(|()| path)
+                        }
+                    }
+                })
+                .boxed()
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        fn list_with_delimiter<'a, 'b, 't>(
+            &'a self,
+            prefix: Option<&'b Path>,
+        ) -> BoxFuture<'t, object_store::Result<object_store::ListResult>>
+        where
+            'a: 't,
+            'b: 't,
+            Self: 't,
+        {
+            self.inner.list_with_delimiter(prefix)
+        }
+
+        fn copy_opts<'a, 'b, 'c, 't>(
+            &'a self,
+            from: &'b Path,
+            to: &'c Path,
+            options: object_store::CopyOptions,
+        ) -> BoxFuture<'t, object_store::Result<()>>
+        where
+            'a: 't,
+            'b: 't,
+            'c: 't,
+            Self: 't,
+        {
+            self.inner.copy_opts(from, to, options)
+        }
+    }
+
+    /// A key's record and markers go in one request. A record that the store does not delete keeps its markers, and
+    /// one whose marker is left is gone.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot open the socket of a tokio runtime")]
+    async fn a_key_is_deleted_with_its_markers() {
+        for (keep, left) in
+            [("nothing", vec![]), ("cred", vec!["cred/a", "index/a", "index/b"]), ("index/b", vec!["index/b"])]
+        {
+            let deletes = Arc::<std::sync::atomic::AtomicUsize>::default();
+            let inner = Keeping { inner: Arc::default(), keep, deletes: deletes.clone() };
+            let s = Store::from_parts(Arc::new(inner), false, Duration::from_secs(30));
+            let markers = ["index/a".to_string(), "index/b".to_string()];
+            s.create("cred/a", &"record").await.unwrap();
+            for marker in &markers {
+                s.create_marker(marker).await.unwrap();
+            }
+            assert_eq!(s.delete_indexed("cred/a", &markers).await.is_ok(), left.is_empty(), "{keep}");
+            assert_eq!(deletes.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!([s.list("cred").await.unwrap(), s.list("index").await.unwrap()].concat(), left, "{keep}");
+            assert_eq!(s.get::<String>("cred/a").await.unwrap().is_some(), keep == "cred");
+            // what is already gone is not an error
+            assert_eq!(s.delete_indexed("cred/a", &markers).await.is_ok(), left.is_empty(), "{keep}");
+        }
     }
 
     /// A probe that runs out of time deletes the object it wrote.
@@ -539,26 +730,31 @@ mod tests {
         a.and(b).unwrap();
     }
 
-    /// A write is kept in the cache unless another finished while it was under way: that one may be the later of two
-    /// to one path, and the cache must not go back to the earlier.
+    /// A write is kept in the cache unless another of the same path overlapped it: that one may be the later of the
+    /// two, and the cache must not go back to the earlier.
     #[test]
-    fn only_a_write_with_no_other_beside_it_is_cached() {
+    fn only_a_write_that_no_other_overlaps_is_cached() {
         let s = Store::memory();
-        let version = || Version(UpdateVersion { e_tag: Some("1".into()), version: None });
-        let record = |text: &'static str| Some((Bytes::from_static(text.as_bytes()), version()));
-        let cached = || s.found.get("a").map(|(bytes, _)| bytes);
-        let first = s.finished();
-        s.wrote("a", first, record("one"));
-        assert_eq!(cached().as_deref(), Some(&b"one"[..]));
-        // both begin, the later to reach the store finishes first
-        let (early, late) = (s.finished(), s.finished());
-        s.wrote("a", late, record("late"));
-        s.wrote("a", early, record("early"));
-        assert_eq!(cached(), None);
-        let (write, delete) = (s.finished(), s.finished());
-        s.wrote("a", delete, None);
-        s.wrote("a", write, record("deleted"));
-        assert_eq!(cached(), None);
+        let record = |text: &'static str| {
+            let version = Version(UpdateVersion { e_tag: Some("1".into()), version: None });
+            Some((Bytes::from_static(text.as_bytes()), version))
+        };
+        let cached = |path: &str| s.found.get(path).map(|(bytes, _)| bytes);
+        let finish = |mut writing: Writing<'_>, text| writing.record = record(text);
+        finish(s.begin("a"), "one");
+        assert_eq!(cached("a").as_deref(), Some(&b"one"[..]));
+        // the later of two to reach the store finishes first, while a third path is written
+        let (early, late, other) = (s.begin("a"), s.begin("a"), s.begin("b"));
+        finish(late, "late");
+        finish(early, "early");
+        finish(other, "other");
+        assert_eq!((cached("a"), cached("b").as_deref()), (None, Some(&b"other"[..])));
+        // a delete, then a write that was cancelled
+        finish(s.begin("a"), "two");
+        assert!(cached("a").is_some());
+        drop(s.begin("a"));
+        assert_eq!(cached("a"), None);
+        assert!(s.writes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -363,7 +363,13 @@ async fn keep_tokens(
 /// replaced them, and what the provider said about the old ones says nothing about the new.
 async fn apply(ops: &Ops, read: (User, Version), changes: Vec<Change>) -> Result<User, OpError> {
     let at = now();
-    ops.update_user_from(read, move |u| {
+    let id = read.0.id.clone();
+    // replacing the tokens wrote the record, so `read` is no longer the current one
+    let rewritten =
+        // mutants-equivalent: `|| with &&` a wrong answer costs one more request to the store
+        // mutants-equivalent: `!= with ==` a wrong answer costs one more request to the store
+        changes.iter().any(|c| c.claimed || read.0.providers.get(c.slug).is_some_and(|link| link.sealed != c.read));
+    let write = move |u: &mut User| {
         for change in &changes {
             let Some(link) = u.providers.get_mut(change.slug) else { continue };
             if link.sealed != change.read {
@@ -382,8 +388,8 @@ async fn apply(ops: &Ops, read: (User, Version), changes: Vec<Change>) -> Result
                 }
             }
         }
-    })
-    .await
+    };
+    if rewritten { ops.update_user_retrying(&id, write).await } else { ops.update_user_from(&id, read, write).await }
 }
 
 #[cfg(test)]

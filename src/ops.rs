@@ -341,17 +341,17 @@ impl Ops {
         F: FnOnce(&mut User) -> Result<(), OpError>,
     {
         match self.store.get_fresh::<User>(&User::path(id)).await? {
-            Some(read) => self.write_user(read, change).await,
+            Some(read) => self.write_user(id, read, change).await,
             None => Err(OpError::NotFound(format!("user {id}"))),
         }
     }
 
     /// What [`Ops::update_user`] does with the record once it is read.
-    async fn write_user<F>(&self, (mut user, version): (User, Version), change: F) -> Result<User, OpError>
+    async fn write_user<F>(&self, id: &str, (mut user, version): (User, Version), change: F) -> Result<User, OpError>
     where
         F: FnOnce(&mut User) -> Result<(), OpError>,
     {
-        let path = User::path(&user.id);
+        let path = User::path(id);
         let before = user.clone();
         change(&mut user)?;
         user.id = before.id.clone();
@@ -417,13 +417,12 @@ impl Ops {
     /// [`Ops::update_user_retrying`] for a record that is already read, which may be from the cache: it is read again
     /// only when it has changed since. A local directory cannot tell, so there it is always read again, and a user
     /// made inactive in between stays inactive.
-    pub async fn update_user_from<F>(&self, read: (User, Version), change: F) -> Result<User, OpError>
+    pub async fn update_user_from<F>(&self, id: &str, read: (User, Version), change: F) -> Result<User, OpError>
     where
         F: Fn(&mut User) + Send + Sync,
     {
-        let id = read.0.id.clone();
         if self.store.checks_versions() {
-            let written = self.write_user(read, |u| {
+            let written = self.write_user(id, read, |u| {
                 change(u);
                 Ok(())
             });
@@ -432,7 +431,7 @@ impl Ops {
                 other => return other,
             }
         }
-        self.update_user_retrying(&id, change).await
+        self.update_user_retrying(id, change).await
     }
 
     /// Deletes a user: revokes every key they hold, then deletes the record and the email index entry.
@@ -500,13 +499,11 @@ impl Ops {
         }
     }
 
-    /// Deletes a key's record, then its index markers.
+    /// Deletes a key's record and its index markers.
     async fn delete_key(&self, kind: Kind, id: &str, cred: &Cred) -> Result<(), OpError> {
-        self.store.delete_consumed(&crate::keys::record_path(kind, id)).await?;
-        for o in cred.user_id.iter().chain(cred.client_id.iter()).chain(cred.family.iter()) {
-            self.store.delete(&index_path(o, kind, id)).await?;
-        }
-        Ok(())
+        let owners = cred.user_id.iter().chain(cred.client_id.iter()).chain(cred.family.iter());
+        let markers: Vec<String> = owners.map(|o| index_path(o, kind, id)).collect();
+        Ok(self.store.delete_indexed(&crate::keys::record_path(kind, id), &markers).await?)
     }
 
     /// The keys held by a user or client, optionally of one kind.
