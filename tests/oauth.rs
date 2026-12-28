@@ -576,12 +576,12 @@ async fn client_credentials_rules() {
     let (st, _) = token(&n, &[("grant_type", "client_credentials"), ("client_id", &public)]).await;
     assert_eq!(st, 400);
     // nor the code grant for a service client
-    let (st, _) = token(
+    let (st, v) = token(
         &n,
         &[("grant_type", "authorization_code"), ("client_id", &id), ("client_secret", &c.key), ("code", "x")],
     )
     .await;
-    assert_eq!(st, 400);
+    assert_eq!((st, v["error"].as_str()), (400, Some("unauthorized_client")));
     n.shutdown().await;
 }
 

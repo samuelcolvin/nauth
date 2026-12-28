@@ -192,7 +192,7 @@ jobs:
       # a mutant that survives on one runner does not hide those on the others
       fail-fast: false
       matrix:
-        shard: [0/4, 1/4, 2/4, 3/4]
+        shard: [0/8, 1/8, 2/8, 3/8, 4/8, 5/8, 6/8, 7/8]
 
     env:
       MUTANTS_BASE: origin/${{ github.base_ref }}

@@ -175,6 +175,7 @@ pub struct Version(UpdateVersion);
 
 impl PartialEq for Version {
     fn eq(&self, other: &Self) -> bool {
+        // mutants-equivalent: `eq -> bool with false` only makes the signer open the same keys again
         self.0.e_tag == other.0.e_tag && self.0.version == other.0.version
     }
 }
@@ -402,6 +403,7 @@ impl Store {
         match self.cache().get_mut(path) {
             Some(entry) => {
                 entry.used = Instant::now();
+                // mutants-equivalent: `< with <=` differs only for a record that is exactly as old as the cache's limit
                 if entry.as_of.elapsed() < self.ttl {
                     Cached::Fresh(entry.bytes.clone(), entry.version.clone())
                 } else {
@@ -423,6 +425,7 @@ impl Store {
     async fn revalidate(&self, path: &str) {
         let mut listing = self.listing.lock().await;
         // another request may have listed the store while this one waited
+        // mutants-equivalent: `< with <=` differs only for a listing that failed exactly that long ago
         if matches!(self.cached(path), Cached::Fresh(..)) || listing.failed.is_some_and(|at| at.elapsed() < MISSING_TTL)
         {
             return;
@@ -521,6 +524,7 @@ impl Store {
         let began = Instant::now();
         let read = self.fetch(path).await?;
         let writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        // mutants-equivalent: `< with <=` differs only for a write that ended in the same nanosecond
         if !writes.contains_key(path) && self.written.get(path).is_none_or(|at| at < began) {
             if let Some((bytes, version)) = &read {
                 self.missing.remove(path);
@@ -996,6 +1000,65 @@ mod tests {
         drop(s.begin("a"));
         assert_eq!(cached("a"), None);
         assert!(s.writes.lock().unwrap().is_empty());
+    }
+
+    /// A full cache drops the records that are not fresh, and every record only when all of them are.
+    #[test]
+    #[cfg_attr(miri, ignore = "miri takes too long to fill the cache")]
+    fn a_full_cache_drops_old_records_first() {
+        let s = Store::from_parts(Arc::new(object_store::memory::InMemory::new()), None, Duration::from_secs(30));
+        let keep = |path: &str, as_of| {
+            let version = Version(UpdateVersion { e_tag: Some("1".into()), version: None });
+            s.keep(path, Bytes::from_static(b"x"), version, as_of);
+        };
+        let now = Instant::now();
+        let old = now.checked_sub(Duration::from_secs(60)).unwrap();
+        keep("fresh", now);
+        for i in 1..CACHE_ENTRIES {
+            keep(&i.to_string(), old);
+        }
+        keep("1", old);
+        assert_eq!(s.cache().len(), CACHE_ENTRIES, "replacing a record drops none");
+        keep("new", now);
+        assert_eq!(s.cache().len(), 2);
+        assert!(s.cache().contains_key("fresh"));
+        for i in 2..CACHE_ENTRIES {
+            keep(&i.to_string(), now);
+        }
+        keep("last", now);
+        assert_eq!(s.cache().len(), 1, "all were fresh");
+    }
+
+    /// After a listing fails, none is tried for [`MISSING_TTL`].
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot open the socket of a tokio runtime")]
+    async fn a_failed_listing_is_not_repeated_at_once() {
+        let s = Store::from_parts(Arc::new(object_store::memory::InMemory::new()), None, Duration::from_secs(30));
+        for path in ["a", "b"] {
+            s.create(path, &"record").await.unwrap();
+        }
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        for (failed, reads) in [(0, 0), (6, 1)] {
+            s.cache().values_mut().for_each(|entry| entry.as_of = ago(31));
+            s.listing.lock().await.failed = Some(ago(failed));
+            s.revalidate("a").await;
+            assert_eq!(s.reads(), reads, "failed {failed} s ago");
+        }
+    }
+
+    /// What is read while this instance writes the same path is not cached: it may be from before the write.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot open the socket of a tokio runtime")]
+    async fn a_read_during_a_write_is_not_cached() {
+        let s = Store::from_parts(Arc::new(object_store::memory::InMemory::new()), None, Duration::from_secs(30));
+        s.create("a", &"record").await.unwrap();
+        s.forget("a");
+        let writing = s.begin("a");
+        assert!(s.fetch_and_keep("a").await.unwrap().is_some());
+        assert!(!s.cache().contains_key("a"));
+        drop(writing);
+        s.fetch_and_keep("a").await.unwrap();
+        assert!(s.cache().contains_key("a"));
     }
 
     #[tokio::test]

@@ -622,6 +622,7 @@ enum Standing {
 /// checked with its id, by [`Key::issued`].
 fn standing(s: &Shared, grant: &Grant, key: &Key) -> Standing {
     let (held, used) = match (key.kind, &grant.code, &grant.refresh) {
+        // mutants-equivalent: `code.id == key.own_id() with true` the secret of another code is then refused below
         (Kind::Code, Some(code), _) if code.id == key.own_id() => (&code.key, code.used),
         (Kind::Refresh, _, Some((id, held))) if id == key.own_id() => (held, false),
         (Kind::Refresh, ..) => return Standing::Used,

@@ -140,7 +140,7 @@ Include a regression test with every behaviour change.
   `make miri` runs them, and nothing in `tests/`.
 - A test that needs only public functions and calls aws-lc or the store goes in the appropriate file in `tests/`,
   such as the `keys` module in `tests/auth.rs`.
-  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are seven.
+  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are eleven.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.
@@ -175,7 +175,7 @@ copies each compile every dependency first.
 Results go to `mutants.out/`: the survivors and timeouts that no comment accounts for are in `unexplained.txt` and
 `unexplained-timeout.txt`.
 
-The `mutants` job in CI runs `make mutants-diff` on a pull request that changes `src`, split over four runners.
+The `mutants` job in CI runs `make mutants-diff` on a pull request that changes `src`, split over eight runners.
 Each lists its own survivors in its summary.
 `check` needs it, so a survivor that no comment accounts for blocks the merge. Treat it as a missing test:
 
