@@ -93,6 +93,10 @@ recheck_limit = "2h"
 
 # where nauth's traces go; leave the table out to export nothing
 [otel]
+# the service name of the traces; OTEL_SERVICE_NAME replaces it; default value `nauth`
+service_name = "nauth"
+# the deployment environment of the traces, such as "production"; unset by default
+environment = "production"
 # sent to the endpoint as the bearer token; with no endpoint, traces go to the Logfire region it names; unset by default
 # WARNING: not recommended here in production, instead put NAUTH_LOGFIRE_TOKEN in .env.nauth or set that environment variable
 logfire_token = "replace-with-the-logfire-write-token"
@@ -102,6 +106,11 @@ endpoint = "https://logfire-us.pydantic.dev"
 headers = { X-Tenant = "example" }
 # "respect" continues the trace of a request's traceparent header; default value `ignore`
 incoming_traceparent = "ignore"
+# record JSON and form bodies, up to 256 KiB, of requests to other services (Google, GitHub, the store) and of their
+# responses in spans; requests to the application are never recorded; default value `false`
+# WARNING: this exports personal data, such as the names and email addresses of the people who sign in. Fields with a
+# known secret name, such as "client_secret" or "access_token", are exported as "***".
+record_http_bodies = false
 
 [pages]
 # shown on nauth's pages; default value is the site's host

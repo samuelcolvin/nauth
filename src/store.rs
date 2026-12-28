@@ -30,6 +30,8 @@ pub enum StoreError {
     Config(String),
     #[error("{0}")]
     Unsafe(String),
+    #[error("no answer within {0:?}")]
+    TimedOut(Duration),
 }
 
 /// Converts an `object_store` error, giving `AlreadyExists` and `Precondition` their own variants.
@@ -39,6 +41,38 @@ fn map(e: object_store::Error) -> StoreError {
         object_store::Error::Precondition { .. } => StoreError::Precondition,
         e => StoreError::Backend(e),
     }
+}
+
+/// Opens the cloud store at `url`, and returns it with the path in the URL. This is `object_store::parse_url_opts`,
+/// which has no way to set the client, with one that sends each request in a span. An option that the kind of store
+/// does not read is ignored, as there.
+fn cloud(
+    url: &url::Url,
+    options: &[(String, String)],
+    record_http_bodies: bool,
+) -> object_store::Result<(Arc<dyn ObjectStore>, Path)> {
+    use object_store::ObjectStoreScheme;
+    macro_rules! build {
+        ($builder:ty) => {{
+            let builder = <$builder>::new()
+                .with_url(url.to_string())
+                .with_http_connector(crate::outbound::Connector { record_http_bodies });
+            let builder = options.iter().fold(builder, |b, (key, value)| match key.to_ascii_lowercase().parse() {
+                Ok(key) => b.with_config(key, value),
+                Err(_) => b,
+            });
+            Arc::new(builder.build()?)
+        }};
+    }
+    let (scheme, path) = ObjectStoreScheme::parse(url)?;
+    let store: Arc<dyn ObjectStore> = match scheme {
+        ObjectStoreScheme::AmazonS3 => build!(object_store::aws::AmazonS3Builder),
+        ObjectStoreScheme::GoogleCloudStorage => build!(object_store::gcp::GoogleCloudStorageBuilder),
+        ObjectStoreScheme::MicrosoftAzure => build!(object_store::azure::MicrosoftAzureBuilder),
+        // no kind of store that sends HTTP requests, or one that this build does not have
+        _ => Arc::from(object_store::parse_url_opts(url, options.iter().cloned())?.0),
+    };
+    Ok((store, path))
 }
 
 /// How long an unknown path is remembered as missing.
@@ -142,6 +176,16 @@ impl Store {
     /// * `options` - the backend's settings (`NAUTH_STORE_*` with the prefix removed)
     /// * `cache_ttl` - how long [`Store::get`] may return a cached record; zero turns the cache off
     pub fn open(url: &str, options: &[(String, String)], cache_ttl: Duration) -> Result<Self, StoreError> {
+        Self::open_recording(url, options, cache_ttl, false)
+    }
+
+    /// [`Store::open`], with `otel.record_http_bodies` for the spans of a cloud store's requests.
+    pub fn open_recording(
+        url: &str,
+        options: &[(String, String)],
+        cache_ttl: Duration,
+        record_http_bodies: bool,
+    ) -> Result<Self, StoreError> {
         let parsed = url::Url::parse(url).map_err(|e| StoreError::Config(format!("{url}: {e}")))?;
         let (inner, local): (Arc<dyn ObjectStore>, bool) = match parsed.scheme() {
             "memory" => (Arc::new(object_store::memory::InMemory::new()), false),
@@ -157,9 +201,9 @@ impl Store {
                 (Arc::new(fs), true)
             }
             _ => {
-                let (store, prefix) = object_store::parse_url_opts(&parsed, options.iter().cloned()).map_err(map)?;
+                let (store, prefix) = cloud(&parsed, options, record_http_bodies).map_err(map)?;
                 let store: Arc<dyn ObjectStore> = if prefix.as_ref().is_empty() {
-                    Arc::from(store)
+                    store
                 } else {
                     Arc::new(object_store::prefix::PrefixStore::new(store, prefix))
                 };
@@ -368,17 +412,38 @@ impl Store {
     /// Checks that the store enforces conditional writes, which single use and unique emails depend on.
     /// GCS through its S3 API, for one, accepts the headers and ignores them.
     pub async fn probe(&self) -> Result<(), StoreError> {
+        self.probe_at(&Self::probe_path()?).await
+    }
+
+    /// [`Store::probe`], stopped after `limit` with [`StoreError::TimedOut`]. It then deletes the object that the
+    /// probe may have written, and waits at most 5 seconds for that.
+    pub async fn probe_within(&self, limit: Duration) -> Result<(), StoreError> {
+        let path = Self::probe_path()?;
+        if let Ok(result) = tokio::time::timeout(limit, self.probe_at(&path)).await {
+            result
+        } else {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.delete(&path)).await;
+            Err(StoreError::TimedOut(limit))
+        }
+    }
+
+    /// A new path for the object that a probe writes.
+    fn probe_path() -> Result<String, StoreError> {
         let id = crate::keys::random_id().map_err(|e| StoreError::Config(e.to_string()))?;
-        let path = format!("probe/{id}");
+        Ok(format!("probe/{id}"))
+    }
+
+    /// Does what [`Store::probe`] says with an object at `path`, and deletes it.
+    async fn probe_at(&self, path: &str) -> Result<(), StoreError> {
         let unsafe_store = |what: &str| {
             StoreError::Unsafe(format!(
                 "the object store does not enforce conditional writes ({what}), so nauth cannot keep codes and \
                  refresh tokens single use; for GCS use a gs:// URL, not its S3-compatible API"
             ))
         };
-        self.create_marker(&path).await?;
+        self.create_marker(path).await?;
         let result = async {
-            match self.create_marker(&path).await {
+            match self.create_marker(path).await {
                 Err(StoreError::AlreadyExists) => {}
                 Ok(()) => return Err(unsafe_store("create-if-absent succeeded twice")),
                 Err(e) => return Err(e),
@@ -386,16 +451,16 @@ impl Store {
             if self.local {
                 return Ok(());
             }
-            let Some((_, v1)) = self.fetch(&path).await? else { return Err(unsafe_store("the probe vanished")) };
-            self.put_mode(&path, PutPayload::from_static(b"1"), PutMode::Update(v1.0.clone())).await?;
-            match self.put_mode(&path, PutPayload::from_static(b"2"), PutMode::Update(v1.0)).await {
+            let Some((_, v1)) = self.fetch(path).await? else { return Err(unsafe_store("the probe vanished")) };
+            self.put_mode(path, PutPayload::from_static(b"1"), PutMode::Update(v1.0.clone())).await?;
+            match self.put_mode(path, PutPayload::from_static(b"2"), PutMode::Update(v1.0)).await {
                 Err(StoreError::Precondition) => Ok(()),
                 Ok(()) => Err(unsafe_store("an update with a stale version succeeded")),
                 Err(e) => Err(e),
             }
         }
         .await;
-        let _ = self.delete(&path).await;
+        let _ = self.delete(path).await;
         result
     }
 }
@@ -410,6 +475,23 @@ mod tests {
         let s = Store::open("memory://", &[], Duration::from_secs(1)).unwrap();
         s.probe().await.unwrap();
         assert!(!s.local);
+    }
+
+    /// A probe that runs out of time deletes the object it wrote.
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore = "miri cannot open the socket of a tokio runtime")]
+    async fn a_probe_that_times_out_leaves_nothing() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let slow = ThrottleConfig { wait_get_per_call: Duration::from_secs(60), ..ThrottleConfig::default() };
+        let inner = ThrottledStore::new(object_store::memory::InMemory::new(), slow);
+        let s = Store::from_parts(Arc::new(inner), false, Duration::ZERO);
+        let limit = Duration::from_secs(30);
+        assert!(matches!(s.probe_within(limit).await, Err(StoreError::TimedOut(l)) if l == limit));
+        assert_eq!(s.list("probe").await.unwrap(), Vec::<String>::new());
+        // two instances that probe at once each have an object of their own
+        let long = Duration::from_secs(90);
+        let (a, b) = tokio::join!(s.probe_within(long), s.probe_within(long));
+        a.and(b).unwrap();
     }
 
     #[tokio::test]

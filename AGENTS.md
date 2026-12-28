@@ -92,6 +92,11 @@ A request goes through these steps:
 5. `proxy::Proxy::forward` sends the request to the upstream.
    `headers::to_upstream` and `headers::to_client` rewrite the headers in each direction.
 
+`outbound` opens a span for each HTTP request nauth sends to another service: send it with `outbound::Http`, not
+`reqwest::Client`. A request to the upstream has no span, and `traceparent` names the span of the incoming request.
+Spans must not record query strings, headers or error messages, which can contain credentials.
+`otel.record_http_bodies` masks fields by name, so add the name of any new secret field to `outbound::sensitive`.
+
 All state is in an object store (`store`): a directory, S3, GCS or Azure. There is no database.
 `model` defines the records and their paths.
 Several instances run against one store with no coordination, so uniqueness and single use depend on conditional
@@ -127,7 +132,7 @@ Include a regression test with every behaviour change.
   `make miri` runs them, and nothing in `tests/`.
 - A test that needs only public functions and calls aws-lc or the store goes in the appropriate file in `tests/`,
   such as the `keys` module in `tests/auth.rs`.
-  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are five.
+  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are six.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.

@@ -647,3 +647,16 @@ async fn nauths_error_responses_are_not_stored() {
     assert_eq!(r.headers()["cache-control"], "no-store");
     n.shutdown().await;
 }
+
+/// A shutdown waits for a response that is still being sent, which the client gets whole.
+#[tokio::test]
+async fn a_shutdown_waits_for_requests_in_flight() {
+    let n = nauth_for(upstream().await).await;
+    // the upstream sends the three events over 300ms, after the headers
+    let r = client().get(n.url("/sse")).send().await.unwrap();
+    let body = tokio::spawn(r.text());
+    let started = Instant::now();
+    n.shutdown().await;
+    assert!(started.elapsed() > Duration::from_millis(150), "{:?}", started.elapsed());
+    assert_eq!(body.await.unwrap().unwrap(), "data: 0\n\ndata: 1\n\ndata: 2\n\n");
+}

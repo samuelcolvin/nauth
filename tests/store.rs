@@ -96,6 +96,17 @@ mod store {
         Store::open(&url, &[], Duration::from_secs(30)).unwrap().probe().await.unwrap();
     }
 
+    /// The probe fails on a store that cannot be written: here a file is in the place of its directory.
+    #[tokio::test]
+    async fn probe_fails_on_a_store_that_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        let s = Store::open(&format!("file://{}", sub.display()), &[], Duration::ZERO).unwrap();
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::fs::write(&sub, "").unwrap();
+        s.probe().await.unwrap_err();
+    }
+
     /// A directory store gets a `.gitignore` that ignores everything in it. It is not a record, and one that is
     /// already there is kept.
     #[tokio::test]

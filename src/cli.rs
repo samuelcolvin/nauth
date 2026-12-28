@@ -20,6 +20,7 @@ use crate::crypto::Secrets;
 use crate::identity::Signer;
 use crate::model::ClientKind;
 use crate::ops::{NewUser, Ops};
+use crate::outbound::Http;
 use crate::pages::Favicon;
 use crate::proxy::Proxy;
 use crate::server::App;
@@ -383,8 +384,15 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
 /// The store and secrets, for the commands that act on the store directly. No cache: each command runs once.
 pub fn ops(config: &Config) -> Result<Ops, CliError> {
     let secrets = Arc::new(Secrets::new(config.secret()?).map_err(other)?);
-    let store = Store::open(&config.store_url, &config.store_options, std::time::Duration::ZERO).map_err(other)?;
+    let ttl = std::time::Duration::ZERO;
+    let store = Store::open_recording(&config.store_url, &config.store_options, ttl, config.record_http_bodies)
+        .map_err(other)?;
     Ok(Ops::new(store, secrets))
+}
+
+/// The client for Google, GitHub and `pages.favicon`.
+fn http_client(config: &Config) -> Result<Http, CliError> {
+    Ok(Http::new(crate::tls::http_client().map_err(other)?, config.record_http_bodies))
 }
 
 /// The address a child reaches nauth on: the listening address, or loopback of the same family when nauth listens on
@@ -565,13 +573,14 @@ fn warning(message: &str) {
 }
 
 /// What `serve` and `check` say when the configuration file supplied secrets, or `None` when it supplied none.
-/// It names the settings and never their values.
+/// It names the settings and the variables to set in their place, and never a value.
 fn file_secrets_warning(names: &[String]) -> Option<String> {
     (!names.is_empty()).then(|| {
         format!(
             "the configuration file holds secrets ({}); a file is committed, copied and read more easily than a \
-             variable, so set the NAUTH_* variables instead",
-            names.join(", ")
+             variable, so set {} instead",
+            names.join(", "),
+            names.iter().map(|name| crate::config::file_secret_variable(name)).collect::<Vec<_>>().join(", ")
         )
     })
 }
@@ -591,25 +600,41 @@ pub fn store_needs_credentials(url: &str) -> bool {
 /// What a part of `nauth check` that did not fail found: whether that is a warning, and the text for [`check_text`].
 type Found = Result<(Mark, String), CliError>;
 
-/// The store part of `nauth check`: writes to the store to test that it enforces conditional writes, which also
-/// tests the credentials. A store that needs credentials and has no `NAUTH_STORE_*` variable is not tried: that
-/// is a warning, not an error.
+/// How long `nauth check` waits for the store. Without credentials `object_store` tries a cloud's metadata server for
+/// three minutes.
+const CHECK_STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The store part of `nauth check`: writes to the store as `serve` does at start, to test that it enforces
+/// conditional writes, which also tests the credentials. They need not be `NAUTH_STORE_*` variables: a cloud store
+/// can use those of the machine, such as an attached service account.
 async fn check_store(config: &Config) -> Found {
     let url = &config.store_url;
     let cloud = store_needs_credentials(url);
-    if cloud && config.store_options.is_empty() {
-        Ok((Mark::Warned, format!("{url}\nnot checked: no object store credentials, set NAUTH_STORE_* variables")))
+    ops(config)?
+        .store
+        .probe_within(CHECK_STORE_TIMEOUT)
+        .await
+        .map_err(|e| other(store_failure(url, &config.store_options, &e.to_string())))?;
+    let with = if cloud { "credentials accepted, " } else { "" };
+    Ok((Mark::Passed, format!("{url}\n{with}conditional writes enforced")))
+}
+
+/// What `nauth check` says of a store that failed with `error`. For a cloud store it says where the credentials came
+/// from. `options` can be only settings such as the region, so it lists their names, and never a value.
+fn store_failure(url: &str, options: &[(String, String)], error: &str) -> String {
+    let login = if url.starts_with("gs:") { "; to use yours, run gcloud auth application-default login" } else { "" };
+    if !store_needs_credentials(url) {
+        format!("{url}\n{error}")
+    } else if options.is_empty() {
+        format!(
+            "{url}\nno NAUTH_STORE_* variable is set, so nauth used the credentials of this machine{login}\n{error}"
+        )
     } else {
-        let o = ops(config)?;
-        o.store.probe().await.map_err(|e| {
-            if cloud {
-                other(format!("{url} cannot be used with the NAUTH_STORE_* credentials given: {e}"))
-            } else {
-                other(e)
-            }
-        })?;
-        let with = if cloud { "credentials accepted, " } else { "" };
-        Ok((Mark::Passed, format!("{url}\n{with}conditional writes enforced")))
+        let names = options.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+        format!(
+            "{url}\nstore settings given: {names}; without credentials among them, nauth uses those of this \
+             machine{login}\n{error}"
+        )
     }
 }
 
@@ -676,7 +701,7 @@ async fn check_login(
 }
 
 /// The favicon part of `nauth check`: fetches a `pages.favicon` URL as `serve` does.
-async fn check_favicon(http: &reqwest::Client, url: &str) -> Found {
+async fn check_favicon(http: &Http, url: &str) -> Found {
     let f = Favicon::fetch(http, url).await.map_err(other)?;
     Ok((Mark::Passed, format!("{url}\nserved as {}, {} bytes", f.name, f.size())))
 }
@@ -712,7 +737,7 @@ async fn check(config: &Config) -> Result<(), CliError> {
         return Err(other("failed: certificates; the other parts were not tried"));
     }
     report("store", check_store(config).await);
-    let http = crate::tls::http_client().map_err(other)?;
+    let http = http_client(config)?;
     let login = Login::new(http.clone());
     for method in [Method::Google, Method::Github] {
         if let Some(provider) = crate::login::provider(config, method) {
@@ -936,7 +961,6 @@ pub async fn serve(config: Config) -> Result<(), CliError> {
     let s = stop.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
-        tracing::info!("shutting down");
         s.cancel();
     });
     let result = run_server(config, listener, stop).await;
@@ -945,7 +969,9 @@ pub async fn serve(config: Config) -> Result<(), CliError> {
 }
 
 /// Runs nauth on `listener` until `stop`: what `nauth serve` does once telemetry is set up. Tests call it too.
-/// Everything up to accepting requests is inside a `nauth launch` span, which carries the setup.
+/// Everything up to accepting requests is inside a `nauth launch` span, which carries the setup. With an upstream
+/// command it is exported once each process accepts connections, or has failed to start.
+/// Everything from `stop` on is inside a `nauth shutdown` span.
 pub async fn run_server(
     config: Config,
     listener: tokio::net::TcpListener,
@@ -962,18 +988,28 @@ pub async fn run_server(
         setup = %serde_json::Value::Object(setup),
     );
     let (app, stop_children, children) = launch(config, local, &stop).instrument(span).await?;
-    crate::server::serve(app, listener, stop).await;
-    // requests have finished; now the children
-    stop_children.cancel();
-    if let Some(done) = children {
-        let _ = done.await;
-    }
+    let connections = crate::server::accept(app, listener, stop).await;
+    let shutdown = async {
+        crate::server::drain(connections).instrument(tracing::info_span!("waiting for requests in flight")).await;
+        // requests have finished; now the children
+        stop_children.cancel();
+        if let Some(done) = children {
+            let stopped = async {
+                let killed = done.await.unwrap_or(0);
+                if killed > 0 {
+                    tracing::warn!(killed, "the upstream outlasted its grace period and was killed");
+                }
+            };
+            stopped.instrument(tracing::info_span!("stopping the upstream")).await;
+        }
+    };
+    shutdown.instrument(tracing::info_span!("nauth shutdown")).await;
     Ok(())
 }
 
 /// What [`launch`] hands back: the app, the token that stops the upstream's processes, and the task that ends
 /// when they have all stopped.
-type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<()>>);
+type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<usize>>);
 
 /// Opens the store, loads the signing keys, starts the upstream's processes and builds the app.
 async fn launch(
@@ -988,7 +1024,13 @@ async fn launch(
     };
     generate_secret(&mut config)?;
     let secrets = Arc::new(Secrets::new(config.secret()?).map_err(other)?);
-    let store = Store::open(&config.store_url, &config.store_options, config.lifetimes.cache).map_err(other)?;
+    let store = Store::open_recording(
+        &config.store_url,
+        &config.store_options,
+        config.lifetimes.cache,
+        config.record_http_bodies,
+    )
+    .map_err(other)?;
     store.probe().await.map_err(other)?;
     let signer = Arc::new(
         Signer::load(
@@ -1021,7 +1063,7 @@ async fn launch(
     };
     let proxy = Proxy::new(upstreams, config.limits.upstream_timeout, config.websockets);
     let config = Arc::new(config);
-    let http = crate::tls::http_client().map_err(other)?;
+    let http = http_client(&config)?;
     // a favicon that cannot be fetched is a warning: nauth still starts, and its pages have no favicon.
     // A path is the upstream's to serve, so nothing is fetched for it.
     let favicon = match config.pages.favicon.as_ref().filter(|f| !f.starts_with('/')) {
@@ -1166,13 +1208,42 @@ mod tests {
     #[test]
     fn file_secrets_warning_text() {
         assert_eq!(file_secrets_warning(&[]), None);
-        let names = ["secret".to_string(), "login.github.client_secret".to_string()];
+        let names = [
+            "secret",
+            "login.github.client_secret",
+            "login.google.client_secret",
+            "store.sas_key",
+            "otel.logfire_token",
+        ]
+        .map(str::to_string);
         let text = file_secrets_warning(&names).unwrap();
         assert!(
-            text.starts_with("the configuration file holds secrets (secret, login.github.client_secret); "),
+            text.starts_with(
+                "the configuration file holds secrets (secret, login.github.client_secret, \
+                 login.google.client_secret, store.sas_key, otel.logfire_token); "
+            ),
             "{text}"
         );
-        assert!(text.ends_with("set the NAUTH_* variables instead"), "{text}");
+        assert!(
+            text.ends_with(
+                "set NAUTH_SECRET, NAUTH_GITHUB_CLIENT_SECRET, NAUTH_GOOGLE_CLIENT_SECRET, NAUTH_STORE_SAS_KEY, \
+                 NAUTH_LOGFIRE_TOKEN instead"
+            ),
+            "{text}"
+        );
+    }
+
+    /// A failed cloud store says where its credentials came from, with the names of the settings and no value.
+    #[test]
+    fn store_failure_text() {
+        let region = [("region".to_string(), "zzqq".to_string())];
+        assert_eq!(store_failure("file:///s", &[], "refused"), "file:///s\nrefused");
+        let text = store_failure("gs://b", &[], "refused");
+        assert!(text.contains("no NAUTH_STORE_* variable is set") && text.contains("gcloud auth"), "{text}");
+        let text = store_failure("s3://b", &region, "refused");
+        assert!(text.contains("given: region; without credentials") && text.ends_with("\nrefused"), "{text}");
+        assert!(!text.contains("gcloud") && !text.contains("zzqq"), "{text}");
+        assert!(store_failure("gs://b", &region, "refused").contains("gcloud auth"));
     }
 
     #[test]

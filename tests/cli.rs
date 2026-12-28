@@ -497,3 +497,40 @@ fn check_tests_the_sign_in_credentials() {
         assert!(!format!("{out}{err}").contains("zzqq"), "{case}");
     }
 }
+
+/// `check` tries a cloud store with no `NAUTH_STORE_*` variable, using the credentials of the machine: here those of a
+/// metadata server that has none, so the store is a failure and not a warning.
+#[test]
+fn check_tries_the_store_with_the_credentials_of_the_machine() {
+    use std::io::{Read as _, Write as _};
+    let metadata = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = metadata.local_addr().unwrap().to_string();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        for stream in metadata.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
+        .args(["--store", "gs://nauth-no-such-bucket/x", "check"])
+        .current_dir(dir.path())
+        // no credentials or login of the person who runs the test are found
+        .env_clear()
+        .env("NO_COLOR", "1")
+        .env("NAUTH_SECRET", format!("NAUTH_SECRET_{}", "x".repeat(40)))
+        .env("HOME", dir.path())
+        .env("GCE_METADATA_HOST", &address)
+        .env("GCE_METADATA_IP", &address)
+        .output()
+        .unwrap();
+    let out = stdout(&o);
+    assert!(!o.status.success() && stderr(&o).contains("failed: store"), "{out}{}", stderr(&o));
+    assert!(out.contains("✗ store          gs://nauth-no-such-bucket/x\n"), "{out}");
+    assert!(out.contains("no NAUTH_STORE_* variable is set") && out.contains("gcloud auth"), "{out}");
+    assert!(asked.load(std::sync::atomic::Ordering::SeqCst) > 0, "{out}");
+}

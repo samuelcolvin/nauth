@@ -28,7 +28,13 @@ impl Write for Capture {
 async fn keys_never_logged() {
     let cap = Capture::default();
     let w = cap.clone();
-    tracing_subscriber::fmt().with_env_filter("nauth=trace").with_writer(move || w.clone()).with_ansi(false).init();
+    tracing_subscriber::fmt()
+        .with_env_filter("nauth=trace")
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        // a span is written with its attributes when it closes; without this only events are
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .init();
 
     let up = upstream().await;
     let n = nauth_private(up, "").await;
@@ -72,7 +78,9 @@ async fn keys_never_logged() {
     n.shutdown().await;
 
     let logs = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
-    assert!(logs.contains("request"), "nothing was captured: {logs}");
+    for path in ["/x", "/doc", "/other", "/auth/login/oauth/token"] {
+        assert!(logs.contains(&format!("url.path={path} ")), "no span of {path} was captured: {logs}");
+    }
     for k in [&token, &link, &session, &bad] {
         let secret = &k[k.len() - nauth::keys::SECRET_LEN..];
         assert!(!logs.contains(secret), "a key's secret was logged");

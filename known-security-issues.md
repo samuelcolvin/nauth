@@ -229,6 +229,17 @@ So a guess at a weak secret can be tested offline.
 **Potential impact: a guessable `NAUTH_SECRET` lets an attacker who also has the store's contents forge any
 credential.**
 
+## Recorded bodies can hold secrets
+
+`otel.record_http_bodies` records JSON and form bodies of nauth's requests to other services, and of their responses:
+Google, GitHub, the store, the service that gives nauth its store credentials, and the server of `pages.favicon`.
+It is off by default, and does not record the bodies of requests to the application.
+nauth masks a JSON or form field only when its name matches the list in `outbound::sensitive`, so a secret in a field
+with another name is recorded.
+
+**Potential impact: anyone with access to the traces can read the personal data of the people who sign in, and a secret
+that one of these services sends or receives in a field whose name is not in the list.**
+
 ## The application can read nauth's secrets
 
 A subprocess gets nauth's environment without the `NAUTH_*` variables, but it runs as the same operating-system

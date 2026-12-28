@@ -17,6 +17,7 @@ pub mod login;
 pub mod model;
 pub mod oauth;
 pub mod ops;
+pub mod outbound;
 pub mod pages;
 pub mod path;
 pub mod proxy;
