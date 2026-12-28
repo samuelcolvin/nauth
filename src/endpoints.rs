@@ -57,7 +57,7 @@ fn method(name: &str) -> Option<Method> {
 /// Starts sign-in with the provider named in the path; 404 for any other name.
 async fn login_start(State(s): State<Shared>, Path(m): Path<String>, Query(q): Query<Next>) -> Response {
     match method(&m) {
-        Some(m) => crate::login::start(&s, m, q.next.as_deref()),
+        Some(m) => crate::login::start(&s, m, q.next.as_deref(), false),
         None => not_found().await,
     }
 }

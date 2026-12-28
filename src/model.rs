@@ -40,9 +40,30 @@ pub struct User {
     /// user must pass the rule of `signup.mode` again at every sign-in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signed_up: bool,
+    /// the sign-in providers the person has signed in with, by name (`google`, `github`). While one of them still
+    /// confirms the person, their keys work; with none here the user has never signed in and is not asked.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub providers: std::collections::BTreeMap<String, ProviderLink>,
     pub active: bool,
     pub created: i64,
     pub updated: i64,
+}
+
+/// What nauth keeps from a person's sign-in with one provider, to ask that provider about them again later.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderLink {
+    /// the provider's tokens, encrypted under a key derived from `NAUTH_SECRET` (`crypto::Purpose::ProviderToken`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sealed: String,
+    /// when the provider last confirmed the person: at a sign-in or a later check
+    pub checked: i64,
+    /// set when the provider refused the person or the tokens; only a new sign-in with the provider clears it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+    /// when an instance began to replace the tokens with a refresh token that the provider accepts once, so that
+    /// no other instance uses it too; cleared when the answer is written
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotating: Option<i64>,
 }
 
 impl User {

@@ -388,3 +388,80 @@ fn serve_generates_a_secret() {
         .unwrap();
     assert!(stderr(&o).contains("no upstream") && !stderr(&o).contains("NAUTH_SECRET="), "{}", stderr(&o));
 }
+
+/// A token endpoint that gives one request `status` and `body`. Returns its URL, and a handle that gives the form
+/// it was sent.
+fn token_endpoint(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    let answer = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let served = std::thread::spawn(move || {
+        let mut reader = BufReader::new(listener.accept().unwrap().0);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut form = vec![0; length];
+        reader.read_exact(&mut form).unwrap();
+        reader.get_mut().write_all(answer.as_bytes()).unwrap();
+        String::from_utf8(form).unwrap()
+    });
+    (url, served)
+}
+
+/// `check` sends each provider the client id and secret with a code it never issued. The answer that the code is
+/// wrong means the client was accepted; a refused client and every other answer exit 1, with different messages.
+#[test]
+fn check_tests_the_sign_in_credentials() {
+    let refused = "the client id or secret was refused";
+    let unchecked = "the client id and secret could not be checked";
+    let cases = [
+        ("google", "400 Bad Request", r#"{"error":"invalid_grant"}"#, None),
+        ("google", "401 Unauthorized", r#"{"error":"invalid_client"}"#, Some(refused)),
+        ("google", "404 Not Found", r#"{"error":"Not Found"}"#, Some(unchecked)),
+        ("google", "400 Bad Request", r#"{"error":"bad_verification_code"}"#, Some(unchecked)),
+        ("google", "200 OK", "{}", Some(unchecked)),
+        ("google", "502 Bad Gateway", "oops", Some(unchecked)),
+        ("github", "200 OK", r#"{"error":"bad_verification_code"}"#, None),
+        ("github", "200 OK", r#"{"error":"incorrect_client_credentials"}"#, Some(refused)),
+        ("github", "404 Not Found", r#"{"error":"Not Found"}"#, Some(refused)),
+        ("github", "200 OK", r#"{"error":"redirect_uri_mismatch"}"#, Some(unchecked)),
+    ];
+    for (provider, status, body, failure) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, served) = token_endpoint(status, body);
+        let text = format!(
+            "[site]\nurl = \"https://app.example.com\"\n[login.{provider}]\nclient_id = \"the-id\"\n\
+             client_secret = \"zzqq-secret\"\ntoken_url = \"{url}\"\n"
+        );
+        std::fs::write(dir.path().join("nauth.toml"), text).unwrap();
+        let o = nauth(dir.path(), &["check"]);
+        let (out, err) = (stdout(&o), stderr(&o));
+        let case = format!("{provider} {status} {body}: {out}{err}");
+        // ends the wait for a request if nauth sent none, so that the test fails and does not hang
+        let _ = std::net::TcpStream::connect(url.trim_start_matches("http://").trim_end_matches("/token"));
+        let form = served.join().unwrap();
+        let callback = format!("https://app.example.com/auth/login/{provider}/callback");
+        let sent: std::collections::HashMap<_, _> = url::form_urlencoded::parse(form.as_bytes()).collect();
+        assert_eq!((&*sent["client_id"], &*sent["client_secret"]), ("the-id", "zzqq-secret"), "{case}");
+        assert_eq!((&*sent["grant_type"], &*sent["code"]), ("authorization_code", "nauth-check"), "{case}");
+        assert_eq!(sent["redirect_uri"], callback, "{case}");
+        assert_eq!(o.status.success(), failure.is_none(), "{case}");
+        match failure {
+            None => assert!(out.contains(&format!("login.{provider}: ok")) && out.contains(&callback), "{case}"),
+            Some(message) => assert!(err.contains(&format!("login.{provider}: {message}")), "{case}"),
+        }
+        assert!(!format!("{out}{err}").contains("zzqq"), "{case}");
+    }
+}

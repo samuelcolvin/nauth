@@ -196,6 +196,15 @@ mod ops {
         old.create_client(ClientKind::Admin, "root", vec!["nauth:admin".into()]).await.unwrap();
         let minute = Duration::from_secs(60);
         nauth::identity::rotate(&old.store, &old.secrets, minute, minute).await.unwrap();
+        // tokens of a sign-in, which only the old secret opens
+        let link = nauth::model::ProviderLink { sealed: "sealed".into(), checked: 1, refused: true, rotating: None };
+        let linked = link.clone();
+        old.update_user(&ada.id, move |u| {
+            u.providers.insert("google".into(), linked);
+            Ok(())
+        })
+        .await
+        .unwrap();
         let before = old.store.list("").await.unwrap();
 
         // under the secret that wrote the store there is nothing to reset, with or without `confirm`
@@ -212,6 +221,7 @@ mod ops {
         let want = SecretReset { done: false, users: 2, credentials: 2, clients: 1, signing_keys: 1 };
         assert_eq!(o.reset_secret(false).await.unwrap(), want);
         assert_eq!(o.store.list("").await.unwrap(), before);
+        assert_eq!(o.user(&ada.id).await.unwrap().unwrap().providers["google"], link);
 
         assert_eq!(o.reset_secret(true).await.unwrap(), SecretReset { done: true, ..want });
         for prefix in ["cred", "index", "clients", "keys"] {
@@ -222,6 +232,8 @@ mod ops {
         // the users are as they were
         let found = o.user_by_email("ada@example.com").await.unwrap().unwrap();
         assert_eq!((found.id.as_str(), found.active), (ada.id.as_str(), true));
+        // apart from the provider's tokens: ada counts as someone who has not signed in
+        assert!(found.providers.is_empty());
         let found = o.user_by_email("off@example.com").await.unwrap().unwrap();
         assert_eq!((found.id.as_str(), found.active), (off.id.as_str(), false));
 
@@ -231,6 +243,50 @@ mod ops {
         o.create_token("ada@example.com", "ci", None).await.unwrap();
         assert!(o.reset_secret(true).await.is_err());
         assert_eq!(o.store.list("cred").await.unwrap().len(), 1);
+    }
+
+    /// `update_user_retrying` makes its change again on the record another writer left, and gives up with the
+    /// conflict after three tries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_user_retrying_makes_the_change_on_the_newer_record() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let o = ops();
+        let ada = o.create_user(new("ada@example.com")).await.unwrap();
+        // another writer changes the record between this one's read and its write, `times` times
+        let interfere = |times: usize, calls: &AtomicUsize| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            if call < times {
+                let (other, id) = (o.clone(), ada.id.clone());
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(other.update_user(&id, move |u| {
+                        u.name = Some(format!("other {call}"));
+                        Ok(())
+                    }))
+                })
+                .unwrap();
+            }
+        };
+        let calls = AtomicUsize::new(0);
+        let done = o
+            .update_user_retrying(&ada.id, |u| {
+                interfere(2, &calls);
+                u.picture = Some("mine".into());
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!((done.name.as_deref(), done.picture.as_deref()), (Some("other 1"), Some("mine")));
+
+        let calls = AtomicUsize::new(0);
+        let lost = o
+            .update_user_retrying(&ada.id, |u| {
+                interfere(usize::MAX, &calls);
+                u.picture = Some("never".into());
+            })
+            .await;
+        assert!(matches!(lost, Err(OpError::Conflict(_))), "{lost:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(o.user(&ada.id).await.unwrap().unwrap().picture.as_deref(), Some("mine"));
     }
 
     /// Each kind of record made under this secret is enough for `reset_secret` to refuse.

@@ -36,6 +36,12 @@ struct Person {
     public_orgs: Vec<String>,
     /// the login that `/user` gives, in place of `ada`
     login: Option<String>,
+    /// Google gives no refresh token with the code, as it does for a person who has consented before
+    no_refresh: bool,
+    /// GitHub's access token expires after this many seconds, and comes with a refresh token
+    expiring: Option<i64>,
+    /// Google replaces the refresh token each time it is used, and no longer accepts the one before
+    rotating: bool,
 }
 
 #[derive(Default)]
@@ -47,6 +53,22 @@ struct IdpState {
     certs_fetched: usize,
     /// how many pages of GitHub organisation memberships nauth fetched
     orgs_fetched: usize,
+    /// refresh token -> person. A test changes the person, or removes the entry so that the token is refused.
+    refresh: HashMap<String, Person>,
+    /// how many times a refresh token was used
+    refreshes: usize,
+    /// the token endpoint and GitHub's API answer 500
+    down: bool,
+    /// how many tokens were issued, which numbers the next one
+    issued: usize,
+    /// how many times nauth read GitHub's `/user`
+    users_fetched: usize,
+    /// how long the token endpoint waits before it answers
+    token_delay: std::time::Duration,
+    /// how long GitHub's `/user/emails` waits before it answers
+    emails_delay: std::time::Duration,
+    /// how many requests the token endpoint got, whatever it answered
+    token_requests: usize,
 }
 
 #[derive(Clone)]
@@ -93,8 +115,77 @@ async fn idp() -> Idp {
         st.lock().unwrap().certs_fetched += 1;
         axum::Json(json!({"keys": [jwk(&k.good, "good")]}))
     }
+    fn id_token(k: &Keys, person: &Person, nonce: Option<String>) -> String {
+        let now = nauth::model::now();
+        let mut claims = json!({
+            "iss": "https://accounts.google.com", "aud": "google-id", "sub": "g-1", "iat": now, "exp": now + 300,
+            "email": person.email, "email_verified": person.verified, "name": "Ada Lovelace",
+            "picture": "https://example.com/ada.png",
+        });
+        if let Some(nonce) = nonce {
+            claims["nonce"] = json!(if person.wrong_nonce { "other".to_string() } else { nonce });
+        }
+        if let Some(hd) = &person.hd {
+            claims["hd"] = json!(hd);
+        }
+        let kid = if person.unknown_kid { "rotated" } else { "good" };
+        if person.forge { sign(&k.bad, kid, &claims) } else { sign(&k.good, kid, &claims) }
+    }
+    /// GitHub's answer with a new access token, and a refresh token when the person's tokens expire
+    fn github_tokens(st: &mut IdpState, person: Person) -> Value {
+        st.issued += 1;
+        let access = format!("gho_{}", st.issued);
+        st.tokens.insert(access.clone(), person.clone());
+        match person.expiring {
+            Some(expires_in) => {
+                let refresh = format!("ghr_{}", st.issued);
+                st.refresh.insert(refresh.clone(), person);
+                json!({"access_token": access, "token_type": "bearer", "expires_in": expires_in,
+                       "refresh_token": refresh, "refresh_token_expires_in": 15_897_600})
+            }
+            None => json!({"access_token": access, "token_type": "bearer"}),
+        }
+    }
     async fn token(State((st, k)): State<S>, Form(f): Form<BTreeMap<String, String>>) -> axum::response::Response {
+        let delay = {
+            let mut st = st.lock().unwrap();
+            st.token_requests += 1;
+            st.token_delay
+        };
+        tokio::time::sleep(delay).await;
         let mut st = st.lock().unwrap();
+        if st.down {
+            return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let github = f.get("client_id").map(String::as_str) == Some("github-id");
+        if f.get("grant_type").map(String::as_str) == Some("refresh_token") {
+            st.refreshes += 1;
+            let presented = f.get("refresh_token").cloned().unwrap_or_default();
+            let secret_ok = f.get("client_secret").map(String::as_str) == Some("the-secret");
+            return match (github, st.refresh.get(&presented).cloned().filter(|_| secret_ok)) {
+                // GitHub's refresh tokens are used once, and the access token before goes with them
+                (true, Some(person)) => {
+                    st.refresh.remove(&presented);
+                    st.tokens.clear();
+                    axum::Json(github_tokens(&mut st, person)).into_response()
+                }
+                (true, None) => axum::Json(json!({"error": "bad_refresh_token"})).into_response(),
+                (false, Some(person)) => {
+                    let mut answer = json!({"access_token": "ya29", "id_token": id_token(&k, &person, None)});
+                    if person.rotating {
+                        st.refresh.remove(&presented);
+                        st.issued += 1;
+                        let next = format!("1//rt-{}", st.issued);
+                        st.refresh.insert(next.clone(), person);
+                        answer["refresh_token"] = json!(next);
+                    }
+                    axum::Json(answer).into_response()
+                }
+                (false, None) => {
+                    (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "invalid_grant"}))).into_response()
+                }
+            };
+        }
         let Some((person, nonce, challenge)) = st.codes.remove(f.get("code").map_or("", String::as_str)) else {
             return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "invalid_grant"})))
                 .into_response();
@@ -105,27 +196,25 @@ async fn idp() -> Idp {
             return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "invalid_grant"})))
                 .into_response();
         }
-        if f.get("client_id").map(String::as_str) == Some("github-id") {
-            let t = format!("gho_{}", st.tokens.len());
-            st.tokens.insert(t.clone(), person);
-            return axum::Json(json!({"access_token": t, "token_type": "bearer"})).into_response();
+        if github {
+            return axum::Json(github_tokens(&mut st, person)).into_response();
         }
-        let now = nauth::model::now();
-        let mut claims = json!({
-            "iss": "https://accounts.google.com", "aud": "google-id", "sub": "g-1", "iat": now, "exp": now + 300,
-            "email": person.email, "email_verified": person.verified, "name": "Ada Lovelace",
-            "picture": "https://example.com/ada.png",
-            "nonce": if person.wrong_nonce { "other".to_string() } else { nonce },
-        });
-        if let Some(hd) = &person.hd {
-            claims["hd"] = json!(hd);
+        let mut answer = json!({"access_token": "ya29", "id_token": id_token(&k, &person, Some(nonce))});
+        if !person.no_refresh {
+            st.issued += 1;
+            let refresh = format!("1//rt-{}", st.issued);
+            st.refresh.insert(refresh.clone(), person);
+            answer["refresh_token"] = json!(refresh);
         }
-        let kid = if person.unknown_kid { "rotated" } else { "good" };
-        let id_token = if person.forge { sign(&k.bad, kid, &claims) } else { sign(&k.good, kid, &claims) };
-        axum::Json(json!({"access_token": "ya29", "id_token": id_token})).into_response()
+        axum::Json(answer).into_response()
     }
     async fn emails(State((st, _)): State<S>, h: axum::http::HeaderMap) -> axum::response::Response {
+        let delay = st.lock().unwrap().emails_delay;
+        tokio::time::sleep(delay).await;
         let t = h["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
+        if st.lock().unwrap().down {
+            return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
         let Some(p) = st.lock().unwrap().tokens.get(&t).cloned() else {
             return axum::http::StatusCode::UNAUTHORIZED.into_response();
         };
@@ -137,7 +226,9 @@ async fn idp() -> Idp {
     }
     async fn user(State((st, _)): State<S>, h: axum::http::HeaderMap) -> impl IntoResponse {
         let t = h["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
-        let login = st.lock().unwrap().tokens.get(&t).and_then(|p| p.login.clone()).unwrap_or_else(|| "ada".into());
+        let mut st = st.lock().unwrap();
+        st.users_fetched += 1;
+        let login = st.tokens.get(&t).and_then(|p| p.login.clone()).unwrap_or_else(|| "ada".into());
         axum::Json(json!({"login": login, "name": null, "avatar_url": "https://example.com/a.png"}))
     }
     /// `/users/{login}/orgs`: the public memberships of the account that the token is for
@@ -252,11 +343,18 @@ struct Outcome {
 /// Starts a sign-in, plays the provider's part, and returns nauth's answer to the callback.
 async fn sign_in(n: &Nauth, idp: &Idp, method: &str, person: Person, next: &str) -> Outcome {
     let start = client().get(n.url(&format!("/auth/login/{method}?next={next}"))).send().await.unwrap();
+    provider_leg(n, idp, method, person, &start).await
+}
+
+/// Plays the provider's part after `start`, nauth's redirect to the provider, and returns nauth's answer to the
+/// callback.
+async fn provider_leg(n: &Nauth, idp: &Idp, method: &str, person: Person, start: &reqwest::Response) -> Outcome {
     assert_eq!(start.status(), 302);
-    let state_cookie = set_cookie(&start, "__Host-nauth-signin").unwrap();
+    let state_cookie = set_cookie(start, "__Host-nauth-signin").unwrap();
     let loc = start.headers()["location"].to_str().unwrap().to_string();
     let q = query(&loc);
     assert_eq!(q["code_challenge_method"], "S256");
+    assert_eq!(q.get("access_type").map(String::as_str), (method == "google").then_some("offline"));
     assert_eq!(q["redirect_uri"], n.url(&format!("/auth/login/{method}/callback")));
     let code = format!("code-{}", nauth::keys::random_id().unwrap());
     idp.state
@@ -1197,4 +1295,542 @@ async fn sign_in_with_nothing_to_fill_in_does_not_write_the_user() {
     };
     assert_eq!(admit(&ops, &config, Method::Github, &v).await.unwrap().id, user.id);
     assert_eq!(store.get_fresh::<User>(&path).await.unwrap().unwrap().0, stored);
+}
+
+/// A site that asks a provider again after 1 second, and refuses a user 3 seconds after the last confirmation.
+/// `config` is further TOML, and `github` further lines of `[login.github]`.
+async fn site_rechecking(idp: &Idp, config: &str, github: &str) -> Nauth {
+    site_full(idp, &format!("[lifetimes]\nrecheck = \"1s\"\nrecheck_limit = \"3s\"\n{config}"), "", github).await
+}
+
+/// The status of a request for a private path with that session cookie.
+async fn with_session(n: &Nauth, session: &str) -> u16 {
+    client()
+        .get(n.url("/x"))
+        .header("cookie", format!("__Host-nauth={session}"))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// The status of a request for a private path with that bearer token.
+async fn with_token(n: &Nauth, token: &str) -> u16 {
+    client().get(n.url("/x")).bearer_auth(token).send().await.unwrap().status().as_u16()
+}
+
+async fn add_user(n: &Nauth, email: &str) -> nauth::model::User {
+    n.ops().create_user(nauth::ops::NewUser { email: email.into(), active: true, ..Default::default() }).await.unwrap()
+}
+
+const AFTER_RECHECK: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// Waits for the start of the next second. A confirmation is stored in whole seconds, so with a `recheck` of 1
+/// second it is out of date from then, and one made then lasts for almost a second.
+async fn next_second() {
+    let into = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis();
+    tokio::time::sleep(std::time::Duration::from_millis(u64::from(1020 - into))).await;
+}
+
+/// Once Google no longer accepts the refresh token kept at sign-in, as for a disabled account, the session and the
+/// API token stop working and are revoked, and a token made afterwards does not work until the person signs in
+/// again. A user who never signed in is not asked about.
+#[tokio::test]
+async fn google_refusal_ends_every_key() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    let (ada, _bob) = (add_user(&n, "ada@example.com").await, add_user(&n, "bob@example.com").await);
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let token = n.ops().create_token("ada@example.com", "t", None).await.unwrap().key;
+    let bobs = n.ops().create_token("bob@example.com", "t", None).await.unwrap().key;
+    let link = n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].clone();
+    assert!(!link.refused && !link.sealed.is_empty() && !link.sealed.contains("1//rt-"));
+
+    // while Google confirms the account, nothing changes, and requests that arrive together ask Google once
+    next_second().await;
+    let together = futures_util::future::join_all((0..6).map(|_| with_session(&n, &session))).await;
+    assert_eq!(together, [200; 6]);
+    assert_eq!(with_token(&n, &token).await, 200);
+    assert_eq!(idp.state.lock().unwrap().refreshes, 1);
+    assert!(n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].checked >= link.checked);
+
+    idp.state.lock().unwrap().refresh.clear();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (401, 401));
+    assert_eq!(n.ops().list_tokens(Some(&ada.id)).await.unwrap().len(), 0);
+    assert_eq!(n.ops().sessions(&ada.id).await.unwrap().len(), 0);
+    assert!(n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].refused);
+    // the user is still active, and a new token does not get past the refusal
+    let later = n.ops().create_token("ada@example.com", "later", None).await.unwrap().key;
+    assert_eq!(with_token(&n, &later).await, 401);
+    // Bob has no provider to ask
+    assert_eq!(with_token(&n, &bobs).await, 200);
+
+    // a sign-in gets a new refresh token, and the token made in between works
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    assert_eq!((with_session(&n, &session).await, with_token(&n, &later).await), (200, 200));
+    n.shutdown().await;
+}
+
+fn ada_person() -> Person {
+    Person { email: "ada@example.com".into(), verified: true, hd: Some("example.com".into()), ..Person::default() }
+}
+
+/// A user that a sign-in created is refused once Google's ID token no longer has the Workspace domain, or no
+/// longer gives the address as verified. A user an admin added only needs the address.
+#[tokio::test]
+async fn leaving_the_workspace_ends_access() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "[signup]\nmode = \"organizations\"\ndomains = [\"example.com\"]\n", "").await;
+    add_user(&n, "carl@example.com").await;
+    let carl = Person { email: "carl@example.com".into(), ..ada_person() };
+    let ada = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let carl = sign_in(&n, &idp, "google", carl, "/").await.session.unwrap();
+    for p in idp.state.lock().unwrap().refresh.values_mut() {
+        p.hd = None;
+    }
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!((with_session(&n, &ada).await, with_session(&n, &carl).await), (401, 200));
+    for p in idp.state.lock().unwrap().refresh.values_mut() {
+        p.verified = false;
+    }
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &carl).await, 401);
+    n.shutdown().await;
+}
+
+/// While the provider answers 500, keys work until `lifetimes.recheck_limit` after the last confirmation. Then
+/// they are refused but kept, and work again once the provider confirms the person.
+#[tokio::test]
+async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    add_user(&n, "bob@example.com").await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let bob = Person { email: "bob@example.com".into(), ..ada_person() };
+    let bobs = sign_in(&n, &idp, "google", bob, "/").await.session.unwrap();
+    let token = n.ops().create_token("ada@example.com", "t", None).await.unwrap().key;
+    idp.state.lock().unwrap().down = true;
+    let before = idp.state.lock().unwrap().token_requests;
+    tokio::time::sleep(AFTER_RECHECK).await;
+    // Google is asked once for each person, and not again by their next requests
+    for _ in 0..2 {
+        assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (200, 200));
+        assert_eq!(with_session(&n, &bobs).await, 200);
+    }
+    assert_eq!(idp.state.lock().unwrap().token_requests - before, 2);
+    tokio::time::sleep(std::time::Duration::from_millis(2900)).await;
+    assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (401, 401));
+    let user = n.ops().user(&ada.id).await.unwrap().unwrap();
+    assert!(!user.providers["google"].refused);
+    assert_eq!(n.ops().list_tokens(Some(&ada.id)).await.unwrap().len(), 1);
+    assert_eq!(n.ops().sessions(&ada.id).await.unwrap().len(), 1);
+    idp.state.lock().unwrap().down = false;
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (200, 200));
+    n.shutdown().await;
+}
+
+/// GitHub's organisations are read again at each check: the JWT lists the new ones, and a user that a sign-in
+/// created is refused once none of them is in `signup.github_orgs`.
+#[tokio::test]
+async fn github_membership_is_read_again() {
+    let idp = idp().await;
+    let signup = "[signup]\nmode = \"organizations\"\ngithub_orgs = [\"acme\"]\n";
+    let n = site_rechecking(&idp, signup, "read_orgs = \"all\"").await;
+    let ada = member("ada@example.com", &[("acme", "active")]);
+    let session = sign_in(&n, &idp, "github", ada, "/").await.session.unwrap();
+    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["acme"]));
+    for p in idp.state.lock().unwrap().tokens.values_mut() {
+        p.orgs.push(("Beta".into(), "active".into()));
+    }
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["acme", "beta"]));
+    for p in idp.state.lock().unwrap().tokens.values_mut() {
+        p.orgs.retain(|(login, _)| login != "acme");
+    }
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 401);
+    let user = n.ops().find_user("ada@example.com").await.unwrap();
+    assert!(user.providers["github"].refused);
+    assert_eq!(n.ops().sessions(&user.id).await.unwrap().len(), 0);
+    n.shutdown().await;
+}
+
+/// A GitHub access token that expires is replaced with the refresh token, which GitHub accepts once: the second
+/// check works only because the first one kept the new pair.
+#[tokio::test]
+async fn github_expiring_tokens_are_refreshed() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    add_user(&n, "ada@example.com").await;
+    let ada = Person { expiring: Some(1), ..member("ada@example.com", &[]) };
+    let session = sign_in(&n, &idp, "github", ada, "/").await.session.unwrap();
+    for used in 1..=2 {
+        tokio::time::sleep(AFTER_RECHECK).await;
+        assert_eq!(with_session(&n, &session).await, 200);
+        assert_eq!(idp.state.lock().unwrap().refreshes, used);
+        assert_eq!(n.ops().find_user("ada@example.com").await.unwrap().providers["github"].rotating, None);
+    }
+    // while another instance is replacing the tokens, this one does not use the refresh token, and learns nothing
+    let mark = |n: &Nauth, provider: &'static str| {
+        let ops = n.ops();
+        async move {
+            let id = ops.find_user("ada@example.com").await.unwrap().id;
+            let at = nauth::model::now();
+            ops.update_user_retrying(&id, |u| u.providers.get_mut(provider).unwrap().rotating = Some(at))
+                .await
+                .unwrap();
+        }
+    };
+    mark(&n, "github").await;
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    assert_eq!(idp.state.lock().unwrap().refreshes, 2);
+    let user = n.ops().find_user("ada@example.com").await.unwrap();
+    assert!(user.providers["github"].rotating.is_some());
+    // once the mark is gone, a refresh token GitHub no longer has is a refusal
+    n.ops().update_user_retrying(&user.id, |u| u.providers.get_mut("github").unwrap().rotating = None).await.unwrap();
+    idp.state.lock().unwrap().refresh.clear();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 401);
+    n.shutdown().await;
+}
+
+/// Google gives a refresh token at the first consent only. A sign-in that brings none, for a user nauth holds no
+/// usable one for, goes back to Google with `prompt=consent` and gives no session; with a usable one kept, the
+/// sign-in goes through.
+#[tokio::test]
+async fn google_without_a_refresh_token_asks_for_consent() {
+    let idp = idp().await;
+    let n = site_with(&idp, "", "select_account = true").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let silent = || Person { no_refresh: true, ..ada_person() };
+    let first = sign_in(&n, &idp, "google", silent(), "%2Fdocs").await;
+    assert!(first.session.is_none());
+    assert_eq!(first.resp.status(), 302);
+    let again = query(first.resp.headers()["location"].to_str().unwrap());
+    assert_eq!(again["prompt"], "select_account consent");
+    assert!(n.ops().user(&ada.id).await.unwrap().unwrap().providers.is_empty());
+    assert_eq!(n.ops().sessions(&ada.id).await.unwrap().len(), 0);
+    // still none after consent: an error, and no third trip
+    let stuck = provider_leg(&n, &idp, "google", silent(), &first.resp).await;
+    assert_eq!(stuck.resp.status(), 400);
+    assert!(stuck.session.is_none());
+    assert_eq!(set_cookie(&stuck.resp, "__Host-nauth-signin").as_deref(), Some(""));
+
+    let first = sign_in(&n, &idp, "google", silent(), "%2Fdocs").await;
+    let done = provider_leg(&n, &idp, "google", ada_person(), &first.resp).await;
+    assert_eq!(done.resp.headers()["location"], "/docs");
+    assert!(done.session.is_some());
+    // now nauth holds a refresh token, and a sign-in without one is enough
+    let kept = n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].sealed.clone();
+    assert!(sign_in(&n, &idp, "google", silent(), "/").await.session.is_some());
+    assert_eq!(n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].sealed, kept);
+    n.shutdown().await;
+}
+
+/// A person who has signed in with both providers keeps their keys while either still confirms them.
+#[tokio::test]
+async fn one_confirming_provider_is_enough() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    assert!(sign_in(&n, &idp, "github", member("ada@example.com", &[]), "/").await.session.is_some());
+    idp.state.lock().unwrap().refresh.clear();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    idp.state.lock().unwrap().tokens.clear();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 401);
+    let user = n.ops().user(&ada.id).await.unwrap().unwrap();
+    assert!(user.providers["google"].refused && user.providers["github"].refused);
+    n.shutdown().await;
+}
+
+/// A refresh token that Google replaces when it is used is kept in place of the one before: the second check
+/// works only with the new one. A mark that an instance is replacing the tokens does not hold up Google, whose
+/// refresh token can be used more than once.
+#[tokio::test]
+async fn google_refresh_token_replaced() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let person = Person { rotating: true, ..ada_person() };
+    let session = sign_in(&n, &idp, "google", person, "/").await.session.unwrap();
+    for used in 1..=2 {
+        tokio::time::sleep(AFTER_RECHECK).await;
+        assert_eq!(with_session(&n, &session).await, 200);
+        assert_eq!(idp.state.lock().unwrap().refreshes, used);
+    }
+    let at = nauth::model::now();
+    n.ops()
+        .update_user_retrying(&ada.id, |u| u.providers.get_mut("google").unwrap().rotating = Some(at))
+        .await
+        .unwrap();
+    idp.state.lock().unwrap().refresh.clear();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 401);
+    n.shutdown().await;
+}
+
+/// While GitHub answers 500, nothing about the person is learnt, and their keys work.
+#[tokio::test]
+async fn github_outage_is_not_a_refusal() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "github", member("ada@example.com", &[]), "/").await.session.unwrap();
+    idp.state.lock().unwrap().down = true;
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    assert!(!n.ops().find_user("ada@example.com").await.unwrap().providers["github"].refused);
+    n.shutdown().await;
+}
+
+/// As [`site_rechecking`], but a user is refused only an hour after the last confirmation.
+async fn site_rechecking_long(idp: &Idp) -> Nauth {
+    site_full(idp, "[lifetimes]\nrecheck = \"1s\"\nrecheck_limit = \"1h\"\n", "", "").await
+}
+
+/// A check reads `/user` only for the login that `read_orgs = "public"` needs, since the name and avatar are kept
+/// only at a sign-in. It asks for the organisations without waiting for the email.
+#[tokio::test]
+async fn a_github_check_reads_only_what_it_needs() {
+    for (read_orgs, users) in [("off", 0), ("all", 0), ("public", 1)] {
+        let idp = idp().await;
+        let n = site_rechecking(&idp, "", &format!("read_orgs = \"{read_orgs}\"")).await;
+        add_user(&n, "ada@example.com").await;
+        let person = member("ada@example.com", &[("acme", "active")]);
+        let session = sign_in(&n, &idp, "github", person, "/").await.session.unwrap();
+        let before = {
+            let mut st = idp.state.lock().unwrap();
+            assert_eq!(st.users_fetched, 1, "{read_orgs}");
+            st.emails_delay = std::time::Duration::from_millis(1000);
+            st.orgs_fetched
+        };
+        tokio::time::sleep(AFTER_RECHECK).await;
+        let during = async {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            idp.state.lock().unwrap().orgs_fetched - before
+        };
+        let (status, orgs) = tokio::join!(with_session(&n, &session), during);
+        assert_eq!((status, orgs), (200, usize::from(read_orgs != "off")), "{read_orgs}");
+        assert_eq!(idp.state.lock().unwrap().users_fetched - 1, users, "{read_orgs}");
+        n.shutdown().await;
+    }
+}
+
+/// A GitHub access token that has not expired is used as it is, and the refresh token is kept for later.
+#[tokio::test]
+async fn github_token_that_has_not_expired_is_not_refreshed() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let person = Person { expiring: Some(3600), ..member("ada@example.com", &[]) };
+    let session = sign_in(&n, &idp, "github", person, "/").await.session.unwrap();
+    let before = n.ops().user(&ada.id).await.unwrap().unwrap().providers["github"].clone();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    assert_eq!(idp.state.lock().unwrap().refreshes, 0);
+    let after = n.ops().user(&ada.id).await.unwrap().unwrap().providers["github"].clone();
+    assert_eq!(after.sealed, before.sealed);
+    assert!(after.checked > before.checked);
+    n.shutdown().await;
+}
+
+/// GitHub issues new tokens and then takes longer than nauth waits to say who the person is. The new tokens are
+/// kept, so the next check does not present the used refresh token, which would read as GitHub refusing the person.
+#[tokio::test]
+async fn github_slow_after_a_refresh_keeps_the_new_tokens() {
+    let idp = idp().await;
+    let n = site_rechecking_long(&idp).await;
+    add_user(&n, "ada@example.com").await;
+    let ada = Person { expiring: Some(1), ..member("ada@example.com", &[]) };
+    let session = sign_in(&n, &idp, "github", ada, "/").await.session.unwrap();
+    idp.state.lock().unwrap().emails_delay = std::time::Duration::from_secs(12);
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    idp.state.lock().unwrap().emails_delay = std::time::Duration::ZERO;
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    assert_eq!(idp.state.lock().unwrap().refreshes, 2);
+    assert!(!n.ops().find_user("ada@example.com").await.unwrap().providers["github"].refused);
+    n.shutdown().await;
+}
+
+/// A client that disconnects during a check does not stop it. The new tokens are in the store, with the mark
+/// removed, before GitHub says who the person is, and the check then confirms them.
+#[tokio::test]
+async fn a_client_that_disconnects_does_not_stop_the_check() {
+    let idp = idp().await;
+    let n = site_rechecking_long(&idp).await;
+    add_user(&n, "ada@example.com").await;
+    let ada = Person { expiring: Some(1), ..member("ada@example.com", &[]) };
+    let session = sign_in(&n, &idp, "github", ada, "/").await.session.unwrap();
+    let before = n.ops().find_user("ada@example.com").await.unwrap().providers["github"].clone();
+    // the client leaves while the token endpoint is answering
+    {
+        let mut st = idp.state.lock().unwrap();
+        st.token_delay = std::time::Duration::from_millis(600);
+        st.emails_delay = std::time::Duration::from_millis(1500);
+    }
+    tokio::time::sleep(AFTER_RECHECK).await;
+    let left = client()
+        .get(n.url("/x"))
+        .header("cookie", format!("__Host-nauth={session}"))
+        .timeout(std::time::Duration::from_millis(300))
+        .send()
+        .await;
+    assert!(left.unwrap_err().is_timeout());
+    let stored = async || {
+        let id = n.ops().find_user("ada@example.com").await.unwrap().id;
+        let path = nauth::model::User::path(&id);
+        n.ops().store.get_fresh::<nauth::model::User>(&path).await.unwrap().unwrap().0.providers["github"].clone()
+    };
+    // GitHub has issued the new tokens and has not yet said who the person is
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    let during = stored().await;
+    assert_ne!(during.sealed, before.sealed);
+    assert_eq!((during.rotating, during.checked), (None, before.checked));
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(stored().await.checked > before.checked);
+    {
+        let mut st = idp.state.lock().unwrap();
+        (st.token_delay, st.emails_delay) = Default::default();
+    }
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    n.shutdown().await;
+}
+
+/// Requests that wait while another asks a provider that does not answer use what that request learnt, and do not
+/// ask again one after the other.
+#[tokio::test]
+async fn requests_wait_for_a_hanging_provider_once() {
+    let idp = idp().await;
+    let n = site_rechecking_long(&idp).await;
+    add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let before = {
+        let mut st = idp.state.lock().unwrap();
+        st.token_delay = std::time::Duration::from_secs(60);
+        st.token_requests
+    };
+    tokio::time::sleep(AFTER_RECHECK).await;
+    let together = futures_util::future::join_all((0..4).map(|_| with_session(&n, &session))).await;
+    assert_eq!(together, [200; 4]);
+    assert_eq!(idp.state.lock().unwrap().token_requests - before, 1);
+    n.shutdown().await;
+}
+
+/// Requests that wait while a provider refuses the person are refused too, though they read the user's record
+/// before the refusal was written. The same goes for an outage past `lifetimes.recheck_limit`.
+#[tokio::test]
+async fn requests_that_wait_for_a_refusal_are_refused() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let before = {
+        let mut st = idp.state.lock().unwrap();
+        st.down = true;
+        st.token_delay = std::time::Duration::from_millis(300);
+        st.token_requests
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(4100)).await;
+    let together = futures_util::future::join_all((0..4).map(|_| with_session(&n, &session))).await;
+    assert_eq!(together, [401; 4]);
+    assert_eq!(idp.state.lock().unwrap().token_requests - before, 1);
+    assert_eq!(n.ops().sessions(&ada.id).await.unwrap().len(), 1);
+    {
+        let mut st = idp.state.lock().unwrap();
+        st.down = false;
+        st.refresh.clear();
+    }
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    idp.state.lock().unwrap().refresh.clear();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    let together = futures_util::future::join_all((0..4).map(|_| with_session(&n, &session))).await;
+    assert_eq!(together, [401; 4]);
+    assert_eq!(n.ops().sessions(&ada.id).await.unwrap().len(), 0);
+    n.shutdown().await;
+}
+
+/// While an outage has lasted past `lifetimes.recheck_limit`, the token endpoint answers 503 and does not use up
+/// the client's refresh token or code, so both work once the provider answers. A refresh token that was used
+/// before still ends its chain, and a refused person gets `invalid_grant`.
+#[tokio::test]
+async fn an_outage_does_not_use_up_a_refresh_token_or_a_code() {
+    use nauth::keys::Kind;
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    assert!(sign_in(&n, &idp, "google", ada_person(), "/").await.session.is_some());
+    let registration = json!({"client_name": "c", "redirect_uris": ["http://127.0.0.1/cb"]});
+    let r = client().post(n.url("/auth/login/oauth/register")).json(&registration).send().await.unwrap();
+    let client_id = r.json::<Value>().await.unwrap()["client_id"].as_str().unwrap().to_string();
+    let verifier = "v".repeat(43);
+    let issue = async |kind: Kind, family: &str| {
+        let cred = nauth::model::Cred {
+            user_id: Some(ada.id.clone()),
+            client_id: Some(client_id.clone()),
+            family: Some(family.into()),
+            redirect_uri: Some("http://127.0.0.1/cb".into()),
+            code_challenge: Some(s256(&verifier)),
+            ..Default::default()
+        };
+        let key = n.ops().issue(kind, cred, Some(std::time::Duration::from_secs(600))).await.unwrap();
+        key.reveal().as_str().to_string()
+    };
+    let grant = async |kind: Kind, key: &str| {
+        let form = if kind == Kind::Code {
+            vec![
+                ("grant_type", "authorization_code"),
+                ("code", key),
+                ("redirect_uri", "http://127.0.0.1/cb"),
+                ("code_verifier", verifier.as_str()),
+                ("client_id", client_id.as_str()),
+            ]
+        } else {
+            vec![("grant_type", "refresh_token"), ("refresh_token", key), ("client_id", client_id.as_str())]
+        };
+        let r = client().post(n.url("/auth/login/oauth/token")).form(&form).send().await.unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap())
+    };
+    let (code, first) = (issue(Kind::Code, "a").await, issue(Kind::Refresh, "b").await);
+    let used = issue(Kind::Refresh, "c").await;
+    let (status, answer) = grant(Kind::Refresh, &used).await;
+    assert_eq!(status, 200, "{answer}");
+    let after_used = answer["refresh_token"].as_str().unwrap().to_string();
+
+    idp.state.lock().unwrap().down = true;
+    tokio::time::sleep(std::time::Duration::from_millis(4100)).await;
+    for (kind, key) in [(Kind::Code, &code), (Kind::Refresh, &first)] {
+        let (status, answer) = grant(kind, key).await;
+        assert_eq!((status, &answer["error"]), (503, &json!("temporarily_unavailable")));
+    }
+    // the reuse is found during the outage
+    let (status, answer) = grant(Kind::Refresh, &used).await;
+    assert_eq!((status, &answer["error"]), (400, &json!("invalid_grant")));
+
+    idp.state.lock().unwrap().down = false;
+    tokio::time::sleep(AFTER_RECHECK).await;
+    for (kind, key) in [(Kind::Code, &code), (Kind::Refresh, &first)] {
+        let (status, answer) = grant(kind, key).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+    assert_eq!(grant(Kind::Refresh, &after_used).await.0, 400);
+
+    let (code, last) = (issue(Kind::Code, "d").await, issue(Kind::Refresh, "e").await);
+    idp.state.lock().unwrap().refresh.clear();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    for (kind, key) in [(Kind::Code, &code), (Kind::Refresh, &last)] {
+        let (status, answer) = grant(kind, key).await;
+        assert_eq!((status, &answer["error"]), (400, &json!("invalid_grant")));
+    }
+    n.shutdown().await;
 }

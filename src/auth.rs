@@ -17,6 +17,7 @@ use crate::identity::{Identity, Signer, Via};
 use crate::keys::{Key, Kind};
 use crate::model::{Cred, User, now};
 use crate::ops::Ops;
+use crate::recheck::Inactive;
 use crate::server::{App, plain};
 
 /// Where a key was presented. Each place accepts only some kinds, so a link cannot be used as a bearer token,
@@ -43,6 +44,8 @@ impl Source {
 pub struct Auth {
     pub ops: Ops,
     pub signer: Arc<Signer>,
+    /// asks a user's sign-in providers about them again; `None` where nothing signs in, as in the CLI
+    pub recheck: Option<Arc<crate::recheck::Rechecker>>,
 }
 
 /// The `Bearer` credential in `Authorization`, if that is the scheme used.
@@ -159,22 +162,33 @@ impl Auth {
         }
     }
 
-    /// The user with that id, if the record exists and is active. A store error is logged and gives `None`.
-    /// `fresh` reads the store itself, not the cache.
+    /// [`Auth::confirmed_user`], for a caller that refuses the user whatever the reason.
     async fn active_user(&self, id: &str, fresh: bool) -> Option<User> {
+        self.confirmed_user(id, fresh).await.ok()
+    }
+
+    /// The user with that id, if the record exists, is active, and a provider they signed in with still confirms
+    /// them ([`crate::recheck::Rechecker::confirm`]); otherwise whether that is final. A store error is logged and
+    /// gives [`Inactive::Unknown`].
+    /// `fresh` reads the store itself, not the cache.
+    pub async fn confirmed_user(&self, id: &str, fresh: bool) -> Result<User, Inactive> {
         let path = User::path(id);
         let read = if fresh {
             self.ops.store.get_fresh::<User>(&path).await.map(|found| found.map(|(u, _)| u))
         } else {
             self.ops.store.get(&path).await
         };
-        match read {
-            Ok(Some(u)) if u.active => Some(u),
-            Ok(_) => None,
+        let user = match read {
+            Ok(Some(u)) if u.active => u,
+            Ok(_) => return Err(Inactive::Ended),
             Err(e) => {
                 tracing::error!(error = %e, "reading a user failed");
-                None
+                return Err(Inactive::Unknown);
             }
+        };
+        match &self.recheck {
+            Some(recheck) => recheck.confirm(&self.ops, user).await,
+            None => Ok(user),
         }
     }
 
@@ -374,7 +388,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let auth = Auth { ops: Ops::new(store.clone(), secrets.clone()), signer: Arc::new(signer) };
+        let auth = Auth { ops: Ops::new(store.clone(), secrets.clone()), signer: Arc::new(signer), recheck: None };
         let other = crate::crypto::Secrets::new("another secret that is long enough to use").unwrap();
         let get = Method::GET;
 

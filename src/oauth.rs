@@ -22,6 +22,7 @@ use crate::crypto::{Purpose, pkce_challenge};
 use crate::endpoints::Shared;
 use crate::keys::{Key, Kind};
 use crate::model::{Client, ClientKind, Cred, now, secs};
+use crate::recheck::Inactive;
 
 /// How long an authorization code lives.
 const CODE_TTL: Duration = Duration::from_secs(60);
@@ -759,6 +760,15 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
             let Some((key, code)) = load(&s, Kind::Code, form.get("code").map_or("", String::as_str)).await else {
                 return grant("unknown code");
             };
+            // asked before the code is used: when nothing can be said about the user now, the client keeps it
+            let user = match code.user_id.as_deref() {
+                Some(id) => s.auth.confirmed_user(id, true).await,
+                None => Err(Inactive::Ended),
+            };
+            // one that was used before still ends its chain, below
+            if code.used.is_none() && matches!(user, Err(Inactive::Unknown)) {
+                return oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "try again later");
+            }
             match use_once(&s, &key).await {
                 Ok(true) => {}
                 Ok(false) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error"),
@@ -782,7 +792,7 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
             let (Some(user_id), Some(family)) = (code.user_id.as_deref(), code.family.as_deref()) else {
                 return grant("bad code");
             };
-            if !matches!(s.auth.ops.user(user_id).await, Ok(Some(u)) if u.active) {
+            if user.is_err() {
                 return grant("the user can no longer sign in");
             }
             issue_pair(&s, &caller.client, user_id, family, code.resource.clone(), &key).await
@@ -794,6 +804,15 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
             };
             if old.client_id.as_deref() != Some(caller.client.client_id.as_str()) {
                 return grant("the refresh token was not issued to this client");
+            }
+            // asked before the refresh token is used: when nothing can be said about the user now, the client keeps it
+            let user = match old.user_id.as_deref() {
+                Some(id) => s.auth.confirmed_user(id, true).await,
+                None => Err(Inactive::Ended),
+            };
+            // one that was used before still ends its chain, below
+            if old.used.is_none() && matches!(user, Err(Inactive::Unknown)) {
+                return oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "try again later");
             }
             match use_once(&s, &key).await {
                 Ok(true) => {}
@@ -810,7 +829,7 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
             let (Some(user_id), Some(family)) = (old.user_id.as_deref(), old.family.as_deref()) else {
                 return grant("bad refresh token");
             };
-            if !matches!(s.auth.ops.user(user_id).await, Ok(Some(u)) if u.active) {
+            if user.is_err() {
                 return grant("the user can no longer sign in");
             }
             // the used one goes; its record stays only to detect reuse until it would have expired
