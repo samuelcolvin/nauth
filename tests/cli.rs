@@ -25,6 +25,30 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
+/// With no system certificates `check` says so and exits 1 without trying the parts after it, which would panic when
+/// they build an HTTPS client.
+#[test]
+#[cfg_attr(target_vendor = "apple", ignore = "nauth reads no certificate files on Apple systems")]
+fn check_stops_without_certificates() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("none.pem"), "").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
+        .arg("check")
+        .current_dir(dir.path())
+        .env_remove("NAUTH_CONFIG")
+        .env_remove("SSL_CERT_DIR")
+        .env("SSL_CERT_FILE", dir.path().join("none.pem"))
+        .env("NO_COLOR", "1")
+        .env("NAUTH_SECRET", format!("NAUTH_SECRET_{}", "x".repeat(40)))
+        .output()
+        .unwrap();
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(1), "{out}{err}");
+    assert!(out.contains("✗ certificates   the system certificate store is empty"), "{out}{err}");
+    assert!(!out.contains("store   ") && !err.contains("panicked"), "{out}{err}");
+    assert!(err.contains("ERROR: failed: certificates; the other parts were not tried"), "{err}");
+}
+
 /// With no `nauth.toml` every command uses the defaults: the site is `http://localhost:8080` and the store is
 /// `./nauth-store`, which `users add` writes and `users list` then reads.
 #[test]
@@ -35,9 +59,9 @@ fn runs_without_a_configuration_file() {
     assert!(o.status.success(), "{out}{err}");
     assert!(err.contains("no configuration file"), "{err}");
     assert!(err.contains("http://localhost:8080"), "{err}");
-    assert!(out.contains("configuration: ok (http://localhost:8080)"), "{out}");
+    assert!(out.contains("✓ configuration  http://localhost:8080"), "{out}");
     // where nauth loads the system store itself it reports how many certificates it found
-    let certs = out.lines().find_map(|l| l.strip_prefix("certificates: ")).unwrap_or_else(|| panic!("{out}"));
+    let certs = out.lines().find_map(|l| l.strip_prefix("  ✓ certificates   ")).unwrap_or_else(|| panic!("{out}"));
     if cfg!(all(unix, not(target_vendor = "apple"))) {
         let count = certs.strip_suffix(" system certificates").unwrap_or_else(|| panic!("{out}"));
         assert!(count.parse::<usize>().unwrap() > 0, "{out}");
@@ -201,7 +225,7 @@ fn site_and_store_from_the_command_line() {
     let o = nauth(dir.path(), &["check", "--site-url", "https://app.example.com", "--store", "file://data"]);
     let (out, err) = (stdout(&o), stderr(&o));
     assert!(o.status.success(), "{out}{err}");
-    assert!(out.contains("configuration: ok (https://app.example.com)"), "{out}");
+    assert!(out.contains("✓ configuration  https://app.example.com"), "{out}");
     assert!(dir.path().join("data").is_dir() && !dir.path().join("nauth-store").exists());
 
     let o = nauth(dir.path(), &["check", "--site-url", "app.example.com"]);
@@ -224,7 +248,7 @@ fn reads_the_file_when_there_is_one() {
         let (out, err) = (stdout(&o), stderr(&o));
         assert!(o.status.success(), "{out}{err}");
         assert!(err.contains("nauth.toml") && !err.contains("no configuration file"), "{err}");
-        assert!(out.contains("configuration: ok (https://file.example)"), "{out}");
+        assert!(out.contains("✓ configuration  https://file.example"), "{out}");
     }
     assert!(dir.path().join("kept").is_dir() && !dir.path().join("nauth-store").exists());
 
@@ -459,8 +483,16 @@ fn check_tests_the_sign_in_credentials() {
         assert_eq!(sent["redirect_uri"], callback, "{case}");
         assert_eq!(o.status.success(), failure.is_none(), "{case}");
         match failure {
-            None => assert!(out.contains(&format!("login.{provider}: ok")) && out.contains(&callback), "{case}"),
-            Some(message) => assert!(err.contains(&format!("login.{provider}: {message}")), "{case}"),
+            None => assert!(
+                out.contains(&format!("✓ login.{provider}   client id and secret accepted")) && out.contains(&callback),
+                "{case}"
+            ),
+            Some(message) => {
+                assert!(out.contains(&format!("✗ login.{provider}   {message}")), "{case}");
+                // the parts after the one that failed are still tried
+                assert!(out.contains("! upstream"), "{case}");
+                assert!(err.contains(&format!("ERROR: failed: login.{provider}\n")), "{case}");
+            }
         }
         assert!(!format!("{out}{err}").contains("zzqq"), "{case}");
     }
