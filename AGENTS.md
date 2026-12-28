@@ -92,9 +92,9 @@ A request goes through these steps:
 5. `proxy::Proxy::forward` sends the request to the upstream.
    `headers::to_upstream` and `headers::to_client` rewrite the headers in each direction.
 
-Every HTTP request nauth sends has a span, made in `outbound`: use `outbound::Http` and not a `reqwest::Client`.
-A span has no query, header or error text, and `otel.record_bodies` masks secrets by the name of the field.
-Add the name of any new secret field to `outbound::sensitive`.
+`outbound` opens a span for each HTTP request nauth sends. Send requests with `outbound::Http`, not `reqwest::Client`.
+Spans must not record query strings, headers or error messages, which can contain credentials.
+`otel.record_http_bodies` masks fields by name, so add the name of any new secret field to `outbound::sensitive`.
 
 All state is in an object store (`store`): a directory, S3, GCS or Azure. There is no database.
 `model` defines the records and their paths.

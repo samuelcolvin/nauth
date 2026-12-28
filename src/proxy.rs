@@ -1,8 +1,9 @@
 //! Forwards a request to the upstream over HTTP/1.1 and returns the response.
 //!
-//! Request and response bodies are streamed, not buffered; `otel.record_bodies` keeps a copy of their start. For a WebSocket upgrade the client gets the
-//! upstream's 101 and bytes are then copied between the two connections. A streamed response or WebSocket is
-//! closed when its credential stops being valid, which is checked every [`RECHECK_EVERY`].
+//! Request and response bodies are streamed, not buffered. With `otel.record_http_bodies`, up to 256 KiB of each is
+//! also copied for the span. For a WebSocket upgrade the client gets the upstream's 101 and bytes are then copied
+//! between the two connections. A streamed response or WebSocket is closed when its credential stops being valid,
+//! which is checked every [`RECHECK_EVERY`].
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -37,8 +38,8 @@ pub struct Proxy {
     timeout: Duration,
     /// `upstream.websockets`: whether a WebSocket upgrade is passed on
     websockets: bool,
-    /// `otel.record_bodies`: whether the span of a request has its bodies
-    record_bodies: bool,
+    /// `otel.record_http_bodies`: whether the span of a request has its bodies
+    record_http_bodies: bool,
 }
 
 pub struct Outgoing<'a> {
@@ -66,13 +67,13 @@ impl Proxy {
     /// # Arguments
     /// * `timeout` - bounds the wait for the upstream's response headers, not for the body
     /// * `websockets` - whether a WebSocket upgrade is passed on; without it one gets a 403
-    /// * `record_bodies` - whether the request and response bodies go on the span, except a WebSocket's
-    pub fn new(upstreams: Arc<Upstreams>, timeout: Duration, websockets: bool, record_bodies: bool) -> Self {
+    /// * `record_http_bodies` - whether the request and response bodies go on the span, except a WebSocket's
+    pub fn new(upstreams: Arc<Upstreams>, timeout: Duration, websockets: bool, record_http_bodies: bool) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
         let client = Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector);
-        Self { client, upstreams, timeout, websockets, record_bodies }
+        Self { client, upstreams, timeout, websockets, record_http_bodies }
     }
 
     /// The targets this proxy forwards to.
@@ -119,7 +120,7 @@ impl Proxy {
             req.headers_mut().insert(header::HOST, v);
         }
 
-        let record = self.record_bodies && !websocket;
+        let record = self.record_http_bodies && !websocket;
         if record {
             let capture = Capture::new(&span, Side::Request, Content::Application, req.headers());
             req = req.map(|body| Body::new(Recorded::new(body, capture)));

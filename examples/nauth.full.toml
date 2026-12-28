@@ -102,9 +102,10 @@ endpoint = "https://logfire-us.pydantic.dev"
 headers = { X-Tenant = "example" }
 # "respect" continues the trace of a request's traceparent header; default value `ignore`
 incoming_traceparent = "ignore"
-# add the bodies of the requests nauth sends, and of the responses, to their spans; default value `false`
-# WARNING: they hold personal data and what people send the application; only fields named like a secret are masked
-record_bodies = false
+# record the request and response bodies of outbound HTTP requests as span attributes; default value `false`
+# WARNING: this exports personal data and application content. Values are masked only in JSON and form fields with a
+# known secret name, such as "password" or "access_token".
+record_http_bodies = false
 
 [pages]
 # shown on nauth's pages; default value is the site's host

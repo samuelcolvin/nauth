@@ -5,7 +5,7 @@
 //! `proxy::Proxy` sends its own requests and uses [`span`], [`answered`], [`failed`] and [`Recorded`].
 //!
 //! A span has the method, the server, the path and the status. It never has the query, a header or the text of an
-//! error, which can hold a credential. With `otel.record_bodies` it also has the bodies, as `render` writes them:
+//! error, which can hold a credential. With `otel.record_http_bodies` it also has the bodies, as `render` writes them:
 //! the values of fields that hold a secret are masked (`sensitive`), and a body of nauth's own requests that cannot
 //! be masked is left out.
 
@@ -80,13 +80,13 @@ pub fn failed(span: &Span, kind: &'static str) {
 #[derive(Clone)]
 pub struct Http {
     client: reqwest::Client,
-    record_bodies: bool,
+    record_http_bodies: bool,
 }
 
 impl Http {
-    /// Wraps `client`. `record_bodies` is `otel.record_bodies`.
-    pub fn new(client: reqwest::Client, record_bodies: bool) -> Self {
-        Self { client, record_bodies }
+    /// Wraps `client`. `record_http_bodies` is `otel.record_http_bodies`.
+    pub fn new(client: reqwest::Client, record_http_bodies: bool) -> Self {
+        Self { client, record_http_bodies }
     }
 
     /// A GET request, to give to [`Http::send`].
@@ -100,7 +100,7 @@ impl Http {
     }
 
     /// Sends `request` in a span, which has `path` in place of the URL's path when it is given.
-    /// The span ends when the response's headers arrive, or with `record_bodies` when its body has been read.
+    /// The span ends when the response's headers arrive, or with `record_http_bodies` when its body has been read.
     pub async fn send(
         &self,
         request: reqwest::RequestBuilder,
@@ -110,7 +110,7 @@ impl Http {
         let url = request.url();
         let host = url.host_str().unwrap_or_default();
         let span = span(request.method(), host, url.port_or_known_default(), path.unwrap_or(url.path()));
-        if self.record_bodies
+        if self.record_http_bodies
             && let Some(body) = request.body().and_then(reqwest::Body::as_bytes)
         {
             Capture::new(&span, Side::Request, Content::Own, request.headers()).whole(body);
@@ -118,7 +118,7 @@ impl Http {
         match self.client.execute(request).instrument(span.clone()).await {
             Ok(r) => {
                 answered(&span, r.status());
-                Ok(if self.record_bodies { recorded(r, &span) } else { r })
+                Ok(if self.record_http_bodies { recorded(r, &span) } else { r })
             }
             Err(e) => {
                 failed(&span, reqwest_failure(&e));
@@ -161,14 +161,14 @@ fn recorded(r: reqwest::Response, span: &Span) -> reqwest::Response {
 /// `object_store` retries has a span for each attempt.
 #[derive(Debug)]
 pub struct Connector {
-    /// `otel.record_bodies`
-    pub record_bodies: bool,
+    /// `otel.record_http_bodies`
+    pub record_http_bodies: bool,
 }
 
 impl HttpConnector for Connector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         let inner = ReqwestConnector::default().connect(options)?;
-        Ok(HttpClient::new(StoreHttp { inner, record_bodies: self.record_bodies }))
+        Ok(HttpClient::new(StoreHttp { inner, record_http_bodies: self.record_http_bodies }))
     }
 }
 
@@ -176,7 +176,7 @@ impl HttpConnector for Connector {
 #[derive(Debug)]
 struct StoreHttp {
     inner: HttpClient,
-    record_bodies: bool,
+    record_http_bodies: bool,
 }
 
 impl StoreHttp {
@@ -184,7 +184,7 @@ impl StoreHttp {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let uri = request.uri();
         let span = span(request.method(), uri.host().unwrap_or_default(), uri.port_u16(), uri.path());
-        if self.record_bodies {
+        if self.record_http_bodies {
             let mut capture = Capture::new(&span, Side::Request, Content::Own, request.headers());
             // a clone shares the bytes, and the body it is read from is in memory
             let mut body = request.body().clone();
@@ -196,7 +196,7 @@ impl StoreHttp {
         match self.inner.execute(request).instrument(span.clone()).await {
             Ok(r) => {
                 answered(&span, r.status());
-                Ok(if self.record_bodies {
+                Ok(if self.record_http_bodies {
                     let capture = Capture::new(&span, Side::Response, Content::Own, r.headers());
                     r.map(|body| HttpResponseBody::new(Recorded::new(body, capture)))
                 } else {

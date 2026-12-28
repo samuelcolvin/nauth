@@ -98,9 +98,9 @@ async fn serve(app: axum::Router) -> SocketAddr {
     addr
 }
 
-fn http(record_bodies: bool) -> Http {
+fn http(record_http_bodies: bool) -> Http {
     let client = reqwest::Client::builder().timeout(Duration::from_millis(500)).build().unwrap();
-    Http::new(client, record_bodies)
+    Http::new(client, record_http_bodies)
 }
 
 /// A provider's token endpoint and pages that answer with other things.
@@ -200,13 +200,13 @@ async fn requests_of_nauth_itself() {
 }
 
 /// The upstream's request is a child of the `request` span, and is the span that `traceparent` names. With
-/// `otel.record_bodies` it has the bodies the application was sent and answered with.
+/// `otel.record_http_bodies` it has the bodies the application was sent and answered with.
 #[tokio::test]
 async fn requests_to_the_upstream() {
     exported();
     for record in [false, true] {
         let up = upstream().await;
-        let extra = format!("[otel]\nrecord_bodies = {record}\n");
+        let extra = format!("[otel]\nrecord_http_bodies = {record}\n");
         let n = nauth_with(&format!("url = \"http://{up}\""), &["/"], &extra, BTreeMap::new()).await;
         let r = client().post(n.url("/a?key=zzqq")).body("plain text").send().await.unwrap();
         let echo: serde_json::Value = r.json().await.unwrap();

@@ -47,14 +47,14 @@ fn map(e: object_store::Error) -> StoreError {
 fn cloud(
     url: &url::Url,
     options: &[(String, String)],
-    record_bodies: bool,
+    record_http_bodies: bool,
 ) -> object_store::Result<(Arc<dyn ObjectStore>, Path)> {
     use object_store::ObjectStoreScheme;
     macro_rules! build {
         ($builder:ty) => {{
             let builder = <$builder>::new()
                 .with_url(url.to_string())
-                .with_http_connector(crate::outbound::Connector { record_bodies });
+                .with_http_connector(crate::outbound::Connector { record_http_bodies });
             let builder = options.iter().fold(builder, |b, (key, value)| match key.to_ascii_lowercase().parse() {
                 Ok(key) => b.with_config(key, value),
                 Err(_) => b,
@@ -177,12 +177,12 @@ impl Store {
         Self::open_recording(url, options, cache_ttl, false)
     }
 
-    /// [`Store::open`], with `record_bodies` (`otel.record_bodies`) for the spans of a cloud store's requests.
+    /// [`Store::open`], with `otel.record_http_bodies` for the spans of a cloud store's requests.
     pub fn open_recording(
         url: &str,
         options: &[(String, String)],
         cache_ttl: Duration,
-        record_bodies: bool,
+        record_http_bodies: bool,
     ) -> Result<Self, StoreError> {
         let parsed = url::Url::parse(url).map_err(|e| StoreError::Config(format!("{url}: {e}")))?;
         let (inner, local): (Arc<dyn ObjectStore>, bool) = match parsed.scheme() {
@@ -199,7 +199,7 @@ impl Store {
                 (Arc::new(fs), true)
             }
             _ => {
-                let (store, prefix) = cloud(&parsed, options, record_bodies).map_err(map)?;
+                let (store, prefix) = cloud(&parsed, options, record_http_bodies).map_err(map)?;
                 let store: Arc<dyn ObjectStore> = if prefix.as_ref().is_empty() {
                     store
                 } else {
