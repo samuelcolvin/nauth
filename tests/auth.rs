@@ -60,6 +60,13 @@ async fn token_reaches_upstream_as_user() {
     assert_eq!(claims["name"], "Ada");
     assert_eq!(claims["nauth_via"], "token");
     assert_eq!(claims["client_id"], "nauth-token");
+    // the claim is for a link's data only, whatever a token's record holds
+    let cred =
+        nauth::model::Cred { user_id: Some(u.id), data: Some(serde_json::json!({"a": 1})), ..Default::default() };
+    let t = n.ops().issue(nauth::keys::Kind::Token, cred, None).await.unwrap();
+    let echo: Value = get(&n, "/private", Some(&t.reveal())).await.json().await.unwrap();
+    let claims = verify(&n, &jwt_of(&echo).unwrap()).await;
+    assert_eq!((claims["nauth_via"].as_str(), claims.get("nauth_link")), (Some("token"), None));
     n.shutdown().await;
 }
 

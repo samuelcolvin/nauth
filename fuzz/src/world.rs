@@ -158,13 +158,32 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
         let new = |email: &str| nauth::ops::NewUser { email: email.into(), active: true, ..Default::default() };
         let u = ops.create_user(new("ada@example.com")).await.unwrap();
         ops.create_user(new("bob@example.com")).await.unwrap();
-        let hidden = ops.create_cred("bob@example.com", nauth::ops::NewCred::Token { name: "hidden", ttl: None }).await.unwrap().key;
-        let token = ops.create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "fuzz", ttl: None }).await.unwrap().key;
+        let hidden = ops
+            .create_cred("bob@example.com", nauth::ops::NewCred::Token { name: "hidden", ttl: None })
+            .await
+            .unwrap()
+            .key;
+        let token = ops
+            .create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "fuzz", ttl: None })
+            .await
+            .unwrap()
+            .key;
         let cred = Cred { user_id: Some(u.id.clone()), ..Cred::default() };
         let session = ops.issue(Kind::Session, cred, None).await.unwrap().reveal().to_string();
         let day = Duration::from_secs(86_400);
         let link = ops
-            .create_cred(&u.id, nauth::ops::NewCred::Link(nauth::ops::NewLink { path: "/doc", prefix: false, methods: vec![], data: None, ttl: Some(day), max: day, paths: &nauth::config::Paths::default() }))
+            .create_cred(
+                &u.id,
+                nauth::ops::NewCred::Link(nauth::ops::NewLink {
+                    path: "/doc",
+                    prefix: false,
+                    methods: vec![],
+                    data: None,
+                    ttl: Some(day),
+                    max: day,
+                    paths: &nauth::config::Paths::default(),
+                }),
+            )
             .await
             .unwrap()
             .key;

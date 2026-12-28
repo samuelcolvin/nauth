@@ -125,9 +125,12 @@ impl Auth {
                 scopes: vec![],
             }),
             Kind::Token | Kind::Link if covers(&cred, path, method) => {
-                let (client_id, via) =
-                    if key.kind == Kind::Link { ("nauth-link", Via::Link) } else { ("nauth-token", Via::Token) };
-                Some(Identity { user: Some(user?), client_id: client_id.into(), via, link: cred.data, scopes: vec![] })
+                let (client_id, via, link) = if key.kind == Kind::Link {
+                    ("nauth-link", Via::Link, cred.data)
+                } else {
+                    ("nauth-token", Via::Token, None)
+                };
+                Some(Identity { user: Some(user?), client_id: client_id.into(), via, link, scopes: vec![] })
             }
             Kind::Access => {
                 let client_id = cred.client_id.clone()?;
