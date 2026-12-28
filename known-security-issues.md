@@ -97,7 +97,7 @@ address, signs in as the existing user until an admin deactivates it.**
 ## A person who leaves keeps access until the next check
 
 nauth asks Google or GitHub about a person again only once their last confirmation is older than `lifetimes.recheck`
-(1 hour), and only when one of their keys is used.
+(5 minutes), and only when one of their keys is used.
 While a provider gives no answer, the keys work until `lifetimes.recheck_limit` (2 hours) after the last
 confirmation.
 A user who has never signed in, or who last signed in before nauth kept provider tokens, is never asked about.

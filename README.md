@@ -211,7 +211,7 @@ Users made before nauth recorded how a user was created count as added by an adm
 A sign-in is not the only time nauth asks.
 It keeps the provider's tokens from each sign-in, encrypted in the user's record: Google's refresh token, and GitHub's
 access token with its refresh token when the GitHub app's tokens expire.
-Once a person's last confirmation is older than `lifetimes.recheck` (1 hour), the next request with any of their
+Once a person's last confirmation is older than `lifetimes.recheck` (5 minutes), the next request with any of their
 keys makes nauth ask the provider again.
 That covers the session cookie, static tokens, OAuth access and refresh tokens, and links.
 
@@ -423,7 +423,7 @@ refresh_token = "30d"
 identity_jwt = "60s"
 cache = "30s"                           # how long a change takes to reach other instances
 link_max = "7d"
-recheck = "1h"                          # how long a provider's word on a person lasts before nauth asks again
+recheck = "5m"                          # how long a provider's word on a person lasts before nauth asks again
 recheck_limit = "2h"                    # how long their keys work while the provider gives no answer
 
 [pages]

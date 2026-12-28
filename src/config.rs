@@ -340,7 +340,7 @@ fn d_link_max() -> Span {
     span("7d")
 }
 fn d_recheck() -> Span {
-    span("1h")
+    span("5m")
 }
 fn d_recheck_limit() -> Span {
     span("2h")
@@ -1922,7 +1922,7 @@ url = "memory://"
         let c = parse(MIN).unwrap();
         assert_eq!(
             (c.lifetimes.recheck, c.lifetimes.recheck_limit),
-            (Duration::from_secs(3600), Duration::from_secs(7200))
+            (Duration::from_secs(300), Duration::from_secs(7200))
         );
     }
 
