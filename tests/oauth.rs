@@ -1114,6 +1114,13 @@ async fn a_refresh_token_issued_elsewhere_works_at_once() {
     let (status, v) = refresh(&new.reveal()).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(status_with(&n, "/x", v["access_token"].as_str().unwrap()).await, 200);
+    // the id of the used one with another secret is no refresh token, at either endpoint
+    let wrong = format!("{}{}", &old[..old.len() - nauth::keys::SECRET_LEN], "B".repeat(nauth::keys::SECRET_LEN));
+    let (status, unknown) = refresh(&wrong).await;
+    assert_eq!((status, &unknown["error_description"]), (400, &json!("unknown refresh token")));
+    let form = [("client_id", client_id.as_str()), ("token", wrong.as_str())];
+    client().post(n.url("/auth/login/oauth/revoke")).form(&form).send().await.unwrap();
+    assert_eq!(status_with(&n, "/x", v["access_token"].as_str().unwrap()).await, 200);
     let (status, reused) = refresh(&old).await;
     assert_eq!((status, &reused["error_description"]), (400, &json!("the refresh token was already used")));
     assert_eq!(status_with(&n, "/x", v["access_token"].as_str().unwrap()).await, 401);

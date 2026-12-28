@@ -618,8 +618,8 @@ enum Standing {
 
 /// The [`Standing`] of a code or a refresh token whose id nauth issued for this grant.
 ///
-/// The record holds only the refresh token that works, so another one with such an id was used before. Its secret
-/// cannot be checked, but nauth shows the id nowhere except in the token.
+/// The record holds only the refresh token that works, so another one that nauth issued was used before. Its secret was
+/// checked with its id, by [`Key::issued`].
 fn standing(s: &Shared, grant: &Grant, key: &Key) -> Standing {
     let (held, used) = match (key.kind, &grant.code, &grant.refresh) {
         (Kind::Code, Some(code), _) if code.id == key.own_id() => (&code.key, code.used),

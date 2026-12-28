@@ -389,7 +389,11 @@ mod keys {
             assert!(rest.bytes().all(|b| b.is_ascii_alphanumeric()), "{rest}");
             let p = Key::parse(&shown).unwrap();
             assert_eq!(p, k);
-            assert!(p.issued(&s) && kind.issued(&s, &p.id));
+            assert!(p.issued(&s));
+            // the id of a refresh token is issued for its secret, so it says nothing without it
+            assert_eq!(kind.issued(&s, &p.id), kind != Kind::Refresh);
+            let other = Key { secret: Key::generate(kind, &s).unwrap().secret, ..p.clone() };
+            assert_eq!(other.issued(&s), kind != Kind::Refresh);
             let path = match kind {
                 Kind::Session => format!("users/{}.json", session_user(&k.id).unwrap()),
                 Kind::Access | Kind::Refresh | Kind::Code => format!("grants/{}.json", k.owner()),
@@ -407,6 +411,8 @@ mod keys {
             let (a, b) = (Key::generate(kind, &s).unwrap(), Key::generate(kind, &s).unwrap());
             assert!(!kind.issued(&s, &format!("{}{}", a.owner(), b.own_id())));
             assert!(!kind.issued(&s, a.own_id()));
+            assert!(!Key { id: format!("{}{}", b.owner(), a.own_id()), ..a.clone() }.issued(&s));
+            assert!(!Key { id: a.own_id().into(), ..a }.issued(&s));
         }
         let access = Key::generate(Kind::Access, &s).unwrap();
         assert!(!Kind::Refresh.issued(&s, &access.id));
@@ -415,7 +421,7 @@ mod keys {
         let key = Key::for_session(user, &s).unwrap().unwrap();
         assert_eq!(session_user(&key.id).as_deref(), Some(user));
         assert!(Key::for_session("ada", &s).unwrap().is_none());
-        // the id of a refresh token is not shown, because a used one is enough to end its grant
+        // only the grant is shown of a refresh token
         let refresh = Key::generate(Kind::Refresh, &s).unwrap();
         assert!(!format!("{refresh:?}").contains(refresh.own_id()));
         // the fields are public, so an id can be of any length

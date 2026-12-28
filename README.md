@@ -159,6 +159,7 @@ user's email, a token's owner or a client's scopes.
 Give write access to the store only to what you would let administer nauth.
 The id ends in a tag, an HMAC of the kind, the user or grant, and the id's random part, also keyed from
 `NAUTH_SECRET`.
+The tag of a refresh token covers its secret too, so a used one is recognised though its hash is no longer stored.
 nauth checks the tag before reading the store, so an id it did not issue costs no store request.
 OAuth client ids carry the same tag.
 Each place accepts only its own kinds: a link does not work as a bearer token, and a token does not work in a URL.

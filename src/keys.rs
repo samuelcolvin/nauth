@@ -71,7 +71,8 @@ impl Kind {
         if owner.is_empty() { self.as_str().to_string() } else { format!("{self}:{owner}") }
     }
 
-    /// Whether this `NAUTH_SECRET` issued `id` for this kind, and for the owner that it names.
+    /// Whether this `NAUTH_SECRET` issued `id` for this kind, and for the owner that it names. False for the id of a
+    /// refresh token, which only [`Key::issued`] can check.
     pub fn issued(self, secrets: &Secrets, id: &str) -> bool {
         id.is_ascii()
             && id
@@ -96,7 +97,7 @@ pub struct Key {
 
 impl fmt::Debug for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // an old refresh token's id is enough to end its grant, so only the owner is shown
+        // the owner names the record; the key's own id in it is left out
         let shown = match self.kind.owner_len() {
             0 => self.id.as_str(),
             // checked, because the fields are public
@@ -104,6 +105,13 @@ impl fmt::Debug for Key {
         };
         write!(f, "Key(nauth_{}_{shown}<redacted>)", self.kind)
     }
+}
+
+/// What the tag in a new key's id is made for: [`Kind::tagged`], and for a refresh token its secret too. A grant's
+/// record holds only the refresh token that works, so the tag is how nauth knows that one used before is genuine.
+fn tagged_with(kind: Kind, owner: &str, secret: &str) -> Zeroizing<String> {
+    let tagged = kind.tagged(owner);
+    Zeroizing::new(if kind == Kind::Refresh { format!("{tagged}:{secret}") } else { tagged })
 }
 
 /// Whether `s` has the form of a key's secret: [`SECRET_LEN`] letters and digits. The secret is compared as
@@ -132,8 +140,9 @@ impl Key {
 
     /// A new key that is kept in the record of `owner`: [`Key::owner`] of the new key.
     pub fn generate_for(kind: Kind, owner: &str, secrets: &Secrets) -> Result<Self, CryptoError> {
-        let own = secrets.new_id(&kind.tagged(owner))?;
-        Ok(Self { kind, id: format!("{owner}{own}"), secret: Zeroizing::new(random_token()?) })
+        let secret = Zeroizing::new(random_token()?);
+        let own = secrets.new_id(&tagged_with(kind, owner, &secret))?;
+        Ok(Self { kind, id: format!("{owner}{own}"), secret })
     }
 
     /// A new session key for a user. `None` when the user's id is not a UUID, which nauth never makes.
@@ -152,9 +161,18 @@ impl Key {
         &self.id[self.kind.owner_len()..]
     }
 
-    /// Whether this `NAUTH_SECRET` issued the key's id. The secret is not checked.
+    /// Whether this `NAUTH_SECRET` issued the key's id. The secret is checked only for a refresh token, whose id was
+    /// issued for its secret.
     pub fn issued(&self, secrets: &Secrets) -> bool {
-        self.kind.issued(secrets, &self.id)
+        if self.kind == Kind::Refresh {
+            self.id.is_ascii()
+                && self
+                    .id
+                    .split_at_checked(self.kind.owner_len())
+                    .is_some_and(|(owner, own)| secrets.id_issued(&tagged_with(self.kind, owner, &self.secret), own))
+        } else {
+            self.kind.issued(secrets, &self.id)
+        }
     }
 
     /// Parses a presented key. Anything not exactly in nauth's format is `None`.

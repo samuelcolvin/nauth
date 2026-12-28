@@ -230,8 +230,8 @@ impl Rechecker {
     /// to the user's record; and returns the user if their keys work now. The caller holds the user's lock.
     async fn ask_all(&self, ops: &Ops, user_id: &str) -> Result<User, Inactive> {
         let (recheck, limit) = self.spans();
-        // read again: another request may have asked, and changed the record, while this one waited
-        let (stored, version) = match ops.store.get_versioned::<User>(&User::path(user_id)).await {
+        // the record as the store has it: another request or instance may have changed it while this one waited
+        let (stored, version) = match ops.store.get_fresh::<User>(&User::path(user_id)).await {
             Ok(Some(read)) => read,
             Ok(None) => return Err(Inactive::Ended),
             Err(e) => {

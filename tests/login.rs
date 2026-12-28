@@ -1813,6 +1813,21 @@ async fn a_confirmation_is_not_written_while_the_stored_one_is_young() {
     n.shutdown().await;
 }
 
+/// Before nauth asks a provider it reads the user from the store. So one whom another instance deactivated is refused
+/// then, although this instance has them in its cache.
+#[tokio::test]
+async fn a_recheck_finds_a_user_deactivated_elsewhere() {
+    let idp = idp().await;
+    let n = site_rechecking_long(&idp).await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    assert_eq!(with_session(&n, &session).await, 200);
+    n.ops().update_user_retrying(&ada.id, |u| u.active = false).await.unwrap();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 401);
+    n.shutdown().await;
+}
+
 /// A GitHub access token that has not expired is used as it is, and the refresh token is kept for later.
 #[tokio::test]
 async fn github_token_that_has_not_expired_is_not_refreshed() {
