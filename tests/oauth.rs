@@ -1121,6 +1121,32 @@ async fn a_refresh_token_issued_elsewhere_works_at_once() {
     n.shutdown().await;
 }
 
+/// A user whose grants were ended by another instance gets no new tokens from this one, although it has the user from
+/// before in its cache and the grants' records are still there.
+#[tokio::test]
+async fn an_exchange_reads_the_user_from_the_store() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let client_id = register(&n).await;
+    let s = session(&n, "ada@example.com").await;
+    let (verifier, challenge) = pkce();
+    let refresh = refresh_token_for(&n, &client_id).await;
+    let code = code_for(&n, &client_id, &challenge, &s).await;
+    let ops = n.ops();
+    let id = ops.find_user("ada@example.com").await.unwrap().id;
+    ops.update_user_retrying(&id, nauth::model::User::end_sessions).await.unwrap();
+    let r = client().get(n.url("/x")).header("cookie", format!("__Host-nauth={s}")).send().await.unwrap();
+    assert_eq!(r.status(), 200, "the user is in the cache");
+    let refreshed =
+        token(&n, &[("grant_type", "refresh_token"), ("client_id", &client_id), ("refresh_token", &refresh)]).await;
+    // the first exchange put the user as they are now in the cache, so the code gets another instance's change
+    ops.update_user_retrying(&id, nauth::model::User::end_sessions).await.unwrap();
+    for (status, v) in [refreshed, exchange(&n, &client_id, &code, &verifier).await] {
+        assert_eq!((status, &v["error_description"]), (400, &json!("the user can no longer sign in")));
+    }
+    n.shutdown().await;
+}
+
 /// An expired refresh token is refused, and does not end the grant as a used one does.
 #[tokio::test]
 async fn an_expired_refresh_token_is_refused() {

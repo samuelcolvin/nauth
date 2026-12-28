@@ -349,14 +349,25 @@ proptest! {
 
     #[test]
     fn keys_parse_only_their_own_format(
-        s in "nauth_(token|session|access|refresh|link|secret|x)_[A-Za-z0-9]{72,76}[A-Za-z0-9_=.-]{0,2}",
+        s in "nauth_((token|link|secret|x)_[A-Za-z0-9]{73,76}|session_[A-Za-z0-9]{95,98}|(access|refresh|code)_[A-Za-z0-9]{105,108})[A-Za-z0-9_=.-]{0,2}",
     ) {
+        use nauth::keys::{Kind, Key};
+        // the user's id is in front of a session's own id, and the grant's in front of an OAuth key's
+        let owner = |kind| match kind {
+            Kind::Session => 22,
+            Kind::Access | Kind::Refresh | Kind::Code => 32,
+            Kind::Token | Kind::Link | Kind::Secret => 0,
+        };
+        let (kind, rest) = s["nauth_".len()..].split_once('_').unwrap();
+        let well_formed = Kind::parse(kind).is_some_and(|kind| rest.len() == owner(kind) + 75)
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric());
+        prop_assert_eq!(Key::parse(&s).is_some(), well_formed);
         if let Some(k) = nauth::keys::Key::parse(&s) {
             let shown = k.reveal();
             prop_assert_eq!(shown.as_str(), s.as_str());
             // the id and the secret are letters and digits of fixed length, so the split has one reading
             let rest = format!("{}{}", k.id, k.secret.as_str());
-            prop_assert_eq!(rest.len(), 75);
+            prop_assert_eq!((k.owner().len(), k.own_id().len(), k.secret.len()), (owner(k.kind), 32, 43));
             prop_assert!(rest.bytes().all(|b| b.is_ascii_alphanumeric()));
             prop_assert!(s.ends_with(&rest));
         }

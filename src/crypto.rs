@@ -208,8 +208,13 @@ impl Secrets {
 /// `email` is hashed as it is, so the caller passes it through `ops::normalise_email` first. Lowercasing here
 /// would give two addresses that normalise differently (`É@x.com`, `é@x.com`) the same index entry.
 pub fn email_index(email: &str) -> String {
+    sha256_hex(email.as_bytes())
+}
+
+/// The SHA-256 of `data` as 64 hex digits.
+pub fn sha256_hex(data: &[u8]) -> String {
     use std::fmt::Write as _;
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, email.as_bytes());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
     digest.as_ref().iter().fold(String::with_capacity(64), |mut hex, byte| {
         let _ = write!(hex, "{byte:02x}");
         hex

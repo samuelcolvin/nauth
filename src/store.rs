@@ -487,13 +487,23 @@ impl Store {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The version of a record that holds `bytes`. A directory has none of its own, so there it is their SHA-256. The
+    /// entity tag is not enough: it is the inode, the time of the write and the size, and two writes within one tick of
+    /// the file system's clock can have all three the same.
+    fn version(&self, bytes: &Bytes, e_tag: Option<String>, version: Option<String>) -> Version {
+        let version = if self.local.is_some() { Some(crate::crypto::sha256_hex(bytes)) } else { version };
+        Version(UpdateVersion { e_tag, version })
+    }
+
     /// Reads the bytes and version at `path` from the backend, never from the cache. `None` when nothing is there.
     async fn fetch(&self, path: &str) -> Result<Option<(Bytes, Version)>, StoreError> {
         self.count_read();
         match self.inner.get(&Path::from(path)).await {
             Ok(r) => {
-                let version = Version(UpdateVersion { e_tag: r.meta.e_tag.clone(), version: r.meta.version.clone() });
-                Ok(Some((r.bytes().await.map_err(map)?, version)))
+                let (e_tag, version) = (r.meta.e_tag.clone(), r.meta.version.clone());
+                let bytes = r.bytes().await.map_err(map)?;
+                let version = self.version(&bytes, e_tag, version);
+                Ok(Some((bytes, version)))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(map(e)),
@@ -622,7 +632,8 @@ impl Store {
         let r = match (&self.local, mode) {
             (Some(lock), PutMode::Update(expected)) => {
                 let _locked = lock.take().await?;
-                if self.inner.head(&location).await.map_err(gone_is_changed)?.e_tag != expected.e_tag {
+                let current = self.inner.get(&location).await.map_err(gone_is_changed)?.bytes().await.map_err(map)?;
+                if expected.version != Some(crate::crypto::sha256_hex(&current)) {
                     return Err(StoreError::Precondition);
                 }
                 self.inner.put_opts(&location, payload, PutOptions::from(PutMode::Overwrite)).await
@@ -631,7 +642,7 @@ impl Store {
         };
         // mutants-equivalent: `&& with ||` also caches markers, which nothing reads
         let version = r.as_ref().ok().filter(|r| !bytes.is_empty() && (r.e_tag.is_some() || r.version.is_some()));
-        let version = version.map(|r| Version(UpdateVersion { e_tag: r.e_tag.clone(), version: r.version.clone() }));
+        let version = version.map(|r| self.version(&bytes, r.e_tag.clone(), r.version.clone()));
         writing.record = version.map(|v| (bytes, v));
         r.map(|_| ()).map_err(map)
     }

@@ -171,6 +171,25 @@ mod store {
         assert_eq!(cached.reads(), 1);
     }
 
+    /// Two writes within one tick of the file system's clock can give a record the same inode, time and size, which is
+    /// all that its entity tag has. An update from before them is refused all the same.
+    #[tokio::test]
+    async fn an_update_compares_what_a_file_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = two(&dir, Duration::from_secs(30));
+        store.create("a.json", &cred("one")).await.unwrap();
+        let (_, version) = store.get_versioned::<Cred>("a.json").await.unwrap().unwrap();
+        let path = dir.path().join("a.json");
+        let before = std::fs::metadata(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap().replace("one", "two");
+        std::fs::write(&path, &text).unwrap();
+        let file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), before.len());
+        assert!(matches!(store.update("a.json", &cred("six"), version).await, Err(StoreError::Precondition)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
     /// A write in a directory goes on when the request that made it is cancelled, and the cache then has what it
     /// wrote, though the record was read in between.
     #[tokio::test]

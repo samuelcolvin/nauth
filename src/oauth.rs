@@ -705,9 +705,10 @@ async fn exchange(s: &Shared, caller: &Caller, form: &BTreeMap<String, String>, 
                 return invalid_grant(&format!("the {name} was already used"));
             }
         }
-        // asked before the token is used: when nothing can be said about the user now, the client keeps it
+        // Asked before the token is used: when nothing can be said about the user now, the client keeps it. The user is
+        // read from the store, so that one who was deactivated or signed out elsewhere gets no new tokens.
         let user = match grant.user_id.as_deref() {
-            Some(id) => s.auth.holder(id, Some(grant.revocations), false).await,
+            Some(id) => s.auth.holder(id, Some(grant.revocations), true).await,
             None => Err(Inactive::Ended),
         };
         if matches!(user, Err(Inactive::Unknown)) {
