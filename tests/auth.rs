@@ -90,6 +90,32 @@ async fn a_private_part_of_an_open_site() {
     // servers disagree about what these name, so they are refused with a credential too
     for path in ["/account;a=1/x", "/x;a=1", "/%2561ccount/x"] {
         assert_eq!(get(&n, path, None).await.status(), 400, "{path}");
+        let r = get(&n, path, Some(&t)).await;
+        assert_eq!(r.status(), 400, "{path}");
+        assert!(r.text().await.unwrap().contains("ambiguous_url_error = false"), "{path}");
+    }
+    n.shutdown().await;
+}
+
+/// With `site.ambiguous_url_error` off such paths are forwarded, and a private one still needs a credential.
+#[tokio::test]
+async fn ambiguous_urls_allowed() {
+    let up = upstream().await;
+    let site = "access = [\"auth:/account/*\", \"open:/*\"]\nambiguous_url_error = false";
+    let n = nauth_site(&format!("url = \"http://{up}\""), site, "", std::collections::BTreeMap::new()).await;
+    user(&n, "ada@example.com").await;
+    let t = token(&n, "ada@example.com").await;
+    for path in ["/x;a=1", "/x%3Ba", "/%2561bc"] {
+        let r = get(&n, path, None).await;
+        assert_eq!(r.status(), 200, "{path}");
+        assert_eq!(r.json::<Value>().await.unwrap()["uri"], path);
+    }
+    for path in ["/account;a=1/x", "/%2561ccount/x", "/;a/account"] {
+        assert_eq!(get(&n, path, None).await.status(), 401, "{path}");
+        assert_eq!(get(&n, path, Some(&t)).await.status(), 200, "{path}");
+    }
+    // these hide a dot segment or a separator, so no setting allows them
+    for path in ["/x/..;/account", "/x/%252e%252e/account", "/x%252faccount"] {
         assert_eq!(get(&n, path, Some(&t)).await.status(), 400, "{path}");
     }
     n.shutdown().await;

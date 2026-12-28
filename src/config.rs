@@ -194,6 +194,7 @@ struct SiteFile {
     port: Option<u16>,
     #[serde(default)]
     access: Vec<String>,
+    ambiguous_url_error: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -898,13 +899,14 @@ pub(crate) fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 51] = [
+const ORDER: [&str; 52] = [
     "env_file",
     "secret",
     "site.url",
     "site.listen",
     "site.port",
     "site.access",
+    "site.ambiguous_url_error",
     "upstream.url",
     "upstream.command",
     "upstream.processes",
@@ -1261,6 +1263,9 @@ pub struct Config {
     pub listen: SocketAddr,
     /// `site.access`: the ordered rules for which paths are open and which need a credential
     pub access: Access,
+    /// `site.ambiguous_url_error`: whether a path that servers read in different ways gets a 400, see
+    /// [`crate::path::check_ambiguous`]; true unless the file says false
+    pub ambiguous_url_error: bool,
     /// `None` when neither `[upstream]` nor `serve -- ...` names one, which only `serve` minds
     pub upstream: Option<Upstream>,
     /// `upstream.websockets`: whether a WebSocket upgrade is passed to the upstream. After the upgrade nauth
@@ -1317,6 +1322,7 @@ impl std::fmt::Debug for Config {
             .field("site", &self.site)
             .field("listen", &self.listen)
             .field("access", &self.access.entries())
+            .field("ambiguous_url_error", &self.ambiguous_url_error)
             .field("upstream", &self.upstream)
             .field("websockets", &self.websockets)
             .field("store_url", &self.store_url)
@@ -1658,6 +1664,7 @@ impl Config {
             site,
             listen,
             access,
+            ambiguous_url_error: file.site.ambiguous_url_error.unwrap_or(true),
             upstream,
             websockets,
             store_url,
@@ -1708,6 +1715,7 @@ impl Config {
         add("site.url", self.site.origin.clone());
         add("site.listen", self.listen.to_string());
         add("site.access", list(&self.access.entries()));
+        add("site.ambiguous_url_error", self.ambiguous_url_error.to_string());
         match &self.upstream {
             Some(Upstream::Url(u)) => add("upstream.url", u.as_str().trim_end_matches('/').to_string()),
             Some(Upstream::Command { argv, processes }) => {
@@ -2230,6 +2238,7 @@ url = "memory://"
             ("site.url", "https://app.example.com"),
             ("site.listen", "0.0.0.0:8080"),
             ("site.access", "(none)"),
+            ("site.ambiguous_url_error", "true"),
             ("upstream.url", "http://127.0.0.1:9000"),
             ("store.url", "s3://user:***@bucket/nauth"),
             ("signup.mode", "invite"),

@@ -5,10 +5,10 @@
 //! and one that ends in `/*` also for the path without that `/`. Any other path is exact.
 //!
 //! Some upstreams route several spellings of a path to one place, so an entry matches them all: other letter case,
-//! percent-encodings, and a `/`, spaces or dots at the end. [`crate::path::check`] refuses the spellings that upstreams
-//! disagree about most, a `;` and a path that is encoded twice.
+//! percent-encodings, and a `/`, spaces or dots at the end. With `site.ambiguous_url_error` off a request may also have
+//! `;params` or be percent-encoded twice, and those make no difference either.
 
-use percent_encoding::percent_decode_str;
+use percent_encoding::{percent_decode, percent_decode_str};
 
 /// One entry of `site.access`.
 #[derive(Debug, Clone)]
@@ -29,13 +29,17 @@ struct Entry {
 #[derive(Debug, Clone, Default)]
 pub struct Access(Vec<Entry>);
 
-/// The segments of a path in one spelling for the ways that upstreams read it: percent-decoded, in lower case, and ended
-/// at an encoded `?` or `#`.
+/// The segments of a path in one spelling for the ways that upstreams read it: percent-decoded twice, in lower case,
+/// ended at an encoded `?` or `#`, and each segment without its `;params`.
 fn segments(path: &str) -> Vec<String> {
-    let decoded = percent_decode_str(path).decode_utf8_lossy();
-    let path = decoded.split(['?', '#']).next().unwrap_or_default();
-    // not `str::to_lowercase`, which writes a sigma differently at the end of a word, so a prefix would not match
-    path.split('/').map(|s| s.chars().flat_map(char::to_lowercase).collect()).collect()
+    let once: Vec<u8> = percent_decode_str(path).collect();
+    let twice = percent_decode(&once).decode_utf8_lossy();
+    let path = twice.split(['?', '#']).next().unwrap_or_default();
+    path.split('/')
+        .map(|s| s.split(';').next().unwrap_or_default())
+        // not `str::to_lowercase`, which writes a sigma differently at the end of a word, so a prefix would not match
+        .map(|s| s.chars().flat_map(char::to_lowercase).collect())
+        .collect()
 }
 
 /// A segment without the spaces and dots at its end, which some upstreams drop. They skip one that is then empty.
@@ -61,7 +65,9 @@ impl Entry {
         }
         // with a letter in place of the `*`, so that `/.*` is not taken for a dot segment
         let example = if wildcard { format!("{path}x") } else { path.into() };
-        crate::path::check(&example).map_err(|e| e.to_string())?;
+        crate::path::check(&example)
+            .and_then(|()| crate::path::check_ambiguous(&example))
+            .map_err(|e| e.to_string())?;
 
         // `segments` drops the text after these, so the entry would match more than it says
         if percent_decode_str(path).decode_utf8_lossy().contains(['?', '#']) {
@@ -71,6 +77,10 @@ impl Entry {
         let mut whole = segments(path);
         // the text before the `*`, or nothing after a `/` at the end
         let start = if wildcard || path.ends_with('/') { whole.pop().unwrap_or_default() } else { String::new() };
+        // the text after such a % decides what it decodes to, so there is no one spelling to compare
+        if start.contains('%') {
+            return Err("it may not have an encoded % in the segment that ends in *".into());
+        }
         // the first is the nothing before the `/` that a path starts with
         let whole: Vec<String> = whole.iter().skip(1).map(|s| trim(s).to_string()).collect();
         // requests are matched without such segments, so `/%20/*` would match every path
@@ -194,7 +204,7 @@ mod tests {
                 ("/account.json", open),
                 ("/account/", open),
                 ("/account/sausage", open),
-                ("/accoun", !open),
+                ("/acc", !open),
                 ("/x/account", !open),
             ]
         };
@@ -237,6 +247,11 @@ mod tests {
     fn other_spellings() {
         let account = [
             "/%61ccount/x",
+            "/%2561ccount/x",
+            "/account;x=1/y",
+            "/account%3Bx/y",
+            "/account%253Bx",
+            "/;x/account/y",
             "/Account/x",
             "/%41CCOUNT",
             "/%20/account",
@@ -247,6 +262,9 @@ mod tests {
         ];
         let prefix = [
             "/%61ccounts",
+            "/%2561ccounts/x",
+            "/;x/accounts",
+            "/account;x",
             "/ACCOUNTS",
             "/%20/accounts",
             "/a./B%20cd",
@@ -319,6 +337,7 @@ mod tests {
             ("auth:/*/*", "only at its end"),
             ("open:/a/**", "only at its end"),
             ("open:/a%2561", "encoded twice"),
+            ("auth:/a%25*", "encoded %"),
             ("open:/a;b*", "has a ;"),
             ("open:/a%3Fb", "encoded ? or #"),
             ("open:/a%23b/*", "encoded ? or #"),

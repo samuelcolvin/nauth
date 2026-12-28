@@ -143,7 +143,12 @@ fn log_to_test_output() {
 /// * `access` - `site.access`
 /// * `extra` - TOML appended to the config
 /// * `env` - the `NAUTH_*` variables; `NAUTH_SECRET` is set to [`SECRET`] unless given
-pub async fn nauth_with(upstream: &str, access: &[&str], extra: &str, mut env: BTreeMap<String, String>) -> Nauth {
+pub async fn nauth_with(upstream: &str, access: &[&str], extra: &str, env: BTreeMap<String, String>) -> Nauth {
+    nauth_site(upstream, &format!("access = {access:?}"), extra, env).await
+}
+
+/// [`nauth_with`] with `site`, the settings of `[site]` other than `url` and `listen`, in place of `access`.
+pub async fn nauth_site(upstream: &str, site: &str, extra: &str, mut env: BTreeMap<String, String>) -> Nauth {
     log_to_test_output();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -153,7 +158,7 @@ pub async fn nauth_with(upstream: &str, access: &[&str], extra: &str, mut env: B
     let upstream =
         if upstream.contains("websockets") { upstream.to_string() } else { format!("{upstream}\nwebsockets = true") };
     let text = format!(
-        "[site]\nurl = \"{origin}\"\nlisten = \"{addr}\"\naccess = {access:?}\n\
+        "[site]\nurl = \"{origin}\"\nlisten = \"{addr}\"\n{site}\n\
          [upstream]\n{upstream}\n[store]\nurl = \"file://{}\"\n{extra}\n",
         dir.path().join("store").display()
     );
