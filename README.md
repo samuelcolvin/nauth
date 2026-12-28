@@ -272,6 +272,13 @@ A sign-in fails when GitHub does not return the organisations, or returns 1000 o
 With `"all"`, GitHub lists an organisation that restricts OAuth apps only once an owner has approved the app, so
 its members are refused until then.
 
+A person whom GitHub shows in none of `signup.github_orgs` gets a page that says so, with a link to change it.
+With `"all"` the link opens the application's page in their GitHub settings, where they can click "Grant" next to the
+organisation: GitHub offers that during sign-in only until the person has authorised the application.
+With `"public"` it opens the list of their organisations.
+The page does not name the organisations that may sign in unless `show_organizations = true` in `[signup]`, which shows
+them to anyone with a GitHub account.
+
 Sessions last 30 days by default and end at `POST /auth/logout`, sent from one of the site's own pages.
 nauth answers that request with a redirect to the sign-in page, which says that the person has signed out.
 
@@ -462,6 +469,7 @@ The application's own pages are not changed: `/favicon.ico` still goes to the ap
 A template in `pages.dir` gets the favicon's address as `{{ favicon }}`, `paths.static` as `{{ static_path }}`,
 `paths.login` as `{{ login_path }}`, the OAuth prefix as `{{ oauth_path }}` and `pages.secured_by` as
 `{{ secured_by }}`.
+`error.html` also gets `{{ link }}`, which is none or has a `text` and a `url` for a button to another site.
 The only other endpoints are under `/.well-known/`, and those are fixed: `jwks.json` and the two OAuth discovery
 documents.
 

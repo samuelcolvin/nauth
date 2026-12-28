@@ -207,7 +207,8 @@ impl Pages {
             "consent.html",
             minijinja::context! { client_name => "x", email => "x", redirect_host => "x", request => "x" },
         )?;
-        pages.render("error.html", minijinja::context! { title => "x", message => "x" })?;
+        let link = minijinja::context! { text => "x", url => "x" };
+        pages.render("error.html", minijinja::context! { title => "x", message => "x", link })?;
         Ok(Arc::new(pages))
     }
 
@@ -243,7 +244,20 @@ impl Pages {
 
     /// The error page, with the given status, title and message.
     pub fn error(&self, status: StatusCode, title: &str, message: &str) -> Response<Body> {
-        self.page(status, "error.html", minijinja::context! { title, message })
+        self.page(status, "error.html", minijinja::context! { title, message, link => () })
+    }
+
+    /// The error page with a button that opens another site: `text` is the button's label and `url` its address.
+    /// `message` is escaped unless it is a safe string, which is HTML.
+    pub fn error_with_link(
+        &self,
+        status: StatusCode,
+        title: &str,
+        message: &minijinja::Value,
+        (text, url): (&str, &str),
+    ) -> Response<Body> {
+        let link = minijinja::context! { text, url };
+        self.page(status, "error.html", minijinja::context! { title, message, link })
     }
 
     /// A file under `paths.static`: the stylesheet, or the fetched favicon under the name its type gave it.
@@ -302,13 +316,14 @@ mod tests {
 
     /// A context for `error.html`, for a test that needs any page.
     fn error_ctx() -> minijinja::Value {
-        minijinja::context! { title => "x", message => "x" }
+        minijinja::context! { title => "x", message => "x", link => () }
     }
 
     #[test]
     fn escapes() {
         let p = Pages::load(&cfg(), &Paths::default(), None).unwrap();
-        let html = p.render("error.html", minijinja::context! { title => "<b>", message => "\"&'" }).unwrap();
+        let html =
+            p.render("error.html", minijinja::context! { title => "<b>", message => "\"&'", link => () }).unwrap();
         assert!(html.contains("&lt;b&gt;"));
         assert!(!html.contains("<b>"));
         assert!(html.contains("Secured by nauth"));
@@ -443,7 +458,7 @@ mod tests {
     #[test]
     fn escapes_all_but_slash() {
         let p = Pages::load(&cfg(), &Paths::default(), None).unwrap();
-        let ctx = minijinja::context! { title => "a/b", message => "<a href=\"/x\" class='y'>&</a>" };
+        let ctx = minijinja::context! { title => "a/b", message => "<a href=\"/x\" class='y'>&</a>", link => () };
         let html = p.render("error.html", ctx).unwrap();
         assert!(html.contains("a/b"), "{html}");
         assert!(html.contains("&lt;a href=&quot;/x&quot; class=&#x27;y&#x27;&gt;&amp;&lt;/a&gt;"), "{html}");

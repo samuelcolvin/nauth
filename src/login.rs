@@ -600,7 +600,13 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
         }
         Err(e) => {
             tracing::info!(provider = method.slug(), reason = %e, "sign-in refused");
-            return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", &e.to_string());
+            let not_member = matches!((&e, method), (Refused::NotInvited(_), Method::Github))
+                && !s.config.signup_github_orgs.is_empty();
+            return if not_member {
+                not_a_member(s, p)
+            } else {
+                s.pages.error(StatusCode::FORBIDDEN, "Not allowed", &e.to_string())
+            };
         }
     };
     // No session without the provider's tokens: a user with none kept is never asked about again.
@@ -939,6 +945,46 @@ async fn github_verified(login: &Login, p: &Provider, token: &str, profile: bool
     })
 }
 
+/// The page for a person refused because GitHub listed none of `signup.github_orgs` for them. It names those
+/// organisations only with `signup.show_organizations`, and links to where the person can change what GitHub lists:
+/// the application's page in their GitHub settings, since GitHub offers "Grant" only at the first sign-in.
+fn not_a_member(s: &Shared, p: &Provider) -> Response<Body> {
+    let which = if s.config.signup_show_organizations {
+        format!(" ({})", any_of(&s.config.signup_github_orgs))
+    } else {
+        String::new()
+    };
+    let (advice, text, url) = if p.read_orgs == ReadOrgs::Public {
+        (
+            "make your membership public on the required organisation's People page, then try again.",
+            "Your organisations on GitHub",
+            "https://github.com/settings/organizations".to_string(),
+        )
+    } else {
+        (
+            "try again and click Grant next to the required organisation.",
+            "Grant access on GitHub",
+            format!("https://github.com/settings/connections/applications/{}", p.client_id),
+        )
+    };
+    let message = format!(
+        "GitHub didn't show that you belong to an organisation that can sign in here{which}. \
+         If you're a member, {advice}"
+    );
+    // nothing here needs escaping: the names are letters, digits and hyphens, which the configuration checks
+    let message = minijinja::Value::from_safe_string(message);
+    s.pages.error_with_link(StatusCode::FORBIDDEN, "Not allowed", &message, (text, &url))
+}
+
+/// `names` as HTML that offers a choice, each in a `<code>`: `a`, `a or b`, `a, b or c`. The names are not escaped.
+fn any_of(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|name| format!("<code>{name}</code>")).collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.concat(),
+    }
+}
+
 /// Records a sign-in in the user's link to the provider: the tokens it gave, and that it confirmed the person now.
 ///
 /// With no `tokens` (Google gave no refresh token), the link's tokens stay, and the result is `None` when the user
@@ -1054,6 +1100,14 @@ pub fn shared_login(http: reqwest::Client) -> Arc<Login> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_a_choice_of_organisations() {
+        let html = |names: &[&str]| any_of(&names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>());
+        assert_eq!(html(&["a"]), "<code>a</code>");
+        assert_eq!(html(&["a", "b"]), "<code>a</code> or <code>b</code>");
+        assert_eq!(html(&["a", "b", "c"]), "<code>a</code>, <code>b</code> or <code>c</code>");
+    }
 
     /// The notice needs a parameter named `signed_out`; the name in a value or in part of a name is not one.
     #[test]
