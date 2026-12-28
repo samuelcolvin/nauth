@@ -212,11 +212,11 @@ The entries of `site.access` ignore letter case, percent-encoding, spaces and do
 follows an encoded `?` or `#`.
 An application that gives such spellings pages of their own has them opened together: `open:/public/*` also opens
 `/Public/x`, and `open:/healthz` also opens `/healthz%3F/x`.
-With `site.ambiguous_url_error` false the entries also ignore `;params` and a second percent-encoding, so `open:/public/*`
-opens `/public;a/x` and `/;a/public/x`.
+With `site.ambiguous_url_error` false the entries also ignore `;params` and a second percent-encoding, so
+`open:/public/*` opens `/public;a/x` and `/;a/public/x`.
 
-An `auth:` entry that comes before a wider `open:` one does not match a second address that the application gives the same
-page, such as a rewritten URL, or `/account.json` with `auth:/account/*` (`auth:/account*` matches that one).
+An `auth:` entry that comes before a wider `open:` one does not match a second address that the application gives the
+same page, such as a rewritten URL, or `/account.json` with `auth:/account/*` (`auth:/account*` matches that one).
 Listing only what is open has no such gap, because a path that no entry matches needs a credential.
 
 **Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under an
