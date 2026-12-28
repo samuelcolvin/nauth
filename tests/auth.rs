@@ -728,6 +728,68 @@ mod identity {
         verify(&jwks, &t, iss);
         verify(&jwks, &t2, iss);
         assert_eq!(remove_retired(&store).await.unwrap(), 0);
+        // a store that lists no key does not stop the ones loaded from signing
+        for path in store.list("keys").await.unwrap() {
+            store.delete(&path).await.unwrap();
+        }
+        assert_eq!(decode_header(&s.sign(&id).await.unwrap()).unwrap().kid.unwrap(), new_kid);
+    }
+
+    /// Keys older than `refresh` are reread without the request waiting, and from twice that age the request waits,
+    /// so that no JWT is signed with a key that a rotation is about to remove.
+    #[tokio::test]
+    async fn signing_waits_for_the_store_only_when_the_keys_are_old() {
+        let store = Store::memory();
+        let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
+        let (minute, refresh) = (Duration::from_secs(60), Duration::from_secs(1));
+        let load = async |store: &Store| {
+            Signer::load(store.clone(), secrets.clone(), "https://a".into(), minute, refresh).await.unwrap()
+        };
+        // made before the signer, because making an RSA key can take longer than `refresh`
+        let mut newer = Vec::new();
+        for age in 1..4 {
+            let key = load(&Store::memory()).await.records().await.remove(0);
+            newer.push(SigningKey { created: now() + age * 60, ..key });
+        }
+        let add = async |key: &SigningKey| store.create(&SigningKey::path(&key.kid), key).await.unwrap();
+        let s = load(&store).await;
+        let id = Identity { user: None, client_id: "c".into(), via: Via::Oauth, link: None, scopes: vec![] };
+        let kid = async || decode_header(&s.sign(&id).await.unwrap()).unwrap().kid.unwrap();
+        let first = kid().await;
+        add(&newer[0]).await;
+        let reads = store.reads();
+        assert_eq!(kid().await, first);
+        tokio::task::yield_now().await;
+        assert_eq!(store.reads(), reads, "the keys are not old yet");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        // the background task has not run when the first of these returns
+        assert_eq!((kid().await, store.reads()), (first.clone(), reads));
+        for _ in 0..500 {
+            if kid().await != first {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(kid().await, newer[0].kid);
+        // a list and the two keys, once
+        assert_eq!(store.reads(), reads + 3);
+        add(&newer[1]).await;
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(kid().await, newer[1].kid);
+        // a reload does not wait for the keys to be old
+        add(&newer[2]).await;
+        s.reload().await.unwrap();
+        assert_eq!(kid().await, newer[2].kid);
+        assert_eq!(s.records().await[0].kid, newer[2].kid);
+        // a list with no key is not read again until the keys are old again
+        for path in store.list("keys").await.unwrap() {
+            store.delete(&path).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let reads = store.reads();
+        s.jwks().await;
+        s.jwks().await;
+        assert_eq!(store.reads(), reads + 1);
     }
 
     #[tokio::test]

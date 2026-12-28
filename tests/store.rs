@@ -127,6 +127,23 @@ mod store {
         assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "keys/\n");
     }
 
+    /// A record that this instance wrote is read from the cache, with the version that an update needs. An update
+    /// that is refused empties the cache, so the next read gives the record as it is.
+    #[tokio::test]
+    async fn own_write_is_cached_with_its_version() {
+        let s = Store::memory();
+        let cred = |kind: &str| Cred { kind: kind.into(), ..Cred::default() };
+        s.create("a.json", &cred("one")).await.unwrap();
+        let (first, old) = s.get_versioned::<Cred>("a.json").await.unwrap().unwrap();
+        assert_eq!((first.kind.as_str(), s.reads()), ("one", 0));
+        s.update("a.json", &cred("two"), old.clone()).await.unwrap();
+        assert_eq!((s.get::<Cred>("a.json").await.unwrap().unwrap().kind.as_str(), s.reads()), ("two", 0));
+        assert!(matches!(s.update("a.json", &cred("three"), old).await, Err(StoreError::Precondition)));
+        assert_eq!((s.get::<Cred>("a.json").await.unwrap().unwrap().kind.as_str(), s.reads()), ("two", 1));
+        s.delete("a.json").await.unwrap();
+        assert!(s.get::<Cred>("a.json").await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn cache_and_invalidation() {
         let s = Store::memory();

@@ -6,7 +6,7 @@
 //! `retire_after` time has passed.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use aws_lc_rs::encoding::AsDer;
@@ -15,7 +15,7 @@ use aws_lc_rs::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::Serialize;
-use tokio::sync::RwLock;
+use tracing::Instrument as _;
 
 use crate::crypto::{CryptoError, Purpose, Secrets};
 use crate::model::{SigningKey, User, now};
@@ -122,20 +122,35 @@ impl Loaded {
     }
 }
 
+#[derive(Clone)]
 struct KeySet {
-    keys: Vec<Loaded>,
+    keys: Arc<Vec<Loaded>>,
     loaded_at: std::time::Instant,
 }
 
-pub struct Signer {
+impl KeySet {
+    /// `keys`, read from the store now.
+    fn new(keys: Vec<Loaded>) -> Self {
+        Self { keys: Arc::new(keys), loaded_at: std::time::Instant::now() }
+    }
+}
+
+/// The signing keys, reread from the store once they are `refresh` old.
+struct Keys {
     store: Store,
     secrets: Arc<Secrets>,
+    refresh: Duration,
+    set: RwLock<KeySet>,
+    /// held while the keys are reread, so that one request at a time does it
+    reading: Arc<tokio::sync::Mutex<()>>,
+}
+
+pub struct Signer {
+    keys: Arc<Keys>,
     issuer: String,
     lifetime: Duration,
-    refresh: Duration,
     /// whether the JWT lists a user's GitHub organisations: `login.github.read_orgs` is not `off`
     github_orgs: bool,
-    set: RwLock<KeySet>,
 }
 
 /// Generates a 2048-bit RSA key with a random `kid`. The private half is encrypted with the `kid` as context.
@@ -165,42 +180,7 @@ fn open(secrets: &Secrets, k: &SigningKey) -> Result<RsaKeyPair, IdentityError> 
     RsaKeyPair::from_pkcs8(&der).map_err(|e| IdentityError::Key(k.kid.clone(), e.to_string()))
 }
 
-impl Signer {
-    /// Loads the signing keys, creating the first on first start.
-    ///
-    /// # Arguments
-    /// * `store` - where the keys are kept, under `keys/`
-    /// * `secrets` - decrypts the private keys
-    /// * `issuer` - the `iss` and `aud` of every JWT, which is the site's URL
-    /// * `lifetime` - how long each JWT is valid
-    /// * `refresh` - how long the loaded keys are used before the store is read again
-    pub async fn load(
-        store: Store,
-        secrets: Arc<Secrets>,
-        issuer: String,
-        lifetime: Duration,
-        refresh: Duration,
-    ) -> Result<Self, IdentityError> {
-        let keys = Self::read(&store, &secrets, true).await?;
-        Ok(Self {
-            store,
-            secrets,
-            issuer,
-            lifetime,
-            refresh,
-            github_orgs: false,
-            set: RwLock::new(KeySet { keys, loaded_at: std::time::Instant::now() }),
-        })
-    }
-
-    /// Sets whether the JWT has a `github_orgs` claim, for a user whose record lists their organisations. Without
-    /// this call it has none, so that turning `login.github.read_orgs` off also stops lists read earlier being sent.
-    #[must_use]
-    pub fn with_github_orgs(mut self, on: bool) -> Self {
-        self.github_orgs = on;
-        self
-    }
-
+impl Keys {
     /// Reads every signing key from the store, newest first. With `create`, generates a key when none is active.
     /// A retired key that cannot be decrypted is skipped with a warning; an active one is an error.
     async fn read(store: &Store, secrets: &Secrets, create: bool) -> Result<Vec<Loaded>, IdentityError> {
@@ -230,38 +210,108 @@ impl Signer {
         Ok(out)
     }
 
-    /// Rereads the keys after the cache window, so a rotation by another instance or the CLI is picked up.
-    async fn current(&self) -> tokio::sync::RwLockReadGuard<'_, KeySet> {
-        {
-            let set = self.set.read().await;
-            if set.loaded_at.elapsed() < self.refresh {
-                return set;
-            }
+    /// The keys as they were last read.
+    fn loaded(&self) -> KeySet {
+        self.set.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Uses `set` from now on.
+    fn replace(&self, set: KeySet) {
+        *self.set.write().unwrap_or_else(PoisonError::into_inner) = set;
+    }
+
+    /// The keys, reread first when they are `refresh` old, so a rotation by another instance or the CLI is picked up.
+    async fn current(&self) -> KeySet {
+        if self.loaded().loaded_at.elapsed() >= self.refresh {
+            let _reading = self.reading.lock().await;
+            self.reread().await;
         }
-        let mut set = self.set.write().await;
+        self.loaded()
+    }
+
+    /// The keys to sign with. When they are `refresh` old they are reread in the background and this request uses
+    /// the ones loaded, so that it does not wait for the store. From twice `refresh` on it waits: [`rotate`] keeps
+    /// the old key published for the JWTs that are signed until then.
+    async fn for_signing(self: &Arc<Self>) -> KeySet {
+        let set = self.loaded();
+        let age = set.loaded_at.elapsed();
+        // mutants-equivalent: `< with <=` differs only for keys of exactly that age
+        // mutants-equivalent: `< with ==` starts a task that rereads the keys only if they are old by the time it runs
+        if age < self.refresh {
+            set
+        // mutants-equivalent: `< with <=` differs only for keys of exactly that age
+        } else if age < 2 * self.refresh {
+            if let Ok(reading) = self.reading.clone().try_lock_owned() {
+                let keys = self.clone();
+                // a trace of its own: the request does not wait for it
+                let span = tracing::info_span!(parent: None, "rereading the signing keys");
+                let reread = async move {
+                    let _reading = reading;
+                    keys.reread().await;
+                };
+                tokio::spawn(reread.instrument(span));
+            }
+            set
+        } else {
+            self.current().await
+        }
+    }
+
+    /// Rereads the keys, unless another request did while this one waited. The caller holds `reading`.
+    async fn reread(&self) {
+        let set = self.loaded();
         if set.loaded_at.elapsed() >= self.refresh {
             match Self::read(&self.store, &self.secrets, false).await {
-                Ok(keys) if keys.iter().any(Loaded::active) => {
-                    *set = KeySet { keys, loaded_at: std::time::Instant::now() }
-                }
-                Ok(_) => set.loaded_at = std::time::Instant::now(),
+                Ok(keys) if keys.iter().any(Loaded::active) => self.replace(KeySet::new(keys)),
+                Ok(_) => self.replace(KeySet { loaded_at: std::time::Instant::now(), ..set }),
                 Err(e) => tracing::warn!(error = %e, "rereading the signing keys failed; keeping the ones loaded"),
             }
         }
-        set.downgrade()
+    }
+}
+
+impl Signer {
+    /// Loads the signing keys, creating the first on first start.
+    ///
+    /// # Arguments
+    /// * `store` - where the keys are kept, under `keys/`
+    /// * `secrets` - decrypts the private keys
+    /// * `issuer` - the `iss` and `aud` of every JWT, which is the site's URL
+    /// * `lifetime` - how long each JWT is valid
+    /// * `refresh` - how long the loaded keys are used before the store is read again; signing uses them for up to
+    ///   twice as long while they are reread
+    pub async fn load(
+        store: Store,
+        secrets: Arc<Secrets>,
+        issuer: String,
+        lifetime: Duration,
+        refresh: Duration,
+    ) -> Result<Self, IdentityError> {
+        let set = RwLock::new(KeySet::new(Keys::read(&store, &secrets, true).await?));
+        let keys = Arc::new(Keys { store, secrets, refresh, set, reading: Arc::default() });
+        Ok(Self { keys, issuer, lifetime, github_orgs: false })
+    }
+
+    /// Sets whether the JWT has a `github_orgs` claim, for a user whose record lists their organisations. Without
+    /// this call it has none, so that turning `login.github.read_orgs` off also stops lists read earlier being sent.
+    #[must_use]
+    pub fn with_github_orgs(mut self, on: bool) -> Self {
+        self.github_orgs = on;
+        self
     }
 
     /// Reads the keys from the store now, without waiting for `refresh`. Creates a key if none is active.
     pub async fn reload(&self) -> Result<(), IdentityError> {
-        let keys = Self::read(&self.store, &self.secrets, true).await?;
-        *self.set.write().await = KeySet { keys, loaded_at: std::time::Instant::now() };
+        // a reread that began before must not put the older keys back
+        let _reading = self.keys.reading.lock().await;
+        self.keys.replace(KeySet::new(Keys::read(&self.keys.store, &self.keys.secrets, true).await?));
         Ok(())
     }
 
     /// Signs the identity JWT for one request with the newest active key. The JWT is RS256 with `typ: at+jwt`, and
     /// its `iss` and `aud` are both the issuer.
     pub async fn sign(&self, id: &Identity) -> Result<String, IdentityError> {
-        let set = self.current().await;
+        let set = self.keys.for_signing().await;
         let Some((kid, pair)) = set.keys.iter().find(|k| k.active()).map(|k| (&k.record.kid, k.pair.clone())) else {
             return Err(IdentityError::Key("none".into(), "no active signing key".into()));
         };
@@ -300,7 +350,7 @@ impl Signer {
 
     /// The public keys (RFC 7517), retired ones included until they are removed.
     pub async fn jwks(&self) -> serde_json::Value {
-        let set = self.current().await;
+        let set = self.keys.current().await;
         let keys: Vec<_> = set
             .keys
             .iter()
@@ -318,7 +368,7 @@ impl Signer {
 
     /// The records of the signing keys currently loaded, newest first.
     pub async fn records(&self) -> Vec<SigningKey> {
-        self.current().await.keys.iter().map(|k| k.record.clone()).collect()
+        self.keys.current().await.keys.iter().map(|k| k.record.clone()).collect()
     }
 }
 
@@ -327,7 +377,8 @@ impl Signer {
 ///
 /// # Arguments
 /// * `lifetime` - the lifetime of an identity JWT
-/// * `cache` - how long an instance uses its loaded keys before rereading the store
+/// * `cache` - how long an instance uses its loaded keys before rereading the store; it signs with them for up to
+///   twice as long
 ///
 /// The old keys are retired `lifetime + 2 * cache + 60` seconds from now.
 pub async fn rotate(
