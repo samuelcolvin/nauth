@@ -180,15 +180,23 @@ jobs:
   # Mutation testing of the lines of src that a pull request changes, see "Mutation testing" in AGENTS.md. `check`
   # needs it: a mutant that survives gets a test, or a comment on its line that says why no test can catch it.
   mutants:
-    name: mutants in the diff
+    name: mutants in the diff (${{ matrix.shard }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     timeout-minutes: 60
 
+    # Each runner builds and tests the unmutated tree, about 2 minutes, and then a share of the mutants.
+    strategy:
+      # a mutant that survives on one runner does not hide those on the others
+      fail-fast: false
+      matrix:
+        shard: [0/4, 1/4, 2/4, 3/4]
+
     env:
       MUTANTS_BASE: origin/${{ github.base_ref }}
+      SHARD: ${{ matrix.shard }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -219,8 +227,10 @@ jobs:
           tool: cargo-mutants,cargo-nextest
 
       # `--in-place` builds each mutant in this tree: the dependencies are compiled once, and with
-      # incremental compilation a mutant recompiles the one function it changes
-      - run: make mutants-diff ARGS=--in-place
+      # incremental compilation a mutant recompiles the one function it changes.
+      # Mutants of one function are next to each other and take about as long as each other, so
+      # `round-robin` deals them out in turn.
+      - run: make mutants-diff ARGS="--in-place --shard $SHARD --sharding round-robin"
         if: steps.changes.outputs.src
         env:
           CARGO_INCREMENTAL: '1'
@@ -237,7 +247,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && steps.changes.outputs.src }}
         with:
-          name: mutants.out
+          # a name cannot hold the `/` of the shard
+          name: mutants.out-${{ strategy.job-index }}
           path: mutants.out
           if-no-files-found: ignore
 
