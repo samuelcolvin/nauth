@@ -97,7 +97,11 @@ pub struct Key {
 impl fmt::Debug for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // an old refresh token's id is enough to end its grant, so only the owner is shown
-        let shown = if self.owner().is_empty() { &self.id } else { self.owner() };
+        let shown = match self.kind.owner_len() {
+            0 => self.id.as_str(),
+            // checked, because the fields are public
+            len => self.id.get(..len).unwrap_or_default(),
+        };
         write!(f, "Key(nauth_{}_{shown}<redacted>)", self.kind)
     }
 }

@@ -189,9 +189,9 @@ pub fn passes(config: &Config, method: Method, email: &str, v: &Verified) -> boo
 #[derive(Debug)]
 pub struct Admitted {
     pub user: User,
-    /// A new session, which the user's record holds. `None` when the record has none of the provider's tokens, because
-    /// a user with none kept is never asked about again: Google gave no refresh token, and nauth holds none that
-    /// Google accepts.
+    /// A new session, which the user's record holds. `None` when the record has no tokens that the provider accepts,
+    /// because nauth could not ask about the user again: Google gave no refresh token, and nauth holds none, or one
+    /// that Google has refused.
     pub session: Option<Key>,
 }
 

@@ -188,8 +188,7 @@ fn any_active(records: &SigningKeys) -> bool {
     records.keys.iter().any(|k| k.retire_after.is_none())
 }
 
-/// Changes the record of the signing keys, as the store has it, when `change` returns true, and returns the record
-/// and its version. `change` runs again when another writer changed the record in between, up to three times.
+/// Changes the record of the signing keys, as the store has it, when `change` returns true, and returns the record. `change` runs again when another writer changed the record in between, up to three times.
 async fn change_keys(store: &Store, change: impl Fn(&mut SigningKeys) -> bool) -> Result<SigningKeys, StoreError> {
     for _ in 0..3 {
         let read = store.get_fresh::<SigningKeys>(SigningKeys::PATH).await?;
@@ -236,7 +235,8 @@ impl Signer {
             })
             .await?;
             read = store.get_fresh::<SigningKeys>(SigningKeys::PATH).await?;
-            tracing::info!("created a signing key");
+            // another instance may have made it
+            tracing::info!("the store had no signing key; it has one now");
         }
         let (records, version) =
             read.ok_or_else(|| IdentityError::Key("new".into(), "the record of the keys is gone".into()))?;

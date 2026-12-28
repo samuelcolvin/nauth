@@ -87,6 +87,11 @@ fn gone_is_changed(e: object_store::Error) -> StoreError {
     }
 }
 
+/// The result of a write that was a task of its own.
+fn finished<T>(task: Result<T, tokio::task::JoinError>) -> Result<T, StoreError> {
+    task.map_err(|e| StoreError::Config(format!("a write stopped: {e}")))
+}
+
 /// Whether a listing gives the entity tag of `version`. Some stores put quotes around it only in a header. A record
 /// without a tag never matches, so it is read again.
 fn same_tag(version: &Version, listed: Option<&str>) -> bool {
@@ -430,12 +435,12 @@ impl Store {
         self.count_read();
         let mut objects = self.inner.list(None);
         let mut current: HashSet<String> = HashSet::new();
-        let mut seen = 0;
+        let mut seen: usize = 0;
         loop {
             match objects.try_next().await {
                 Ok(Some(object)) => {
                     seen += 1;
-                    listing.pages = seen / PAGE + 1;
+                    listing.pages = seen.div_ceil(PAGE);
                     if listing.pages > most {
                         return;
                     }
@@ -597,26 +602,32 @@ impl Store {
         Bytes::from(serde_json::to_vec(value).unwrap_or_default())
     }
 
+    /// [`Store::put_now`]. In a local directory it is a task of its own, which a cancelled request does not stop: the
+    /// write would go on without the lock, and after the cache was updated.
+    async fn put_mode(&self, path: &str, bytes: Bytes, mode: PutMode) -> Result<(), StoreError> {
+        if self.local.is_some() {
+            let (store, path) = (self.clone(), path.to_string());
+            finished(tokio::spawn(async move { store.put_now(&path, bytes, mode).await }).await)?
+        } else {
+            self.put_now(path, bytes, mode).await
+        }
+    }
+
     /// Writes `bytes` under the condition `mode`. The cache then holds them, or nothing for `path` when the write
     /// failed, `bytes` is an empty marker, or the store gave no version to update against.
-    async fn put_mode(&self, path: &str, bytes: Bytes, mode: PutMode) -> Result<(), StoreError> {
+    async fn put_now(&self, path: &str, bytes: Bytes, mode: PutMode) -> Result<(), StoreError> {
         let mut writing = self.begin(path);
         let payload = PutPayload::from(bytes.clone());
+        let location = Path::from(path);
         let r = match (&self.local, mode) {
             (Some(lock), PutMode::Update(expected)) => {
-                let (lock, inner, path) = (lock.clone(), self.inner.clone(), Path::from(path));
-                // a task of its own: a request that is cancelled must not release the lock before the write is done
-                let compare_and_write = tokio::spawn(async move {
-                    let _locked = lock.take().await?;
-                    if inner.head(&path).await.map_err(gone_is_changed)?.e_tag == expected.e_tag {
-                        Ok(inner.put_opts(&path, payload, PutOptions::from(PutMode::Overwrite)).await)
-                    } else {
-                        Err(StoreError::Precondition)
-                    }
-                });
-                compare_and_write.await.map_err(|e| StoreError::Config(format!("a write stopped: {e}")))??
+                let _locked = lock.take().await?;
+                if self.inner.head(&location).await.map_err(gone_is_changed)?.e_tag != expected.e_tag {
+                    return Err(StoreError::Precondition);
+                }
+                self.inner.put_opts(&location, payload, PutOptions::from(PutMode::Overwrite)).await
             }
-            (_, mode) => self.inner.put_opts(&Path::from(path), payload, PutOptions::from(mode)).await,
+            (_, mode) => self.inner.put_opts(&location, payload, PutOptions::from(mode)).await,
         };
         // mutants-equivalent: `&& with ||` also caches markers, which nothing reads
         let version = r.as_ref().ok().filter(|r| !bytes.is_empty() && (r.e_tag.is_some() || r.version.is_some()));
@@ -651,8 +662,19 @@ impl Store {
         self.delete_each(paths).await?.into_iter().collect()
     }
 
-    /// [`Store::delete_all`], with the result for each path, in their order.
+    /// [`Store::delete_all`], with the result for each path, in their order. In a local directory it is a task of its
+    /// own, as a write is in [`Store::put_mode`].
     async fn delete_each(&self, paths: &[String]) -> Result<Vec<Result<(), StoreError>>, StoreError> {
+        if self.local.is_some() {
+            let (store, paths) = (self.clone(), paths.to_vec());
+            finished(tokio::spawn(async move { store.delete_now(&paths).await }).await)?
+        } else {
+            self.delete_now(paths).await
+        }
+    }
+
+    /// Does what [`Store::delete_each`] says.
+    async fn delete_now(&self, paths: &[String]) -> Result<Vec<Result<(), StoreError>>, StoreError> {
         let _locked = match &self.local {
             Some(lock) => Some(lock.take().await?),
             None => None,

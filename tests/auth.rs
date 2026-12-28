@@ -418,6 +418,9 @@ mod keys {
         // the id of a refresh token is not shown, because a used one is enough to end its grant
         let refresh = Key::generate(Kind::Refresh, &s).unwrap();
         assert!(!format!("{refresh:?}").contains(refresh.own_id()));
+        // the fields are public, so an id can be of any length
+        let short = Key { id: "x".into(), ..refresh };
+        assert_eq!(format!("{short:?}"), "Key(nauth_refresh_<redacted>)");
     }
 
     #[test]

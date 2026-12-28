@@ -148,8 +148,9 @@ In a session the user's id comes first, as 22 characters, and in an OAuth access
 of its grant, which is 32.
 `nauth secret` prints `NAUTH_SECRET_` and a value of the same form as the secret.
 The store holds an HMAC of the secret, keyed from `NAUTH_SECRET`: for a session in the user's record
-(`users/<id>.json`), for the keys of an OAuth grant in the grant's (`grants/<id>.json`), and for a static token or a
-link in a record of its own (`cred/<kind>/<id>.json`).
+(`users/<id>.json`), for the keys of an OAuth grant in the grant's (`grants/<id>.json`), for a client's secret in
+the client's (`clients/<id>.json`), and for a static token or a link in a record of its own
+(`cred/<kind>/<id>.json`).
 A user has at most 100 sessions and a grant at most 10 access tokens; one more ends the oldest.
 Someone who can read the store gets no usable key.
 Someone who can write it cannot make a key, nor publish a signing key (the JWKS is made from the private keys, which
@@ -667,8 +668,8 @@ At start, `nauth serve` and `nauth check` test that the store enforces condition
 does not.
 GCS through its S3-compatible API ignores them, so use a `gs://` URL for GCS.
 A `file://` store is for one instance.
-nauth and its commands lock the file `.lock` in the directory while they change a record, so the file system must
-support file locks.
+nauth and its commands lock the file `.lock` in the directory while they update or delete a record, so the file
+system must support file locks.
 nauth creates the directory, if it does not exist, with mode `0700`.
 
 nauth keeps the records it uses in memory for `lifetimes.cache`.
@@ -679,8 +680,9 @@ A listing takes one request for each 1,000 objects.
 With more than 5,000 objects, or when a listing would take as many requests as there are records in use, nauth reads
 each record in use again instead.
 
-Once a day one of the instances sweeps the store: it deletes expired tokens, links and grants, clients that registered
-themselves and are no longer used, and signing keys that were rotated out.
+Once a day one of the instances sweeps the store: it deletes expired static tokens and links, OAuth grants in
+which every key is used or expired, clients that registered themselves and are no longer used, and signing keys that
+were rotated out.
 An expired credential is refused whether or not it has been swept.
 `nauth sweep` does the same at once.
 

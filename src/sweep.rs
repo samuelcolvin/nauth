@@ -50,8 +50,8 @@ fn leftover(path: &str) -> bool {
     }
 }
 
-/// Runs one sweep as of `at` (Unix seconds) and returns how many records of each kind it deleted. A record that cannot
-/// be read is logged and skipped.
+/// Runs one sweep as of `at` (Unix seconds) and returns how many records of each kind it deleted. A record that is not
+/// valid JSON is logged and skipped. An error from the store ends the sweep.
 ///
 /// # Arguments
 /// * `idle` - skip the records written in this many seconds before `at`

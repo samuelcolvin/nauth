@@ -151,6 +151,63 @@ mod store {
         }
     }
 
+    /// A store of exactly 1,000 objects takes one request to list.
+    #[tokio::test]
+    async fn a_full_page_is_one_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttl = Duration::from_millis(700);
+        let (cached, other) = two(&dir, ttl);
+        for path in ["a.json", "b.json"] {
+            cached.create(path, &cred("one")).await.unwrap();
+        }
+        for i in other.list("").await.unwrap().len()..1000 {
+            std::fs::write(dir.path().join(format!("{i:04}")), "").unwrap();
+        }
+        assert_eq!(other.list("").await.unwrap().len(), 1000);
+        tokio::time::sleep(ttl).await;
+        for path in ["a.json", "b.json"] {
+            assert_eq!(cached.get::<Cred>(path).await.unwrap().unwrap().kind, "one");
+        }
+        assert_eq!(cached.reads(), 1);
+    }
+
+    /// A write in a directory goes on when the request that made it is cancelled, and the cache then has what it
+    /// wrote, though the record was read in between.
+    #[tokio::test]
+    async fn a_cancelled_write_leaves_no_old_record_in_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cached, other) = two(&dir, Duration::from_secs(30));
+        for path in ["a.json", "b.json"] {
+            cached.create(path, &cred("one")).await.unwrap();
+        }
+        let (_, version) = cached.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
+        // as another process that is writing
+        let lock = std::fs::OpenOptions::new().create(true).append(true).open(dir.path().join(".lock")).unwrap();
+        lock.lock().unwrap();
+        let (s, t) = (cached.clone(), cached.clone());
+        let update = tokio::spawn(async move { s.update("a.json", &cred("two"), version).await });
+        let delete = tokio::spawn(async move { t.delete("b.json").await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        update.abort();
+        delete.abort();
+        assert!(update.await.unwrap_err().is_cancelled() && delete.await.unwrap_err().is_cancelled());
+        for path in ["a.json", "b.json"] {
+            assert_eq!(cached.get::<Cred>(path).await.unwrap().unwrap().kind, "one", "not written yet");
+        }
+        lock.unlock().unwrap();
+        for _ in 0..200 {
+            if other.get::<Cred>("b.json").await.unwrap().is_none()
+                && other.get::<Cred>("a.json").await.unwrap().unwrap().kind == "two"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "two");
+        assert!(cached.get::<Cred>("b.json").await.unwrap().is_none());
+    }
+
     /// A key that another process added to a cached record is found at once, and one that is not there is looked for
     /// in the store once in 5 seconds.
     #[tokio::test]
@@ -421,6 +478,12 @@ mod ops {
         assert_eq!(other(&o).reset_secret(false).await.unwrap().signing_keys, 1);
         let o = ops();
         o.issue(Kind::Link, Cred::default(), None).await.unwrap();
+        assert!(o.reset_secret(true).await.is_err());
+        assert_eq!(other(&o).reset_secret(false).await.unwrap().credentials, 1);
+        // a session is in its user's record
+        let o = ops();
+        let id = o.create_user(new("ada@example.com")).await.unwrap().id;
+        o.issue(Kind::Session, Cred { user_id: Some(id), ..Cred::default() }, None).await.unwrap();
         assert!(o.reset_secret(true).await.is_err());
         assert_eq!(other(&o).reset_secret(false).await.unwrap().credentials, 1);
         // an empty store has nothing to refuse for

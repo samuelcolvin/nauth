@@ -292,6 +292,7 @@ impl Ops {
         let users = self.list_users().await?;
         let sessions = users.iter().map(|user| user.sessions.len()).sum::<usize>();
         let current = clients.iter().chain(&credentials).any(|path| self.issued_here(path))
+            || users.iter().any(|user| self.has_session_made_here(user))
             || signing_keys.iter().any(|key| {
                 self.secrets.decrypt(crate::crypto::Purpose::SigningKey, &key.kid, &key.private_sealed).is_ok()
             });
@@ -320,6 +321,13 @@ impl Ops {
             credentials: credentials.len() + sessions,
             clients: clients.len(),
             signing_keys: signing_keys.len(),
+        })
+    }
+
+    /// Whether this secret made one of the user's sessions.
+    fn has_session_made_here(&self, user: &User) -> bool {
+        uuid::Uuid::parse_str(&user.id).map(crate::crypto::uuid_text).is_ok_and(|owner| {
+            user.sessions.keys().any(|own_id| Kind::Session.issued(&self.secrets, &format!("{owner}{own_id}")))
         })
     }
 

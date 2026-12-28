@@ -104,13 +104,15 @@ writes (`Store::create`, `Store::update`), and `Store::get` may return a record 
 Code that must see the current record uses `Store::get_fresh`.
 A request to the store takes tens of milliseconds and is paid for, so put what is read or changed together in one
 record: a user's sessions are in `model::User`, and the code and tokens of an OAuth grant in `model::Grant`.
-Once the cache is old, `Store` revalidates every cached record with one listing, so a record nauth reads for each
-request must be read through `Store::get`, `get_versioned` or `get_holding`.
+Once the cache is old, `Store` revalidates every cached record with one listing, or reads each again when a listing
+would take as many requests or has just failed.
+So a record nauth reads for each request must be read through `Store::get`, `get_versioned` or `get_holding`.
 `User::revocations` ends all of a user's grants in one write: a grant works only while its number is the user's.
 `sweep` runs once a day on one instance, and nothing may depend on it having run.
 
-Every credential has the form `nauth_<kind>_<id><secret>` (`keys`): the id is 32 letters and digits, after the user's
-id for a session and the grant's id for an OAuth key, and the secret is 43.
+Every credential has the form `nauth_<kind>_<id><secret>` (`keys`), in letters and digits.
+The secret is the last 43, and the key's own id the 32 before it.
+The id of a session begins with the user's id, and that of an OAuth key with the grant's id.
 The store holds an HMAC of the secret, never the secret, and every key in `crypto::Secrets` is derived from
 `NAUTH_SECRET`.
 An id carries a tag that only this `NAUTH_SECRET` can make, for the kind and the user or grant, so an id nauth did not
