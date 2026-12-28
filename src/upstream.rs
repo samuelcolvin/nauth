@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use process_wrap::tokio::{CommandWrap, KillOnDrop, ProcessGroup};
 use tokio_util::sync::CancellationToken;
+use tracing::Span;
 
 const SIGTERM: i32 = 15;
 /// how long children get between SIGTERM and SIGKILL
@@ -84,7 +85,8 @@ pub struct ChildEnv {
 }
 
 /// Starts `processes` copies of `argv` and keeps them running until `shutdown`.
-/// Returns the targets and a handle that resolves once every child has stopped.
+/// Returns the targets, and a handle that resolves once every child has stopped to how many had to be killed.
+/// The span of each copy's first start is a child of the current span, which is exported once they have ended.
 ///
 /// # Arguments
 /// * `argv` - the command and its arguments
@@ -96,41 +98,81 @@ pub fn supervise(
     processes: usize,
     env: &ChildEnv,
     shutdown: &CancellationToken,
-) -> (Arc<Upstreams>, tokio::task::JoinHandle<()>) {
+) -> (Arc<Upstreams>, tokio::task::JoinHandle<usize>) {
     let ups = Upstreams::slots(processes);
+    let launch = Span::current();
     let mut tasks = Vec::new();
     for slot in 0..processes {
         let ups = ups.clone();
         let argv = argv.to_vec();
         let env = env.clone();
         let shutdown = shutdown.clone();
-        tasks.push(tokio::spawn(async move { run_slot(slot, &argv, &env, &ups, shutdown).await }));
+        let launch = launch.clone();
+        tasks.push(tokio::spawn(async move { run_slot(slot, &argv, &env, &ups, shutdown, launch).await }));
     }
     let done = tokio::spawn(async move {
+        let mut killed = 0;
         for t in tasks {
-            let _ = t.await;
+            killed += usize::from(t.await.unwrap_or(false));
         }
+        killed
     });
     (ups, done)
 }
 
+/// The span of one start of the command, from before the process exists until it accepts a connection.
+/// It is a child of `launch`, or the root of a trace without it, as for a restart.
+fn starting(slot: usize, argv: &[String], launch: Option<&Span>) -> Span {
+    let command = crate::config::command_text(argv);
+    tracing::info_span!(
+        parent: launch.and_then(Span::id),
+        "starting the upstream",
+        otel.name = %format!("starting the upstream {command}"),
+        otel.status_code = tracing::field::Empty,
+        command,
+        slot,
+        port = tracing::field::Empty,
+        pid = tracing::field::Empty,
+    )
+}
+
+/// Ends the span of a start that failed, as an error. `log` logs the reason inside it.
+fn start_failed(span: Span, log: impl FnOnce()) {
+    span.record("otel.status_code", "ERROR");
+    span.in_scope(log);
+    drop(span);
+}
+
 /// Runs the child for one slot until `shutdown`. Starts it on a free port, marks the target healthy once the
 /// port accepts a connection, and starts it again when it exits.
-async fn run_slot(slot: usize, argv: &[String], env: &ChildEnv, ups: &Upstreams, shutdown: CancellationToken) {
+/// Returns whether the child outlasted [`CHILD_GRACE`] and was killed.
+async fn run_slot(
+    slot: usize,
+    argv: &[String],
+    env: &ChildEnv,
+    ups: &Upstreams,
+    shutdown: CancellationToken,
+    launch: Span,
+) -> bool {
     let target = &ups.targets[slot];
+    // only the first start is part of the launch, whose span is not exported while this holds it
+    let mut launch = Some(launch);
     let mut delay = Duration::from_secs(1);
     loop {
         if shutdown.is_cancelled() {
-            return;
+            return false;
         }
+        let mut span = starting(slot, argv, launch.as_ref());
+        launch = None;
         let port = match free_port() {
             Ok(p) => p,
             Err(e) => {
-                tracing::error!(slot, error = %e, "no free port for the upstream");
+                start_failed(span, || tracing::error!(slot, error = %e, "no free port for the upstream"));
                 tokio::time::sleep(delay).await;
                 continue;
             }
         };
+        span.record("port", port);
         target.port.store(port, Ordering::Release);
         let mut cmd = CommandWrap::with_new(&argv[0], |c| {
             c.args(&argv[1..]);
@@ -152,23 +194,24 @@ async fn run_slot(slot: usize, argv: &[String], env: &ChildEnv, ups: &Upstreams,
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                tracing::error!(slot, command = %argv[0], error = %e, "the upstream command failed to start");
+                start_failed(span, || {
+                    tracing::error!(slot, command = %argv[0], error = %e, "the upstream command failed to start");
+                });
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
-                    () = shutdown.cancelled() => return,
+                    () = shutdown.cancelled() => return false,
                 }
                 delay = (delay * 2).min(Duration::from_secs(30));
                 continue;
             }
         };
-        tracing::info!(slot, port, pid = child.id(), "started the upstream");
+        span.record("pid", child.id());
 
         // used once it accepts a connection
         let ready = async {
             loop {
                 if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
                     target.healthy.store(true, Ordering::Release);
-                    tracing::info!(slot, port, "the upstream is accepting connections");
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -182,7 +225,11 @@ async fn run_slot(slot: usize, argv: &[String], env: &ChildEnv, ups: &Upstreams,
             loop {
                 tokio::select! {
                     status = &mut wait => break Some(status),
-                    () = &mut ready, if !is_ready => is_ready = true,
+                    () = &mut ready, if !is_ready => {
+                        is_ready = true;
+                        // the start is over, which ends its span
+                        span = Span::none();
+                    }
                     () = shutdown.cancelled() => break None,
                 }
             }
@@ -190,24 +237,25 @@ async fn run_slot(slot: usize, argv: &[String], env: &ChildEnv, ups: &Upstreams,
         let Some(status) = outcome else {
             target.healthy.store(false, Ordering::Release);
             let _ = child.signal(SIGTERM);
-            if tokio::time::timeout(CHILD_GRACE, child.wait()).await.is_err() {
-                tracing::warn!(slot, "the upstream outlasted its grace period; killing it");
+            let outlasted = tokio::time::timeout(CHILD_GRACE, child.wait()).await.is_err();
+            if outlasted {
                 let _ = Box::into_pin(child.kill()).await;
             }
-            return;
+            return outlasted;
         };
         target.healthy.store(false, Ordering::Release);
-        match status {
+        // the span is still open when the child never accepted a connection
+        start_failed(span, || match status {
             Ok(s) => tracing::warn!(slot, status = %s, "the upstream exited"),
             Err(e) => tracing::warn!(slot, error = %e, "waiting for the upstream failed"),
-        }
+        });
         // a child that ran for a while starts again quickly; one that keeps failing waits longer each time
         if started.elapsed() > Duration::from_secs(30) {
             delay = Duration::from_secs(1);
         }
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
-            () = shutdown.cancelled() => return,
+            () = shutdown.cancelled() => return false,
         }
         delay = (delay * 2).min(Duration::from_secs(30));
     }

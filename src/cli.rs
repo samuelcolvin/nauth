@@ -936,7 +936,6 @@ pub async fn serve(config: Config) -> Result<(), CliError> {
     let s = stop.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
-        tracing::info!("shutting down");
         s.cancel();
     });
     let result = run_server(config, listener, stop).await;
@@ -945,7 +944,9 @@ pub async fn serve(config: Config) -> Result<(), CliError> {
 }
 
 /// Runs nauth on `listener` until `stop`: what `nauth serve` does once telemetry is set up. Tests call it too.
-/// Everything up to accepting requests is inside a `nauth launch` span, which carries the setup.
+/// Everything up to accepting requests is inside a `nauth launch` span, which carries the setup. With an upstream
+/// command it is exported once each process accepts connections, or has failed to start.
+/// Everything from `stop` on is inside a `nauth shutdown` span.
 pub async fn run_server(
     config: Config,
     listener: tokio::net::TcpListener,
@@ -962,18 +963,28 @@ pub async fn run_server(
         setup = %serde_json::Value::Object(setup),
     );
     let (app, stop_children, children) = launch(config, local, &stop).instrument(span).await?;
-    crate::server::serve(app, listener, stop).await;
-    // requests have finished; now the children
-    stop_children.cancel();
-    if let Some(done) = children {
-        let _ = done.await;
-    }
+    let connections = crate::server::accept(app, listener, stop).await;
+    let shutdown = async {
+        crate::server::drain(connections).instrument(tracing::info_span!("waiting for requests in flight")).await;
+        // requests have finished; now the children
+        stop_children.cancel();
+        if let Some(done) = children {
+            let stopped = async {
+                let killed = done.await.unwrap_or(0);
+                if killed > 0 {
+                    tracing::warn!(killed, "the upstream outlasted its grace period and was killed");
+                }
+            };
+            stopped.instrument(tracing::info_span!("stopping the upstream")).await;
+        }
+    };
+    shutdown.instrument(tracing::info_span!("nauth shutdown")).await;
     Ok(())
 }
 
 /// What [`launch`] hands back: the app, the token that stops the upstream's processes, and the task that ends
 /// when they have all stopped.
-type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<()>>);
+type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<usize>>);
 
 /// Opens the store, loads the signing keys, starts the upstream's processes and builds the app.
 async fn launch(
