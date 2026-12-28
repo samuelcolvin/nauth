@@ -206,7 +206,7 @@ async fn requests_to_the_upstream_have_no_span() {
     exported();
     let up = upstream().await;
     let extra = "[otel]\nrecord_http_bodies = true\n";
-    let n = nauth_with(&format!("url = \"http://{up}\""), &["/"], extra, BTreeMap::new()).await;
+    let n = nauth_with(&format!("url = \"http://{up}\""), &["open:/*"], extra, BTreeMap::new()).await;
     let body = serde_json::json!({"text": "zzqq"}).to_string();
     let r = client().post(n.url("/a")).header("content-type", "application/json").body(body).send().await.unwrap();
     let echo: serde_json::Value = r.json().await.unwrap();

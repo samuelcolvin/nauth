@@ -3,7 +3,7 @@
 Run it with nauth in front:
 
     [site]
-    public_paths = ["/public/"]
+    access = ["open:/public/*"]
 
     [upstream]
     command = ["uv", "run", "examples/server.py"]
@@ -12,7 +12,7 @@ nauth sets PORT, NAUTH_ISSUER and NAUTH_JWKS_URL for the process it runs.
 
     GET  /             a page that shows who is signed in
     GET  /public/      a page anyone can load
-    GET  /favicon.svg  an icon; with it in public_paths, `[pages] favicon = "/favicon.svg"` puts it on nauth's pages
+    GET  /favicon.svg  an icon; with it open in site.access, `[pages] favicon = "/favicon.svg"` puts it on nauth's pages
     GET  /api/whoami   the identity as JSON
     POST /api/echo     the JSON body sent, with the sender's id
     POST /mcp          the MCP server (streamable HTTP), with the tools `whoami` and `add`
@@ -59,7 +59,7 @@ def verify(assertion: str) -> dict:
 async def identity(headers: Mapping[str, str] | None, *, required: bool = True) -> dict | None:
     """Who nauth says sent the request, or None for a request with no JWT when `required` is false.
 
-    nauth sends no JWT only on a public path, so a request without one anywhere else did not come through nauth.
+    nauth sends no JWT only on an open path, so a request without one anywhere else did not come through nauth.
     """
     assertion = headers.get('nauth-jwt-assertion') if headers else None
     if assertion is None:

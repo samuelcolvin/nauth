@@ -2,7 +2,7 @@
 //!
 //! [`Auth::proxy`] takes the credential from `Authorization: Bearer`, the `auth` query parameter or the session
 //! cookie, and [`Auth::check`] validates it against its record in the store. A request with a valid credential
-//! is forwarded with an identity JWT. Without one, a public path is forwarded anonymously, a browser navigation
+//! is forwarded with an identity JWT. Without one, an open path is forwarded anonymously, a browser navigation
 //! is redirected to the login page, and anything else gets a 401.
 
 use std::borrow::Cow;
@@ -227,12 +227,12 @@ impl Auth {
                 }
                 Some(id) => return self.forward(app, req, peer, &path_and_query, &path, key, source, id).await,
                 // a stale session is treated as no session (and cleared), so an old cookie does not break
-                // public pages or stop a browser being sent to sign in
+                // open pages or stop a browser being sent to sign in
                 None if source == Source::Cookie => clear_cookie = true,
                 None => return unauthorized(app, Some("invalid_token")),
             }
         }
-        let mut resp = if app.config.is_public(&path) {
+        let mut resp = if app.config.access.is_open(&path) {
             crate::server::forward(app, req, peer, &path_and_query, None, None).await
         } else if is_navigation(&req) {
             redirect_to_login(app, &path_and_query)
@@ -241,7 +241,7 @@ impl Auth {
         };
         if clear_cookie {
             resp.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static(CLEAR_COOKIE));
-            // a public response may be cacheable, and a cache that kept this header with it would sign out
+            // the response may be cacheable, and a cache that kept this header with it would sign out
             // everyone it served the response to
             resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         }

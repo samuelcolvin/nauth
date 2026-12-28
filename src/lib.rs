@@ -3,6 +3,7 @@
 //!
 //! The binary is [`cli::main`]. `README.md` describes the configuration and the HTTP endpoints.
 
+pub mod access;
 pub mod admin;
 pub mod auth;
 pub mod cli;

@@ -14,6 +14,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use url::Url;
 
+use crate::access::Access;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("reading {path}: {source}")]
@@ -191,7 +193,7 @@ struct SiteFile {
     listen: Option<String>,
     port: Option<u16>,
     #[serde(default)]
-    public_paths: Vec<String>,
+    access: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -902,7 +904,7 @@ const ORDER: [&str; 51] = [
     "site.url",
     "site.listen",
     "site.port",
-    "site.public_paths",
+    "site.access",
     "upstream.url",
     "upstream.command",
     "upstream.processes",
@@ -1147,7 +1149,7 @@ pub struct Pages {
     pub accent: String,
     pub theme: Theme,
     pub logo: Option<String>,
-    /// a URL, fetched once at start and served under `paths.static`, or a public path on the site, only linked
+    /// a URL, fetched once at start and served under `paths.static`, or an open path on the site, only linked
     pub favicon: Option<String>,
     /// whether the pages end with the "Secured by nauth" link; true unless the file says false
     pub secured_by: bool,
@@ -1257,7 +1259,8 @@ pub struct Limits {
 pub struct Config {
     pub site: Site,
     pub listen: SocketAddr,
-    pub public_paths: Vec<String>,
+    /// `site.access`: which paths need no credential
+    pub access: Access,
     /// `None` when neither `[upstream]` nor `serve -- ...` names one, which only `serve` minds
     pub upstream: Option<Upstream>,
     /// `upstream.websockets`: whether a WebSocket upgrade is passed to the upstream. After the upgrade nauth
@@ -1313,7 +1316,7 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("site", &self.site)
             .field("listen", &self.listen)
-            .field("public_paths", &self.public_paths)
+            .field("access", &self.access.entries())
             .field("upstream", &self.upstream)
             .field("websockets", &self.websockets)
             .field("store_url", &self.store_url)
@@ -1375,25 +1378,6 @@ impl Env {
     }
 }
 
-/// Validates a path prefix from `site.public_paths`.
-fn check_public_path(p: &str, paths: &Paths) -> Result<(), ConfigError> {
-    if !p.starts_with('/') {
-        return Err(invalid(format!("public path {p:?} must start with /")));
-    }
-    if crate::path::check(p).is_err() {
-        return Err(invalid(format!("public path {p:?} is not a normalised path")));
-    }
-    // a request path never holds these, so such an entry would match nothing
-    if p.contains(['?', '#']) {
-        return Err(invalid(format!("public path {p:?} must be a path, with no query or fragment")));
-    }
-    // "/" is allowed: a site can be public with optional sign-in. nauth's own paths are answered first anyway.
-    if paths.is_reserved(p) {
-        return Err(invalid(format!("public path {p:?} overlaps nauth's own paths")));
-    }
-    Ok(())
-}
-
 impl Config {
     /// Reads the configuration file at `path` and parses it with [`Config::parse_with`].
     pub fn load(path: &Path, env: &Env, over: &Overrides) -> Result<Self, ConfigError> {
@@ -1429,9 +1413,7 @@ impl Config {
             None => Site::local(listen.port())?,
         };
         let paths = Paths::parse(file.paths)?;
-        for p in &file.site.public_paths {
-            check_public_path(p, &paths)?;
-        }
+        let access = Access::parse(&file.site.access, |p| paths.is_reserved(p)).map_err(invalid)?;
 
         // kept when the command line replaces the upstream: it says what the application needs, not where it is
         let websockets = file.upstream.websockets;
@@ -1578,16 +1560,16 @@ impl Config {
         }
         if let Some(favicon) = &file.pages.favicon {
             if favicon.starts_with('/') {
-                // the sign-in page is shown to people with no credential, so only a public path loads there
+                // the sign-in page is shown to people with no credential, so only an open path loads there
                 if crate::path::check(favicon).is_err() || favicon.contains(['?', '#']) {
                     return Err(invalid(format!("pages.favicon {favicon:?} is not a normalised path")));
                 }
-                if !file.site.public_paths.iter().any(|p| public_match(p, favicon)) {
-                    return Err(invalid(format!("pages.favicon {favicon:?} must be under one of site.public_paths")));
+                if !access.is_open(favicon) {
+                    return Err(invalid(format!("pages.favicon {favicon:?} must be a path that site.access opens")));
                 }
             } else if !is_fetchable(favicon) {
                 return Err(invalid(
-                    "pages.favicon must be an https:// URL, an http:// URL on loopback, or a public path on the site",
+                    "pages.favicon must be an https:// URL, an http:// URL on loopback, or an open path on the site",
                 ));
             }
         }
@@ -1675,7 +1657,7 @@ impl Config {
         Ok(Self {
             site,
             listen,
-            public_paths: file.site.public_paths,
+            access,
             upstream,
             websockets,
             store_url,
@@ -1725,7 +1707,7 @@ impl Config {
         }
         add("site.url", self.site.origin.clone());
         add("site.listen", self.listen.to_string());
-        add("site.public_paths", list(&self.public_paths));
+        add("site.access", list(&self.access.entries()));
         match &self.upstream {
             Some(Upstream::Url(u)) => add("upstream.url", u.as_str().trim_end_matches('/').to_string()),
             Some(Upstream::Command { argv, processes }) => {
@@ -1843,20 +1825,6 @@ impl Config {
                 "NAUTH_SECRET must be NAUTH_SECRET_ followed by at least 32 characters; generate one with `nauth secret`",
             ))
         }
-    }
-
-    /// Whether `path` matches one of `site.public_paths`, and so is forwarded without a credential.
-    pub fn is_public(&self, path: &str) -> bool {
-        self.public_paths.iter().any(|p| public_match(p, path))
-    }
-}
-
-/// `"/public/"` matches everything under it; `"/healthz"` matches itself and anything under `/healthz/`.
-pub fn public_match(prefix: &str, path: &str) -> bool {
-    if prefix.ends_with('/') {
-        path.starts_with(prefix)
-    } else {
-        path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
     }
 }
 
@@ -2034,7 +2002,7 @@ url = "memory://"
     }
 
     /// A `pages.favicon` URL is fetched by nauth, so it is `https`, or `http` on loopback for a local run. A path
-    /// is linked from pages shown to people who are not signed in, so it is one of `site.public_paths`.
+    /// is linked from pages shown to people who are not signed in, so `site.access` has to open it.
     #[test]
     fn pages_favicon() {
         assert_eq!(parse(MIN).unwrap().pages.favicon, None);
@@ -2045,7 +2013,7 @@ url = "memory://"
         for bad in ["http://example.com/favicon.ico", "/favicon.ico", "file:///etc/passwd", "data:image/png,x", ""] {
             assert!(parse(&format!("{MIN}\n[pages]\nfavicon = \"{bad}\"\n")).is_err(), "{bad}");
         }
-        let public = MIN.replace("[upstream]", "public_paths = [\"/public/\", \"/favicon.svg\"]\n[upstream]");
+        let public = MIN.replace("[upstream]", "access = [\"open:/public/*\", \"open:/favicon.svg\"]\n[upstream]");
         for ok in ["/favicon.svg", "/public/icon.png"] {
             let c = parse(&format!("{public}\n[pages]\nfavicon = \"{ok}\"\n")).unwrap();
             assert_eq!(c.pages.favicon.as_deref(), Some(ok));
@@ -2114,16 +2082,14 @@ url = "memory://"
     }
 
     #[test]
-    fn public_paths() {
-        assert!(public_match("/public/", "/public/x"));
-        assert!(!public_match("/public/", "/public"));
-        assert!(public_match("/healthz", "/healthz"));
-        assert!(public_match("/healthz", "/healthz/deep"));
-        assert!(!public_match("/healthz", "/healthzx"));
-        let bad = MIN.replace("[upstream]", "public_paths = [\"/auth/static/\"]\n[upstream]");
-        assert!(parse(&bad).is_err());
-        let root = MIN.replace("[upstream]", "public_paths = [\"/\"]\n[upstream]");
-        assert!(parse(&root).unwrap().is_public("/anything"));
+    fn access() {
+        assert!(!parse(MIN).unwrap().access.is_open("/anything"));
+        let bad = MIN.replace("[upstream]", "access = [\"open:/auth/static/*\"]\n[upstream]");
+        assert!(parse(&bad).unwrap_err().to_string().contains("overlaps nauth's own paths"));
+        let hidden = MIN.replace("[upstream]", "access = [\"open:/*\", \"auth:/account/*\"]\n[upstream]");
+        assert!(parse(&hidden).unwrap_err().to_string().contains("can never apply"));
+        let root = MIN.replace("[upstream]", "access = [\"open:/*\"]\n[upstream]");
+        assert!(parse(&root).unwrap().access.is_open("/anything"));
     }
 
     #[test]
@@ -2200,10 +2166,10 @@ url = "memory://"
         ] {
             assert!(set(bad).is_err(), "{bad}");
         }
-        let public = MIN.replace("[upstream]", "public_paths = [\"/auth/login\"]\n[upstream]");
+        let public = MIN.replace("[upstream]", "access = [\"open:/auth/login\"]\n[upstream]");
         assert!(parse(&public).is_err());
         let moved = format!("{public}[paths]\nlogin = \"/signin\"\n");
-        assert!(parse(&moved).unwrap().is_public("/auth/login"));
+        assert!(parse(&moved).unwrap().access.is_open("/auth/login"));
     }
 
     #[test]
@@ -2263,7 +2229,7 @@ url = "memory://"
         for (key, want) in [
             ("site.url", "https://app.example.com"),
             ("site.listen", "0.0.0.0:8080"),
-            ("site.public_paths", "(none)"),
+            ("site.access", "(none)"),
             ("upstream.url", "http://127.0.0.1:9000"),
             ("store.url", "s3://user:***@bucket/nauth"),
             ("signup.mode", "invite"),
@@ -2323,19 +2289,14 @@ url = "memory://"
         assert_eq!(names_set(MIN, &[], &none), ["site.url", "upstream.url", "store.url"]);
         // a default is not set, and a section with nothing in it is not either
         let all = parse(MIN).unwrap().setup();
-        for name in [
-            "site.listen",
-            "site.public_paths",
-            "login.google",
-            "lifetimes.cache",
-            "otel.logfire_token",
-            "otel.endpoint",
-        ] {
+        for name in
+            ["site.listen", "site.access", "login.google", "lifetimes.cache", "otel.logfire_token", "otel.endpoint"]
+        {
             assert!(all.iter().any(|s| s.name == name && !s.set), "{name}");
         }
         assert!(all.contains(&Setting { name: "env.NAUTH_SECRET".into(), value: NOT_SET.into(), set: false }));
 
-        let text = MIN.replace("[upstream]", "port = 9000\npublic_paths = []\n[upstream]")
+        let text = MIN.replace("[upstream]", "port = 9000\naccess = []\n[upstream]")
             + "[otel]\nendpoint = \"http://otel:4318\"\nheaders = { Authorization = \"x\" }\n\
                [lifetimes]\ncache = \"30s\"\n[paths]\nstatic = \"/s\"\n[login.github]\nclient_id = \"gh\"\n";
         assert_eq!(
@@ -2343,7 +2304,7 @@ url = "memory://"
             [
                 "site.url",
                 "site.listen",
-                "site.public_paths",
+                "site.access",
                 "upstream.url",
                 "store.url",
                 "login.github.client_id",
@@ -2392,12 +2353,12 @@ url = "memory://"
                     [otel]\nendpoint = \"http://u:otel-pass@otel:4318\"\nheaders = { X-Key = \"otel-secret\" }\n\
                     logfire_token = \"logfire-secret\"\n[upstream]\ncommand = [\"uv\", \"run\", \"my app.py\"]\n\
                     processes = 2\n[store]\nurl = \"s3://user:hunter2@bucket/nauth\"\n\
-                    [site]\npublic_paths = [\"/a\", \"/b\"]\nport = 9000\nurl = \"https://app.example.com\"\n";
+                    [site]\naccess = [\"open:/a\", \"open:/b\"]\nport = 9000\nurl = \"https://app.example.com\"\n";
         let got = unchecked(text, &["NAUTH_SECRET", "NAUTH_STORE_REGION"], &none);
         let want = [
             ("site.url", "https://app.example.com"),
             ("site.listen", "0.0.0.0:9000"),
-            ("site.public_paths", "/a, /b"),
+            ("site.access", "open:/a, open:/b"),
             ("upstream.command", "uv run \"my app.py\""),
             ("upstream.processes", "2"),
             ("store.url", "s3://user:***@bucket/nauth"),
@@ -2459,9 +2420,9 @@ url = "memory://"
         let both = MIN.replace("[upstream]", "listen = \"127.0.0.1:1\"\nport = 2\n[upstream]");
         let got = unchecked(&both, &[], &none);
         assert!(got.contains(&pair("site.listen", "127.0.0.1:1")) && got.contains(&pair("site.port", "2")), "{got:?}");
-        let wide = MIN.replace("[upstream]", "port = 70000\npublic_paths = []\n[upstream]");
+        let wide = MIN.replace("[upstream]", "port = 70000\naccess = []\n[upstream]");
         let got = unchecked(&wide, &[], &none);
-        assert!(got.contains(&pair("site.port", "70000")) && got.contains(&pair("site.public_paths", "(none)")));
+        assert!(got.contains(&pair("site.port", "70000")) && got.contains(&pair("site.access", "(none)")));
         // a key nauth does not read is listed too, after the ones it does
         let unknown = MIN.replace("[upstream]", "colour = true\n[upstream]");
         let got = unchecked(&unknown, &[], &none);
@@ -3092,10 +3053,9 @@ url = "memory://"
     }
 
     #[test]
-    fn public_path_with_a_query_or_fragment_refused() {
-        for p in ["/a?x=1", "/a#b"] {
-            let text =
-                format!("[site]\nurl = \"https://a.example\"\npublic_paths = [{p:?}]\n[store]\nurl = \"memory://\"\n");
+    fn access_with_a_query_or_fragment_refused() {
+        for p in ["open:/a?x=1", "open:/a#b"] {
+            let text = format!("[site]\nurl = \"https://a.example\"\naccess = [{p:?}]\n[store]\nurl = \"memory://\"\n");
             let e = Config::parse(&text, Path::new("nauth.toml"), &Env::from_map(BTreeMap::new())).unwrap_err();
             assert!(e.to_string().contains("no query or fragment"), "{e}");
         }

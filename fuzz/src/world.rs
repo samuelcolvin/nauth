@@ -25,7 +25,7 @@ use nauth::model::Cred;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    NEVER_FORWARDED, has_auth_param, has_nauth_cookie, kept_from_shared_caches, nauth_public, sets_nauth_cookie,
+    NEVER_FORWARDED, has_auth_param, has_nauth_cookie, kept_from_shared_caches, meant_open, sets_nauth_cookie,
     upstream_views,
 };
 
@@ -144,9 +144,9 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
         let store = format!("file://{}", dir.path().display());
         // one place in the concurrency limit: a request that keeps its place makes the next one a 503
         let text = format!(
-            "[site]\nurl = \"{SITE}\"\nlisten = \"{addr}\"\npublic_paths = {:?}\n\
+            "[site]\nurl = \"{SITE}\"\nlisten = \"{addr}\"\naccess = {:?}\n\
              [upstream]\nurl = \"http://{up_addr}\"\n[store]\nurl = \"{store}\"\n[limits]\nconcurrency = 1\n",
-            crate::PUBLIC
+            crate::ACCESS
         );
         let env = nauth::config::Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), SECRET.into())]));
         let config = nauth::config::Config::parse(&text, std::path::Path::new("nauth.toml"), &env).unwrap();
@@ -415,7 +415,7 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
 
     let Some(jwt) = jwt else {
         for (how, seen) in upstream_views(path) {
-            assert!(nauth_public(&seen), "{target:?} reached the upstream with no identity; {how}: {seen:?}");
+            assert!(meant_open(&seen), "{target:?} reached the upstream with no identity; {how}: {seen:?}");
         }
         return None;
     };

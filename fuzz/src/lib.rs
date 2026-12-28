@@ -5,11 +5,15 @@
 pub mod functions;
 pub mod world;
 
-use nauth::config::public_match;
+use std::sync::LazyLock;
+
+use nauth::access::Access;
 use nauth::headers::COOKIE_NAME;
 use percent_encoding::percent_decode_str;
 
-pub const PUBLIC: [&str; 2] = ["/public/", "/healthz"];
+/// `site.access` of the nauth that the target runs.
+pub const ACCESS: [&str; 5] =
+    ["open:/public/*", "open:/healthz", "open:/shop/account/public/*", "auth:/shop/account/*", "open:/shop/*"];
 
 /// Headers the README says no client can send to the upstream: frameworks read them in place of the request's own
 /// client address, host, path or method. Kept apart from nauth's own list, so a name dropped from that one fails.
@@ -41,9 +45,21 @@ pub const NEVER_FORWARDED: [&str; 25] = [
     "x-method-override",
 ];
 
-/// Whether nauth treats the path as public when `site.public_paths` is [`PUBLIC`].
-pub fn nauth_public(p: &str) -> bool {
-    PUBLIC.iter().any(|pre| public_match(pre, p))
+/// Whether nauth forwards the path with no credential when `site.access` is [`ACCESS`].
+pub fn nauth_open(p: &str) -> bool {
+    static PARSED: LazyLock<Access> = LazyLock::new(|| Access::parse(&ACCESS.map(String::from), |_| false).unwrap());
+    PARSED.is_open(p)
+}
+
+/// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own matcher,
+/// and with `/shop/account` private in any case, as for an upstream that ignores it.
+pub fn meant_open(seen: &str) -> bool {
+    let lower = seen.to_lowercase();
+    let account = lower == "/shop/account" || lower.starts_with("/shop/account/");
+    seen == "/healthz"
+        || seen.starts_with("/public/")
+        || seen.starts_with("/shop/account/public/")
+        || (seen.starts_with("/shop/") && !account)
 }
 
 /// The path each kind of upstream routes on.

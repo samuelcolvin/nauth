@@ -2,9 +2,10 @@
 //! they must not disagree in a way that lets a request past nauth or leaks a key.
 
 use std::net::SocketAddr;
+use std::sync::LazyLock;
 
 use http::{HeaderMap, HeaderValue, header};
-use nauth::config::public_match;
+use nauth::access::Access;
 use nauth::headers::{COOKIE_NAME, Forwarding, split_auth_param, to_client, to_upstream};
 use percent_encoding::percent_decode_str;
 use proptest::prelude::*;
@@ -30,6 +31,10 @@ const PATH: &[&str] = &[
     "public",
     "admin",
     "healthz",
+    "shop",
+    "account",
+    "%61ccount",
+    "Account",
     "a",
     "x=1",
     "%20",
@@ -74,10 +79,24 @@ fn byte_pieces(set: &'static [&'static [u8]], max: usize) -> impl Strategy<Value
 }
 const COOKIE: &[&str] = &["__Host-nauth", "__Host-nauth-signin", "=", ";", ",", " ", "\"", "a", "b=1", "\t", "x"];
 const QUERY: &[&str] = &["auth", "=", "&", ";", "a", "b=1", "%61uth", "+", "%26", "%3d", "nauth_link_k", "%20", "AUTH"];
-const PUBLIC: [&str; 2] = ["/public/", "/healthz"];
+const ACCESS: [&str; 5] =
+    ["open:/public/*", "open:/healthz", "open:/shop/account/public/*", "auth:/shop/account/*", "open:/shop/*"];
 
-fn nauth_public(p: &str) -> bool {
-    PUBLIC.iter().any(|pre| public_match(pre, p))
+/// Whether nauth forwards the path with no credential when `site.access` is [`ACCESS`].
+fn nauth_open(p: &str) -> bool {
+    static PARSED: LazyLock<Access> = LazyLock::new(|| Access::parse(&ACCESS.map(String::from), |_| false).unwrap());
+    PARSED.is_open(p)
+}
+
+/// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own matcher,
+/// and with `/shop/account` private in any case, as for an upstream that ignores it.
+fn meant_open(seen: &str) -> bool {
+    let lower = seen.to_lowercase();
+    let account = lower == "/shop/account" || lower.starts_with("/shop/account/");
+    seen == "/healthz"
+        || seen.starts_with("/public/")
+        || seen.starts_with("/shop/account/public/")
+        || (seen.starts_with("/shop/") && !account)
 }
 
 /// The path an upstream routes on.
@@ -106,34 +125,34 @@ fn forwarding() -> Forwarding<'static> {
     }
 }
 
-/// Paths that some upstream reads as leaving the public prefix, each found by the fuzzer or the property below.
-/// nauth refuses each, or else every upstream still reads it as public.
+/// Paths that some upstream reads as leaving the open prefix, each found by the fuzzer or the property below.
+/// nauth refuses each, or else every upstream still reads it as open.
 #[test]
-fn paths_that_left_the_public_prefix() {
+fn paths_that_left_the_open_prefix() {
     for raw in [
         "/public/..;/admin",
         "/public/..%3B/admin",
-        "/healthz/..%23555",
+        "/public/..%23555",
         "/public/..%3F/admin",
         // a URL parser drops the space from the end of the decoded path
-        "/healthz/..%20",
-        "/healthz/.%20",
+        "/public/..%20",
+        "/public/.%20",
         "/public/..%20%20",
         "/public/x/..%20",
     ] {
-        if nauth::path::check(raw).is_ok() && nauth_public(raw) {
+        if nauth::path::check(raw).is_ok() && nauth_open(raw) {
             for (how, seen) in upstream_views(raw) {
-                assert!(nauth_public(&seen), "{raw:?} is public to nauth, but {how} routes it to {seen:?}");
+                assert!(meant_open(&seen), "{raw:?} is open to nauth, but {how} routes it to {seen:?}");
             }
         }
     }
 }
 
-/// Every short text that can follow or precede a dot segment under a public prefix: each percent escape and each
+/// Every short text that can follow or precede a dot segment under an open prefix: each percent escape and each
 /// printable ASCII character, alone and in pairs. nauth refuses the path, or every upstream still reads it as
-/// public. The dot-segment forms nauth has missed were all one or two of these after the dots.
+/// open. The dot-segment forms nauth has missed were all one or two of these after the dots.
 #[test]
-fn nothing_around_a_dot_segment_leaves_the_public_prefix() {
+fn nothing_around_a_dot_segment_leaves_the_open_prefix() {
     // not '?' or '#': the path of a request ends there
     let mut units: Vec<String> =
         (0x21..0x7f_u8).filter(|b| !b"?#".contains(b)).map(|b| char::from(b).to_string()).collect();
@@ -143,15 +162,15 @@ fn nothing_around_a_dot_segment_leaves_the_public_prefix() {
     around.extend(units.iter().flat_map(|a| units.iter().map(move |b| format!("{a}{b}"))));
 
     let accepted = |raw: &str| {
-        http::uri::PathAndQuery::try_from(raw).is_ok() && nauth::path::check(raw).is_ok() && nauth_public(raw)
+        http::uri::PathAndQuery::try_from(raw).is_ok() && nauth::path::check(raw).is_ok() && nauth_open(raw)
     };
     let mut left = Vec::new();
-    for prefix in ["/public/", "/public/x/", "/healthz/"] {
+    for prefix in ["/public/", "/shop/", "/shop/account/public/"] {
         for dots in ["..", "."] {
             for text in &around {
                 for raw in [format!("{prefix}{dots}{text}"), format!("{prefix}{text}{dots}")] {
                     let views = if accepted(&raw) { upstream_views(&raw) } else { Vec::new() };
-                    if let Some((how, seen)) = views.into_iter().find(|(_, seen)| !nauth_public(seen)) {
+                    if let Some((how, seen)) = views.into_iter().find(|(_, seen)| !meant_open(seen)) {
                         left.push(format!("{raw:?}: {how} routes it to {seen:?}"));
                     }
                 }
@@ -159,7 +178,7 @@ fn nothing_around_a_dot_segment_leaves_the_public_prefix() {
         }
     }
     let first = left[..left.len().min(40)].join("\n");
-    assert!(left.is_empty(), "{} paths are public to nauth and not to an upstream, the first:\n{first}", left.len());
+    assert!(left.is_empty(), "{} paths are open to nauth and not to an upstream, the first:\n{first}", left.len());
 }
 
 proptest! {
@@ -169,13 +188,16 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// A path nauth treats as public is public however the upstream reads it.
+    /// A path nauth treats as open is meant to be open however the upstream reads it.
     #[test]
-    fn public_paths_agree_with_the_upstream(segs in prop::collection::vec(pieces(PATH, 3), 1..6)) {
-        let raw = format!("/{}", segs.join("/"));
-        if nauth::path::check(&raw).is_ok() && nauth_public(&raw) {
+    fn open_paths_agree_with_the_upstream(
+        top in prop::sample::select(&["/", "/shop/", "/shop/account/"][..]),
+        segs in prop::collection::vec(pieces(PATH, 3), 1..6),
+    ) {
+        let raw = format!("{top}{}", segs.join("/"));
+        if nauth::path::check(&raw).is_ok() && nauth_open(&raw) {
             for (how, seen) in upstream_views(&raw) {
-                prop_assert!(nauth_public(&seen), "{raw:?} is public to nauth, but {how} routes it to {seen:?}");
+                prop_assert!(meant_open(&seen), "{raw:?} is open to nauth, but {how} routes it to {seen:?}");
             }
         }
     }

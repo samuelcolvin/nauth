@@ -28,7 +28,7 @@ At most `limits.concurrency` requests are in flight, and a request counts until 
 is ready to send.
 nauth has no write timeout: a client that asks for a response larger than the socket buffers and then stops reading
 keeps its place until it closes the connection.
-The attacker needs a large response, so a credential or a large file on a public path.
+The attacker needs a large response, so a credential or a large file on an open path.
 nauth's own short answers are not affected.
 
 **Potential impact: about `limits.concurrency` slow connections make every other request get a 503.**
@@ -204,10 +204,15 @@ nauth refuses a path with a dot segment or an encoded separator, encoded once or
 once decoded.
 It does not model an upstream that decodes three times, that normalises Unicode before routing (a fullwidth `．` or
 `／`), or that trims trailing dots and spaces from a segment as Windows does.
-With such an upstream, a path under a public prefix or a link's prefix could be routed outside it.
+With such an upstream, a path under an `open:` prefix or a link's prefix could be routed outside it.
 
-**Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under a public
-prefix reaches a private path.**
+An `auth:` entry of `site.access` that comes before a wider `open:` one has more to cover.
+It also matches other letter case, percent-encodings, `;params`, and spaces and dots at the end of a segment.
+It does not match a second address that the application gives the same page, such as `/account.json` or a rewritten URL.
+Listing only what is open has no such gap, because a path that no entry matches needs a credential.
+
+**Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under an
+`open:` prefix reaches a private path.**
 
 ## Headers that only a proxy should set are removed from a list
 

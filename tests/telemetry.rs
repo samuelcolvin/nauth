@@ -74,7 +74,7 @@ async fn assert_in_a_launch(start: &SpanData) {
 async fn a_start_of_the_upstream_is_one_span() {
     exported();
     let child = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/child.py");
-    let n = nauth_with(&format!("command = [\"python3\", \"{child}\"]"), &["/"], "", BTreeMap::new()).await;
+    let n = nauth_with(&format!("command = [\"python3\", \"{child}\"]"), &["open:/*"], "", BTreeMap::new()).await;
     let name = format!("starting the upstream python3 {child}");
     let start = named(&name, 1).await.remove(0);
     assert_in_a_launch(&start).await;
@@ -106,7 +106,7 @@ async fn a_start_that_fails_is_an_error() {
         (r#"["sh", "-c", "exit 3"]"#, "starting the upstream sh -c \"exit 3\""),
         (r#"["/no/such/program"]"#, "starting the upstream /no/such/program"),
     ] {
-        let n = nauth_with(&format!("command = {command}"), &["/"], "", BTreeMap::new()).await;
+        let n = nauth_with(&format!("command = {command}"), &["open:/*"], "", BTreeMap::new()).await;
         let start = named(name, 1).await.remove(0);
         assert!(matches!(start.status, Status::Error { .. }), "{start:#?}");
         assert_in_a_launch(&start).await;
@@ -122,7 +122,7 @@ async fn a_shutdown_is_one_trace() {
     let dir = tempfile::tempdir().unwrap();
     let ready = dir.path().join("ready");
     let script = format!("trap '' TERM; touch '{}'; while :; do sleep 1; done", ready.display());
-    let n = nauth_with(&format!("command = [\"sh\", \"-c\", \"{script}\"]"), &["/"], "", BTreeMap::new()).await;
+    let n = nauth_with(&format!("command = [\"sh\", \"-c\", \"{script}\"]"), &["open:/*"], "", BTreeMap::new()).await;
     // before this the shell does not ignore SIGTERM yet
     while !ready.exists() {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -176,7 +176,7 @@ fn collector() -> (String, Arc<Mutex<Vec<u8>>>) {
 #[test]
 fn dependencies_are_not_traced() {
     const CONFIG: &str =
-        "[site]\npublic_paths = [\"/\"]\n[otel]\nservice_name = \"sign-in\"\nenvironment = \"staging\"\n";
+        "[site]\naccess = [\"open:/*\"]\n[otel]\nservice_name = \"sign-in\"\nenvironment = \"staging\"\n";
     for (rust_log, noise) in [(None, false), (Some("trace"), true)] {
         let (url, sent) = collector();
         let dir = tempfile::tempdir().unwrap();
