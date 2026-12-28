@@ -444,10 +444,53 @@ pub fn setup_text(source: &str, setup: &[Setting], colour: bool, show_all: bool)
     out
 }
 
-/// Whether to colour what goes to stderr: when it is a terminal and `NO_COLOR` is not set.
+/// Whether to colour what goes to stderr.
 fn colour() -> bool {
-    use std::io::IsTerminal as _;
-    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    colour_on(&std::io::stderr())
+}
+
+/// Whether to colour what goes to `stream`: when it is a terminal and `NO_COLOR` is not set.
+fn colour_on(stream: &impl std::io::IsTerminal) -> bool {
+    stream.is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// How one part of `nauth check` went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    Passed,
+    Warned,
+    Failed,
+}
+
+/// The width of the names in the list that `nauth check` prints: that of `configuration`, the longest.
+const CHECK_NAME: usize = 13;
+
+/// One part of `nauth check` as text: a mark and the part's name, then what was found, with the lines after the
+/// first indented to the same column. With `colour` the mark is green, yellow or red, a warning's or a failure's
+/// text has the same colour, and the lines after the first of a part that passed are dimmed.
+pub fn check_text(mark: Mark, name: &str, found: &str, colour: bool) -> String {
+    use std::fmt::Write as _;
+    let paint = |code: &str, text: &str| if colour { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() };
+    let (symbol, code) = match mark {
+        Mark::Passed => ("✓", "32"),
+        Mark::Warned => ("!", "33"),
+        Mark::Failed => ("✗", "31"),
+    };
+    // padded before painting: the colour codes would count towards the width
+    let mut out = format!("  {} {}", paint(code, symbol), paint("36", &format!("{name:CHECK_NAME$}")));
+    for (i, line) in found.lines().enumerate() {
+        let line = match (mark, i) {
+            (Mark::Passed, 0) => line.to_string(),
+            (Mark::Passed, _) => paint("2", line),
+            _ => paint(code, line),
+        };
+        if i == 0 {
+            let _ = write!(out, "  {line}");
+        } else {
+            let _ = write!(out, "\n    {:CHECK_NAME$}  {line}", "");
+        }
+    }
+    out
 }
 
 /// Prints the setup to stderr: the settings that are set, or every setting when `show_all` is true.
@@ -514,7 +557,7 @@ fn secret_warning(secret: &str, colour: bool) -> zeroize::Zeroizing<String> {
     })
 }
 
-/// A warning from `nauth check`: a line on stderr, yellow when it is coloured, and a `tracing` warning.
+/// A warning about the configuration: a line on stderr, yellow when it is coloured, and a `tracing` warning.
 fn warning(message: &str) {
     tracing::warn!("{message}");
     let line = format!("warning: {message}");
@@ -545,36 +588,36 @@ pub fn store_needs_credentials(url: &str) -> bool {
     !(url.starts_with("file:") || url.starts_with("memory:"))
 }
 
+/// What a part of `nauth check` that did not fail found: whether that is a warning, and the text for [`check_text`].
+type Found = Result<(Mark, String), CliError>;
+
 /// The store part of `nauth check`: writes to the store to test that it enforces conditional writes, which also
 /// tests the credentials. A store that needs credentials and has no `NAUTH_STORE_*` variable is not tried: that
 /// is a warning, not an error.
-async fn check_store(config: &Config) -> Result<(), CliError> {
+async fn check_store(config: &Config) -> Found {
     let url = &config.store_url;
     let cloud = store_needs_credentials(url);
     if cloud && config.store_options.is_empty() {
-        // the secret is still checked, as it is when the store is tried
-        config.secret()?;
-        warning(&format!("no object store credentials: {url} was not checked; set NAUTH_STORE_* variables"));
+        Ok((Mark::Warned, format!("{url}\nnot checked: no object store credentials, set NAUTH_STORE_* variables")))
     } else {
         let o = ops(config)?;
         o.store.probe().await.map_err(|e| {
             if cloud {
-                other(format!("store: {url} cannot be used with the NAUTH_STORE_* credentials given: {e}"))
+                other(format!("{url} cannot be used with the NAUTH_STORE_* credentials given: {e}"))
             } else {
                 other(e)
             }
         })?;
         let with = if cloud { "credentials accepted, " } else { "" };
-        out(&format!("store: ok ({url}), {with}conditional writes enforced"));
+        Ok((Mark::Passed, format!("{url}\n{with}conditional writes enforced")))
     }
-    Ok(())
 }
 
 /// The upstream part of `nauth check`. A URL must answer an HTTP request, with any status. A command's program
 /// must exist and be executable; it is not run. No upstream is a warning, not an error.
-async fn check_upstream(config: &Config) -> Result<(), CliError> {
+async fn check_upstream(config: &Config) -> Found {
     match &config.upstream {
-        None => warning("no upstream provided; set [upstream] or give one after --"),
+        None => Ok((Mark::Warned, "no upstream provided; set [upstream] or give one after --".into())),
         Some(Upstream::Url(url)) => {
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
@@ -585,18 +628,17 @@ async fn check_upstream(config: &Config) -> Result<(), CliError> {
                 .get(url.clone())
                 .send()
                 .await
-                .map_err(|e| other(format!("upstream: {url} did not answer: {}", root_cause(&e))))?;
-            out(&format!("upstream: ok ({url} answered {})", r.status()));
+                .map_err(|e| other(format!("{url} did not answer: {}", root_cause(&e))))?;
+            Ok((Mark::Passed, format!("{url}\nanswered {}", r.status())))
         }
         Some(Upstream::Command { argv, .. }) => {
             let name = argv.first().map_or("", String::as_str);
             let Some(program) = find_program(name, std::env::var_os("PATH").as_deref()) else {
-                return Err(other(format!("upstream: {name:?} is not an executable file, here or on PATH")));
+                return Err(other(format!("{name:?} is not an executable file, here or on PATH")));
             };
-            out(&format!("upstream: ok ({} is executable)", program.display()));
+            Ok((Mark::Passed, format!("{}\nexecutable, not run", program.display())))
         }
     }
-    Ok(())
 }
 
 /// The innermost source of an error, which for a failed request says why: "connection refused".
@@ -613,49 +655,71 @@ fn json(v: &impl serde::Serialize) {
     out(&serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
-/// The sign-in part of `nauth check`: sends each configured provider its client id and secret
-/// ([`crate::login::check_client`]), and prints the callback URL, which is not tested. An error says whether the
+/// The part of `nauth check` for one configured sign-in provider: sends it the client id and secret
+/// ([`crate::login::check_client`]), and gives the callback URL, which is not tested. An error says whether the
 /// provider refused them or gave no answer to go by.
-async fn check_login(config: &Config) -> Result<(), CliError> {
-    use crate::login::{Failure, Login, Method};
-    let login = Login::new(crate::tls::http_client().map_err(other)?);
-    for method in [Method::Google, Method::Github] {
-        let Some(p) = crate::login::provider(config, method) else { continue };
-        let (name, callback) = (method.slug(), crate::login::callback_url(config, method));
-        crate::login::check_client(&login, p, method, &callback).await.map_err(|e| {
-            other(match e {
-                Failure::Refused(why) => format!("login.{name}: the client id or secret was refused: {why}"),
-                Failure::Unknown(why) => format!("login.{name}: the client id and secret could not be checked: {why}"),
-            })
-        })?;
-        out(&format!("login.{name}: ok (client id and secret accepted; the callback URL to register is {callback})"));
-    }
-    Ok(())
+async fn check_login(
+    config: &Config,
+    login: &crate::login::Login,
+    provider: &crate::config::Provider,
+    method: crate::login::Method,
+) -> Found {
+    use crate::login::Failure;
+    let callback = crate::login::callback_url(config, method);
+    crate::login::check_client(login, provider, method, &callback).await.map_err(|e| {
+        other(match e {
+            Failure::Refused(why) => format!("the client id or secret was refused: {why}"),
+            Failure::Unknown(why) => format!("the client id and secret could not be checked: {why}"),
+        })
+    })?;
+    Ok((Mark::Passed, format!("client id and secret accepted\ncallback URL to register: {callback}")))
 }
 
-/// The favicon part of `nauth check`: fetches a `pages.favicon` URL as `serve` does. A path is not fetched, since
-/// the upstream serves it, and without the setting it prints nothing.
-async fn check_favicon(config: &Config) -> Result<(), CliError> {
-    let Some(url) = config.pages.favicon.as_ref().filter(|f| !f.starts_with('/')) else {
-        return Ok(());
-    };
-    let http = crate::tls::http_client().map_err(other)?;
-    let f = Favicon::fetch(&http, url).await.map_err(|e| other(format!("favicon: {e}")))?;
-    out(&format!("favicon: ok ({url}, served as {}, {} bytes)", f.name, f.size()));
-    Ok(())
+/// The favicon part of `nauth check`: fetches a `pages.favicon` URL as `serve` does.
+async fn check_favicon(http: &reqwest::Client, url: &str) -> Found {
+    let f = Favicon::fetch(http, url).await.map_err(other)?;
+    Ok((Mark::Passed, format!("{url}\nserved as {}, {} bytes", f.name, f.size())))
 }
 
-/// `nauth check`: reports the site's origin, checks that the system certificate store is not empty, then checks
-/// the object store with [`check_store`], the sign-in providers with [`check_login`], the favicon with
-/// [`check_favicon`] and the upstream with [`check_upstream`].
+/// `nauth check`: tries each part of the configuration and prints how it went ([`check_text`]): the site's origin,
+/// the system certificate store, the object store, each configured sign-in provider, the favicon when it is a URL,
+/// and the upstream. A part that fails does not stop the ones after it; the error names every part that failed.
 async fn check(config: &Config) -> Result<(), CliError> {
-    let certs = crate::tls::check_system_store().map_err(CliError::Other)?;
-    out(&format!("configuration: ok ({})", config.site.origin));
-    out(&format!("certificates: {certs}"));
-    check_store(config).await?;
-    check_login(config).await?;
-    check_favicon(config).await?;
-    check_upstream(config).await
+    use crate::login::{Login, Method};
+    // without the secret there is nothing to try
+    config.secret()?;
+    let colour = colour_on(&std::io::stdout());
+    let mut failed = Vec::new();
+    let mut report = |name: &str, found: Found| {
+        let (mark, text) = found.unwrap_or_else(|e| (Mark::Failed, e.to_string()));
+        match mark {
+            Mark::Passed => {}
+            Mark::Warned => tracing::warn!("{name}: {text}"),
+            Mark::Failed => {
+                tracing::error!("{name}: {text}");
+                failed.push(name.to_string());
+            }
+        }
+        out(&check_text(mark, name, &text, colour));
+    };
+    out(if colour { "\n\x1b[1mchecks\x1b[0m" } else { "\nchecks" });
+    report("configuration", Ok((Mark::Passed, config.site.origin.clone())));
+    let certificates = crate::tls::check_system_store();
+    report("certificates", certificates.map(|found| (Mark::Passed, found)).map_err(CliError::Other));
+    report("store", check_store(config).await);
+    let http = crate::tls::http_client().map_err(other)?;
+    let login = Login::new(http.clone());
+    for method in [Method::Google, Method::Github] {
+        if let Some(provider) = crate::login::provider(config, method) {
+            report(&format!("login.{}", method.slug()), check_login(config, &login, provider, method).await);
+        }
+    }
+    // a path is not fetched, since the upstream serves it
+    if let Some(url) = config.pages.favicon.as_ref().filter(|f| !f.starts_with('/')) {
+        report("favicon", check_favicon(&http, url).await);
+    }
+    report("upstream", check_upstream(config).await);
+    if failed.is_empty() { Ok(()) } else { Err(other(format!("failed: {}", failed.join(", ")))) }
 }
 
 /// `nauth users`: add, list, show, deactivate, activate or remove a user.
@@ -1110,6 +1174,30 @@ mod tests {
     fn errors_as_text() {
         assert_eq!(error_text("no upstream", false), "\nERROR: no upstream\n");
         assert_eq!(error_text("no upstream", true), "\n\x1b[1;31mERROR:\x1b[0;31m no upstream\x1b[0m\n");
+    }
+
+    #[test]
+    fn checks_as_text() {
+        let text = |mark, colour| check_text(mark, "store", "file:///s\nconditional writes enforced", colour);
+        let indent = " ".repeat(19);
+        assert_eq!(
+            text(Mark::Passed, false),
+            format!("  ✓ store          file:///s\n{indent}conditional writes enforced")
+        );
+        assert_eq!(
+            text(Mark::Passed, true),
+            format!(
+                "  \x1b[32m✓\x1b[0m \x1b[36mstore        \x1b[0m  file:///s\n\
+                 {indent}\x1b[2mconditional writes enforced\x1b[0m"
+            )
+        );
+        for (mark, symbol, code) in [(Mark::Warned, "!", 33), (Mark::Failed, "✗", 31)] {
+            assert!(text(mark, false).starts_with(&format!("  {symbol} store          file:///s\n")));
+            let coloured = text(mark, true);
+            assert!(coloured.starts_with(&format!("  \x1b[{code}m{symbol}\x1b[0m ")), "{coloured:?}");
+            assert!(coloured.contains(&format!("\x1b[{code}mfile:///s\x1b[0m\n")), "{coloured:?}");
+            assert!(coloured.ends_with(&format!("\x1b[{code}mconditional writes enforced\x1b[0m")), "{coloured:?}");
+        }
     }
 
     #[test]
