@@ -504,7 +504,23 @@ mod ops {
         // a session is in its user's record
         let o = ops();
         let id = o.create_user(new("ada@example.com")).await.unwrap().id;
-        o.issue(Kind::Session, Cred { user_id: Some(id), ..Cred::default() }, None).await.unwrap();
+        o.issue(Kind::Session, Cred { user_id: Some(id.clone()), ..Cred::default() }, None).await.unwrap();
+        assert!(o.reset_secret(true).await.is_err());
+        assert_eq!(other(&o).reset_secret(true).await.unwrap().credentials, 1);
+        assert!(o.user(&id).await.unwrap().unwrap().sessions.is_empty(), "though the user has no provider");
+        // nor are a provider's tokens kept for a user with no session
+        let o = ops();
+        let id = o.create_user(new("ada@example.com")).await.unwrap().id;
+        o.update_user_retrying(&id, |u| {
+            u.providers.insert("google".into(), nauth::model::ProviderLink::default());
+        })
+        .await
+        .unwrap();
+        assert!(other(&o).reset_secret(true).await.unwrap().done);
+        assert!(o.user(&id).await.unwrap().unwrap().providers.is_empty());
+        // an OAuth grant has a record of its own
+        let o = ops();
+        o.issue(Kind::Code, Cred::default(), None).await.unwrap();
         assert!(o.reset_secret(true).await.is_err());
         assert_eq!(other(&o).reset_secret(false).await.unwrap().credentials, 1);
         // an empty store has nothing to refuse for
@@ -618,6 +634,9 @@ mod ops {
             [o.issue(Kind::Token, cred(), None).await.unwrap(), o.issue(Kind::Link, cred(), hour).await.unwrap()];
         assert_eq!(o.revoke_sessions("ada@example.com").await.unwrap(), 4);
         assert_eq!(o.store.list("grants").await.unwrap(), Vec::<String>::new());
+        let session = o.issue(Kind::Session, cred(), hour).await.unwrap();
+        assert_eq!(o.presented(&session, false).await.unwrap().unwrap().cred.user_id.as_deref(), Some(u.id.as_str()));
+        assert_eq!(o.revoke_sessions(&u.id).await.unwrap(), 1);
         for k in &gone {
             assert!(o.presented(k, false).await.unwrap().is_none(), "{}", k.kind);
         }
@@ -626,6 +645,36 @@ mod ops {
         }
         assert_eq!(o.revoke_sessions(&u.id).await.unwrap(), 0);
         assert!(matches!(o.revoke_sessions("nobody@example.com").await, Err(OpError::NotFound(_))));
+    }
+
+    /// The list of a user's sessions and grants says whose each is and when it was made and expires. It leaves out a
+    /// grant that has expired, and one that was ended but whose record is still there.
+    #[tokio::test]
+    async fn sessions_are_listed_with_their_times() {
+        let o = ops();
+        let u = o.create_user(new("ada@example.com")).await.unwrap();
+        let client = o.create_client(ClientKind::Service, "svc", vec![]).await.unwrap().record.client_id;
+        let cred = || Cred { user_id: Some(u.id.clone()), client_id: Some(client.clone()), ..Cred::default() };
+        let hour = Some(Duration::from_hours(1));
+        let start = nauth::model::now();
+        // a grant issued after others were ended has the user's present number, so it works
+        o.issue(Kind::Refresh, cred(), hour).await.unwrap();
+        o.update_user_retrying(&u.id, nauth::model::User::end_sessions).await.unwrap();
+        assert!(o.sessions(&u.id).await.unwrap().is_empty(), "ended");
+        o.issue(Kind::Refresh, cred(), Some(Duration::ZERO)).await.unwrap();
+        assert!(o.sessions(&u.id).await.unwrap().is_empty(), "expired");
+        o.issue(Kind::Session, cred(), hour).await.unwrap();
+        o.issue(Kind::Refresh, cred(), hour).await.unwrap();
+        let listed = o.sessions(&u.id).await.unwrap();
+        let end = nauth::model::now();
+        let mut kinds: Vec<&str> = listed.iter().map(|c| c.kind.as_str()).collect();
+        kinds.sort_unstable();
+        assert_eq!(kinds, ["grant", "session"]);
+        for c in listed {
+            assert_eq!(c.user_id.as_deref(), Some(u.id.as_str()), "{}", c.kind);
+            assert!((start..=end).contains(&c.created), "{}", c.kind);
+            assert!((start + 3600..=end + 3600).contains(&c.expires.unwrap()), "{}", c.kind);
+        }
     }
 
     /// A key that never expires, and one whose lifetime overflows, are both valid for ever.
@@ -784,6 +833,8 @@ mod ops {
         let t = o.create_cred(&u.email, NewCred::Token { name: "ci", ttl: None }).await.unwrap();
         assert!(t.key.starts_with("nauth_token_"));
         assert_eq!(o.list_creds(Kind::Token, Some(&u.id)).await.unwrap().len(), 1);
+        o.issue(Kind::Refresh, Cred { user_id: Some(u.id.clone()), ..Cred::default() }, None).await.unwrap();
+        assert_eq!(o.store.list("grants").await.unwrap().len(), 1);
         o.update_user(&u.id, |u| {
             u.active = false;
             Ok(())
@@ -792,6 +843,7 @@ mod ops {
         .unwrap();
         assert!(o.list_creds(Kind::Token, Some(&u.id)).await.unwrap().is_empty());
         assert!(o.list_creds(Kind::Token, None).await.unwrap().is_empty());
+        assert_eq!(o.store.list("grants").await.unwrap(), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -973,9 +1025,9 @@ mod sweep {
         ops.store.create(&Client::path(&never.client_id), &never).await.unwrap();
         ops.store.create(&Client::path(&used.client_id), &used).await.unwrap();
         let admin = ops.create_client(ClientKind::Admin, "ops", vec![]).await.unwrap();
-        assert_eq!(sweep(&ops, t + UNUSED_CLIENT - 1, 0).await.unwrap().clients, 0);
+        assert_eq!(sweep(&ops, t + UNUSED_CLIENT, 0).await.unwrap().clients, 0);
         assert_eq!(sweep(&ops, t + UNUSED_CLIENT + 1, 0).await.unwrap().clients, 1);
-        assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT - 1, 0).await.unwrap().clients, 0);
+        assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT, 0).await.unwrap().clients, 0);
         assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT + 1, 0).await.unwrap().clients, 1);
         assert!(ops.client(&admin.record.client_id).await.unwrap().is_some(), "only registered clients");
     }
@@ -996,12 +1048,16 @@ mod sweep {
         assert!(!there().await, "not swept");
 
         ops.store.create_marker(old).await.unwrap();
+        // the claim tells the time of the last sweep
+        let swept = async |ago: i64| {
+            let (_, version) = ops.store.get_fresh::<serde_json::Value>(CLAIM).await.unwrap().unwrap();
+            ops.store.update(CLAIM, &serde_json::json!({"at": now() - ago}), version).await.unwrap();
+        };
+        swept(22 * 3600).await;
         let second = tokio::spawn(run(ops.clone(), stop.clone()));
         tokio::time::sleep(Duration::from_secs(400)).await;
         assert!(there().await, "swept twice in a day");
-        // a day later, as the claim tells the time
-        let (_, version) = ops.store.get_fresh::<serde_json::Value>(CLAIM).await.unwrap().unwrap();
-        ops.store.update(CLAIM, &serde_json::json!({"at": now() - 86400}), version).await.unwrap();
+        swept(86400).await;
         tokio::time::sleep(Duration::from_hours(24)).await;
         assert!(!there().await, "not swept on the next day");
         stop.cancel();

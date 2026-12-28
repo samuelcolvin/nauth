@@ -140,6 +140,7 @@ impl Rechecker {
     fn remember(&self, user_id: &str, slug: &str, sealed: &str, at: i64) {
         let (recheck, limit) = self.spans();
         let mut confirmed = self.confirmed.lock().unwrap_or_else(PoisonError::into_inner);
+        // mutants-equivalent: `< with <=` differs only for a confirmation exactly that old, which counts for nothing
         confirmed.retain(|_, (_, checked)| at.saturating_sub(*checked) < recheck.max(limit));
         confirmed.insert((user_id.to_string(), slug.to_string()), (sealed.to_string(), at));
     }
@@ -476,6 +477,28 @@ mod tests {
         assert_eq!(at(&[(99, true), (99, true)]), Standing::Refused);
         // a time in the future is not older than anything
         assert_eq!(at(&[(500, false)]), Standing::Confirmed);
+    }
+
+    /// A confirmation counts for the link whose tokens it was made with, and stays when another user is confirmed.
+    #[test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which the HTTP client uses")]
+    fn confirmations_are_remembered() {
+        let text = "[site]\nurl = \"https://app.example.com\"\n[store]\nurl = \"memory://\"\n";
+        let config = Config::parse(text, std::path::Path::new("nauth.toml"), &crate::config::Env::default()).unwrap();
+        let http = crate::outbound::Http::new(reqwest::Client::new(), false);
+        let rechecker = Rechecker::new(Arc::new(config), Arc::new(Login::new(http)));
+        rechecker.remember("ada", "google", "tokens", 1000);
+        rechecker.remember("bob", "google", "tokens", 1010);
+        let checked = |id: &str, sealed: &str| {
+            let link = ProviderLink { sealed: sealed.into(), checked: 5, ..ProviderLink::default() };
+            let providers = BTreeMap::from([("google".to_string(), link)]);
+            let record = serde_json::json!({"id": id, "email": "", "active": true, "created": 0, "updated": 0});
+            let mut user = User { providers, ..serde_json::from_value(record).unwrap() };
+            rechecker.recall(&mut user);
+            user.providers["google"].checked
+        };
+        assert_eq!([checked("ada", "tokens"), checked("bob", "tokens")], [1000, 1010]);
+        assert_eq!([checked("ada", "newer tokens"), checked("eve", "tokens")], [5, 5]);
     }
 
     /// A link is claimed by the first caller that holds its current tokens, and again only five minutes later.

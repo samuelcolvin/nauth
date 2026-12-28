@@ -77,6 +77,7 @@ impl Held {
 /// `most`. The record is read for every request that presents one of the keys, so it must stay small.
 fn hold(keys: &mut BTreeMap<String, Held>, id: String, key: Held, most: usize) {
     keys.retain(|_, held| !held.expired(key.created));
+    // mutants-timeout: `>= with <` never ends, because there is nothing to remove
     while keys.len() >= most {
         let oldest = keys.iter().min_by_key(|(_, held)| held.created).map(|(id, _)| id.clone());
         oldest.and_then(|id| keys.remove(&id));
