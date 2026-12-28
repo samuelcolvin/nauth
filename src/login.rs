@@ -380,6 +380,11 @@ impl Login {
     }
 }
 
+/// The URL that a provider sends the person back to, which has to be registered with the provider.
+pub fn callback_url(config: &Config, m: Method) -> String {
+    config.site.url(&format!("{}/{}/callback", config.paths.login, m.slug()))
+}
+
 /// The configuration of a sign-in method, or `None` if it is not configured.
 pub fn provider(config: &Config, m: Method) -> Option<&Provider> {
     match m {
@@ -466,7 +471,7 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>, consent: bool) -> R
     else {
         return crate::server::plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
     };
-    let redirect_uri = s.config.site.url(&format!("{}/{}/callback", s.config.paths.login, method.slug()));
+    let redirect_uri = callback_url(&s.config, method);
     let challenge = pkce_challenge(&st.verifier);
     let url = match method {
         Method::Google => {
@@ -562,7 +567,7 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
         return login_page(s, &st.next, Some("Sign-in was cancelled."), false, StatusCode::OK);
     }
     let Some(code) = q.code else { return bad("The provider sent no code.") };
-    let redirect_uri = s.config.site.url(&format!("{}/{}/callback", s.config.paths.login, method.slug()));
+    let redirect_uri = callback_url(&s.config, method);
     let tokens = exchange(&s.login, p, &code, &redirect_uri, &st.verifier).await;
     let verified = match (method, &tokens) {
         (_, Err(e)) => Err(e.clone()),
@@ -656,9 +661,13 @@ pub struct TokenResponse {
     error: Option<String>,
 }
 
-/// Posts `form` to the provider's token endpoint. An answer that says the code or the refresh token is no longer
-/// accepted is `Failure::Refused`; no answer, or any other error, is `Failure::Unknown`.
-async fn token_request(login: &Login, p: &Provider, form: &[(&str, &str)]) -> Result<TokenResponse, Failure> {
+/// Posts `form` to the provider's token endpoint, and returns the status and the parsed answer, which may hold an
+/// error. No answer, or one that is not the JSON of a token endpoint, is `Failure::Unknown`.
+async fn token_answer(
+    login: &Login,
+    p: &Provider,
+    form: &[(&str, &str)],
+) -> Result<(StatusCode, TokenResponse), Failure> {
     let r = login
         .http
         .post(&p.token_url)
@@ -668,12 +677,46 @@ async fn token_request(login: &Login, p: &Provider, form: &[(&str, &str)]) -> Re
         .await
         .map_err(|e| Failure::Unknown(e.to_string()))?;
     let status = r.status();
-    let t: TokenResponse = r.json().await.map_err(|e| Failure::Unknown(format!("token response ({status}): {e}")))?;
+    let t = r.json().await.map_err(|e| Failure::Unknown(format!("token response ({status}): {e}")))?;
+    Ok((status, t))
+}
+
+/// Posts `form` to the provider's token endpoint. An answer that says the code or the refresh token is no longer
+/// accepted is `Failure::Refused`; no answer, or any other error, is `Failure::Unknown`.
+async fn token_request(login: &Login, p: &Provider, form: &[(&str, &str)]) -> Result<TokenResponse, Failure> {
+    let (_, t) = token_answer(login, p, form).await?;
     match t.error.as_deref() {
         // Google's and GitHub's words for a code or a refresh token they no longer accept
         Some(e @ ("invalid_grant" | "bad_refresh_token")) => Err(Failure::Refused(format!("token endpoint: {e}"))),
         Some(e) => Err(Failure::Unknown(format!("token endpoint: {e}"))),
         None => Ok(t),
+    }
+}
+
+/// Tests a provider's client id and secret for `nauth check`, by sending its token endpoint an authorization code
+/// that it never issued. A provider that accepts the client answers that the code is wrong.
+/// `Failure::Refused` is a client id or secret the provider does not accept, and `Failure::Unknown` any other
+/// answer or none.
+pub async fn check_client(login: &Login, p: &Provider, method: Method, redirect_uri: &str) -> Result<(), Failure> {
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", "nauth-check"),
+        ("redirect_uri", redirect_uri),
+        ("client_id", &p.client_id),
+        ("client_secret", &p.client_secret),
+    ];
+    let (status, t) = token_answer(login, p, &form).await?;
+    match (method, t.error.as_deref()) {
+        (Method::Google, Some("invalid_grant")) | (Method::Github, Some("bad_verification_code")) => Ok(()),
+        (Method::Google, Some(e @ "invalid_client")) | (Method::Github, Some(e @ "incorrect_client_credentials")) => {
+            Err(Failure::Refused(e.to_string()))
+        }
+        // GitHub's answer to a client id that no app has
+        (Method::Github, Some(_)) if status == StatusCode::NOT_FOUND => {
+            Err(Failure::Refused("no app has this client id".into()))
+        }
+        (_, Some(e)) => Err(Failure::Unknown(format!("token endpoint: {e}"))),
+        (_, None) => Err(Failure::Unknown(format!("token endpoint: {status} with no error"))),
     }
 }
 

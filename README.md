@@ -61,6 +61,11 @@ When the configuration is refused, they print what it sets and then the error.
 
 - the store, by writing to it, which tests the `NAUTH_STORE_*` credentials and that it enforces conditional writes.
   An `s3://`, `gs://` or `az://` store with no `NAUTH_STORE_*` variable is not tried, which is a warning;
+- the client id and secret of Google and GitHub, when they are configured, by sending the provider an authorization
+  code that it never issued: a provider that accepts the client answers that the code is wrong.
+  A provider that gives no answer, or another one, is a failure too.
+  The callback URL is printed and not tested, and neither is anything that a provider decides at a sign-in, such as
+  the consent screen or an organisation's approval of the app;
 - `pages.favicon`, when it is a URL, by fetching it;
 - the upstream, given the same way as to `serve`: a URL must answer a request, with any status, and a command's
   program must exist and be executable. No upstream at all is a warning.

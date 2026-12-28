@@ -1,6 +1,7 @@
 //! The `nauth` command line.
 //!
-//! `serve` runs the proxy and `check` validates the configuration, the certificate store and the object store.
+//! `serve` runs the proxy and `check` validates the configuration, the certificate store, the object store,
+//! the sign-in providers' credentials and the upstream.
 //! The other subcommands (`users`, `tokens`, `admins`, `clients`, `sessions`, `links`, `keys`, `sweep`, `reset-secret`) act on
 //! the object store directly through [`crate::ops::Ops`], without a running server.
 //! Records are printed as JSON and confirmations as a line of text. An error goes to stderr and the exit code
@@ -68,7 +69,7 @@ pub struct ServeArgs {
 pub enum Command {
     /// Run the proxy
     Serve(ServeArgs),
-    /// Check the configuration, the system certificate store, the object store and the upstream, then exit
+    /// Check the configuration, certificate store, object store, sign-in credentials and upstream, then exit
     Check(ServeArgs),
     /// Print a new random value for NAUTH_SECRET
     Secret,
@@ -612,6 +613,26 @@ fn json(v: &impl serde::Serialize) {
     out(&serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
+/// The sign-in part of `nauth check`: sends each configured provider its client id and secret
+/// ([`crate::login::check_client`]), and prints the callback URL, which is not tested. An error says whether the
+/// provider refused them or gave no answer to go by.
+async fn check_login(config: &Config) -> Result<(), CliError> {
+    use crate::login::{Failure, Login, Method};
+    let login = Login::new(crate::tls::http_client().map_err(other)?);
+    for method in [Method::Google, Method::Github] {
+        let Some(p) = crate::login::provider(config, method) else { continue };
+        let (name, callback) = (method.slug(), crate::login::callback_url(config, method));
+        crate::login::check_client(&login, p, method, &callback).await.map_err(|e| {
+            other(match e {
+                Failure::Refused(why) => format!("login.{name}: the client id or secret was refused: {why}"),
+                Failure::Unknown(why) => format!("login.{name}: the client id and secret could not be checked: {why}"),
+            })
+        })?;
+        out(&format!("login.{name}: ok (client id and secret accepted; the callback URL to register is {callback})"));
+    }
+    Ok(())
+}
+
 /// The favicon part of `nauth check`: fetches a `pages.favicon` URL as `serve` does. A path is not fetched, since
 /// the upstream serves it, and without the setting it prints nothing.
 async fn check_favicon(config: &Config) -> Result<(), CliError> {
@@ -625,13 +646,14 @@ async fn check_favicon(config: &Config) -> Result<(), CliError> {
 }
 
 /// `nauth check`: reports the site's origin, checks that the system certificate store is not empty, then checks
-/// the object store with [`check_store`], the favicon with [`check_favicon`] and the upstream with
-/// [`check_upstream`].
+/// the object store with [`check_store`], the sign-in providers with [`check_login`], the favicon with
+/// [`check_favicon`] and the upstream with [`check_upstream`].
 async fn check(config: &Config) -> Result<(), CliError> {
     let certs = crate::tls::check_system_store().map_err(CliError::Other)?;
     out(&format!("configuration: ok ({})", config.site.origin));
     out(&format!("certificates: {certs}"));
     check_store(config).await?;
+    check_login(config).await?;
     check_favicon(config).await?;
     check_upstream(config).await
 }
