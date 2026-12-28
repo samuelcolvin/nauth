@@ -30,6 +30,8 @@ pub enum StoreError {
     Config(String),
     #[error("{0}")]
     Unsafe(String),
+    #[error("no answer within {0:?}")]
+    TimedOut(Duration),
 }
 
 /// Converts an `object_store` error, giving `AlreadyExists` and `Precondition` their own variants.
@@ -410,17 +412,38 @@ impl Store {
     /// Checks that the store enforces conditional writes, which single use and unique emails depend on.
     /// GCS through its S3 API, for one, accepts the headers and ignores them.
     pub async fn probe(&self) -> Result<(), StoreError> {
+        self.probe_at(&Self::probe_path()?).await
+    }
+
+    /// [`Store::probe`], stopped after `limit` with [`StoreError::TimedOut`]. It then deletes the object that the
+    /// probe may have written, and waits at most 5 seconds for that.
+    pub async fn probe_within(&self, limit: Duration) -> Result<(), StoreError> {
+        let path = Self::probe_path()?;
+        if let Ok(result) = tokio::time::timeout(limit, self.probe_at(&path)).await {
+            result
+        } else {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.delete(&path)).await;
+            Err(StoreError::TimedOut(limit))
+        }
+    }
+
+    /// A new path for the object that a probe writes.
+    fn probe_path() -> Result<String, StoreError> {
         let id = crate::keys::random_id().map_err(|e| StoreError::Config(e.to_string()))?;
-        let path = format!("probe/{id}");
+        Ok(format!("probe/{id}"))
+    }
+
+    /// Does what [`Store::probe`] says with an object at `path`, and deletes it.
+    async fn probe_at(&self, path: &str) -> Result<(), StoreError> {
         let unsafe_store = |what: &str| {
             StoreError::Unsafe(format!(
                 "the object store does not enforce conditional writes ({what}), so nauth cannot keep codes and \
                  refresh tokens single use; for GCS use a gs:// URL, not its S3-compatible API"
             ))
         };
-        self.create_marker(&path).await?;
+        self.create_marker(path).await?;
         let result = async {
-            match self.create_marker(&path).await {
+            match self.create_marker(path).await {
                 Err(StoreError::AlreadyExists) => {}
                 Ok(()) => return Err(unsafe_store("create-if-absent succeeded twice")),
                 Err(e) => return Err(e),
@@ -428,16 +451,16 @@ impl Store {
             if self.local {
                 return Ok(());
             }
-            let Some((_, v1)) = self.fetch(&path).await? else { return Err(unsafe_store("the probe vanished")) };
-            self.put_mode(&path, PutPayload::from_static(b"1"), PutMode::Update(v1.0.clone())).await?;
-            match self.put_mode(&path, PutPayload::from_static(b"2"), PutMode::Update(v1.0)).await {
+            let Some((_, v1)) = self.fetch(path).await? else { return Err(unsafe_store("the probe vanished")) };
+            self.put_mode(path, PutPayload::from_static(b"1"), PutMode::Update(v1.0.clone())).await?;
+            match self.put_mode(path, PutPayload::from_static(b"2"), PutMode::Update(v1.0)).await {
                 Err(StoreError::Precondition) => Ok(()),
                 Ok(()) => Err(unsafe_store("an update with a stale version succeeded")),
                 Err(e) => Err(e),
             }
         }
         .await;
-        let _ = self.delete(&path).await;
+        let _ = self.delete(path).await;
         result
     }
 }
@@ -452,6 +475,23 @@ mod tests {
         let s = Store::open("memory://", &[], Duration::from_secs(1)).unwrap();
         s.probe().await.unwrap();
         assert!(!s.local);
+    }
+
+    /// A probe that runs out of time deletes the object it wrote.
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore = "miri cannot open the socket of a tokio runtime")]
+    async fn a_probe_that_times_out_leaves_nothing() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let slow = ThrottleConfig { wait_get_per_call: Duration::from_secs(60), ..ThrottleConfig::default() };
+        let inner = ThrottledStore::new(object_store::memory::InMemory::new(), slow);
+        let s = Store::from_parts(Arc::new(inner), false, Duration::ZERO);
+        let limit = Duration::from_secs(30);
+        assert!(matches!(s.probe_within(limit).await, Err(StoreError::TimedOut(l)) if l == limit));
+        assert_eq!(s.list("probe").await.unwrap(), Vec::<String>::new());
+        // two instances that probe at once each have an object of their own
+        let long = Duration::from_secs(90);
+        let (a, b) = tokio::join!(s.probe_within(long), s.probe_within(long));
+        a.and(b).unwrap();
     }
 
     #[tokio::test]

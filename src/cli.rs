@@ -610,26 +610,31 @@ const CHECK_STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 async fn check_store(config: &Config) -> Found {
     let url = &config.store_url;
     let cloud = store_needs_credentials(url);
-    let o = ops(config)?;
-    let probed = tokio::time::timeout(CHECK_STORE_TIMEOUT, o.store.probe()).await;
-    let failed = match probed {
-        Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(e.to_string()),
-        Err(_) => Some(format!("no answer within {CHECK_STORE_TIMEOUT:?}")),
-    };
-    match failed {
-        None => {
-            let with = if cloud { "credentials accepted, " } else { "" };
-            Ok((Mark::Passed, format!("{url}\n{with}conditional writes enforced")))
-        }
-        Some(e) if cloud && config.store_options.is_empty() => {
-            let login =
-                if url.starts_with("gs:") { "; to use yours, run gcloud auth application-default login" } else { "" };
-            Err(other(format!(
-                "{url}\nno NAUTH_STORE_* variable is set, so nauth used the credentials of this machine{login}\n{e}"
-            )))
-        }
-        Some(e) => Err(other(format!("{url}\n{e}"))),
+    ops(config)?
+        .store
+        .probe_within(CHECK_STORE_TIMEOUT)
+        .await
+        .map_err(|e| other(store_failure(url, &config.store_options, &e.to_string())))?;
+    let with = if cloud { "credentials accepted, " } else { "" };
+    Ok((Mark::Passed, format!("{url}\n{with}conditional writes enforced")))
+}
+
+/// What `nauth check` says of a store that failed with `error`. For a cloud store it says where the credentials came
+/// from. `options` can be only settings such as the region, so it lists their names, and never a value.
+fn store_failure(url: &str, options: &[(String, String)], error: &str) -> String {
+    let login = if url.starts_with("gs:") { "; to use yours, run gcloud auth application-default login" } else { "" };
+    if !store_needs_credentials(url) {
+        format!("{url}\n{error}")
+    } else if options.is_empty() {
+        format!(
+            "{url}\nno NAUTH_STORE_* variable is set, so nauth used the credentials of this machine{login}\n{error}"
+        )
+    } else {
+        let names = options.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+        format!(
+            "{url}\nstore settings given: {names}; without credentials among them, nauth uses those of this \
+             machine{login}\n{error}"
+        )
     }
 }
 
@@ -1226,6 +1231,19 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    /// A failed cloud store says where its credentials came from, with the names of the settings and no value.
+    #[test]
+    fn store_failure_text() {
+        let region = [("region".to_string(), "zzqq".to_string())];
+        assert_eq!(store_failure("file:///s", &[], "refused"), "file:///s\nrefused");
+        let text = store_failure("gs://b", &[], "refused");
+        assert!(text.contains("no NAUTH_STORE_* variable is set") && text.contains("gcloud auth"), "{text}");
+        let text = store_failure("s3://b", &region, "refused");
+        assert!(text.contains("given: region; without credentials") && text.ends_with("\nrefused"), "{text}");
+        assert!(!text.contains("gcloud") && !text.contains("zzqq"), "{text}");
+        assert!(store_failure("gs://b", &region, "refused").contains("gcloud auth"));
     }
 
     #[test]

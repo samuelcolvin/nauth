@@ -1544,7 +1544,9 @@ impl Config {
         let record_http_bodies = otel_file.record_http_bodies;
         let environment = set_value(otel_file.environment.as_ref()).map(str::to_string);
         let named_by_env = set_value(over.otel_env.service_name.as_ref());
-        let service_name = named_by_env.or(set_value(otel_file.service_name.as_ref())).unwrap_or("nauth").to_string();
+        let named = named_by_env.or(set_value(otel_file.service_name.as_ref()));
+        let service_name_given = named.is_some();
+        let service_name = named.unwrap_or("nauth").to_string();
         let otel = resolve_otel(otel_file, &over.otel_env, logfire_token.is_some())?;
 
         let l = file.lifetimes;
@@ -1652,8 +1654,11 @@ impl Config {
         if over.env_file.is_some() {
             given.insert("env_file".into());
         }
-        if named_by_env.is_some() {
+        if service_name_given {
             given.insert("otel.service_name".into());
+        } else {
+            // the file can have it as an empty string, which counts as unset
+            given.remove("otel.service_name");
         }
         if logfire_token.is_some() {
             // from NAUTH_LOGFIRE_TOKEN when not from the file
@@ -2941,6 +2946,7 @@ url = "memory://"
         }
         assert!(shown(&at("", &Env::default(), &service("a")).unwrap(), "otel.service_name").unwrap().1);
         let c = at("service_name = \"\"\nenvironment = \"\"\n", &Env::default(), &none).unwrap();
+        assert_eq!(shown(&c, "otel.service_name"), Some(("nauth".to_string(), false)));
         assert_eq!((c.service_name.as_str(), c.environment), ("nauth", None));
 
         // the token, from the variable or the file, alone or with an endpoint

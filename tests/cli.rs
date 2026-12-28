@@ -519,10 +519,10 @@ fn check_tries_the_store_with_the_credentials_of_the_machine() {
     let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
         .args(["--store", "gs://nauth-no-such-bucket/x", "check"])
         .current_dir(dir.path())
-        .env_remove("NAUTH_CONFIG")
+        // no credentials or login of the person who runs the test are found
+        .env_clear()
         .env("NO_COLOR", "1")
         .env("NAUTH_SECRET", format!("NAUTH_SECRET_{}", "x".repeat(40)))
-        // no login of the person who runs the test is found here
         .env("HOME", dir.path())
         .env("GCE_METADATA_HOST", &address)
         .env("GCE_METADATA_IP", &address)
