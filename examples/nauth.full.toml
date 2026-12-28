@@ -93,6 +93,10 @@ recheck_limit = "2h"
 
 # where nauth's traces go; leave the table out to export nothing
 [otel]
+# the service name of the traces; OTEL_SERVICE_NAME replaces it; default value `nauth`
+service_name = "nauth"
+# the deployment environment of the traces, such as "production"; unset by default
+environment = "production"
 # sent to the endpoint as the bearer token; with no endpoint, traces go to the Logfire region it names; unset by default
 # WARNING: not recommended here in production, instead put NAUTH_LOGFIRE_TOKEN in .env.nauth or set that environment variable
 logfire_token = "replace-with-the-logfire-write-token"

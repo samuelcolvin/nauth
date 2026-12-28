@@ -85,7 +85,7 @@ pub struct ChildEnv {
 }
 
 /// Starts `processes` copies of `argv` and keeps them running until `shutdown`.
-/// Returns the targets, and a handle that resolves once every child has stopped to how many had to be killed.
+/// Returns the targets and a handle. Once every child has stopped, the handle gives the number that were killed.
 /// The span of each copy's first start is a child of the current span, which is exported once they have ended.
 ///
 /// # Arguments
@@ -235,6 +235,8 @@ async fn run_slot(
             }
         };
         let Some(status) = outcome else {
+            // a start that the shutdown interrupted ends here, not after the grace period
+            drop(span);
             target.healthy.store(false, Ordering::Release);
             let _ = child.signal(SIGTERM);
             let outlasted = tokio::time::timeout(CHILD_GRACE, child.wait()).await.is_err();

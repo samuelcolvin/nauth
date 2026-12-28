@@ -418,6 +418,8 @@ struct OtelFile {
     incoming_traceparent: IncomingTraceparent,
     #[serde(default)]
     record_http_bodies: bool,
+    service_name: Option<String>,
+    environment: Option<String>,
 }
 
 /// The colours of nauth's pages: `auto` follows the browser's `prefers-color-scheme`.
@@ -589,7 +591,7 @@ pub struct OtelEnv {
     pub endpoint: Option<String>,
     /// `OTEL_EXPORTER_OTLP_HEADERS`: `name=value` pairs separated by commas, added to `otel.headers`
     pub headers: Option<String>,
-    /// `OTEL_SERVICE_NAME`, in place of `nauth`
+    /// `OTEL_SERVICE_NAME`, in place of `otel.service_name`
     pub service_name: Option<String>,
 }
 
@@ -615,7 +617,7 @@ impl std::fmt::Debug for OtelEnv {
     }
 }
 
-/// A variable's value with the space around it removed, or `None` when that leaves nothing.
+/// A setting's value with the space around it removed, or `None` when that leaves nothing.
 fn set_value(value: Option<&String>) -> Option<&str> {
     value.map(|v| v.trim()).filter(|v| !v.is_empty())
 }
@@ -894,7 +896,7 @@ pub(crate) fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 49] = [
+const ORDER: [&str; 51] = [
     "env_file",
     "secret",
     "site.url",
@@ -920,6 +922,8 @@ const ORDER: [&str; 49] = [
     "lifetimes.link_max",
     "lifetimes.recheck",
     "lifetimes.recheck_limit",
+    "otel.service_name",
+    "otel.environment",
     "otel.logfire_token",
     "otel.endpoint",
     "otel.headers",
@@ -1000,6 +1004,9 @@ pub fn setup_unchecked(text: &str, env: &Env, over: &Overrides) -> Vec<Setting> 
     }
     if let Some(endpoint) = set_value(over.otel_env.endpoint.as_ref()) {
         values.insert("otel.endpoint".into(), endpoint.to_string());
+    }
+    if let Some(name) = set_value(over.otel_env.service_name.as_ref()) {
+        values.insert("otel.service_name".into(), name.to_string());
     }
     // otel.headers is listed as the names of the headers, and as a mask when it is not a table
     let headers = table.get("otel").and_then(|otel| otel.get("headers"));
@@ -1264,8 +1271,10 @@ pub struct Config {
     pub logfire_token: Option<String>,
     /// the collector that `otel.endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT` names
     pub otel: Option<Otel>,
-    /// `OTEL_SERVICE_NAME`, or `nauth`
+    /// `OTEL_SERVICE_NAME` or `otel.service_name`, and otherwise `nauth`
     pub service_name: String,
+    /// `otel.environment`: the `deployment.environment.name` of the traces
+    pub environment: Option<String>,
     pub lifetimes: Lifetimes,
     pub incoming_traceparent: IncomingTraceparent,
     /// `otel.record_http_bodies`: whether the spans of requests to other services have the bodies, see
@@ -1527,8 +1536,10 @@ impl Config {
         };
         let incoming_traceparent = otel_file.incoming_traceparent;
         let record_http_bodies = otel_file.record_http_bodies;
+        let environment = set_value(otel_file.environment.as_ref()).map(str::to_string);
+        let named_by_env = set_value(over.otel_env.service_name.as_ref());
+        let service_name = named_by_env.or(set_value(otel_file.service_name.as_ref())).unwrap_or("nauth").to_string();
         let otel = resolve_otel(otel_file, &over.otel_env, logfire_token.is_some())?;
-        let service_name = set_value(over.otel_env.service_name.as_ref()).unwrap_or("nauth").to_string();
 
         let l = file.lifetimes;
         let lifetimes = Lifetimes {
@@ -1635,6 +1646,9 @@ impl Config {
         if over.env_file.is_some() {
             given.insert("env_file".into());
         }
+        if named_by_env.is_some() {
+            given.insert("otel.service_name".into());
+        }
         if logfire_token.is_some() {
             // from NAUTH_LOGFIRE_TOKEN when not from the file
             given.insert("otel.logfire_token".into());
@@ -1664,6 +1678,7 @@ impl Config {
             logfire_token,
             otel,
             service_name,
+            environment,
             env_file: over.env_file.clone().or(file.env_file),
             lifetimes,
             incoming_traceparent,
@@ -1747,6 +1762,8 @@ impl Config {
         add("lifetimes.link_max", span_text(l.link_max));
         add("lifetimes.recheck", span_text(l.recheck));
         add("lifetimes.recheck_limit", span_text(l.recheck_limit));
+        add("otel.service_name", self.service_name.clone());
+        add("otel.environment", self.environment.clone().unwrap_or_else(|| NOT_SET.to_string()));
         add("otel.logfire_token", masked(self.logfire_token.is_some()));
         match &self.otel {
             Some(o) => {
@@ -2245,6 +2262,8 @@ url = "memory://"
             ("lifetimes.access_token", "1h"),
             ("lifetimes.refresh_token", "30d"),
             ("lifetimes.cache", "0s"),
+            ("otel.service_name", "nauth"),
+            ("otel.environment", NOT_SET),
             ("otel.logfire_token", NOT_SET),
             ("otel.endpoint", "http://otel:4318"),
             ("otel.headers", "Authorization"),
@@ -2894,13 +2913,29 @@ url = "memory://"
         let old = format!("{MIN}\n[tracing]\nincoming_traceparent = \"respect\"\n");
         assert!(Config::parse(&old, Path::new("nauth.toml"), &Env::default()).is_err());
 
-        // OTEL_SERVICE_NAME
+        // the service name from the file, which OTEL_SERVICE_NAME replaces, and the environment
         let service = |name: &str| Overrides {
             otel_env: OtelEnv { service_name: Some(name.to_string()), ..OtelEnv::default() },
             ..Overrides::default()
         };
         assert_eq!(at("", &Env::default(), &service(" gateway ")).unwrap().service_name, "gateway");
         assert_eq!(at("", &Env::default(), &service(" ")).unwrap().service_name, "nauth");
+        let c = at("", &Env::default(), &none).unwrap();
+        assert_eq!(c.environment, None);
+        assert_eq!(shown(&c, "otel.service_name"), Some(("nauth".to_string(), false)));
+        assert_eq!(shown(&c, "otel.environment"), Some((NOT_SET.to_string(), false)));
+        let names = "service_name = \"sign-in\"\nenvironment = \"staging\"\n";
+        for (over, name) in [(&none, "sign-in"), (&service(" "), "sign-in"), (&service("gateway"), "gateway")] {
+            let c = at(names, &Env::default(), over).unwrap();
+            assert_eq!((c.service_name.as_str(), c.environment.as_deref()), (name, Some("staging")));
+            assert_eq!(shown(&c, "otel.service_name"), Some((name.to_string(), true)));
+            assert_eq!(shown(&c, "otel.environment"), Some(("staging".to_string(), true)));
+            let unchecked = setup_unchecked(&format!("{MIN}\n[otel]\n{names}"), &Env::default(), over);
+            assert!(unchecked.iter().any(|s| s.name == "otel.service_name" && s.value == name), "{unchecked:?}");
+        }
+        assert!(shown(&at("", &Env::default(), &service("a")).unwrap(), "otel.service_name").unwrap().1);
+        let c = at("service_name = \"\"\nenvironment = \"\"\n", &Env::default(), &none).unwrap();
+        assert_eq!((c.service_name.as_str(), c.environment), ("nauth", None));
 
         // the token, from the variable or the file, alone or with an endpoint
         let c = at("", &token, &none).unwrap();

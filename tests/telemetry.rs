@@ -175,16 +175,19 @@ fn collector() -> (String, Arc<Mutex<Vec<u8>>>) {
 /// its dependencies log below `INFO` is not. `RUST_LOG` can ask for that.
 #[test]
 fn dependencies_are_not_traced() {
+    const CONFIG: &str =
+        "[site]\npublic_paths = [\"/\"]\n[otel]\nservice_name = \"sign-in\"\nenvironment = \"staging\"\n";
     for (rust_log, noise) in [(None, false), (Some("trace"), true)] {
         let (url, sent) = collector();
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("nauth.toml"), "[site]\npublic_paths = [\"/\"]\n").unwrap();
+        std::fs::write(dir.path().join("nauth.toml"), CONFIG).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_nauth"));
         command
             .args(["serve", "--listen", "127.0.0.1:0", "--site-url", "http://localhost:1", "--", "http://127.0.0.1:9"])
             .current_dir(dir.path())
             .env_remove("NAUTH_CONFIG")
             .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+            .env_remove("OTEL_SERVICE_NAME")
             .env_remove("PORT")
             .env_remove("RUST_LOG")
             .envs(rust_log.map(|level| ("RUST_LOG", level)))
@@ -215,6 +218,9 @@ fn dependencies_are_not_traced() {
         assert!(Command::new("kill").arg(child.id().to_string()).status().unwrap().success());
         child.wait().unwrap();
         assert!(launched && served, "{rust_log:?}");
+        assert!(has("service.name") && has("deployment.environment.name"));
+        // the setup in the launch span has both values too, so look for them as protobuf strings: tag, length, text
+        assert!(has("\n\x07sign-in") && has("\n\x07staging"));
         assert_eq!((noisy, has("hyper_util")), (noise, noise), "{rust_log:?}");
     }
 }

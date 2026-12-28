@@ -597,6 +597,8 @@ headers = { X-Tenant = "example" }               # sent with every export
 `serve` and `check` list `headers` as the names of the headers and never print a value.
 
 The token is `NAUTH_LOGFIRE_TOKEN`, or `logfire_token` in `[otel]`.
+`service_name` in `[otel]` is the service name of the traces, `nauth` by default.
+`environment` is their deployment environment, such as `production`, and is unset by default.
 `incoming_traceparent = "respect"` in `[otel]` continues the trace that a request's `traceparent` header names; by
 default nauth ignores the header and starts a trace.
 `nauth serve` and `nauth check` export traces.
@@ -622,8 +624,8 @@ in, and nauth's own records of them. Enable this only if everyone with access to
 - A body is not recorded when it is neither a JSON object or array nor a form, is compressed, is longer than 256 KiB, or
   was not read to the end, because nauth cannot mask it.
 - `http.request.body.note` and `http.response.body.note` give the reason when a body is not recorded.
-- With `record_http_bodies`, a span ends when the response body has been read. Without it, a span ends when the response
-  headers arrive.
+- With `record_http_bodies`, a span ends when the response body has been read or dropped. Without it, a span ends when
+  the response headers arrive.
 
 nauth also reads these OpenTelemetry variables, from the environment only and not from `--env-file`:
 
@@ -631,7 +633,7 @@ nauth also reads these OpenTelemetry variables, from the environment only and no
 | ----------------------------- | ---------------------------------------------------------------------------- |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | replaces `otel.endpoint`                                                     |
 | `OTEL_EXPORTER_OTLP_HEADERS`  | `name=value` pairs separated by commas; each replaces that name in `headers` |
-| `OTEL_SERVICE_NAME`           | the service name of the traces, in place of `nauth`                          |
+| `OTEL_SERVICE_NAME`           | replaces `otel.service_name`                                                 |
 
 A Logfire token is sent to whichever endpoint is set, including one from `OTEL_EXPORTER_OTLP_ENDPOINT`.
 The headers of `OTEL_EXPORTER_OTLP_HEADERS` are used only when there is an endpoint.
@@ -640,7 +642,7 @@ nauth exports spans and events of level `info` and above.
 `RUST_LOG` overrides that, for example `RUST_LOG=debug`, which includes what nauth's HTTP libraries log.
 
 With an upstream command, each start of a process has a span named `starting the upstream <command>`, which ends when
-the process accepts connections.
+the process accepts connections, or with an error when it cannot be started or exits first.
 The first starts are inside `nauth launch`, and a restart is a trace of its own.
 The span has the command's arguments, so do not pass a secret to the application in one.
 

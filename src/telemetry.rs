@@ -45,6 +45,9 @@ pub fn init(config: &Config) -> Result<Telemetry, TelemetryError> {
         // logfire's default with a token is TRACE, which exports every frame that hyper and h2 log
         .with_default_level_filter(LevelFilter::INFO)
         .with_console(None);
+    if let Some(environment) = &config.environment {
+        builder = builder.with_environment(environment);
+    }
     // send_to_logfire is explicit in each case, so no LOGFIRE_* variable decides it
     builder = match destination(config) {
         Destination::Logfire(token) => builder.send_to_logfire(true).with_token(token),
