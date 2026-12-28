@@ -513,7 +513,8 @@ A path that no entry matches needs a credential, so with no `access` the whole a
 
 - A path that ends in `*` stands for every path that starts with the text before it: `/account*` covers `/account`,
   `/accounts`, `/account.json` and `/account/x`. A `*` is allowed nowhere else.
-- `/account/*` covers `/account` and everything under it, and not `/accounts`.
+- `/account/*` covers every path that starts with `/account/`.
+  It also covers `/account`, so that the page at the top of a private section is not left open by mistake.
   To treat that page alone differently, put an entry for `/account` before it.
 - A path with no `*` is exact: `open:/favicon.ico` does not open `/favicon.ico/x`.
 - An `auth:` path also matches other spellings that an application may route to the same page: other letter case,
