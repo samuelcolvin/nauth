@@ -179,6 +179,7 @@ mod store {
         let (store, _) = two(&dir, Duration::from_secs(30));
         store.create("a.json", &cred("one")).await.unwrap();
         let (_, version) = store.get_versioned::<Cred>("a.json").await.unwrap().unwrap();
+        assert_eq!(store.reads(), 0);
         let path = dir.path().join("a.json");
         let before = std::fs::metadata(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap().replace("one", "two");
@@ -188,6 +189,7 @@ mod store {
         assert_eq!(file.metadata().unwrap().len(), before.len());
         assert!(matches!(store.update("a.json", &cred("six"), version).await, Err(StoreError::Precondition)));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(store.reads(), 1, "the comparison is a read");
     }
 
     /// A write in a directory goes on when the request that made it is cancelled, and the cache then has what it

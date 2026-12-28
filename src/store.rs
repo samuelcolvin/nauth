@@ -612,14 +612,15 @@ impl Store {
         Bytes::from(serde_json::to_vec(value).unwrap_or_default())
     }
 
-    /// [`Store::put_now`]. In a local directory it is a task of its own, which a cancelled request does not stop: the
-    /// write would go on without the lock, and after the cache was updated.
+    /// [`Store::put_now`]. An update in a local directory is a task of its own, which a cancelled request does not stop:
+    /// the write would go on without the lock, and after the cache was updated.
     async fn put_mode(&self, path: &str, bytes: Bytes, mode: PutMode) -> Result<(), StoreError> {
-        if self.local.is_some() {
-            let (store, path) = (self.clone(), path.to_string());
-            finished(tokio::spawn(async move { store.put_now(&path, bytes, mode).await }).await)?
-        } else {
-            self.put_now(path, bytes, mode).await
+        match (&self.local, &mode) {
+            (Some(_), PutMode::Update(_)) => {
+                let (store, path) = (self.clone(), path.to_string());
+                finished(tokio::spawn(async move { store.put_now(&path, bytes, mode).await }).await)?
+            }
+            _ => self.put_now(path, bytes, mode).await,
         }
     }
 
@@ -632,6 +633,7 @@ impl Store {
         let r = match (&self.local, mode) {
             (Some(lock), PutMode::Update(expected)) => {
                 let _locked = lock.take().await?;
+                self.count_read();
                 let current = self.inner.get(&location).await.map_err(gone_is_changed)?.bytes().await.map_err(map)?;
                 if expected.version != Some(crate::crypto::sha256_hex(&current)) {
                     return Err(StoreError::Precondition);
