@@ -1322,6 +1322,13 @@ async fn add_user(n: &Nauth, email: &str) -> nauth::model::User {
 
 const AFTER_RECHECK: std::time::Duration = std::time::Duration::from_millis(1200);
 
+/// Waits for the start of the next second. A confirmation is stored in whole seconds, so with a `recheck` of 1
+/// second it is out of date from then, and one made then lasts for almost a second.
+async fn next_second() {
+    let into = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis();
+    tokio::time::sleep(std::time::Duration::from_millis(u64::from(1020 - into))).await;
+}
+
 /// Once Google no longer accepts the refresh token kept at sign-in, as for a disabled account, the session and the
 /// API token stop working and are revoked, and a token made afterwards does not work until the person signs in
 /// again. A user who never signed in is not asked about.
@@ -1337,7 +1344,7 @@ async fn google_refusal_ends_every_key() {
     assert!(!link.refused && !link.sealed.is_empty() && !link.sealed.contains("1//rt-"));
 
     // while Google confirms the account, nothing changes, and requests that arrive together ask Google once
-    tokio::time::sleep(AFTER_RECHECK).await;
+    next_second().await;
     let together = futures_util::future::join_all((0..6).map(|_| with_session(&n, &session))).await;
     assert_eq!(together, [200; 6]);
     assert_eq!(with_token(&n, &token).await, 200);
