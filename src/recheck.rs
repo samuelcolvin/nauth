@@ -3,9 +3,10 @@
 //! A user's record keeps a [`ProviderLink`] for each provider they have signed in with. [`Rechecker::confirm`] runs
 //! for every key that names a user, whatever its kind. Once no link was confirmed within `lifetimes.recheck`, it
 //! asks the providers with the tokens kept at sign-in. A provider that refuses has its link marked, and when every
-//! link is refused the user's keys are revoked. A provider that gives no answer changes nothing until
-//! `lifetimes.recheck_limit` has passed since the last confirmation; from then the user is refused, and their keys
-//! are kept for when the provider answers again.
+//! link is refused the user's keys are revoked. A confirmation is kept in memory, and written to the user's record
+//! only once the one there is half of `lifetimes.recheck_limit` old, for the other instances and the next start. A
+//! provider that gives no answer changes nothing until `lifetimes.recheck_limit` has passed since the last
+//! confirmation; from then the user is refused, and their keys are kept for when the provider answers again.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -120,12 +121,14 @@ pub struct Rechecker {
     /// when a user's providers were last asked without a confirmation, so that a provider that is down is not
     /// asked again by every request. Holds only the attempts of the last retry time.
     attempted: Mutex<HashMap<String, Instant>>,
+    /// by user id and provider, the tokens with which this instance last had the person confirmed, and when
+    confirmed: Mutex<HashMap<(String, String), (String, i64)>>,
 }
 
 impl Rechecker {
     /// A rechecker for the providers in `config`, sending its requests with `login`'s HTTP client.
     pub fn new(config: Arc<Config>, login: Arc<Login>) -> Self {
-        Self { config, login, asking: Mutex::default(), attempted: Mutex::default() }
+        Self { config, login, asking: Mutex::default(), attempted: Mutex::default(), confirmed: Mutex::default() }
     }
 
     /// The times in `lifetimes`, in seconds.
@@ -133,13 +136,35 @@ impl Rechecker {
         (secs(self.config.lifetimes.recheck), secs(self.config.lifetimes.recheck_limit))
     }
 
+    /// Remembers that a provider confirmed a user at `at`, with these tokens.
+    fn remember(&self, user_id: &str, slug: &str, sealed: &str, at: i64) {
+        let (recheck, limit) = self.spans();
+        let mut confirmed = self.confirmed.lock().unwrap_or_else(PoisonError::into_inner);
+        // mutants-equivalent: `< with <=` differs only for a confirmation exactly that old, which counts for nothing
+        confirmed.retain(|_, (_, checked)| at.saturating_sub(*checked) < recheck.max(limit));
+        confirmed.insert((user_id.to_string(), slug.to_string()), (sealed.to_string(), at));
+    }
+
+    /// Puts the confirmations that this instance remembers into a user's record, for links whose tokens are the same.
+    fn recall(&self, user: &mut User) {
+        let confirmed = self.confirmed.lock().unwrap_or_else(PoisonError::into_inner);
+        for (slug, link) in &mut user.providers {
+            if let Some((sealed, at)) = confirmed.get(&(user.id.clone(), slug.clone()))
+                && *sealed == link.sealed
+            {
+                link.checked = link.checked.max(*at);
+            }
+        }
+    }
+
     /// Whether a user's keys work now: the user's current record, or why not.
     ///
     /// A user confirmed within `lifetimes.recheck`, or one with no links, passes without a request. Otherwise the
     /// providers are asked, at most once at a time for a user and at most once in `lifetimes.recheck` (a minute, if
     /// that is longer) after an attempt that confirmed nothing.
-    pub async fn confirm(self: &Arc<Self>, ops: &Ops, user: User) -> Result<User, Inactive> {
+    pub async fn confirm(self: &Arc<Self>, ops: &Ops, mut user: User) -> Result<User, Inactive> {
         let (recheck, limit) = self.spans();
+        self.recall(&mut user);
         match standing(&user.providers, now(), recheck, limit) {
             Standing::NoLinks | Standing::Confirmed => Ok(user),
             Standing::Refused => Err(Inactive::Ended),
@@ -206,8 +231,8 @@ impl Rechecker {
     /// to the user's record; and returns the user if their keys work now. The caller holds the user's lock.
     async fn ask_all(&self, ops: &Ops, user_id: &str) -> Result<User, Inactive> {
         let (recheck, limit) = self.spans();
-        // the record as the store has it: another request or instance may have asked while this one waited
-        let (user, version) = match ops.store.get_fresh::<User>(&User::path(user_id)).await {
+        // the record as the store has it: another request or instance may have changed it while this one waited
+        let (stored, version) = match ops.store.get_fresh::<User>(&User::path(user_id)).await {
             Ok(Some(read)) => read,
             Ok(None) => return Err(Inactive::Ended),
             Err(e) => {
@@ -215,6 +240,8 @@ impl Rechecker {
                 return Err(Inactive::Unknown);
             }
         };
+        let mut user = stored.clone();
+        self.recall(&mut user);
         match standing(&user.providers, now(), recheck, limit) {
             // the user may have been deactivated since the cached record was read
             Standing::NoLinks | Standing::Confirmed => return active(user),
@@ -236,7 +263,8 @@ impl Rechecker {
                     tracing::info!(user = %user.id, provider = slug.as_str(), reason = %why, "the provider refused");
                 }
                 Err(Failure::Unknown(why)) => {
-                    tracing::warn!(user = %user.id, provider = slug.as_str(), error = %why, "the provider gave no answer");
+                    let provider = slug.as_str();
+                    tracing::warn!(user = %user.id, provider, error = %why, "the provider gave no answer");
                 }
             }
             let confirmed = asked.answer.is_ok();
@@ -245,7 +273,11 @@ impl Rechecker {
                 break;
             }
         }
-        let user = match apply(ops, (user.clone(), version), changes).await {
+        let at = now();
+        for change in changes.iter().filter(|change| change.confirmed) {
+            self.remember(&user.id, change.slug, &change.read, at);
+        }
+        let mut user = match apply(ops, (stored, version), changes, at, limit / 2).await {
             Ok(user) => user,
             Err(e) => {
                 // nothing was written, so the next request asks again
@@ -253,6 +285,7 @@ impl Rechecker {
                 user
             }
         };
+        self.recall(&mut user);
         let now_stands = standing(&user.providers, now(), recheck, limit);
         self.note_attempt(&user.id, now_stands != Standing::Confirmed);
         match now_stands {
@@ -260,7 +293,7 @@ impl Rechecker {
             Standing::Overdue => Err(Inactive::Unknown),
             Standing::Refused => {
                 // every provider has said no: what the person holds goes, as when a user is deactivated
-                match ops.revoke_all(&user.id).await {
+                match ops.delete_keys(&user.id).await {
                     Ok(n) => tracing::info!(user = %user.id, revoked = n, "no provider confirms the user any more"),
                     Err(e) => tracing::error!(error = %e, "revoking a user's keys failed"),
                 }
@@ -361,8 +394,18 @@ async fn keep_tokens(
 ///
 /// Nothing is written to a link whose tokens are no longer the ones that were used: another instance has
 /// replaced them, and what the provider said about the old ones says nothing about the new.
-async fn apply(ops: &Ops, read: (User, Version), changes: Vec<Change>) -> Result<User, OpError> {
-    let at = now();
+/// A user whom every provider has refused loses their sessions and grants in the same write.
+///
+/// # Arguments
+/// * `at` - when the providers answered
+/// * `keep_for` - a confirmation alone is written only when the one in the record is this many seconds old
+async fn apply(
+    ops: &Ops,
+    read: (User, Version),
+    changes: Vec<Change>,
+    at: i64,
+    keep_for: i64,
+) -> Result<User, OpError> {
     let id = read.0.id.clone();
     // replacing the tokens wrote the record, so `read` is no longer the current one
     let rewritten =
@@ -382,13 +425,24 @@ async fn apply(ops: &Ops, read: (User, Version), changes: Vec<Change>) -> Result
                 link.refused = true;
             }
             if change.confirmed {
-                link.checked = at;
+                if at.saturating_sub(link.checked) >= keep_for {
+                    link.checked = at;
+                }
                 if change.github_orgs.is_some() {
                     u.github_orgs.clone_from(&change.github_orgs);
                 }
             }
         }
+        let open = u.providers.values().any(|link| !link.refused);
+        if !open && changes.iter().any(|c| c.refused) {
+            u.end_sessions();
+        }
     };
+    let mut result = read.0.clone();
+    write(&mut result);
+    if result == read.0 && !rewritten {
+        return Ok(result);
+    }
     if rewritten { ops.update_user_retrying(&id, write).await } else { ops.update_user_from(&id, read, write).await }
 }
 
@@ -423,6 +477,28 @@ mod tests {
         assert_eq!(at(&[(99, true), (99, true)]), Standing::Refused);
         // a time in the future is not older than anything
         assert_eq!(at(&[(500, false)]), Standing::Confirmed);
+    }
+
+    /// A confirmation counts for the link whose tokens it was made with, and stays when another user is confirmed.
+    #[test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which the HTTP client uses")]
+    fn confirmations_are_remembered() {
+        let text = "[site]\nurl = \"https://app.example.com\"\n[store]\nurl = \"memory://\"\n";
+        let config = Config::parse(text, std::path::Path::new("nauth.toml"), &crate::config::Env::default()).unwrap();
+        let http = crate::outbound::Http::new(reqwest::Client::new(), false);
+        let rechecker = Rechecker::new(Arc::new(config), Arc::new(Login::new(http)));
+        rechecker.remember("ada", "google", "tokens", 1000);
+        rechecker.remember("bob", "google", "tokens", 1010);
+        let checked = |id: &str, sealed: &str| {
+            let link = ProviderLink { sealed: sealed.into(), checked: 5, ..ProviderLink::default() };
+            let providers = BTreeMap::from([("google".to_string(), link)]);
+            let record = serde_json::json!({"id": id, "email": "", "active": true, "created": 0, "updated": 0});
+            let mut user = User { providers, ..serde_json::from_value(record).unwrap() };
+            rechecker.recall(&mut user);
+            user.providers["google"].checked
+        };
+        assert_eq!([checked("ada", "tokens"), checked("bob", "tokens")], [1000, 1010]);
+        assert_eq!([checked("ada", "newer tokens"), checked("eve", "tokens")], [5, 5]);
     }
 
     /// A link is claimed by the first caller that holds its current tokens, and again only five minutes later.

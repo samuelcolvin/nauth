@@ -189,9 +189,11 @@ fn urls(s: &str) {
 fn decode(s: &str) {
     if let Some(k) = nauth::keys::Key::parse(s) {
         assert_eq!(k.reveal().as_str(), s);
-        assert!(nauth::keys::valid_id(&k.id));
+        // the owner and the key's own id name objects in the store
+        assert!(nauth::keys::valid_id(k.own_id()));
+        assert!(k.owner().bytes().all(|b| b.is_ascii_alphanumeric()), "{s:?}");
         // the fuzzer does not have the secret, so it cannot make an id nauth issued
-        assert!(!SECRETS.id_issued(k.kind.as_str(), &k.id), "{s:?} passes as an id nauth issued");
+        assert!(!k.issued(&SECRETS), "{s:?} passes as an id nauth issued");
     }
     assert!(SECRETS.decrypt(Purpose::SignInState, "ctx", s).is_err(), "{s:?} decrypted");
     if let Ok(e) = nauth::ops::normalise_email(s) {

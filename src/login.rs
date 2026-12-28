@@ -5,7 +5,6 @@
 //! decides whether they may sign in: an existing active user may, and a new person only as `signup.mode` allows.
 //! A sign-in that succeeds creates a session key and sets it as the `__Host-nauth` cookie.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +19,7 @@ use crate::config::{Config, Provider, ReadOrgs, SignupMode};
 use crate::crypto::{Purpose, pkce_challenge, random_token};
 use crate::endpoints::Shared;
 use crate::keys::{Key, Kind};
-use crate::model::{Cred, ProviderLink, User, now, secs};
+use crate::model::{Held, ProviderLink, User, now, secs};
 use crate::ops::{NewUser, OpError, Ops};
 use crate::outbound::Http;
 use crate::store::Version;
@@ -190,13 +189,21 @@ pub fn passes(config: &Config, method: Method, email: &str, v: &Verified) -> boo
 #[derive(Debug)]
 pub struct Admitted {
     pub user: User,
-    /// Whether the user's record has the provider's tokens. When it has none, the caller has to get some before it
-    /// makes a session: Google gave no refresh token, and nauth holds none that Google accepts.
-    pub linked: bool,
+    /// A new session, which the user's record holds. `None` when the record has no tokens that the provider accepts,
+    /// because nauth could not ask about the user again: Google gave no refresh token, and nauth holds none, or one
+    /// that Google has refused.
+    pub session: Option<Key>,
 }
 
-/// Decides whether a verified person may sign in, creating them when the sign-up mode allows, and records the
-/// sign-in in their link to the provider: its tokens, and that it confirmed the person now.
+/// A new session key for a user, and what their record holds of it.
+fn new_session(ops: &Ops, config: &Config, user_id: &str) -> Result<(Key, Held), OpError> {
+    let key = Key::for_session(user_id, &ops.secrets)?.ok_or_else(|| OpError::NotFound(format!("user {user_id}")))?;
+    let held = ops.held(&key, Some(config.lifetimes.session));
+    Ok((key, held))
+}
+
+/// Decides whether a verified person may sign in, creating them when the sign-up mode allows. One write to the user's
+/// record keeps the provider's tokens, that it confirmed the person now, and the new session.
 ///
 /// Refuses an email the provider has not verified, an inactive user, and a new person that `signup.mode` does not
 /// admit: `invite` admits none, `organizations` a Google Workspace account in `signup.domains` or a GitHub member of
@@ -214,7 +221,7 @@ pub async fn admit(
     let email = crate::ops::normalise_email(&v.email)?;
     let passes = passes(config, method, &email, v);
     if let Some(read) = ops.user_by_email_versioned(&email).await? {
-        return readmit(ops, method, v, passes, tokens, read).await;
+        return readmit(ops, config, method, v, passes, tokens, read).await;
     }
     if !passes {
         return Err(Refused::NotInvited(email));
@@ -229,20 +236,25 @@ pub async fn admit(
         signed_up: true,
         active: true,
     };
-    let links = |id: &str| match tokens {
-        Some(t) => {
-            let link = ProviderLink { sealed: t.seal(&ops.secrets, id, method)?, checked: now(), ..Default::default() };
-            Ok(BTreeMap::from([(method.slug().to_string(), link)]))
+    let mut session = None;
+    let fill = |user: &mut User| {
+        if let Some(t) = tokens {
+            let sealed = t.seal(&ops.secrets, &user.id, method)?;
+            let link = ProviderLink { sealed, checked: now(), ..Default::default() };
+            user.providers.insert(method.slug().to_string(), link);
+            let (key, held) = new_session(ops, config, &user.id)?;
+            user.add_session(key.own_id(), held);
+            session = Some(key);
         }
-        None => Ok(BTreeMap::new()),
+        Ok(())
     };
-    match ops.create_user_linked(new, links).await {
-        Ok(user) => Ok(Admitted { user, linked: tokens.is_some() }),
+    match ops.create_user_with(new, fill).await {
+        Ok(user) => Ok(Admitted { user, session }),
         // Two first sign-ins at once: the other one created the user. Or the user was added elsewhere while this
         // instance still remembered the address as unknown, and that user may be inactive.
         Err(OpError::Conflict(_)) => {
             let read = ops.user_by_email_versioned(&email).await?.ok_or(Refused::Inactive)?;
-            readmit(ops, method, v, passes, tokens, read).await
+            readmit(ops, config, method, v, passes, tokens, read).await
         }
         Err(e) => Err(e.into()),
     }
@@ -255,6 +267,7 @@ pub async fn admit(
 /// provider, and the GitHub organisations are replaced by the ones this sign-in read, also when it is then refused.
 async fn readmit(
     ops: &Ops,
+    config: &Config,
     method: Method,
     v: &Verified,
     passes: bool,
@@ -266,6 +279,7 @@ async fn readmit(
     }
     let email = read.0.email.clone();
     let sealed = tokens.map(|t| t.seal(&ops.secrets, &read.0.id, method)).transpose()?;
+    let (session, held) = new_session(ops, config, &read.0.id)?;
     let at = now();
     let admitted = |u: &User| passes || !u.signed_up;
     // with no new tokens, the ones of a link that the provider has not refused stay
@@ -292,6 +306,7 @@ async fn readmit(
                 link.rotating = None;
             }
             link.checked = at;
+            u.add_session(session.own_id(), held.clone());
         }
     };
     let mut changed = read.0.clone();
@@ -305,7 +320,7 @@ async fn readmit(
     } else if !admitted(&user) {
         Err(Refused::NotInvited(email))
     } else {
-        Ok(Admitted { linked: linked(&user), user })
+        Ok(Admitted { session: linked(&user).then_some(session), user })
     }
 }
 
@@ -643,9 +658,8 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
         }
     };
     let tokens = tokens.ok().and_then(|t| ProviderTokens::from_response(method, &t));
-    let user = match admit(&s.auth.ops, &s.config, method, &v, tokens.as_ref()).await {
-        // No session without the provider's tokens: a user with none kept is never asked about again.
-        Ok(Admitted { user, linked: true }) => user,
+    let (user, session) = match admit(&s.auth.ops, &s.config, method, &v, tokens.as_ref()).await {
+        Ok(Admitted { user, session: Some(session) }) => (user, session),
         // Google gives a refresh token at the first consent only, and nauth holds none that it accepts
         Ok(_) if !st.consent => return start(s, method, Some(&st.next), true),
         Ok(_) => {
@@ -669,26 +683,6 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
             } else {
                 s.pages.error(StatusCode::FORBIDDEN, "Not allowed", &e.to_string())
             };
-        }
-    };
-    let session = match s
-        .auth
-        .ops
-        .issue(
-            Kind::Session,
-            Cred { user_id: Some(user.id.clone()), ..Cred::default() },
-            Some(s.config.lifetimes.session),
-        )
-        .await
-    {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!(error = %e, "creating a session failed");
-            return s.pages.error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Sign-in failed",
-                "Something went wrong. Please try again.",
-            );
         }
     };
     tracing::info!(user = %user.id, provider = method.slug(), "signed in");
@@ -1086,8 +1080,8 @@ pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Bod
     if let Some(k) = crate::headers::session_cookie(&headers).and_then(|k| Key::parse(&k))
         && k.kind == Kind::Session
     {
-        // only the holder of the session can end it: `revoke_presented` checks the secret
-        match s.auth.ops.revoke_presented(&k).await {
+        // only the holder of the session can end it: `end_presented` checks the secret
+        match s.auth.ops.end_presented(&k).await {
             Ok(Some(cred)) => tracing::info!(user = cred.user_id, "signed out"),
             Ok(None) => {}
             Err(e) => tracing::error!(error = %e, "ending a session failed"),

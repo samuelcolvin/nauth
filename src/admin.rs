@@ -130,7 +130,12 @@ pub async fn create_token(State(s): State<Shared>, h: HeaderMap, axum::Json(b): 
 
 /// Revokes one key: 204, or 404 if there is no such key.
 async fn revoke_kind(s: &Shared, kind: Kind, id: &str) -> R {
-    match s.auth.ops.revoke(kind, id).await {
+    revoked(s.auth.ops.revoke(kind, id).await)
+}
+
+/// The response for a revocation: 204, or 404 if there was nothing with that id.
+fn revoked(result: Result<bool, OpError>) -> R {
+    match result {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => error(StatusCode::NOT_FOUND, "no such key"),
         Err(e) => op_error(&e),
@@ -250,14 +255,13 @@ pub struct NeedUser {
     user: String,
 }
 
-/// `GET {admin}/sessions?user=`: a user's sessions, access tokens and refresh tokens.
+/// `GET {admin}/sessions?user=`: a user's sessions and OAuth grants.
 pub async fn list_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Query<NeedUser>) -> R {
     admin!(s, h);
     s.auth.ops.sessions(&q.user).await.map_or_else(|e| op_error(&e), ok)
 }
 
-/// `DELETE {admin}/sessions?user=`: revokes a user's sessions, access tokens, refresh tokens and authorization
-/// codes, and returns how many.
+/// `DELETE {admin}/sessions?user=`: ends a user's sessions and OAuth grants, and returns how many.
 pub async fn revoke_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Query<NeedUser>) -> R {
     admin!(s, h);
     match s.auth.ops.revoke_sessions(&q.user).await {
@@ -266,11 +270,12 @@ pub async fn revoke_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Qu
     }
 }
 
-/// `DELETE {admin}/sessions/{kind}/{id}`: revokes one session, access token or refresh token.
+/// `DELETE {admin}/sessions/{kind}/{id}`: ends one session, or one OAuth grant with every token in it.
 pub async fn revoke_session(State(s): State<Shared>, h: HeaderMap, Path((kind, id)): Path<(String, String)>) -> R {
     admin!(s, h);
-    match Kind::parse(&kind) {
-        Some(k @ (Kind::Session | Kind::Access | Kind::Refresh)) => revoke_kind(&s, k, &id).await,
+    match kind.as_str() {
+        "session" => revoke_kind(&s, Kind::Session, &id).await,
+        crate::model::GRANT_KIND => revoked(s.auth.ops.revoke_grant(&id).await),
         _ => error(StatusCode::NOT_FOUND, "no such kind"),
     }
 }
@@ -342,17 +347,12 @@ pub async fn list_keys(State(s): State<Shared>, h: HeaderMap) -> R {
     ok(keys)
 }
 
-/// `POST {admin}/keys/rotate`: adds a signing key, retires the others and reloads this instance's keys.
+/// `POST {admin}/keys/rotate`: adds a signing key and retires the others. This instance signs with the new key at once.
 pub async fn rotate_keys(State(s): State<Shared>, h: HeaderMap) -> R {
     admin!(s, h);
     let l = &s.config.lifetimes;
     match crate::identity::rotate(&s.auth.ops.store, &s.auth.ops.secrets, l.identity_jwt, l.cache).await {
-        Ok(kid) => {
-            if let Err(e) = s.auth.signer.reload().await {
-                tracing::error!(error = %e, "reloading signing keys failed");
-            }
-            ok(json!({"kid": kid}))
-        }
+        Ok(kid) => ok(json!({"kid": kid})),
         Err(e) => {
             tracing::error!(error = %e, "rotating signing keys failed");
             error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")

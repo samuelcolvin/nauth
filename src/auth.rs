@@ -16,7 +16,7 @@ use crate::headers;
 use crate::identity::{Identity, Signer, Via};
 use crate::keys::{Key, Kind};
 use crate::model::{Cred, User, now};
-use crate::ops::Ops;
+use crate::ops::{Ops, Presented};
 use crate::recheck::Inactive;
 use crate::server::{App, plain};
 
@@ -97,32 +97,21 @@ impl Auth {
         method: &Method,
         fresh: bool,
     ) -> Option<Identity> {
-        let key = Key::parse(presented)?;
-        // an id nauth did not issue is refused before the store is read
-        if !source.accepts(key.kind) || !self.ops.secrets.id_issued(key.kind.as_str(), &key.id) {
-            return None;
-        }
-        let read = if fresh {
-            self.ops.store.get_fresh::<Cred>(&key.path()).await.map(|found| found.map(|(c, _)| c))
-        } else {
-            self.ops.store.get(&key.path()).await
-        };
-        let cred: Cred = match read {
-            Ok(c) => c?,
+        let key = Key::parse(presented).filter(|key| source.accepts(key.kind))?;
+        let Presented { cred, revocations, user } = match self.ops.presented(&key, fresh).await {
+            Ok(found) => found?,
             Err(e) => {
                 tracing::error!(error = %e, "reading a credential failed");
                 return None;
             }
         };
-        if cred.kind != key.kind.as_str()
-            || !self.ops.secrets.verify_secret(key.kind.as_str(), &key.id, &key.secret, &cred.hash)
-            || cred.expired(now())
-        {
+        if cred.expired(now()) {
             return None;
         }
-        let user = match &cred.user_id {
-            Some(id) => Some(self.active_user(id, fresh).await?),
-            None => None,
+        let user = match (user, &cred.user_id) {
+            (Some((user, _)), _) => Some(self.confirm(user).await.ok()?),
+            (None, Some(id)) => Some(self.holder(id, revocations, fresh).await.ok()?),
+            (None, None) => None,
         };
         match key.kind {
             Kind::Session => Some(Identity {
@@ -162,9 +151,19 @@ impl Auth {
         }
     }
 
-    /// [`Auth::confirmed_user`], for a caller that refuses the user whatever the reason.
-    async fn active_user(&self, id: &str, fresh: bool) -> Option<User> {
-        self.confirmed_user(id, fresh).await.ok()
+    /// The user who holds a key, if [`Auth::confirmed_user`] gives them and the key still works for them.
+    ///
+    /// # Arguments
+    /// * `revocations` - for a key of an OAuth grant, [`User::revocations`] when the grant was made. Another number in
+    ///   the user's record means that the user's grants were ended since.
+    pub async fn holder(&self, id: &str, revocations: Option<u64>, fresh: bool) -> Result<User, Inactive> {
+        let user = self.confirmed_user(id, fresh).await?;
+        let user = match revocations {
+            // the grant was made after this instance read the user
+            Some(made) if made > user.revocations && !fresh => self.confirmed_user(id, true).await?,
+            _ => user,
+        };
+        if revocations.is_none_or(|made| made == user.revocations) { Ok(user) } else { Err(Inactive::Ended) }
     }
 
     /// The user with that id, if the record exists, is active, and a provider they signed in with still confirms
@@ -178,15 +177,20 @@ impl Auth {
         } else {
             self.ops.store.get(&path).await
         };
-        let user = match read {
-            Ok(Some(u)) if u.active => u,
-            Ok(_) => return Err(Inactive::Ended),
+        match read {
+            Ok(Some(user)) => self.confirm(user).await,
+            Ok(None) => Err(Inactive::Ended),
             Err(e) => {
                 tracing::error!(error = %e, "reading a user failed");
-                return Err(Inactive::Unknown);
+                Err(Inactive::Unknown)
             }
-        };
+        }
+    }
+
+    /// What [`Auth::confirmed_user`] does with the user's record once it is read.
+    async fn confirm(&self, user: User) -> Result<User, Inactive> {
         match &self.recheck {
+            _ if !user.active => Err(Inactive::Ended),
             Some(recheck) => recheck.confirm(&self.ops, user).await,
             None => Ok(user),
         }
@@ -379,15 +383,9 @@ mod tests {
     async fn ids_nauth_did_not_issue_cost_no_store_read() {
         let store = crate::store::Store::memory();
         let secrets = Arc::new(crate::crypto::Secrets::new(crate::cli::TEST_SECRET).unwrap());
-        let signer = Signer::load(
-            store.clone(),
-            secrets.clone(),
-            "https://a.example".into(),
-            Duration::from_secs(60),
-            Duration::ZERO,
-        )
-        .await
-        .unwrap();
+        let signer = Signer::load(store.clone(), secrets.clone(), "https://a.example".into(), Duration::from_secs(60))
+            .await
+            .unwrap();
         let auth = Auth { ops: Ops::new(store.clone(), secrets.clone()), signer: Arc::new(signer), recheck: None };
         let other = crate::crypto::Secrets::new("another secret that is long enough to use").unwrap();
         let get = Method::GET;

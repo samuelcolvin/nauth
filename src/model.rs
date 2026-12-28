@@ -1,5 +1,7 @@
-//! The records nauth keeps in the object store and the path of each: users, the email index, OAuth clients,
-//! credentials ([`Cred`]), the per-owner index of credentials, and signing keys.
+//! The records nauth keeps in the object store and the path of each: users with their sessions, the email index,
+//! OAuth clients, OAuth grants, tokens and links ([`Cred`]), the per-user index of those three, and the signing keys.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -42,11 +44,45 @@ pub struct User {
     pub signed_up: bool,
     /// the sign-in providers the person has signed in with, by name (`google`, `github`). While one of them still
     /// confirms the person, their keys work; with none here the user has never signed in and is not asked.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub providers: std::collections::BTreeMap<String, ProviderLink>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ProviderLink>,
     pub active: bool,
+    /// the user's sessions, by the part of the key's id that is the session's own ([`crate::keys::Key::own_id`])
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sessions: BTreeMap<String, Held>,
+    /// how many times every session and OAuth grant of the user was ended. A grant works while it holds this number.
+    #[serde(default)]
+    pub revocations: u64,
     pub created: i64,
     pub updated: i64,
+}
+
+/// A key that is kept in the record of its owner: a session in a user's, an OAuth code or token in a grant's.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Held {
+    pub hash: String,
+    pub created: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
+}
+
+impl Held {
+    /// Whether `expires` is set and is at or before `at` (Unix seconds).
+    pub fn expired(&self, at: i64) -> bool {
+        self.expires.is_some_and(|e| e <= at)
+    }
+}
+
+/// Adds a key to the ones a record holds, and removes the expired ones, and then the oldest while there are more than
+/// `most`. The record is read for every request that presents one of the keys, so it must stay small.
+fn hold(keys: &mut BTreeMap<String, Held>, id: String, key: Held, most: usize) {
+    keys.retain(|_, held| !held.expired(key.created));
+    // mutants-timeout: `>= with <` never ends, because there is nothing to remove
+    while keys.len() >= most {
+        let oldest = keys.iter().min_by_key(|(_, held)| held.created).map(|(id, _)| id.clone());
+        oldest.and_then(|id| keys.remove(&id));
+    }
+    keys.insert(id, key);
 }
 
 /// What nauth keeps from a person's sign-in with one provider, to ask that provider about them again later.
@@ -70,6 +106,95 @@ impl User {
     /// The store path of a user's record: `users/<id>.json`.
     pub fn path(id: &str) -> String {
         format!("users/{id}.json")
+    }
+
+    /// Adds a session, and ends the oldest when the user has more than [`MAX_SESSIONS`].
+    pub fn add_session(&mut self, id: &str, session: Held) {
+        hold(&mut self.sessions, id.to_string(), session, MAX_SESSIONS);
+    }
+
+    /// Ends every session and OAuth grant of the user.
+    pub fn end_sessions(&mut self) {
+        self.sessions.clear();
+        self.revocations += 1;
+    }
+}
+
+/// The most sessions a user has at once.
+pub const MAX_SESSIONS: usize = 100;
+/// The most access tokens an OAuth grant has at once: a client that refreshes often would otherwise make the record
+/// grow until the tokens expire.
+pub const MAX_ACCESS: usize = 10;
+
+/// The kind that a grant id's tag is made for (`Secrets::new_id`), and the grant's kind in listings.
+pub const GRANT_KIND: &str = "grant";
+
+/// What a client got from one consent, or from one use of the client credentials grant: `grants/<id>.json`. Its keys
+/// are here and not in records of their own, so exchanging one for the next is a single conditional write, and
+/// deleting the record ends them all.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Grant {
+    pub id: String,
+    pub client_id: String,
+    /// `None` for the client credentials grant
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// [`User::revocations`] when the grant was made
+    #[serde(default)]
+    pub revocations: u64,
+    pub created: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// the resource (RFC 8707) that the client named
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<Code>,
+    /// the one refresh token that works. Any other that nauth issued for the grant has been used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<(String, Held)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub access: BTreeMap<String, Held>,
+}
+
+/// A grant's authorization code. It stays in the record once used, to recognise a second use.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Code {
+    pub id: String,
+    pub key: Held,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub used: bool,
+}
+
+impl Grant {
+    /// The store path of a grant's record: `grants/<id>.json`.
+    pub fn path(id: &str) -> String {
+        format!("grants/{id}.json")
+    }
+
+    /// Adds an access token, and ends the oldest when the grant has more than [`MAX_ACCESS`].
+    pub fn add_access(&mut self, id: &str, token: Held) {
+        hold(&mut self.access, id.to_string(), token, MAX_ACCESS);
+    }
+
+    /// Every key that can still be used.
+    fn open(&self) -> impl Iterator<Item = &Held> {
+        let code = self.code.iter().filter(|code| !code.used).map(|code| &code.key);
+        code.chain(self.refresh.iter().map(|(_, held)| held)).chain(self.access.values())
+    }
+
+    /// When the last of the grant's keys expires. `None` when one never does.
+    pub fn expires(&self) -> Option<i64> {
+        self.open().map(|held| held.expires.unwrap_or(i64::MAX)).max().filter(|last| *last < i64::MAX)
+    }
+
+    /// Whether every key of the grant is used or expired.
+    pub fn expired(&self, at: i64) -> bool {
+        self.open().all(|held| held.expired(at))
     }
 }
 
@@ -131,8 +256,8 @@ impl Client {
     }
 }
 
-/// A key's record, `cred/<kind>/<id>.json`. One shape for every kind; each kind uses the fields
-/// it needs.
+/// A token's or a link's record, `cred/<kind>/<id>.json`, and what a key of any kind says about its holder. Each kind
+/// uses the fields it needs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Cred {
     pub kind: String,
@@ -144,16 +269,10 @@ pub struct Cred {
     pub created: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<i64>,
-    /// set when a single-use key (code, refresh token) has been used
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub used: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
-    /// the refresh token chain this belongs to; reuse revokes it
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,12 +298,17 @@ impl Cred {
     }
 }
 
-/// `index/<owner>/<kind>/<id>`: an empty marker per key, so a user's or client's keys can be listed and revoked.
+/// `index/<owner>/<kind>/<id>`: an empty marker per token and link, so a user's can be listed and revoked.
 pub fn index_path(owner: &str, kind: crate::keys::Kind, id: &str) -> String {
     format!("index/{owner}/{}/{id}", kind.as_str())
 }
 
-/// The prefix of every index marker of one user or client: `index/<owner>`.
+/// `index/<user>/grant/<id>`: the marker of an OAuth grant.
+pub fn grant_index_path(user_id: &str, id: &str) -> String {
+    format!("index/{user_id}/{GRANT_KIND}/{id}")
+}
+
+/// The prefix of every index marker of one user: `index/<user>`.
 pub fn index_prefix(owner: &str) -> String {
     format!("index/{owner}")
 }
@@ -203,9 +327,62 @@ pub struct SigningKey {
     pub retire_after: Option<i64>,
 }
 
-impl SigningKey {
-    /// The store path of a signing key's record: `keys/<kid>.json`.
-    pub fn path(kid: &str) -> String {
-        format!("keys/{kid}.json")
+/// Every signing key, in one record: `signing-keys.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SigningKeys {
+    pub keys: Vec<SigningKey>,
+}
+
+impl SigningKeys {
+    pub const PATH: &str = "signing-keys.json";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(created: i64, expires: Option<i64>) -> Held {
+        Held { hash: String::new(), created, expires }
+    }
+
+    /// Adding a key removes the expired ones, and the oldest when there would be more than the most.
+    #[test]
+    fn a_record_holds_a_limited_number_of_keys() {
+        let mut keys = BTreeMap::new();
+        hold(&mut keys, "a".into(), held(3, None), 3);
+        hold(&mut keys, "b".into(), held(1, Some(5)), 3);
+        hold(&mut keys, "c".into(), held(2, None), 3);
+        let ids = |keys: &BTreeMap<String, Held>| keys.keys().cloned().collect::<String>();
+        assert_eq!(ids(&keys), "abc");
+        hold(&mut keys, "d".into(), held(5, None), 3);
+        assert_eq!(ids(&keys), "acd", "b has expired");
+        hold(&mut keys, "e".into(), held(6, None), 3);
+        assert_eq!(ids(&keys), "ade", "c is the oldest");
+    }
+
+    /// A grant is over when its code is used or expired and each token expired.
+    #[test]
+    fn a_grant_expires_with_its_last_key() {
+        let mut grant = Grant::default();
+        assert!(grant.expired(0));
+        let code = |used| Code { key: held(0, Some(10)), used, ..Code::default() };
+        grant.code = Some(code(false));
+        assert_eq!((grant.expires(), grant.expired(9), grant.expired(10)), (Some(10), false, true));
+        grant.code = Some(code(true));
+        assert!(grant.expired(0));
+        grant.refresh = Some(("r".into(), held(0, Some(30))));
+        grant.add_access("a", held(0, Some(20)));
+        assert_eq!((grant.expires(), grant.expired(29), grant.expired(30)), (Some(30), false, true));
+        grant.add_access("b", held(0, None));
+        assert_eq!((grant.expires(), grant.expired(i64::MAX)), (None, false));
+    }
+
+    #[test]
+    fn a_user_and_a_grant_drop_the_oldest_key() {
+        let mut grant = Grant::default();
+        for i in 0..=MAX_ACCESS {
+            grant.add_access(&i.to_string(), held(i64::try_from(i).unwrap(), None));
+        }
+        assert_eq!((grant.access.len(), grant.access.contains_key("0")), (MAX_ACCESS, false));
     }
 }

@@ -100,15 +100,23 @@ Spans must not record query strings, headers or error messages, which can contai
 All state is in an object store (`store`): a directory, S3, GCS or Azure. There is no database.
 `model` defines the records and their paths.
 Several instances run against one store with no coordination, so uniqueness and single use depend on conditional
-writes (`Store::create`, `Store::update`, `Store::consume`), and `Store::get` may return a record up to
-`lifetimes.cache` old.
+writes (`Store::create`, `Store::update`), and `Store::get` may return a record up to `lifetimes.cache` old.
 Code that must see the current record uses `Store::get_fresh`.
+A request to the store takes tens of milliseconds and is paid for, so put what is read or changed together in one
+record: a user's sessions are in `model::User`, and the code and tokens of an OAuth grant in `model::Grant`.
+Once the cache is old, `Store` revalidates every cached record with one listing, or reads each again when a listing
+would take as many requests or has just failed.
+So a record nauth reads for each request must be read through `Store::get`, `get_versioned` or `get_holding`.
+`User::revocations` ends all of a user's grants in one write: a grant works only while its number is the user's.
+`sweep` runs once a day on one instance, and nothing may depend on it having run.
 
-Every credential has the form `nauth_<kind>_<id><secret>` (`keys`): 32 letters and digits of id, then 43 of secret.
+Every credential has the form `nauth_<kind>_<id><secret>` (`keys`), in letters and digits.
+The secret is the last 43, and the key's own id the 32 before it.
+The id of a session begins with the user's id, and that of an OAuth key with the grant's id.
 The store holds an HMAC of the secret, never the secret, and every key in `crypto::Secrets` is derived from
 `NAUTH_SECRET`.
-An id carries a tag that only this `NAUTH_SECRET` can make, so an id nauth did not issue is refused without reading
-the store.
+An id carries a tag that only this `NAUTH_SECRET` can make, for the kind and the user or grant, so an id nauth did not
+issue is refused without reading the store.
 
 A user's record keeps the provider's tokens from each sign-in, encrypted (`model::ProviderLink`).
 `recheck::Rechecker::confirm` runs in `Auth::confirmed_user`, which every key that names a user passes through, and asks
@@ -132,7 +140,7 @@ Include a regression test with every behaviour change.
   `make miri` runs them, and nothing in `tests/`.
 - A test that needs only public functions and calls aws-lc or the store goes in the appropriate file in `tests/`,
   such as the `keys` module in `tests/auth.rs`.
-  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are seven.
+  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are eleven.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.
@@ -167,7 +175,7 @@ copies each compile every dependency first.
 Results go to `mutants.out/`: the survivors and timeouts that no comment accounts for are in `unexplained.txt` and
 `unexplained-timeout.txt`.
 
-The `mutants` job in CI runs `make mutants-diff` on a pull request that changes `src`, split over four runners.
+The `mutants` job in CI runs `make mutants-diff` on a pull request that changes `src`, split over eight runners.
 Each lists its own survivors in its summary.
 `check` needs it, so a survivor that no comment accounts for blocks the merge. Treat it as a missing test:
 
