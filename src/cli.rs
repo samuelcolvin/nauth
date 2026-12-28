@@ -573,13 +573,14 @@ fn warning(message: &str) {
 }
 
 /// What `serve` and `check` say when the configuration file supplied secrets, or `None` when it supplied none.
-/// It names the settings and never their values.
+/// It names the settings and the variables to set in their place, and never a value.
 fn file_secrets_warning(names: &[String]) -> Option<String> {
     (!names.is_empty()).then(|| {
         format!(
             "the configuration file holds secrets ({}); a file is committed, copied and read more easily than a \
-             variable, so set the NAUTH_* variables instead",
-            names.join(", ")
+             variable, so set {} instead",
+            names.join(", "),
+            names.iter().map(|name| crate::config::file_secret_variable(name)).collect::<Vec<_>>().join(", ")
         )
     })
 }
@@ -1202,13 +1203,29 @@ mod tests {
     #[test]
     fn file_secrets_warning_text() {
         assert_eq!(file_secrets_warning(&[]), None);
-        let names = ["secret".to_string(), "login.github.client_secret".to_string()];
+        let names = [
+            "secret",
+            "login.github.client_secret",
+            "login.google.client_secret",
+            "store.sas_key",
+            "otel.logfire_token",
+        ]
+        .map(str::to_string);
         let text = file_secrets_warning(&names).unwrap();
         assert!(
-            text.starts_with("the configuration file holds secrets (secret, login.github.client_secret); "),
+            text.starts_with(
+                "the configuration file holds secrets (secret, login.github.client_secret, \
+                 login.google.client_secret, store.sas_key, otel.logfire_token); "
+            ),
             "{text}"
         );
-        assert!(text.ends_with("set the NAUTH_* variables instead"), "{text}");
+        assert!(
+            text.ends_with(
+                "set NAUTH_SECRET, NAUTH_GITHUB_CLIENT_SECRET, NAUTH_GOOGLE_CLIENT_SECRET, NAUTH_STORE_SAS_KEY, \
+                 NAUTH_LOGFIRE_TOKEN instead"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

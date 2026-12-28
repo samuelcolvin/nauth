@@ -1088,6 +1088,12 @@ fn secret_variable(name: &str) -> Option<String> {
     }
 }
 
+/// The variable to set in place of a secret that [`Config::file_secrets`] names.
+pub(crate) fn file_secret_variable(name: &str) -> String {
+    // the setup lists this one by its setting, so `secret_variable` does not have it
+    secret_variable(name).unwrap_or_else(|| "NAUTH_LOGFIRE_TOKEN".to_string())
+}
+
 /// What [`Config::setup`] shows in place of a secret.
 pub const MASK: &str = "***";
 /// What [`Config::setup`] shows for a setting with no value.
