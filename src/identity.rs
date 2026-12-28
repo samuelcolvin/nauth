@@ -257,6 +257,7 @@ impl Signer {
     async fn current(&self) -> KeySet {
         let set = self.set.read().unwrap_or_else(PoisonError::into_inner).clone();
         let newer = match self.store.read(SigningKeys::PATH).await {
+            // mutants-equivalent: `version == set.version with false` opens the same keys again
             Ok(Some((_, version))) if version == set.version => return set,
             Ok(Some((bytes, version))) => serde_json::from_slice(&bytes)
                 .map_err(|e| e.to_string())

@@ -843,6 +843,23 @@ mod identity {
             other.update(SigningKeys::PATH, &keys, version).await.unwrap();
             tokio::time::sleep(ttl).await;
         };
+        // a retired key that cannot be opened does not stop a new one from being used
+        change(&|key| {
+            if key.retire_after.is_some() {
+                key.private_sealed = "garbage".into();
+            }
+        })
+        .await;
+        let before = now();
+        let second = rotate(&other, &secrets, minute, Duration::from_secs(20)).await.unwrap();
+        let after = now();
+        let (keys, _) = other.get_fresh::<SigningKeys>(SigningKeys::PATH).await.unwrap().unwrap();
+        // the key before it stays for the lifetime of a JWT, the cache and a minute
+        let retired = keys.keys.iter().filter_map(|k| k.retire_after).max().unwrap();
+        assert!((before + 140..=after + 140).contains(&retired), "{}", retired - before);
+        tokio::time::sleep(ttl).await;
+        assert_eq!(kid().await, second);
+
         change(&|key| key.retire_after = Some(now() + 3600)).await;
         assert_eq!(kid().await, second);
         change(&|key| (key.retire_after, key.private_sealed) = (None, "garbage".into())).await;
