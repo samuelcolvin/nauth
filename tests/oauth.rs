@@ -1154,6 +1154,21 @@ async fn an_exchange_reads_the_user_from_the_store() {
     n.shutdown().await;
 }
 
+/// A refresh token works only for the client it was issued to. Another client's attempt leaves it as it was.
+#[tokio::test]
+async fn a_refresh_token_is_bound_to_its_client() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let (owner, other) = (register(&n).await, register(&n).await);
+    let refresh = refresh_token_for(&n, &owner).await;
+    let form = |id| [("grant_type", "refresh_token"), ("client_id", id), ("refresh_token", refresh.as_str())];
+    let (status, v) = token(&n, &form(other.as_str())).await;
+    let want = json!("the refresh token was not issued to this client");
+    assert_eq!((status, &v["error_description"]), (400, &want));
+    assert_eq!(token(&n, &form(owner.as_str())).await.0, 200);
+    n.shutdown().await;
+}
+
 /// An expired refresh token is refused, and does not end the grant as a used one does.
 #[tokio::test]
 async fn an_expired_refresh_token_is_refused() {

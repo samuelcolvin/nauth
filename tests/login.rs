@@ -1705,11 +1705,16 @@ async fn one_confirming_provider_is_enough() {
     let idp = idp().await;
     let n = site_rechecking(&idp, "", "").await;
     let ada = add_user(&n, "ada@example.com").await;
-    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
     assert!(sign_in(&n, &idp, "github", member("ada@example.com", &[]), "/").await.session.is_some());
+    // the provider that confirmed last is asked first, so Google refuses and then GitHub confirms
+    next_second().await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
     idp.state.lock().unwrap().refresh.clear();
     tokio::time::sleep(AFTER_RECHECK).await;
     assert_eq!(with_session(&n, &session).await, 200);
+    let user = n.ops().user(&ada.id).await.unwrap().unwrap();
+    assert!(user.providers["google"].refused && !user.providers["github"].refused);
+    assert_eq!(with_session(&n, &session).await, 200, "the refusal ended no session");
     idp.state.lock().unwrap().tokens.clear();
     tokio::time::sleep(AFTER_RECHECK).await;
     assert_eq!(with_session(&n, &session).await, 401);

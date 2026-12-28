@@ -508,6 +508,16 @@ mod ops {
         assert!(o.reset_secret(true).await.is_err());
         assert_eq!(other(&o).reset_secret(true).await.unwrap().credentials, 1);
         assert!(o.user(&id).await.unwrap().unwrap().sessions.is_empty(), "though the user has no provider");
+        // nor are a provider's tokens kept for a user with no session
+        let o = ops();
+        let id = o.create_user(new("ada@example.com")).await.unwrap().id;
+        o.update_user_retrying(&id, |u| {
+            u.providers.insert("google".into(), nauth::model::ProviderLink::default());
+        })
+        .await
+        .unwrap();
+        assert!(other(&o).reset_secret(true).await.unwrap().done);
+        assert!(o.user(&id).await.unwrap().unwrap().providers.is_empty());
         // an OAuth grant has a record of its own
         let o = ops();
         o.issue(Kind::Code, Cred::default(), None).await.unwrap();
@@ -624,6 +634,9 @@ mod ops {
             [o.issue(Kind::Token, cred(), None).await.unwrap(), o.issue(Kind::Link, cred(), hour).await.unwrap()];
         assert_eq!(o.revoke_sessions("ada@example.com").await.unwrap(), 4);
         assert_eq!(o.store.list("grants").await.unwrap(), Vec::<String>::new());
+        let session = o.issue(Kind::Session, cred(), hour).await.unwrap();
+        assert_eq!(o.presented(&session, false).await.unwrap().unwrap().cred.user_id.as_deref(), Some(u.id.as_str()));
+        assert_eq!(o.revoke_sessions(&u.id).await.unwrap(), 1);
         for k in &gone {
             assert!(o.presented(k, false).await.unwrap().is_none(), "{}", k.kind);
         }
@@ -773,6 +786,8 @@ mod ops {
         let t = o.create_token(&u.email, "ci", None).await.unwrap();
         assert!(t.key.starts_with("nauth_token_"));
         assert_eq!(o.list_tokens(Some(&u.id)).await.unwrap().len(), 1);
+        o.issue(Kind::Refresh, Cred { user_id: Some(u.id.clone()), ..Cred::default() }, None).await.unwrap();
+        assert_eq!(o.store.list("grants").await.unwrap().len(), 1);
         o.update_user(&u.id, |u| {
             u.active = false;
             Ok(())
@@ -781,6 +796,7 @@ mod ops {
         .unwrap();
         assert!(o.list_tokens(Some(&u.id)).await.unwrap().is_empty());
         assert!(o.list_tokens(None).await.unwrap().is_empty());
+        assert_eq!(o.store.list("grants").await.unwrap(), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -959,9 +975,9 @@ mod sweep {
         ops.store.create(&Client::path(&never.client_id), &never).await.unwrap();
         ops.store.create(&Client::path(&used.client_id), &used).await.unwrap();
         let admin = ops.create_client(ClientKind::Admin, "ops", vec![]).await.unwrap();
-        assert_eq!(sweep(&ops, t + UNUSED_CLIENT - 1, 0).await.unwrap().clients, 0);
+        assert_eq!(sweep(&ops, t + UNUSED_CLIENT, 0).await.unwrap().clients, 0);
         assert_eq!(sweep(&ops, t + UNUSED_CLIENT + 1, 0).await.unwrap().clients, 1);
-        assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT - 1, 0).await.unwrap().clients, 0);
+        assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT, 0).await.unwrap().clients, 0);
         assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT + 1, 0).await.unwrap().clients, 1);
         assert!(ops.client(&admin.record.client_id).await.unwrap().is_some(), "only registered clients");
     }

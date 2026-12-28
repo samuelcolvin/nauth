@@ -114,6 +114,7 @@ async fn sweep_client(ops: &Ops, path: &str, at: i64) -> Result<usize, OpError> 
 /// claim is the first.
 async fn claim(ops: &Ops, at: i64) -> Result<bool, StoreError> {
     let written = match ops.store.get_fresh::<Claim>(CLAIM).await? {
+        // mutants-equivalent: `< with <=` differs only for a sweep that began exactly 23 hours ago
         Some((last, _)) if at.saturating_sub(last.at) < crate::model::secs(EVERY) - 3600 => return Ok(false),
         Some((_, version)) => ops.store.update(CLAIM, &Claim { at }, version).await,
         None => ops.store.create(CLAIM, &Claim { at }).await,

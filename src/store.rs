@@ -170,15 +170,8 @@ impl<V: Clone> Cache<V> {
 }
 
 /// A version to update against.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Version(UpdateVersion);
-
-impl PartialEq for Version {
-    fn eq(&self, other: &Self) -> bool {
-        // mutants-equivalent: `eq -> bool with false` only makes the signer open the same keys again
-        self.0.e_tag == other.0.e_tag && self.0.version == other.0.version
-    }
-}
 
 /// A cached record.
 struct Entry {
@@ -326,6 +319,7 @@ impl Store {
     ) -> Result<Self, StoreError> {
         let parsed = url::Url::parse(url).map_err(|e| StoreError::Config(format!("{url}: {e}")))?;
         let (inner, local): (Arc<dyn ObjectStore>, Option<std::path::PathBuf>) = match parsed.scheme() {
+            // mutants-equivalent: `delete match arm "memory"` the last arm opens one too
             "memory" => (Arc::new(object_store::memory::InMemory::new()), None),
             "file" => {
                 let dir = parsed.to_file_path().map_err(|()| StoreError::Config(format!("{url}: not a path")))?;
@@ -385,6 +379,7 @@ impl Store {
         }
         let mut found = self.cache();
         if found.len() >= CACHE_ENTRIES && !found.contains_key(path) {
+            // mutants-equivalent: `< with <=` differs only for a record that is exactly as old as the cache's limit
             found.retain(|_, entry| entry.as_of.elapsed() < self.ttl);
             if found.len() >= CACHE_ENTRIES {
                 found.clear();
@@ -416,6 +411,7 @@ impl Store {
 
     /// How many cached records were used lately, which is how many reads one listing can save.
     fn in_use(&self) -> usize {
+        // mutants-equivalent: `< with <=` differs only for a record last used exactly that long ago
         self.cache().values().filter(|entry| entry.used.elapsed() < 2 * self.ttl).count()
     }
 

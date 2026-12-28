@@ -140,6 +140,7 @@ impl Rechecker {
     fn remember(&self, user_id: &str, slug: &str, sealed: &str, at: i64) {
         let (recheck, limit) = self.spans();
         let mut confirmed = self.confirmed.lock().unwrap_or_else(PoisonError::into_inner);
+        // mutants-equivalent: `< with <=` differs only for a confirmation exactly that old, which counts for nothing
         confirmed.retain(|_, (_, checked)| at.saturating_sub(*checked) < recheck.max(limit));
         confirmed.insert((user_id.to_string(), slug.to_string()), (sealed.to_string(), at));
     }
