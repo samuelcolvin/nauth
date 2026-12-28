@@ -1585,6 +1585,24 @@ async fn site_rechecking_long(idp: &Idp) -> Nauth {
     site_full(idp, "[lifetimes]\nrecheck = \"1s\"\nrecheck_limit = \"1h\"\n", "", "").await
 }
 
+/// A GitHub access token that has not expired is used as it is, and the refresh token is kept for later.
+#[tokio::test]
+async fn github_token_that_has_not_expired_is_not_refreshed() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let person = Person { expiring: Some(3600), ..member("ada@example.com", &[]) };
+    let session = sign_in(&n, &idp, "github", person, "/").await.session.unwrap();
+    let before = n.ops().user(&ada.id).await.unwrap().unwrap().providers["github"].clone();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    assert_eq!(idp.state.lock().unwrap().refreshes, 0);
+    let after = n.ops().user(&ada.id).await.unwrap().unwrap().providers["github"].clone();
+    assert_eq!(after.sealed, before.sealed);
+    assert!(after.checked > before.checked);
+    n.shutdown().await;
+}
+
 /// GitHub issues new tokens and then takes longer than nauth waits to say who the person is. The new tokens are
 /// kept, so the next check does not present the used refresh token, which would read as GitHub refusing the person.
 #[tokio::test]

@@ -142,7 +142,10 @@ impl Rechecker {
         match standing(&user.providers, now(), recheck, limit) {
             Standing::NoLinks | Standing::Confirmed => Ok(user),
             Standing::Refused => Err(Inactive::Ended),
+            // These two save the lock and a read of the store; `ask_all` gives the same answers.
+            // mutants-equivalent: `self.attempted_lately(&user.id) with false` ask_all gives the same answer
             Standing::Due if self.attempted_lately(&user.id) => Ok(user),
+            // mutants-equivalent: `self.attempted_lately(&user.id) with false` ask_all gives the same answer
             Standing::Overdue if self.attempted_lately(&user.id) => Err(Inactive::Unknown),
             Standing::Due | Standing::Overdue => {
                 let asking = self.lock_for(&user.id).lock_owned().await;

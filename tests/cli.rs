@@ -449,6 +449,8 @@ fn check_tests_the_sign_in_credentials() {
         let o = nauth(dir.path(), &["check"]);
         let (out, err) = (stdout(&o), stderr(&o));
         let case = format!("{provider} {status} {body}: {out}{err}");
+        // ends the wait for a request if nauth sent none, so that the test fails and does not hang
+        let _ = std::net::TcpStream::connect(url.trim_start_matches("http://").trim_end_matches("/token"));
         let form = served.join().unwrap();
         let callback = format!("https://app.example.com/auth/login/{provider}/callback");
         let sent: std::collections::HashMap<_, _> = url::form_urlencoded::parse(form.as_bytes()).collect();
