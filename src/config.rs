@@ -258,6 +258,8 @@ struct SignupFile {
     domains: Vec<String>,
     #[serde(default)]
     github_orgs: Vec<String>,
+    #[serde(default)]
+    show_organizations: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -890,7 +892,7 @@ fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 47] = [
+const ORDER: [&str; 48] = [
     "env_file",
     "secret",
     "site.url",
@@ -905,6 +907,7 @@ const ORDER: [&str; 47] = [
     "signup.mode",
     "signup.domains",
     "signup.github_orgs",
+    "signup.show_organizations",
     "login.google",
     "login.github",
     "lifetimes.session",
@@ -1250,6 +1253,8 @@ pub struct Config {
     pub signup_domains: Vec<String>,
     /// lowercased; a new person who signs in with GitHub as a member of one of these gets a user
     pub signup_github_orgs: Vec<String>,
+    /// `signup.show_organizations`: whether the page that refuses a GitHub sign-in names `signup_github_orgs`
+    pub signup_show_organizations: bool,
     pub google: Option<Provider>,
     pub github: Option<Provider>,
     /// `NAUTH_LOGFIRE_TOKEN` or `otel.logfire_token`: traces go to Logfire, or to `otel` with this as the bearer token
@@ -1447,6 +1452,9 @@ impl Config {
         if file.signup.mode != SignupMode::Organizations && !signup_github_orgs.is_empty() {
             return Err(invalid("signup.github_orgs only applies to signup.mode = \"organizations\""));
         }
+        if file.signup.show_organizations && signup_github_orgs.is_empty() {
+            return Err(invalid("signup.show_organizations needs signup.github_orgs"));
+        }
         // a secret of a sign-in provider: the variable, or else the file's value, whose name is then recorded
         let mut client_secret = |variable: &str, name: &str, in_file: Option<Hidden>| match (env.get(variable), in_file)
         {
@@ -1643,6 +1651,7 @@ impl Config {
             signup_mode: file.signup.mode,
             signup_domains,
             signup_github_orgs,
+            signup_show_organizations: file.signup.show_organizations,
             google,
             github,
             logfire_token,
@@ -1702,6 +1711,7 @@ impl Config {
         }
         if !self.signup_github_orgs.is_empty() {
             add("signup.github_orgs", list(&self.signup_github_orgs));
+            add("signup.show_organizations", self.signup_show_organizations.to_string());
         }
         for (name, p) in [("google", &self.google), ("github", &self.github)] {
             match p {
@@ -2974,8 +2984,17 @@ url = "memory://"
             parse(&format!("[signup]\nmode = \"organizations\"\ngithub_orgs = [\"Pydantic\", \"a-b\"]\n{on}")).unwrap();
         assert_eq!(c.signup_github_orgs, ["pydantic", "a-b"]);
         assert_eq!(shown(&c, "signup.github_orgs").as_deref(), Some("pydantic, a-b"));
+        // the organisations are named to a person who is refused only when the file says so
+        assert_eq!(shown(&c, "signup.show_organizations").as_deref(), Some("false"));
+        let c = parse(&format!("{orgs}show_organizations = true\n{on}")).unwrap();
+        assert!(c.signup_show_organizations);
+        assert_eq!(shown(&c, "signup.show_organizations").as_deref(), Some("true"));
 
         let refused = |text: &str| parse(text).unwrap_err().to_string();
+        assert_eq!(
+            refused("[signup]\nshow_organizations = true\n"),
+            "signup.show_organizations needs signup.github_orgs"
+        );
         let needs = "signup.github_orgs needs [login.github] with read_orgs = \"all\" or \"public\"";
         assert_eq!(refused(orgs), needs);
         assert_eq!(refused(&format!("{orgs}{github}")), needs);

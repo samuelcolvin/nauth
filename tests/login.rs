@@ -588,6 +588,46 @@ async fn github_orgs_public() {
     n.shutdown().await;
 }
 
+/// A person whom GitHub shows in none of `signup.github_orgs` is told how to change that, with a link to GitHub.
+/// The page names the organisations only with `signup.show_organizations`. A Google sign-in gets the usual page.
+#[tokio::test]
+async fn github_orgs_refusal() {
+    let idp = idp().await;
+    let grant = "try again and click Grant next to the organisation.";
+    let public = "make your membership public on the organisation's People page, then try again.";
+    for (read_orgs, show, advice, link) in [
+        ("all", false, grant, "https://github.com/settings/connections/applications/github-id"),
+        ("all", true, grant, "https://github.com/settings/connections/applications/github-id"),
+        ("public", false, public, "https://github.com/settings/organizations"),
+    ] {
+        let case = format!("{read_orgs} {show}");
+        let signup = format!(
+            "[signup]\nmode = \"organizations\"\ngithub_orgs = [\"Pydantic\", \"acme\"]\nshow_organizations = {show}\n"
+        );
+        let n = site_full(&idp, &signup, "", &format!("read_orgs = \"{read_orgs}\"\n")).await;
+        let o = sign_in(&n, &idp, "github", member("eve@example.com", &[("zed", "active")]), "/").await;
+        assert_eq!(o.resp.status(), 403, "{case}");
+        assert!(o.session.is_none(), "{case}");
+        let html = o.resp.text().await.unwrap().replace("&#x27;", "'").replace("&#39;", "'").replace("&#x2f;", "/");
+        let which = if show { " (pydantic, acme)" } else { "" };
+        let message = format!(
+            "GitHub didn't show nauth that you belong to an organisation that can sign in here{which}. \
+             If you're a member, {advice}"
+        );
+        assert!(html.contains(&message), "{case}: {html}");
+        assert_eq!(html.contains("pydantic"), show, "{case}");
+        assert!(html.contains(&format!("href=\"{link}\"")), "{case}: {html}");
+
+        let google = Person { email: "eve@example.com".into(), verified: true, ..Person::default() };
+        let html = sign_in(&n, &idp, "google", google, "/").await.resp.text().await.unwrap();
+        assert!(
+            html.contains("Ask its administrator to add you.") && !html.contains("github.com/settings"),
+            "{case}: {html}"
+        );
+        n.shutdown().await;
+    }
+}
+
 /// The memberships come 100 to a page. nauth reads every page up to the tenth, and refuses a person with more.
 #[tokio::test]
 async fn github_orgs_pages() {
