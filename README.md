@@ -62,8 +62,9 @@ a failure.
 A part that fails does not stop the ones after it, except that nothing is tried without system certificates, and
 `check` exits 1 if any failed:
 
-- the store, by writing to it, which tests the `NAUTH_STORE_*` credentials and that it enforces conditional writes.
-  An `s3://`, `gs://` or `az://` store with no `NAUTH_STORE_*` variable is not tried, which is a warning;
+- the store, by writing to it, which tests the credentials and that it enforces conditional writes.
+  With no `NAUTH_STORE_*` variable, an `s3://`, `gs://` or `az://` store is tried with the credentials of the machine,
+  as `serve` does. No answer within 30 seconds is a failure;
 - the client id and secret of Google and GitHub, when they are configured, by sending the provider an authorization
   code that it never issued: a provider that accepts the client answers that the code is wrong.
   A provider that gives no answer, or another one, is a failure too.

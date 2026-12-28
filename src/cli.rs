@@ -599,25 +599,36 @@ pub fn store_needs_credentials(url: &str) -> bool {
 /// What a part of `nauth check` that did not fail found: whether that is a warning, and the text for [`check_text`].
 type Found = Result<(Mark, String), CliError>;
 
-/// The store part of `nauth check`: writes to the store to test that it enforces conditional writes, which also
-/// tests the credentials. A store that needs credentials and has no `NAUTH_STORE_*` variable is not tried: that
-/// is a warning, not an error.
+/// How long `nauth check` waits for the store. Without credentials `object_store` tries a cloud's metadata server for
+/// three minutes.
+const CHECK_STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The store part of `nauth check`: writes to the store as `serve` does at start, to test that it enforces
+/// conditional writes, which also tests the credentials. They need not be `NAUTH_STORE_*` variables: a cloud store
+/// can use those of the machine, such as an attached service account.
 async fn check_store(config: &Config) -> Found {
     let url = &config.store_url;
     let cloud = store_needs_credentials(url);
-    if cloud && config.store_options.is_empty() {
-        Ok((Mark::Warned, format!("{url}\nnot checked: no object store credentials, set NAUTH_STORE_* variables")))
-    } else {
-        let o = ops(config)?;
-        o.store.probe().await.map_err(|e| {
-            if cloud {
-                other(format!("{url} cannot be used with the NAUTH_STORE_* credentials given: {e}"))
-            } else {
-                other(e)
-            }
-        })?;
-        let with = if cloud { "credentials accepted, " } else { "" };
-        Ok((Mark::Passed, format!("{url}\n{with}conditional writes enforced")))
+    let o = ops(config)?;
+    let probed = tokio::time::timeout(CHECK_STORE_TIMEOUT, o.store.probe()).await;
+    let failed = match probed {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(_) => Some(format!("no answer within {CHECK_STORE_TIMEOUT:?}")),
+    };
+    match failed {
+        None => {
+            let with = if cloud { "credentials accepted, " } else { "" };
+            Ok((Mark::Passed, format!("{url}\n{with}conditional writes enforced")))
+        }
+        Some(e) if cloud && config.store_options.is_empty() => {
+            let login =
+                if url.starts_with("gs:") { "; to use yours, run gcloud auth application-default login" } else { "" };
+            Err(other(format!(
+                "{url}\nno NAUTH_STORE_* variable is set, so nauth used the credentials of this machine{login}\n{e}"
+            )))
+        }
+        Some(e) => Err(other(format!("{url}\n{e}"))),
     }
 }
 
