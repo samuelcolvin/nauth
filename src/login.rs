@@ -5,6 +5,7 @@
 //! decides whether they may sign in: an existing active user may, and a new person only as `signup.mode` allows.
 //! A sign-in that succeeds creates a session key and sets it as the `__Host-nauth` cookie.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,9 +20,10 @@ use crate::config::{Config, Provider, ReadOrgs, SignupMode};
 use crate::crypto::{Purpose, pkce_challenge, random_token};
 use crate::endpoints::Shared;
 use crate::keys::{Key, Kind};
-use crate::model::{Cred, User, now, secs};
+use crate::model::{Cred, ProviderLink, User, now, secs};
 use crate::ops::{NewUser, OpError, Ops};
 use crate::outbound::Http;
+use crate::store::Version;
 
 pub const SIGNIN_COOKIE: &str = "__Host-nauth-signin";
 const SIGNIN_TTL: i64 = 600;
@@ -184,54 +186,35 @@ pub fn passes(config: &Config, method: Method, email: &str, v: &Verified) -> boo
     }
 }
 
-/// Decides whether a verified person may sign in, creating them when the sign-up mode allows.
+/// A person who may sign in.
+#[derive(Debug)]
+pub struct Admitted {
+    pub user: User,
+    /// Whether the user's record has the provider's tokens. When it has none, the caller has to get some before it
+    /// makes a session: Google gave no refresh token, and nauth holds none that Google accepts.
+    pub linked: bool,
+}
+
+/// Decides whether a verified person may sign in, creating them when the sign-up mode allows, and records the
+/// sign-in in their link to the provider: its tokens, and that it confirmed the person now.
 ///
 /// Refuses an email the provider has not verified, an inactive user, and a new person that `signup.mode` does not
 /// admit: `invite` admits none, `organizations` a Google Workspace account in `signup.domains` or a GitHub member of
-/// an organisation in `signup.github_orgs`, and `open` anyone.
-/// A user that an earlier sign-in created must pass the same rule again, or is refused; one an admin added is not
-/// asked. An existing user's missing name and picture are filled in from the provider, and their GitHub
-/// organisations are replaced by the ones this sign-in read, also when the sign-in is then refused.
-pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> Result<User, Refused> {
+/// an organisation in `signup.github_orgs`, and `open` anyone. An existing user goes through `readmit`.
+pub async fn admit(
+    ops: &Ops,
+    config: &Config,
+    method: Method,
+    v: &Verified,
+    tokens: Option<&ProviderTokens>,
+) -> Result<Admitted, Refused> {
     if !v.email_verified {
         return Err(Refused::Unverified(method.name()));
     }
     let email = crate::ops::normalise_email(&v.email)?;
     let passes = passes(config, method, &email, v);
-    if let Some(user) = ops.user_by_email(&email).await? {
-        if !user.active {
-            return Err(Refused::Inactive);
-        }
-        let stale = (user.name.is_none() && v.name.is_some())
-            || (user.picture.is_none() && v.picture.is_some())
-            || (v.github_orgs.is_some() && user.github_orgs != v.github_orgs);
-        let user = if stale {
-            // fill in what the user record lacks; never overwrite what an admin set
-            let v = v.clone();
-            let filled = ops
-                .update_user(&user.id, move |u| {
-                    u.name = u.name.take().or(v.name);
-                    u.given_name = u.given_name.take().or(v.given_name);
-                    u.family_name = u.family_name.take().or(v.family_name);
-                    u.picture = u.picture.take().or(v.picture);
-                    // the provider is the only source of these, so the newest reading replaces the last
-                    u.github_orgs = v.github_orgs.or(u.github_orgs.take());
-                    Ok(())
-                })
-                .await;
-            match filled {
-                // `update_user` read the record from the store, and the user may have been deactivated since
-                // this instance cached them
-                Ok(current) if !current.active => return Err(Refused::Inactive),
-                Ok(current) => current,
-                Err(_) => user,
-            }
-        } else {
-            user
-        };
-        // The rule that let a sign-in create this user must hold at every later sign-in, so that leaving the
-        // organisation or the domain ends their access. A user an admin added needs no rule.
-        return if user.signed_up && !passes { Err(Refused::NotInvited(email)) } else { Ok(user) };
+    if let Some(read) = ops.user_by_email_versioned(&email).await? {
+        return readmit(ops, method, v, passes, tokens, read).await;
     }
     if !passes {
         return Err(Refused::NotInvited(email));
@@ -246,12 +229,79 @@ pub async fn admit(ops: &Ops, config: &Config, method: Method, v: &Verified) -> 
         signed_up: true,
         active: true,
     };
-    match ops.create_user(new).await {
-        Ok(u) => Ok(u),
+    let links = |id: &str| match tokens {
+        Some(t) => {
+            let link = ProviderLink { sealed: t.seal(&ops.secrets, id, method)?, checked: now(), ..Default::default() };
+            Ok(BTreeMap::from([(method.slug().to_string(), link)]))
+        }
+        None => Ok(BTreeMap::new()),
+    };
+    match ops.create_user_linked(new, links).await {
+        Ok(user) => Ok(Admitted { user, linked: tokens.is_some() }),
         // Two first sign-ins at once: the other one created the user. Or the user was added elsewhere while this
         // instance still remembered the address as unknown, and that user may be inactive.
-        Err(OpError::Conflict(_)) => ops.user_by_email(&email).await?.filter(|u| u.active).ok_or(Refused::Inactive),
+        Err(OpError::Conflict(_)) => {
+            let read = ops.user_by_email_versioned(&email).await?.ok_or(Refused::Inactive)?;
+            readmit(ops, method, v, passes, tokens, read).await
+        }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// [`admit`] for a user who has a record, `read` from the store or the cache.
+///
+/// A user that an earlier sign-in created must pass the rule again (`passes`), so that leaving the organisation or
+/// the domain ends their access; one an admin added is not asked. A missing name and picture are filled in from the
+/// provider, and the GitHub organisations are replaced by the ones this sign-in read, also when it is then refused.
+async fn readmit(
+    ops: &Ops,
+    method: Method,
+    v: &Verified,
+    passes: bool,
+    tokens: Option<&ProviderTokens>,
+    read: (User, Version),
+) -> Result<Admitted, Refused> {
+    if !read.0.active {
+        return Err(Refused::Inactive);
+    }
+    let email = read.0.email.clone();
+    let sealed = tokens.map(|t| t.seal(&ops.secrets, &read.0.id, method)).transpose()?;
+    let at = now();
+    let admitted = |u: &User| passes || !u.signed_up;
+    // with no new tokens, the ones of a link that the provider has not refused stay
+    let linked =
+        |u: &User| sealed.is_some() || u.providers.get(method.slug()).is_some_and(|link: &ProviderLink| !link.refused);
+    // it runs again on the current record when that is not the one in `read`, so it checks what it is given
+    let change = |u: &mut User| {
+        // fill in what the user record lacks; never overwrite what an admin set
+        u.name = u.name.take().or_else(|| v.name.clone());
+        u.given_name = u.given_name.take().or_else(|| v.given_name.clone());
+        u.family_name = u.family_name.take().or_else(|| v.family_name.clone());
+        u.picture = u.picture.take().or_else(|| v.picture.clone());
+        // the provider is the only source of these, so the newest reading replaces the last
+        u.github_orgs = v.github_orgs.clone().or_else(|| u.github_orgs.take());
+        if u.active && u.email == email && admitted(u) && linked(u) {
+            let link = u.providers.entry(method.slug().to_string()).or_default();
+            if let Some(sealed) = &sealed {
+                link.sealed.clone_from(sealed);
+                link.refused = false;
+                link.rotating = None;
+            }
+            link.checked = at;
+        }
+    };
+    let mut changed = read.0.clone();
+    change(&mut changed);
+    let user = if changed == read.0 { changed } else { ops.update_user_from(read, change).await? };
+    if !user.active {
+        // deactivated since this instance cached them
+        Err(Refused::Inactive)
+    } else if user.email != email {
+        Err(OpError::Conflict("the user's address changed; try again".into()).into())
+    } else if !admitted(&user) {
+        Err(Refused::NotInvited(email))
+    } else {
+        Ok(Admitted { linked: linked(&user), user })
     }
 }
 
@@ -588,8 +638,16 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
             return bad("The provider's answer could not be verified. Please try again.");
         }
     };
-    let user = match admit(&s.auth.ops, &s.config, method, &v).await {
-        Ok(u) => u,
+    let tokens = tokens.ok().and_then(|t| ProviderTokens::from_response(method, &t));
+    let user = match admit(&s.auth.ops, &s.config, method, &v, tokens.as_ref()).await {
+        // No session without the provider's tokens: a user with none kept is never asked about again.
+        Ok(Admitted { user, linked: true }) => user,
+        // Google gives a refresh token at the first consent only, and nauth holds none that it accepts
+        Ok(_) if !st.consent => return start(s, method, Some(&st.next), true),
+        Ok(_) => {
+            tracing::warn!(provider = method.slug(), "the provider gave no refresh token after consent");
+            return bad("The provider did not give what nauth needs to keep you signed in. Please try again.");
+        }
         Err(Refused::Op(e)) => {
             tracing::error!(error = %e, "sign-in failed");
             return s.pages.error(
@@ -607,25 +665,6 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
             } else {
                 s.pages.error(StatusCode::FORBIDDEN, "Not allowed", &e.to_string())
             };
-        }
-    };
-    // No session without the provider's tokens: a user with none kept is never asked about again.
-    let kept = tokens.ok().and_then(|t| ProviderTokens::from_response(method, &t));
-    let user = match keep_link(&s.auth.ops, method, &user, kept).await {
-        Ok(Some(user)) => user,
-        // Google gives a refresh token at the first consent only, and nauth holds none that it accepts
-        Ok(None) if !st.consent => return start(s, method, Some(&st.next), true),
-        Ok(None) => {
-            tracing::warn!(provider = method.slug(), "the provider gave no refresh token after consent");
-            return bad("The provider did not give what nauth needs to keep you signed in. Please try again.");
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "keeping the provider's tokens failed");
-            return s.pages.error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Sign-in failed",
-                "Something went wrong. Please try again.",
-            );
         }
     };
     let session = match s
@@ -979,35 +1018,6 @@ fn any_of(names: &[String]) -> String {
     }
 }
 
-/// Records a sign-in in the user's link to the provider: the tokens it gave, and that it confirmed the person now.
-///
-/// With no `tokens` (Google gave no refresh token), the link's tokens stay, and the result is `None` when the user
-/// has no link, or one that Google has refused, so the caller has to get a refresh token.
-async fn keep_link(
-    ops: &Ops,
-    method: Method,
-    user: &User,
-    tokens: Option<ProviderTokens>,
-) -> Result<Option<User>, OpError> {
-    let sealed = match tokens {
-        Some(t) => Some(t.seal(&ops.secrets, &user.id, method)?),
-        None if user.providers.get(method.slug()).is_some_and(|link| !link.refused) => None,
-        None => return Ok(None),
-    };
-    let at = now();
-    ops.update_user_retrying(&user.id, move |u| {
-        let link = u.providers.entry(method.slug().to_string()).or_default();
-        if let Some(sealed) = &sealed {
-            link.sealed.clone_from(sealed);
-            link.refused = false;
-            link.rotating = None;
-        }
-        link.checked = at;
-    })
-    .await
-    .map(Some)
-}
-
 /// Whether asking with these tokens starts by using the refresh token: GitHub's access token has expired, or
 /// does within a minute. GitHub accepts a refresh token once, so only one instance may do this.
 pub fn access_expired(tokens: &ProviderTokens) -> bool {
@@ -1071,13 +1081,13 @@ pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Bod
     }
     if let Some(k) = crate::headers::session_cookie(&headers).and_then(|k| Key::parse(&k))
         && k.kind == Kind::Session
-        && let Some(id) = s.auth.check(&k.reveal(), crate::auth::Source::Cookie, "/", &http::Method::GET).await
     {
-        // only the holder of the session can end it: checked above
-        if let Err(e) = s.auth.ops.revoke(Kind::Session, &k.id).await {
-            tracing::error!(error = %e, "ending a session failed");
+        // only the holder of the session can end it: `revoke_presented` checks the secret
+        match s.auth.ops.revoke_presented(&k).await {
+            Ok(Some(cred)) => tracing::info!(user = cred.user_id, "signed out"),
+            Ok(None) => {}
+            Err(e) => tracing::error!(error = %e, "ending a session failed"),
         }
-        tracing::info!(user = %id.sub(), "signed out");
     }
     let mut r = redirect(&format!("{}?{SIGNED_OUT}", s.config.paths.login));
     // 303, so that the browser follows the POST with a GET

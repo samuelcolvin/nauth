@@ -142,9 +142,11 @@ pub struct Store {
     inner: Arc<dyn ObjectStore>,
     /// the local directory store has no update-if-unchanged
     local: bool,
-    found: Cache<Bytes>,
+    found: Cache<(Bytes, Version)>,
     missing: Cache<()>,
     cache: bool,
+    /// how many writes and deletes have finished, for [`Store::wrote`]
+    writes: Arc<std::sync::Mutex<u64>>,
     /// requests that read the object store (GET and LIST), for tests and diagnostics
     reads: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -227,14 +229,30 @@ impl Store {
             found: Cache::new(cache_ttl, CACHE_ENTRIES),
             missing: Cache::new(MISSING_TTL, CACHE_ENTRIES),
             cache,
+            writes: Arc::default(),
             reads: Arc::default(),
         }
     }
 
-    /// Removes `path` from both caches. Called after every write and delete.
-    fn forget(&self, path: &str) {
-        self.found.remove(path);
+    /// How many writes and deletes have finished. Read before a write begins, for [`Store::wrote`].
+    fn finished(&self) -> u64 {
+        *self.writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Called after every write and delete of `path`: the cache then holds `record`, or nothing for the path.
+    ///
+    /// The record is not kept when another write finished since this one began, at `began` finished writes. The
+    /// other may have been to the same path and later, such as one that made the user inactive.
+    fn wrote(&self, path: &str, began: u64, record: Option<(Bytes, Version)>) {
+        // held to the end, so that the caches change in the order the writes are counted
+        let mut finished = self.writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let alone = *finished == began;
+        *finished += 1;
         self.missing.remove(path);
+        match record.filter(|_| alone && self.cache) {
+            Some(record) => self.found.insert(path, record),
+            None => self.found.remove(path),
+        }
     }
 
     /// How many requests have read the object store (GET and LIST) through this store and its clones.
@@ -268,19 +286,25 @@ impl Store {
     /// Reads a record, through the cache. The record may be up to `cache_ttl` old, and a path found missing is
     /// reported missing for the next 5 seconds.
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>, StoreError> {
+        Ok(self.get_versioned(path).await?.map(|(value, _)| value))
+    }
+
+    /// [`Store::get`], with the version to update against. An update of a record that has changed since it was cached
+    /// fails with [`StoreError::Precondition`], except on a local directory ([`Store::checks_versions`]).
+    pub async fn get_versioned<T: DeserializeOwned>(&self, path: &str) -> Result<Option<(T, Version)>, StoreError> {
         if self.cache
-            && let Some(b) = self.found.get(path)
+            && let Some((b, v)) = self.found.get(path)
         {
-            Self::decode(path, &b).map(Some)
+            Ok(Some((Self::decode(path, &b)?, v)))
         } else if self.cache && self.missing.get(path).is_some() {
             Ok(None)
         } else {
             match self.fetch(path).await? {
-                Some((b, _)) => {
+                Some((b, v)) => {
                     if self.cache {
-                        self.found.insert(path, b.clone());
+                        self.found.insert(path, (b.clone(), v.clone()));
                     }
-                    Self::decode(path, &b).map(Some)
+                    Ok(Some((Self::decode(path, &b)?, v)))
                 }
                 None => {
                     if self.cache {
@@ -292,6 +316,11 @@ impl Store {
         }
     }
 
+    /// Whether [`Store::update`] refuses a record that has changed since it was read. A local directory cannot.
+    pub fn checks_versions(&self) -> bool {
+        !self.local
+    }
+
     /// Reads a record from the store itself, with the version to update against.
     pub async fn get_fresh<T: DeserializeOwned>(&self, path: &str) -> Result<Option<(T, Version)>, StoreError> {
         match self.fetch(path).await? {
@@ -301,16 +330,21 @@ impl Store {
     }
 
     /// Serialises a record as JSON.
-    fn encode<T: Serialize>(value: &T) -> PutPayload {
+    fn encode<T: Serialize>(value: &T) -> Bytes {
         // serialising these plain structs cannot fail
-        PutPayload::from(serde_json::to_vec(value).unwrap_or_default())
+        Bytes::from(serde_json::to_vec(value).unwrap_or_default())
     }
 
-    /// Writes `payload` under the condition `mode`, and removes `path` from the caches whether or not the write
-    /// succeeded.
-    async fn put_mode(&self, path: &str, payload: PutPayload, mode: PutMode) -> Result<(), StoreError> {
+    /// Writes `bytes` under the condition `mode`. The cache then holds them, or nothing for `path` when the write
+    /// failed, `bytes` is an empty marker, or the store gave no version to update against.
+    async fn put_mode(&self, path: &str, bytes: Bytes, mode: PutMode) -> Result<(), StoreError> {
+        let began = self.finished();
+        let payload = PutPayload::from(bytes.clone());
         let r = self.inner.put_opts(&Path::from(path), payload, PutOptions::from(mode)).await;
-        self.forget(path);
+        // mutants-equivalent: `&& with ||` also caches markers, which nothing reads
+        let version = r.as_ref().ok().filter(|r| !bytes.is_empty() && (r.e_tag.is_some() || r.version.is_some()));
+        let version = version.map(|r| Version(UpdateVersion { e_tag: r.e_tag.clone(), version: r.version.clone() }));
+        self.wrote(path, began, version.map(|v| (bytes, v)));
         r.map(|_| ()).map_err(map)
     }
 
@@ -321,7 +355,7 @@ impl Store {
 
     /// An empty object, created only if absent.
     pub async fn create_marker(&self, path: &str) -> Result<(), StoreError> {
-        self.put_mode(path, PutPayload::default(), PutMode::Create).await
+        self.put_mode(path, Bytes::new(), PutMode::Create).await
     }
 
     /// Writes a record unconditionally.
@@ -338,12 +372,23 @@ impl Store {
 
     /// Deletes the object at `path`. Deleting a path that holds nothing is not an error.
     pub async fn delete(&self, path: &str) -> Result<(), StoreError> {
+        let began = self.finished();
         let r = self.inner.delete(&Path::from(path)).await;
-        self.forget(path);
+        self.wrote(path, began, None);
         match r {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(map(e)),
         }
+    }
+
+    /// Deletes a record that [`Store::consume`] may have claimed, then the marker that a claim makes on a local
+    /// directory. No other store has the marker.
+    pub async fn delete_consumed(&self, path: &str) -> Result<(), StoreError> {
+        self.delete(path).await?;
+        if self.local {
+            let _ = self.delete(&format!("{path}.used")).await;
+        }
+        Ok(())
     }
 
     /// Every path under `prefix`, relative to the store.
@@ -452,8 +497,8 @@ impl Store {
                 return Ok(());
             }
             let Some((_, v1)) = self.fetch(path).await? else { return Err(unsafe_store("the probe vanished")) };
-            self.put_mode(path, PutPayload::from_static(b"1"), PutMode::Update(v1.0.clone())).await?;
-            match self.put_mode(path, PutPayload::from_static(b"2"), PutMode::Update(v1.0)).await {
+            self.put_mode(path, Bytes::from_static(b"1"), PutMode::Update(v1.0.clone())).await?;
+            match self.put_mode(path, Bytes::from_static(b"2"), PutMode::Update(v1.0)).await {
                 Err(StoreError::Precondition) => Ok(()),
                 Ok(()) => Err(unsafe_store("an update with a stale version succeeded")),
                 Err(e) => Err(e),
@@ -492,6 +537,28 @@ mod tests {
         let long = Duration::from_secs(90);
         let (a, b) = tokio::join!(s.probe_within(long), s.probe_within(long));
         a.and(b).unwrap();
+    }
+
+    /// A write is kept in the cache unless another finished while it was under way: that one may be the later of two
+    /// to one path, and the cache must not go back to the earlier.
+    #[test]
+    fn only_a_write_with_no_other_beside_it_is_cached() {
+        let s = Store::memory();
+        let version = || Version(UpdateVersion { e_tag: Some("1".into()), version: None });
+        let record = |text: &'static str| Some((Bytes::from_static(text.as_bytes()), version()));
+        let cached = || s.found.get("a").map(|(bytes, _)| bytes);
+        let first = s.finished();
+        s.wrote("a", first, record("one"));
+        assert_eq!(cached().as_deref(), Some(&b"one"[..]));
+        // both begin, the later to reach the store finishes first
+        let (early, late) = (s.finished(), s.finished());
+        s.wrote("a", late, record("late"));
+        s.wrote("a", early, record("early"));
+        assert_eq!(cached(), None);
+        let (write, delete) = (s.finished(), s.finished());
+        s.wrote("a", delete, None);
+        s.wrote("a", write, record("deleted"));
+        assert_eq!(cached(), None);
     }
 
     #[tokio::test]

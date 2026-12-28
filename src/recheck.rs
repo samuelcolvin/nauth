@@ -17,6 +17,7 @@ use crate::config::Config;
 use crate::login::{Failure, Login, Method, ProviderTokens, Verified};
 use crate::model::{ProviderLink, User, now, secs};
 use crate::ops::{OpError, Ops};
+use crate::store::Version;
 
 /// How long one step of asking a provider may take before the answer counts as none.
 const ASK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -206,8 +207,8 @@ impl Rechecker {
     async fn ask_all(&self, ops: &Ops, user_id: &str) -> Result<User, Inactive> {
         let (recheck, limit) = self.spans();
         // the record as the store has it: another request or instance may have asked while this one waited
-        let user = match ops.store.get_fresh::<User>(&User::path(user_id)).await {
-            Ok(Some((user, _))) => user,
+        let (user, version) = match ops.store.get_fresh::<User>(&User::path(user_id)).await {
+            Ok(Some(read)) => read,
             Ok(None) => return Err(Inactive::Ended),
             Err(e) => {
                 tracing::error!(error = %e, "reading a user failed");
@@ -244,7 +245,7 @@ impl Rechecker {
                 break;
             }
         }
-        let user = match apply(ops, &user.id, changes).await {
+        let user = match apply(ops, (user.clone(), version), changes).await {
             Ok(user) => user,
             Err(e) => {
                 // nothing was written, so the next request asks again
@@ -355,13 +356,14 @@ async fn keep_tokens(
     Ok(sealed)
 }
 
-/// Writes what the providers said to a user's record, and returns the record as written.
+/// Writes what the providers said to a user's record, which was `read` before they were asked, and returns the record
+/// as written.
 ///
 /// Nothing is written to a link whose tokens are no longer the ones that were used: another instance has
 /// replaced them, and what the provider said about the old ones says nothing about the new.
-async fn apply(ops: &Ops, user_id: &str, changes: Vec<Change>) -> Result<User, OpError> {
+async fn apply(ops: &Ops, read: (User, Version), changes: Vec<Change>) -> Result<User, OpError> {
     let at = now();
-    ops.update_user_retrying(user_id, move |u| {
+    ops.update_user_from(read, move |u| {
         for change in &changes {
             let Some(link) = u.providers.get_mut(change.slug) else { continue };
             if link.sealed != change.read {

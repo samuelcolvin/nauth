@@ -3,6 +3,7 @@
 //!
 //! The CLI and the HTTP admin API both call these, so neither can do anything the other cannot.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,9 +12,10 @@ use serde::Serialize;
 use crate::crypto::{CryptoError, Secrets};
 use crate::keys::{Key, Kind};
 use crate::model::{
-    CLIENT_KIND, Client, ClientKind, Cred, EmailIndex, SigningKey, User, index_path, index_prefix, now, secs,
+    CLIENT_KIND, Client, ClientKind, Cred, EmailIndex, ProviderLink, SigningKey, User, index_path, index_prefix, now,
+    secs,
 };
-use crate::store::{Store, StoreError};
+use crate::store::{Store, StoreError, Version};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpError {
@@ -143,12 +145,22 @@ impl Ops {
 
     /// The user with that email, found through the email index. `None` if there is none, or the address is not valid.
     pub async fn user_by_email(&self, email: &str) -> Result<Option<User>, OpError> {
+        Ok(self.user_by_email_versioned(email).await?.map(|(user, _)| user))
+    }
+
+    /// [`Ops::user_by_email`], with the version of the record, for [`Ops::update_user_from`].
+    pub async fn user_by_email_versioned(&self, email: &str) -> Result<Option<(User, Version)>, OpError> {
         let Ok(email) = normalise_email(email) else { return Ok(None) };
         let Some(ix) = self.store.get::<EmailIndex>(&EmailIndex::path(&crate::crypto::email_index(&email))).await?
         else {
             return Ok(None);
         };
-        Ok(self.user(&ix.user_id).await?.filter(|u| u.email == email))
+        // an entry that was released names no user
+        if uuid::Uuid::parse_str(&ix.user_id).is_ok() {
+            Ok(self.store.get_versioned::<User>(&User::path(&ix.user_id)).await?.filter(|(u, _)| u.email == email))
+        } else {
+            Ok(None)
+        }
     }
 
     /// A user by id or email.
@@ -162,11 +174,22 @@ impl Ops {
     /// The user record is written before the email index entry. So an entry always names a record that exists,
     /// unless a deletion stopped half way, and only such an entry is taken over.
     pub async fn create_user(&self, new: NewUser) -> Result<User, OpError> {
+        self.create_user_linked(new, |_| Ok(BTreeMap::new())).await
+    }
+
+    /// [`Ops::create_user`], with the sign-in providers that `links` gives for the new user's id. The provider's
+    /// tokens are encrypted for that id.
+    pub async fn create_user_linked<F>(&self, new: NewUser, links: F) -> Result<User, OpError>
+    where
+        F: FnOnce(&str) -> Result<BTreeMap<String, ProviderLink>, OpError>,
+    {
         let email = normalise_email(&new.email)?;
         let ix_path = EmailIndex::path(&crate::crypto::email_index(&email));
         let t = now();
+        let id = uuid::Uuid::now_v7().to_string();
         let user = User {
-            id: uuid::Uuid::now_v7().to_string(),
+            providers: links(&id)?,
+            id,
             email,
             name: new.name,
             given_name: new.given_name,
@@ -174,7 +197,6 @@ impl Ops {
             picture: new.picture,
             github_orgs: new.github_orgs,
             signed_up: new.signed_up,
-            providers: std::collections::BTreeMap::new(),
             active: new.active,
             created: t,
             updated: t,
@@ -318,10 +340,18 @@ impl Ops {
     where
         F: FnOnce(&mut User) -> Result<(), OpError>,
     {
-        let path = User::path(id);
-        let Some((mut user, version)) = self.store.get_fresh::<User>(&path).await? else {
-            return Err(OpError::NotFound(format!("user {id}")));
-        };
+        match self.store.get_fresh::<User>(&User::path(id)).await? {
+            Some(read) => self.write_user(read, change).await,
+            None => Err(OpError::NotFound(format!("user {id}"))),
+        }
+    }
+
+    /// What [`Ops::update_user`] does with the record once it is read.
+    async fn write_user<F>(&self, (mut user, version): (User, Version), change: F) -> Result<User, OpError>
+    where
+        F: FnOnce(&mut User) -> Result<(), OpError>,
+    {
+        let path = User::path(&user.id);
         let before = user.clone();
         change(&mut user)?;
         user.id = before.id.clone();
@@ -384,6 +414,27 @@ impl Ops {
         Err(last)
     }
 
+    /// [`Ops::update_user_retrying`] for a record that is already read, which may be from the cache: it is read again
+    /// only when it has changed since. A local directory cannot tell, so there it is always read again, and a user
+    /// made inactive in between stays inactive.
+    pub async fn update_user_from<F>(&self, read: (User, Version), change: F) -> Result<User, OpError>
+    where
+        F: Fn(&mut User) + Send + Sync,
+    {
+        let id = read.0.id.clone();
+        if self.store.checks_versions() {
+            let written = self.write_user(read, |u| {
+                change(u);
+                Ok(())
+            });
+            match written.await {
+                Err(OpError::Conflict(_)) => {}
+                other => return other,
+            }
+        }
+        self.update_user_retrying(&id, change).await
+    }
+
     /// Deletes a user: revokes every key they hold, then deletes the record and the email index entry.
     pub async fn delete_user(&self, id: &str) -> Result<(), OpError> {
         let Some(user) = self.user(id).await? else { return Err(OpError::NotFound(format!("user {id}"))) };
@@ -428,12 +479,34 @@ impl Ops {
         }
         let path = crate::keys::record_path(kind, id);
         let Some((cred, _)) = self.store.get_fresh::<Cred>(&path).await? else { return Ok(false) };
-        self.store.delete(&path).await?;
-        let _ = self.store.delete(&format!("{path}.used")).await;
+        self.delete_key(kind, id, &cred).await?;
+        Ok(true)
+    }
+
+    /// Revokes a key that its holder presents, and returns its record. `None` if nauth did not issue the key, its
+    /// secret is wrong, or its record is gone. The user is not looked at, so a person whom nauth refuses at the
+    /// moment can still end their session.
+    pub async fn revoke_presented(&self, key: &Key) -> Result<Option<Cred>, OpError> {
+        let kind = key.kind.as_str();
+        if !self.secrets.id_issued(kind, &key.id) {
+            return Ok(None);
+        }
+        match self.store.get::<Cred>(&key.path()).await? {
+            Some(cred) if cred.kind == kind && self.secrets.verify_secret(kind, &key.id, &key.secret, &cred.hash) => {
+                self.delete_key(key.kind, &key.id, &cred).await?;
+                Ok(Some(cred))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Deletes a key's record, then its index markers.
+    async fn delete_key(&self, kind: Kind, id: &str, cred: &Cred) -> Result<(), OpError> {
+        self.store.delete_consumed(&crate::keys::record_path(kind, id)).await?;
         for o in cred.user_id.iter().chain(cred.client_id.iter()).chain(cred.family.iter()) {
             self.store.delete(&index_path(o, kind, id)).await?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// The keys held by a user or client, optionally of one kind.

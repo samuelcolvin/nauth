@@ -1154,7 +1154,7 @@ async fn sign_in_fills_in_only_what_is_missing() {
 /// mode changes who of them may sign in. A user an admin added is never asked.
 #[tokio::test]
 async fn signed_up_user_must_pass_the_current_rule() {
-    use nauth::login::{Method, Refused, Verified, admit};
+    use nauth::login::{Method, Refused, Verified};
     let config = |signup: &str| {
         let text = format!("[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n{signup}");
         let env = nauth::config::Env::from_map(BTreeMap::from([("NAUTH_GOOGLE_CLIENT_SECRET".into(), "s".into())]));
@@ -1200,7 +1200,7 @@ async fn signed_up_user_must_pass_the_current_rule() {
 /// Google sign-in, which reads none. A sign-in that reads other organisations replaces the list.
 #[tokio::test]
 async fn unchanged_organisations_are_not_written_again() {
-    use nauth::login::{Method, Verified, admit};
+    use nauth::login::{Method, Verified};
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n[signup]\nmode = \"open\"\n";
     let env = nauth::config::Env::from_map(BTreeMap::new());
     let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
@@ -1216,17 +1216,22 @@ async fn unchanged_organisations_are_not_written_again() {
     admit(&ops, &config, Method::Github, &same).await.unwrap();
     // once more, so that the cache holds the user and the index entry
     admit(&ops, &config, Method::Github, &same).await.unwrap();
-    // `update_user` reads the record from the store, so no read means no write
-    let reads = ops.store.reads();
+    // each write gives the record another version
+    let path = nauth::model::User::path(&ops.user_by_email("ada@example.com").await.unwrap().unwrap().id);
+    let version = async || {
+        let (_, version) = ops.store.get_fresh::<nauth::model::User>(&path).await.unwrap().unwrap();
+        format!("{version:?}")
+    };
+    let unchanged = version().await;
     let user = admit(&ops, &config, Method::Github, &same).await.unwrap();
     assert_eq!(user.github_orgs, Some(vec!["pydantic".to_string()]));
     let user = admit(&ops, &config, Method::Google, &with(None)).await.unwrap();
     assert_eq!(user.github_orgs, Some(vec!["pydantic".to_string()]));
-    assert_eq!(ops.store.reads(), reads);
+    assert_eq!(version().await, unchanged);
 
     let user = admit(&ops, &config, Method::Github, &with(Some(&["zed"]))).await.unwrap();
     assert_eq!(user.github_orgs, Some(vec!["zed".to_string()]));
-    assert!(ops.store.reads() > reads);
+    assert_ne!(version().await, unchanged);
     let user = admit(&ops, &config, Method::Github, &with(Some(&[]))).await.unwrap();
     assert_eq!(user.github_orgs, Some(vec![]));
 }
@@ -1235,7 +1240,7 @@ async fn unchanged_organisations_are_not_written_again() {
 /// only when creating them is refused, and an inactive one must still be refused there.
 #[tokio::test]
 async fn user_found_after_a_refused_creation_must_be_active() {
-    use nauth::login::{Method, Refused, Verified, admit};
+    use nauth::login::{Method, Refused, Verified};
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n[signup]\nmode = \"open\"\n";
     let env = nauth::config::Env::from_map(BTreeMap::new());
     let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
@@ -1264,7 +1269,7 @@ async fn user_found_after_a_refused_creation_must_be_active() {
 /// when their name is filled in, which reads the record from the store, and must be refused there.
 #[tokio::test]
 async fn user_deactivated_while_cached_is_refused_when_their_name_is_filled_in() {
-    use nauth::login::{Method, Refused, Verified, admit};
+    use nauth::login::{Method, Refused, Verified};
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n";
     let env = nauth::config::Env::from_map(BTreeMap::new());
     let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
@@ -1307,7 +1312,7 @@ async fn user_deactivated_while_cached_is_refused_when_their_name_is_filled_in()
 /// A sign-in with nothing to fill in does not write the user record, so `updated` stays the time of the last change.
 #[tokio::test]
 async fn sign_in_with_nothing_to_fill_in_does_not_write_the_user() {
-    use nauth::login::{Method, Verified, admit};
+    use nauth::login::{Method, Verified};
     use nauth::model::User;
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n";
     let env = nauth::config::Env::from_map(BTreeMap::new());
@@ -1341,6 +1346,119 @@ async fn sign_in_with_nothing_to_fill_in_does_not_write_the_user() {
 /// `config` is further TOML, and `github` further lines of `[login.github]`.
 async fn site_rechecking(idp: &Idp, config: &str, github: &str) -> Nauth {
     site_full(idp, &format!("[lifetimes]\nrecheck = \"1s\"\nrecheck_limit = \"3s\"\n{config}"), "", github).await
+}
+
+/// What a sign-in with no provider tokens does with the person: [`nauth::login::admit`] without the link.
+async fn admit(
+    ops: &nauth::ops::Ops,
+    config: &nauth::config::Config,
+    method: nauth::login::Method,
+    v: &nauth::login::Verified,
+) -> Result<nauth::model::User, nauth::login::Refused> {
+    nauth::login::admit(ops, config, method, v, None).await.map(|admitted| {
+        assert!(!admitted.linked);
+        admitted.user
+    })
+}
+
+/// How often a sign-in, the requests after it and a sign-out read the store: once, for the address of a new person,
+/// and not at all while the cache has what they need.
+#[tokio::test]
+async fn signing_in_and_out_reads_the_store_as_little_as_possible() {
+    use nauth::keys::Kind;
+    use nauth::login::{Method, ProviderTokens, Verified};
+    use nauth::model::{Cred, User};
+    let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n[signup]\nmode = \"open\"\n";
+    let env = nauth::config::Env::from_map(BTreeMap::new());
+    let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
+    let store = nauth::store::Store::memory();
+    let ops = nauth::ops::Ops::new(store.clone(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+    let v = Verified { email: "ada@example.com".into(), email_verified: true, ..Verified::default() };
+    let tokens = |access: &str| ProviderTokens { access: Some(access.into()), ..ProviderTokens::default() };
+    for (access, reads) in [("first", 1), ("second", 0)] {
+        let before = store.reads();
+        let admitted = nauth::login::admit(&ops, &config, Method::Github, &v, Some(&tokens(access))).await.unwrap();
+        assert!(admitted.linked);
+        let user = admitted.user;
+        let kept = ProviderTokens::open(&ops.secrets, &user.id, Method::Github, &user.providers["github"].sealed);
+        assert_eq!(kept.unwrap().access.as_deref(), Some(access));
+        let cred = Cred { user_id: Some(user.id.clone()), ..Cred::default() };
+        let key = ops.issue(Kind::Session, cred, None).await.unwrap();
+        // the first request finds what the sign-in wrote
+        assert!(store.get::<Cred>(&key.path()).await.unwrap().is_some());
+        assert_eq!(store.get::<User>(&User::path(&user.id)).await.unwrap(), Some(user.clone()));
+        assert!(ops.revoke_presented(&key).await.unwrap().is_some());
+        assert_eq!(store.reads() - before, reads, "{access}");
+        assert_eq!(store.get_fresh::<User>(&User::path(&user.id)).await.unwrap().unwrap().0, user);
+        assert_eq!(store.list("cred").await.unwrap().len() + store.list("index").await.unwrap().len(), 0);
+    }
+}
+
+/// A session ends only for a caller that presents its secret.
+#[tokio::test]
+async fn only_the_holder_of_a_session_ends_it() {
+    use nauth::keys::{Key, Kind};
+    let ops =
+        nauth::ops::Ops::new(nauth::store::Store::memory(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+    let key = ops.issue(Kind::Session, nauth::model::Cred::default(), None).await.unwrap();
+    let mut wrong = Key::generate(Kind::Session, &ops.secrets).unwrap();
+    // an id with no record, then the session's id with another secret
+    assert!(ops.revoke_presented(&wrong).await.unwrap().is_none());
+    wrong.id.clone_from(&key.id);
+    assert!(ops.revoke_presented(&wrong).await.unwrap().is_none());
+    assert!(ops.revoke_presented(&key).await.unwrap().is_some());
+    assert!(ops.revoke_presented(&key).await.unwrap().is_none());
+}
+
+/// A user that a sign-in created and `signup.mode` no longer admits keeps the link they had: the tokens of a refused
+/// sign-in are not stored.
+#[tokio::test]
+async fn a_refused_sign_in_stores_no_tokens() {
+    use nauth::login::{Method, ProviderTokens, Refused, Verified};
+    let config = |signup: &str| {
+        let text = format!("[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n{signup}");
+        let env = nauth::config::Env::from_map(BTreeMap::new());
+        nauth::config::Config::parse(&text, std::path::Path::new("nauth.toml"), &env).unwrap()
+    };
+    let ops =
+        nauth::ops::Ops::new(nauth::store::Store::memory(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+    let v = Verified { email: "ada@example.com".into(), email_verified: true, ..Verified::default() };
+    let tokens = |access: &str| ProviderTokens { access: Some(access.into()), ..ProviderTokens::default() };
+    let open = config("[signup]\nmode = \"open\"\n");
+    let user = nauth::login::admit(&ops, &open, Method::Github, &v, Some(&tokens("a"))).await.unwrap().user;
+    let e = nauth::login::admit(&ops, &config(""), Method::Github, &v, Some(&tokens("b"))).await.unwrap_err();
+    assert!(matches!(e, Refused::NotInvited(_)), "{e:?}");
+    assert_eq!(ops.user(&user.id).await.unwrap().unwrap().providers, user.providers);
+}
+
+/// A sign-in that starts from a cached user gives no link to one whose address was changed elsewhere since.
+#[tokio::test]
+async fn user_whose_address_changed_while_cached_is_not_signed_in() {
+    use nauth::login::{Method, ProviderTokens, Refused, Verified};
+    let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n";
+    let env = nauth::config::Env::from_map(BTreeMap::new());
+    let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", dir.path().display());
+    // two stores on one directory, as two instances have: each has its own cache
+    let ops = |cache: u64| {
+        let store = nauth::store::Store::open(&url, &[], std::time::Duration::from_secs(cache)).unwrap();
+        nauth::ops::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()))
+    };
+    let (serving, other) = (ops(30), ops(0));
+    let v = Verified { email: "ada@example.com".into(), email_verified: true, ..Verified::default() };
+    let new = nauth::ops::NewUser { email: v.email.clone(), active: true, ..Default::default() };
+    let added = other.create_user(new).await.unwrap();
+    assert!(serving.user_by_email(&v.email).await.unwrap().is_some());
+    let moved = other.update_user(&added.id, |u| {
+        u.email = "bob@example.com".into();
+        Ok(())
+    });
+    moved.await.unwrap();
+    let tokens = ProviderTokens { access: Some("t".into()), ..ProviderTokens::default() };
+    let e = nauth::login::admit(&serving, &config, Method::Github, &v, Some(&tokens)).await.unwrap_err();
+    assert!(matches!(e, Refused::Op(_)), "{e:?}");
+    assert!(other.user(&added.id).await.unwrap().unwrap().providers.is_empty());
 }
 
 /// The status of a request for a private path with that session cookie.
@@ -1447,7 +1565,7 @@ async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     let idp = idp().await;
     let n = site_rechecking(&idp, "", "").await;
     let ada = add_user(&n, "ada@example.com").await;
-    add_user(&n, "bob@example.com").await;
+    let bob_user = add_user(&n, "bob@example.com").await;
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
     let bob = Person { email: "bob@example.com".into(), ..ada_person() };
     let bobs = sign_in(&n, &idp, "google", bob, "/").await.session.unwrap();
@@ -1467,6 +1585,10 @@ async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     assert!(!user.providers["google"].refused);
     assert_eq!(n.ops().list_tokens(Some(&ada.id)).await.unwrap().len(), 1);
     assert_eq!(n.ops().sessions(&ada.id).await.unwrap().len(), 1);
+    // a person who signs out now has no session left that would work again after the outage
+    let sign_out = client().post(n.url("/auth/logout")).header("cookie", format!("__Host-nauth={bobs}"));
+    assert_eq!(sign_out.header("sec-fetch-site", "same-origin").send().await.unwrap().status(), 303);
+    assert_eq!(n.ops().sessions(&bob_user.id).await.unwrap().len(), 0);
     idp.state.lock().unwrap().down = false;
     tokio::time::sleep(AFTER_RECHECK).await;
     assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (200, 200));
