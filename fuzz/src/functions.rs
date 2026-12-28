@@ -123,7 +123,7 @@ pub fn path(s: &str) {
 }
 
 /// A path nauth accepts as open is meant to be open however the upstream reads it. It decodes to UTF-8, and
-/// with `site.ambiguous_url_error` it then has no `;` and decoding it again changes nothing.
+/// with `site.ambiguous_path_error` it then has no `;` and decoding it again changes nothing.
 fn path_as_sent(raw: &str) {
     // only what a request can carry: hyper parses the target with the http crate
     if http::uri::PathAndQuery::try_from(raw).is_err() || nauth::path::check(raw).is_err() {

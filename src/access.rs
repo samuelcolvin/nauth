@@ -5,7 +5,7 @@
 //! and one that ends in `/*` also for the path without that `/`. Any other path is exact.
 //!
 //! Some upstreams route several spellings of a path to one place, so an entry matches them all: other letter case,
-//! percent-encodings, and a `/`, spaces or dots at the end. With `site.ambiguous_url_error` off a request may also have
+//! percent-encodings, and a `/`, spaces or dots at the end. With `site.ambiguous_path_error` off a request may also have
 //! `;params` or be percent-encoded twice, and those make no difference either.
 
 use percent_encoding::{percent_decode, percent_decode_str};

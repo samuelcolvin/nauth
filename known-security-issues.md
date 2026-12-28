@@ -202,7 +202,7 @@ asks for the same URL.**
 
 nauth refuses a path with a dot segment or an encoded separator, encoded once or twice, and one that is not UTF-8 once
 decoded.
-It also refuses a path with a `;` or one that is percent-encoded twice, unless `site.ambiguous_url_error` is false.
+It also refuses a path with a `;` or one that is percent-encoded twice, unless `site.ambiguous_path_error` is false.
 With that setting false it does not model an upstream that decodes three times.
 With either setting it does not model an upstream that normalises Unicode before routing (a fullwidth `．` or
 `／`), or that trims trailing dots and spaces from a segment as Windows does.
@@ -212,7 +212,7 @@ The entries of `site.access` ignore letter case, percent-encoding, spaces and do
 follows an encoded `?` or `#`.
 An application that gives such spellings pages of their own has them opened together: `open:/public/*` also opens
 `/Public/x`, and `open:/healthz` also opens `/healthz%3F/x`.
-With `site.ambiguous_url_error` false the entries also ignore `;params` and a second percent-encoding, so
+With `site.ambiguous_path_error` false the entries also ignore `;params` and a second percent-encoding, so
 `open:/public/*` opens `/public;a/x` and `/;a/public/x`.
 
 An `auth:` entry that comes before a wider `open:` one does not match a second address that the application gives the

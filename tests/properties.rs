@@ -234,7 +234,7 @@ proptest! {
             prop_assert!(percent_decode_str(&raw).decode_utf8().is_ok(), "{raw:?}");
         }
 
-        // with `site.ambiguous_url_error`: no `;`, and an upstream that decodes again reads the same path
+        // with `site.ambiguous_path_error`: no `;`, and an upstream that decodes again reads the same path
         if nauth::path::check(&raw).is_ok() && nauth::path::check_ambiguous(&raw).is_ok() {
             let once = percent_decode_str(&raw).decode_utf8_lossy();
             prop_assert!(!once.contains(';'), "{raw:?}");

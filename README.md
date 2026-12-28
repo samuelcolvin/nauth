@@ -423,7 +423,7 @@ The main ones:
 url = "https://app.example.com"        # scheme and host come only from here
 listen = "0.0.0.0:8080"                # or: port = 8080
 access = ["open:/public/*", "open:/healthz"] # what needs no sign-in; see below
-# ambiguous_url_error = false          # allow paths with a ; or percent-encoded twice; see below
+# ambiguous_path_error = true          # refuse paths with a ; or percent-encoded twice; read below before changing it
 
 [upstream]
 command = ["uv", "run", "server.py"]   # or: url = "http://127.0.0.1:9000"
@@ -523,12 +523,18 @@ A path that no entry matches needs a credential, so with no `access` the whole a
 
 A path with a `;` (or `%3B`), or one that is percent-encoded twice, such as `/%2561ccount`, gets a 400 everywhere on the
 site, with a credential or without.
-The response is `bad request: ambiguous_url`, and nauth logs the reason.
+The response is `Bad Request: the URL path is ambiguous`, and nauth logs a warning with the reason.
 Servers disagree about which page such a path names: Tomcat reads `/account;a=1/x` as `/account/x`, and most others do
 not.
-If the application has such URLs, allow them with `ambiguous_url_error = false` under `[site]`.
-`access` then ignores the `;` and what follows it in a segment, and decodes a path twice, so `auth:/account/*` still
-covers `/account;a=1/x`, and `open:/public/*` also opens `/public;a=1/x`.
+
+**Leave `ambiguous_path_error` under `[site]` at `true` unless you are sure what it does and how your upstream server
+processes URLs.**
+With `false`, nauth forwards these paths, and if the upstream reads one differently from nauth, a person who is not
+signed in can reach a private page.
+Set it to `false` only if the application needs such URLs, and first check whether the upstream, and any proxy between
+it and nauth, removes `;params` or decodes a path twice.
+With `false`, `access` ignores the `;` and what follows it in a segment, and decodes a path twice, so
+`auth:/account/*` still covers `/account;a=1/x`, and `open:/public/*` also opens `/public;a=1/x`.
 A path that hides a `..` or a `/` in this way, such as `/x/%252e%252e/y`, gets a 400 with either setting.
 
 nauth refuses to start if an entry can never apply because an earlier one matches the same paths, as with `open:/*`

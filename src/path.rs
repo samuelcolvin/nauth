@@ -119,7 +119,7 @@ pub fn check(path: &str) -> Result<(), PathError> {
 }
 
 /// Refuses a path that servers read in different ways: one with a `;`, plain or encoded, or that is percent-encoded
-/// twice. Requests go through it unless `site.ambiguous_url_error` is false. `path` must have passed [`check`], which
+/// twice. Requests go through it unless `site.ambiguous_path_error` is false. `path` must have passed [`check`], which
 /// refuses the forms of these that hide a dot segment or a separator in any case.
 pub fn check_ambiguous(path: &str) -> Result<(), PathError> {
     let once: Vec<u8> = percent_encoding::percent_decode_str(path).collect();

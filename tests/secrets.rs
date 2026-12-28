@@ -82,8 +82,8 @@ async fn keys_never_logged() {
     n.shutdown().await;
 
     let logs = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
-    // the response to an ambiguous URL has only a code, so the log says how to allow them
-    assert!(logs.contains("ambiguous_url_error = false"), "{logs}");
+    // the response to an ambiguous path does not name the setting that refuses it, so the log does
+    assert!(logs.lines().any(|l| l.contains(" WARN ") && l.contains("site.ambiguous_path_error")), "{logs}");
     for path in ["/x", "/doc", "/other", "/auth/login/oauth/token"] {
         assert!(logs.contains(&format!("url.path={path} ")), "no span of {path} was captured: {logs}");
     }
