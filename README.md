@@ -400,13 +400,14 @@ No endpoint or command accepts a secret chosen by the caller: nauth generates ev
 ### Temporary links
 
 ```bash
-nauth links create ada@example.com /reports/q3.pdf --expires 1h --data '{"mode": "view"}'
+nauth links create ada@example.com /reports/q3.pdf --expires 30m --data '{"mode": "view"}'
 ```
 
 This prints `https://app.example.com/reports/q3.pdf?auth=nauth_link_...`.
 The link works only on that path, or under it with `--prefix`, and only for `GET` and `HEAD` unless `--method` names
 the methods it allows instead (`--method GET --method POST` for a form and its submission).
-Every link must expire, within `lifetimes.link_max` (7 days by default).
+A link works for 1 hour unless `--expires` gives another lifetime, up to `lifetimes.link_max` (7 days by default).
+If `link_max` is under 1 hour, it is the default too.
 nauth removes the parameter before forwarding, and its responses carry `Referrer-Policy: no-referrer`.
 
 ## Configuration

@@ -382,7 +382,7 @@ mod ops {
         let off = old.create_user(NewUser { email: "off@example.com".into(), ..NewUser::default() }).await.unwrap();
         let cred = Cred { user_id: Some(ada.id.clone()), ..Cred::default() };
         let session = old.issue(Kind::Session, cred, Some(Duration::from_secs(60))).await.unwrap();
-        old.create_token("ada@example.com", "ci", None).await.unwrap();
+        old.create_cred("ada@example.com", NewCred::Token { name: "ci", ttl: None }).await.unwrap();
         old.create_client(ClientKind::Admin, "root", vec!["nauth:admin".into()]).await.unwrap();
         let minute = Duration::from_secs(60);
         nauth::identity::rotate(&old.store, &old.secrets, minute, minute).await.unwrap();
@@ -432,7 +432,7 @@ mod ops {
         // a second run has nothing to delete; once the new secret has made something, a run is refused
         let again = SecretReset { done: true, users: 2, credentials: 0, clients: 0, signing_keys: 0 };
         assert_eq!(o.reset_secret(true).await.unwrap(), again);
-        o.create_token("ada@example.com", "ci", None).await.unwrap();
+        o.create_cred("ada@example.com", NewCred::Token { name: "ci", ttl: None }).await.unwrap();
         assert!(o.reset_secret(true).await.is_err());
         assert_eq!(o.store.list("cred").await.unwrap().len(), 1);
     }
@@ -687,17 +687,64 @@ mod ops {
         assert!(!rec.expired(nauth::model::now()));
     }
 
+    /// A link created with no lifetime works for an hour, or for `lifetimes.link_max` when that is shorter.
+    #[tokio::test]
+    async fn default_link_lifetime() {
+        let o = ops();
+        o.create_user(new("a@b.com")).await.unwrap();
+        let paths = nauth::config::Paths::default();
+        for (max, secs) in [(Duration::from_hours(24), 3600), (Duration::from_mins(30), 1800)] {
+            let link =
+                NewLink { path: "/doc", prefix: false, methods: vec![], data: None, ttl: None, max, paths: &paths };
+            let made = o.create_cred("a@b.com", NewCred::Link(link)).await.unwrap().record;
+            assert_eq!(made.expires, Some(made.created + secs));
+        }
+    }
+
+    /// Tokens and links are created and listed by the same functions, and a listing holds one kind only.
+    #[tokio::test]
+    async fn listings_hold_one_kind() {
+        let o = ops();
+        let u = o.create_user(new("a@b.com")).await.unwrap();
+        let (max, paths) = (Duration::from_hours(24), nauth::config::Paths::default());
+        let link = || {
+            let ttl = None;
+            NewCred::Link(NewLink { path: "/doc", prefix: false, methods: vec![], data: None, ttl, max, paths: &paths })
+        };
+        let token = o.create_cred("a@b.com", NewCred::Token { name: "ci", ttl: None }).await.unwrap().record;
+        assert_eq!(token.expires, None);
+        let made = o.create_cred("a@b.com", link()).await.unwrap().record;
+        for (kind, id) in [(Kind::Token, &token.id), (Kind::Link, &made.id)] {
+            for user in [None, Some("a@b.com")] {
+                let ids: Vec<String> = o.list_creds(kind, user).await.unwrap().into_iter().map(|c| c.id).collect();
+                assert_eq!(ids, std::slice::from_ref(id), "{kind} {user:?}");
+            }
+        }
+        let unnamed = o.create_cred("a@b.com", NewCred::Token { name: " ", ttl: None }).await;
+        assert!(matches!(unnamed, Err(OpError::Invalid(_))));
+        o.update_user(&u.id, |u| {
+            u.active = false;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(matches!(o.create_cred("a@b.com", link()).await, Err(OpError::Invalid(_))), "the user is not active");
+    }
+
     /// A request path never holds `?` or `#`, so such a link would match nothing.
     #[tokio::test]
     async fn link_path_has_no_query_or_fragment() {
         let o = ops();
         o.create_user(new("a@b.com")).await.unwrap();
-        let (ttl, paths) = (Duration::from_mins(1), nauth::config::Paths::default());
+        let (max, paths) = (Duration::from_mins(1), nauth::config::Paths::default());
+        let link = |path| {
+            NewCred::Link(NewLink { path, prefix: false, methods: vec![], data: None, ttl: None, max, paths: &paths })
+        };
         for path in ["/doc?x=1", "/doc#top", "/doc?"] {
-            let made = o.create_link("a@b.com", path, false, vec![], ttl, ttl, &paths, None).await;
+            let made = o.create_cred("a@b.com", link(path)).await;
             assert!(matches!(made, Err(OpError::Invalid(_))), "{path}");
         }
-        assert!(o.create_link("a@b.com", "/doc", false, vec![], ttl, ttl, &paths, None).await.is_ok());
+        assert!(o.create_cred("a@b.com", link("/doc")).await.is_ok());
     }
 
     #[tokio::test]
@@ -783,9 +830,9 @@ mod ops {
     async fn deactivating_revokes_tokens() {
         let o = ops();
         let u = o.create_user(new("a@example.com")).await.unwrap();
-        let t = o.create_token(&u.email, "ci", None).await.unwrap();
+        let t = o.create_cred(&u.email, NewCred::Token { name: "ci", ttl: None }).await.unwrap();
         assert!(t.key.starts_with("nauth_token_"));
-        assert_eq!(o.list_tokens(Some(&u.id)).await.unwrap().len(), 1);
+        assert_eq!(o.list_creds(Kind::Token, Some(&u.id)).await.unwrap().len(), 1);
         o.issue(Kind::Refresh, Cred { user_id: Some(u.id.clone()), ..Cred::default() }, None).await.unwrap();
         assert_eq!(o.store.list("grants").await.unwrap().len(), 1);
         o.update_user(&u.id, |u| {
@@ -794,8 +841,8 @@ mod ops {
         })
         .await
         .unwrap();
-        assert!(o.list_tokens(Some(&u.id)).await.unwrap().is_empty());
-        assert!(o.list_tokens(None).await.unwrap().is_empty());
+        assert!(o.list_creds(Kind::Token, Some(&u.id)).await.unwrap().is_empty());
+        assert!(o.list_creds(Kind::Token, None).await.unwrap().is_empty());
         assert_eq!(o.store.list("grants").await.unwrap(), Vec::<String>::new());
     }
 
@@ -803,9 +850,9 @@ mod ops {
     async fn delete_frees_email() {
         let o = ops();
         let u = o.create_user(new("a@example.com")).await.unwrap();
-        o.create_token(&u.id, "x", None).await.unwrap();
+        o.create_cred(&u.id, NewCred::Token { name: "x", ttl: None }).await.unwrap();
         o.delete_user(&u.id).await.unwrap();
-        assert!(o.list_tokens(None).await.unwrap().is_empty());
+        assert!(o.list_creds(Kind::Token, None).await.unwrap().is_empty());
         o.create_user(new("a@example.com")).await.unwrap();
     }
 
@@ -827,9 +874,9 @@ mod ops {
     async fn user_changes_and_their_keys() {
         let o = ops();
         let u = o.create_user(new("a@b.com")).await.unwrap();
-        let t = o.create_token("a@b.com", " laptop ", None).await.unwrap();
+        let t = o.create_cred("a@b.com", NewCred::Token { name: " laptop ", ttl: None }).await.unwrap();
         assert_eq!(t.record.name.as_deref(), Some("laptop"));
-        assert_eq!(o.list_tokens(Some("a@b.com")).await.unwrap()[0].name.as_deref(), Some("laptop"));
+        assert_eq!(o.list_creds(Kind::Token, Some("a@b.com")).await.unwrap()[0].name.as_deref(), Some("laptop"));
         // an edit that leaves the user active revokes nothing
         o.update_user(&u.id, |u| {
             u.name = Some("A".into());
@@ -837,7 +884,7 @@ mod ops {
         })
         .await
         .unwrap();
-        assert_eq!(o.list_tokens(Some("a@b.com")).await.unwrap().len(), 1);
+        assert_eq!(o.list_creds(Kind::Token, Some("a@b.com")).await.unwrap().len(), 1);
         let cred = Cred { user_id: Some(u.id.clone()), ..Cred::default() };
         o.issue(Kind::Session, cred, None).await.unwrap();
         // the session is in the user's record, and the token has one of its own
@@ -858,7 +905,10 @@ mod ops {
             let o = o.clone();
             let methods = methods.into_iter().map(String::from).collect();
             async move {
-                o.create_link("a@b.com", "/doc", true, methods, ttl, day, &nauth::config::Paths::default(), data).await
+                let paths = nauth::config::Paths::default();
+                let link =
+                    NewLink { path: "/doc", prefix: true, methods, data, ttl: Some(ttl), max: day, paths: &paths };
+                o.create_cred("a@b.com", NewCred::Link(link)).await
             }
         };
         // a lifetime of exactly the maximum, and 4 KiB of data, are allowed
@@ -875,8 +925,8 @@ mod ops {
         }
         let too_big = serde_json::Value::String("x".repeat(4095));
         assert!(link(vec![], day, Some(too_big)).await.is_err());
-        assert_eq!(o.list_links(None).await.unwrap().len(), 1);
-        assert_eq!(o.list_links(Some("a@b.com")).await.unwrap().len(), 1);
+        assert_eq!(o.list_creds(Kind::Link, None).await.unwrap().len(), 1);
+        assert_eq!(o.list_creds(Kind::Link, Some("a@b.com")).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

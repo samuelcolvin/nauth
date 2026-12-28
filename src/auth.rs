@@ -55,15 +55,18 @@ pub fn bearer(h: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
 }
 
-/// Whether a link covers this request. The path must equal the link's path, or be under it when `prefix` is set.
-/// The method must be one of the link's `methods`, or GET or HEAD when the link lists none.
-pub fn link_matches(cred: &Cred, path: &str, method: &Method) -> bool {
-    let path_ok = cred.path.as_deref().is_some_and(|p| {
+/// Whether a token's or a link's record allows this request.
+/// The path must equal the record's `path`, or be under it when `prefix` is set, and the method must be one of
+/// `methods`, or GET or HEAD when it lists none. Only a token may have no `path`, and then every path is allowed, and
+/// every method unless it lists some. A link with no `path` allows nothing.
+pub fn covers(cred: &Cred, path: &str, method: &Method) -> bool {
+    let anywhere = cred.path.is_none() && cred.kind == Kind::Token.as_str();
+    let path_ok = cred.path.as_deref().map_or(anywhere, |p| {
         path == p
             || (cred.prefix && path.strip_prefix(p.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/')))
     });
     let method_ok = if cred.methods.is_empty() {
-        *method == Method::GET || *method == Method::HEAD
+        anywhere || *method == Method::GET || *method == Method::HEAD
     } else {
         cred.methods.iter().any(|m| m.eq_ignore_ascii_case(method.as_str()))
     };
@@ -77,7 +80,7 @@ impl Auth {
     /// # Arguments
     /// * `presented` - the key as the client sent it
     /// * `source` - where the client sent it, which limits the kinds accepted
-    /// * `path`, `method` - the request's path and method, compared only with a link's path and methods
+    /// * `path`, `method` - the request's path and method, compared with the limits of a token or a link ([`covers`])
     pub async fn check(&self, presented: &str, source: Source, path: &str, method: &Method) -> Option<Identity> {
         self.check_with(presented, source, path, method, false).await
     }
@@ -121,20 +124,14 @@ impl Auth {
                 link: None,
                 scopes: vec![],
             }),
-            Kind::Token => Some(Identity {
-                user: Some(user?),
-                client_id: "nauth-token".into(),
-                via: Via::Token,
-                link: None,
-                scopes: vec![],
-            }),
-            Kind::Link if link_matches(&cred, path, method) => Some(Identity {
-                user: Some(user?),
-                client_id: "nauth-link".into(),
-                via: Via::Link,
-                link: cred.data.clone(),
-                scopes: vec![],
-            }),
+            Kind::Token | Kind::Link if covers(&cred, path, method) => {
+                let (client_id, via, link) = if key.kind == Kind::Link {
+                    ("nauth-link", Via::Link, cred.data)
+                } else {
+                    ("nauth-token", Via::Token, None)
+                };
+                Some(Identity { user: Some(user?), client_id: client_id.into(), via, link, scopes: vec![] })
+            }
             Kind::Access => {
                 let client_id = cred.client_id.clone()?;
                 // the client must still exist: deleting it ends its tokens
@@ -414,25 +411,41 @@ mod tests {
     }
 
     #[test]
-    fn link_paths() {
+    fn limits_of_links_and_tokens() {
         let mut c = Cred { path: Some("/pages/report.md".into()), ..Cred::default() };
-        assert!(link_matches(&c, "/pages/report.md", &Method::GET));
-        assert!(link_matches(&c, "/pages/report.md", &Method::HEAD));
-        assert!(!link_matches(&c, "/pages/report.md", &Method::POST));
-        assert!(!link_matches(&c, "/pages/report.md/x", &Method::GET));
-        assert!(!link_matches(&c, "/pages/report.mdx", &Method::GET));
-        assert!(!link_matches(&c, "/pages", &Method::GET));
+        assert!(covers(&c, "/pages/report.md", &Method::GET));
+        assert!(covers(&c, "/pages/report.md", &Method::HEAD));
+        assert!(!covers(&c, "/pages/report.md", &Method::POST));
+        assert!(!covers(&c, "/pages/report.md/x", &Method::GET));
+        assert!(!covers(&c, "/pages/report.mdx", &Method::GET));
+        assert!(!covers(&c, "/pages", &Method::GET));
         c.prefix = true;
         c.path = Some("/pages/".into());
-        assert!(link_matches(&c, "/pages/x", &Method::GET));
-        assert!(link_matches(&c, "/pages/", &Method::GET));
-        assert!(!link_matches(&c, "/pagesx", &Method::GET));
+        assert!(covers(&c, "/pages/x", &Method::GET));
+        assert!(covers(&c, "/pages/", &Method::GET));
+        assert!(!covers(&c, "/pagesx", &Method::GET));
         c.path = Some("/pages".into());
-        assert!(link_matches(&c, "/pages/x/y", &Method::GET));
-        assert!(!link_matches(&c, "/pagesx", &Method::GET));
+        assert!(covers(&c, "/pages/x/y", &Method::GET));
+        assert!(!covers(&c, "/pagesx", &Method::GET));
         c.methods = vec!["POST".into()];
-        assert!(link_matches(&c, "/pages/x", &Method::POST));
-        assert!(!link_matches(&c, "/pages/x", &Method::GET));
+        assert!(covers(&c, "/pages/x", &Method::POST));
+        assert!(!covers(&c, "/pages/x", &Method::GET));
+
+        // a record with no path: a token is for every path, and a link for none
+        let token = Cred { kind: "token".into(), ..Cred::default() };
+        assert!(covers(&token, "/", &Method::GET) && covers(&token, "/x/y", &Method::DELETE));
+        for kind in ["link", ""] {
+            let c = Cred { kind: kind.into(), ..Cred::default() };
+            assert!(!covers(&c, "/", &Method::GET), "{kind:?}");
+            let c = Cred { methods: vec!["GET".into()], ..c };
+            assert!(!covers(&c, "/", &Method::GET), "{kind:?}");
+        }
+        // limits in a token's record are applied, not ignored
+        let c = Cred { path: Some("/pages".into()), ..token.clone() };
+        assert!(covers(&c, "/pages", &Method::GET));
+        assert!(!covers(&c, "/pages", &Method::POST) && !covers(&c, "/x", &Method::GET));
+        let c = Cred { methods: vec!["GET".into()], ..token };
+        assert!(covers(&c, "/x", &Method::GET) && !covers(&c, "/x", &Method::POST));
     }
 
     #[test]

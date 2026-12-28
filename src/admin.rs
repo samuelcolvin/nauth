@@ -17,7 +17,7 @@ use crate::endpoints::Shared;
 use crate::identity::{Identity, Via};
 use crate::keys::Kind;
 use crate::model::{ClientKind, SCOPE_ADMIN, SCOPE_LINKS};
-use crate::ops::OpError;
+use crate::ops::{NewCred, OpError};
 
 type R = Response<Body>;
 
@@ -109,7 +109,7 @@ pub struct UserFilter {
 /// `GET {admin}/tokens`: every bearer token, or one user's with `?user=`.
 pub async fn list_tokens(State(s): State<Shared>, h: HeaderMap, Query(q): Query<UserFilter>) -> R {
     admin!(s, h);
-    s.auth.ops.list_tokens(q.user.as_deref()).await.map_or_else(|e| op_error(&e), ok)
+    list_kind(&s, Kind::Token, &q).await
 }
 
 #[derive(Deserialize)]
@@ -123,9 +123,17 @@ pub struct NewToken {
 pub async fn create_token(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewToken>) -> R {
     admin!(s, h);
     match ttl(b.expires.as_deref()) {
-        Ok(ttl) => s.auth.ops.create_token(&b.user, &b.name, ttl).await.map_or_else(|e| op_error(&e), created),
+        Ok(ttl) => {
+            let new = NewCred::Token { name: &b.name, ttl };
+            s.auth.ops.create_cred(&b.user, new).await.map_or_else(|e| op_error(&e), created)
+        }
         Err(r) => r,
     }
+}
+
+/// The response for a listing of tokens or links: all of them, or one user's.
+async fn list_kind(s: &Shared, kind: Kind, q: &UserFilter) -> R {
+    s.auth.ops.list_creds(kind, q.user.as_deref()).await.map_or_else(|e| op_error(&e), ok)
 }
 
 /// Revokes one key: 204, or 404 if there is no such key.
@@ -290,7 +298,8 @@ pub struct NewLink {
     prefix: bool,
     #[serde(default)]
     methods: Vec<String>,
-    expires: String,
+    /// [`crate::ops::DEFAULT_LINK_TTL`] if absent
+    expires: Option<String>,
     data: Option<Value>,
 }
 
@@ -300,17 +309,20 @@ pub async fn create_link(State(s): State<Shared>, h: HeaderMap, axum::Json(b): a
     if let Err(r) = caller(&s, &h, &[SCOPE_ADMIN, SCOPE_LINKS]).await {
         return r;
     }
-    let ttl = match ttl(Some(&b.expires)) {
-        Ok(Some(t)) => t,
-        Ok(None) => return error(StatusCode::BAD_REQUEST, "expires is required"),
+    let ttl = match ttl(b.expires.as_deref()) {
+        Ok(ttl) => ttl,
         Err(r) => return r,
     };
-    match s
-        .auth
-        .ops
-        .create_link(&b.user, &b.path, b.prefix, b.methods, ttl, s.config.lifetimes.link_max, &s.config.paths, b.data)
-        .await
-    {
+    let new = NewCred::Link(crate::ops::NewLink {
+        path: &b.path,
+        prefix: b.prefix,
+        methods: b.methods,
+        data: b.data,
+        ttl,
+        max: s.config.lifetimes.link_max,
+        paths: &s.config.paths,
+    });
+    match s.auth.ops.create_cred(&b.user, new).await {
         Ok(c) => {
             let url = format!("{}?auth={}", s.config.site.url(&b.path), c.key);
             created(json!({"url": url, "key": c.key, "link": c.record}))
@@ -322,7 +334,7 @@ pub async fn create_link(State(s): State<Shared>, h: HeaderMap, axum::Json(b): a
 /// `GET {admin}/links`: every link, or one user's with `?user=`.
 pub async fn list_links(State(s): State<Shared>, h: HeaderMap, Query(q): Query<UserFilter>) -> R {
     admin!(s, h);
-    s.auth.ops.list_links(q.user.as_deref()).await.map_or_else(|e| op_error(&e), ok)
+    list_kind(&s, Kind::Link, &q).await
 }
 
 /// `DELETE {admin}/links/{id}`: revokes a link.

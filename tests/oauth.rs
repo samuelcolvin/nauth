@@ -654,7 +654,8 @@ async fn admin_api() {
     // no token, a user's token, a links token: refused
     assert_eq!(client().get(n.url("/auth/admin/tokens")).send().await.unwrap().status(), 401);
     n.ops().create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
-    let user_token = n.ops().create_token("ada@example.com", "x", None).await.unwrap().key;
+    let user_token =
+        n.ops().create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "x", ttl: None }).await.unwrap().key;
     assert_eq!(status_with(&n, "/auth/admin/tokens", &user_token).await, 401);
 
     // tokens
@@ -729,7 +730,22 @@ async fn admin_api() {
     let url = link["url"].as_str().unwrap();
     assert!(url.starts_with(&n.url("/pages/r.md?auth=nauth_link_")));
     assert_eq!(client().get(url).send().await.unwrap().status(), 200);
+    // a link with no lifetime given works for an hour
+    let r = client()
+        .post(n.url("/auth/admin/links"))
+        .bearer_auth(&links_token)
+        .json(&json!({"user": "ada@example.com", "path": "/x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let link = r.json::<Value>().await.unwrap()["link"].clone();
+    assert_eq!(link["expires"].as_i64().unwrap() - link["created"].as_i64().unwrap(), 3600);
+    let list: Value = api(reqwest::Method::GET, "/auth/admin/links").send().await.unwrap().json().await.unwrap();
+    let kinds: Vec<&Value> = list.as_array().unwrap().iter().map(|l| &l["kind"]).collect();
+    assert_eq!(kinds, ["link", "link"]);
     for bad in [
+        json!({"user": "ada@example.com", "path": "/x", "expires": "soon"}),
         json!({"user": "ada@example.com", "path": "/x", "expires": "8d"}),
         json!({"user": "ada@example.com", "path": "/../x", "expires": "1h"}),
         json!({"user": "ada@example.com", "path": "/auth/login/oauth/x", "expires": "1h"}),
@@ -1256,8 +1272,22 @@ async fn link_responses_stay_out_of_shared_caches() {
     let s = session(&n, "ada@example.com").await;
     let (ttl, max) = (std::time::Duration::from_mins(1), std::time::Duration::from_hours(24));
     let paths = nauth::config::Paths::default();
-    let link =
-        n.ops().create_link("ada@example.com", "/cacheable", false, vec![], ttl, max, &paths, None).await.unwrap();
+    let link = n
+        .ops()
+        .create_cred(
+            "ada@example.com",
+            nauth::ops::NewCred::Link(nauth::ops::NewLink {
+                path: "/cacheable",
+                prefix: false,
+                methods: vec![],
+                data: None,
+                ttl: Some(ttl),
+                max,
+                paths: &paths,
+            }),
+        )
+        .await
+        .unwrap();
     let r = client().get(n.url(&format!("/cacheable?auth={}", link.key))).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["cache-control"], "private");
@@ -1294,7 +1324,8 @@ async fn admin_api_reads_no_body_without_a_token() {
         assert_eq!(post(path).send().await.unwrap().status(), 401, "{path}");
     }
     n.ops().create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
-    let user_token = n.ops().create_token("ada@example.com", "x", None).await.unwrap().key;
+    let user_token =
+        n.ops().create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "x", ttl: None }).await.unwrap().key;
     assert_eq!(post("/auth/admin/tokens").bearer_auth(&user_token).send().await.unwrap().status(), 401);
     // with an admin's token the body is read, and refused for what it is
     let t = admin_token(&n).await;
