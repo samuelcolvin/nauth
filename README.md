@@ -599,9 +599,11 @@ headers = { X-Tenant = "example" }               # sent with every export
 The token is `NAUTH_LOGFIRE_TOKEN`, or `logfire_token` in `[otel]`.
 `incoming_traceparent = "respect"` in `[otel]` continues the trace that a request's `traceparent` header names; by
 default nauth ignores the header and starts a trace.
-Each request to nauth has a span, and so has each HTTP request that nauth sends: to Google and GitHub, to the
-application, to an `s3://`, `gs://` or `az://` store, and for `pages.favicon`.
-A span has the method, the server, the path and the status, and never the query or a header.
+`nauth serve` and `nauth check` send traces.
+Each request that nauth handles has a span, and so has each HTTP request that nauth sends: to Google and GitHub, to
+the application, to an `s3://`, `gs://` or `az://` store, and for `pages.favicon`.
+The span of a request that nauth sends has the method, the server, the path, and the status when there was an answer.
+It never has the query or a header.
 The `traceparent` that the application gets names the span of nauth's request to it.
 
 `record_bodies = true` in `[otel]` adds the request and response bodies of the requests nauth sends to their spans, as

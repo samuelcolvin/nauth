@@ -179,6 +179,14 @@ async fn requests_of_nauth_itself() {
         let s = requests_to(addr, before + 1).await.pop().unwrap();
         assert_eq!(s.bodies()[3], record.then_some("not recorded: it was not read to the end"));
 
+        // one that nobody reads, and an empty one, of which there is nothing to read
+        drop(http.send(http.get(&url("/html")), None).await.unwrap());
+        drop(http.send(http.get(&url("/missing")), None).await.unwrap());
+        let s = requests_to(addr, before + 3).await;
+        assert_eq!(s[before + 1].bodies()[3], record.then_some("not recorded: it was not read to the end"));
+        assert_eq!(s[before + 2].bodies(), [None; 4]);
+        let before = before + 2;
+
         // no answer
         assert!(http.send(http.get(&url("/slow?key=zzqq")), None).await.is_err());
         let s = requests_to(addr, before + 2).await.pop().unwrap();

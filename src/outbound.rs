@@ -5,8 +5,8 @@
 //! `proxy::Proxy` sends its own requests and uses [`span`], [`answered`], [`failed`] and [`Recorded`].
 //!
 //! A span has the method, the server, the path and the status. It never has the query, a header or the text of an
-//! error, which can hold a credential. With `otel.record_bodies` it also has the bodies, as [`render`] writes them:
-//! the values of fields that hold a secret are masked ([`sensitive`]), and a body of nauth's own requests that cannot
+//! error, which can hold a credential. With `otel.record_bodies` it also has the bodies, as `render` writes them:
+//! the values of fields that hold a secret are masked (`sensitive`), and a body of nauth's own requests that cannot
 //! be masked is left out.
 
 use std::borrow::Cow;
@@ -335,7 +335,7 @@ impl Drop for Capture {
 fn render(content: Content, form: bool, bytes: &[u8], extent: Extent) -> (Option<Cow<'_, str>>, Option<&'static str>) {
     let masked = if extent == Extent::Whole { mask(form, bytes) } else { None };
     if bytes.is_empty() {
-        (None, None)
+        (None, (extent == Extent::CutShort).then_some("not recorded: it was not read to the end"))
     } else if let Some(masked) = masked {
         (Some(Cow::Owned(masked)), None)
     } else if content == Content::Own {
@@ -434,10 +434,17 @@ pub struct Recorded<B> {
     capture: Option<Capture>,
 }
 
-impl<B> Recorded<B> {
+impl<B: Body> Recorded<B> {
     /// Records `inner` with `capture`.
     pub fn new(inner: B, capture: Capture) -> Self {
-        Self { inner, capture: Some(capture) }
+        // nobody has to read a body that is empty
+        let capture = if inner.is_end_stream() {
+            capture.finish();
+            None
+        } else {
+            Some(capture)
+        };
+        Self { inner, capture }
     }
 }
 
@@ -548,6 +555,10 @@ mod tests {
         }
         assert_eq!(whole(Own, false, ""), (None, None));
         assert_eq!(whole(Application, true, ""), (None, None));
+        // nothing was read of a body that is not empty
+        let unread = (None, Some("not recorded: it was not read to the end"));
+        assert_eq!(render(Own, false, b"", Extent::CutShort), unread);
+        assert_eq!(render(Application, false, b"", Extent::CutShort), unread);
     }
 
     /// A part of a body can end in the middle of a character. Bytes that are not UTF-8 are left out.

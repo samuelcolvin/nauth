@@ -233,8 +233,9 @@ credential.**
 
 With `otel.record_bodies`, which is off by default, the spans of the requests nauth sends have their bodies.
 nauth masks the JSON and form fields whose names are on its list of names for secrets.
-A secret in a field with another name is recorded, and so is one in any other text to or from the application, or in
-a JSON body or form of the application that is longer than 256 KiB.
+A secret in a field with another name is recorded, and so is one in any other text to or from the application.
+Of a JSON body or form of the application that is longer than 256 KiB, the first 256 KiB are recorded with nothing
+masked.
 
 **Potential impact: whoever can read the traces reads personal data, and credentials that the application handles.**
 
