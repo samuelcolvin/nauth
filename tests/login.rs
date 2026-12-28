@@ -611,7 +611,7 @@ async fn github_orgs_refusal() {
         let html = o.resp.text().await.unwrap().replace("&#x27;", "'").replace("&#39;", "'").replace("&#x2f;", "/");
         let which = if show { " (pydantic, acme)" } else { "" };
         let message = format!(
-            "GitHub didn't show nauth that you belong to an organisation that can sign in here{which}. \
+            "GitHub didn't show that you belong to an organisation that can sign in here{which}. \
              If you're a member, {advice}"
         );
         assert!(html.contains(&message), "{case}: {html}");

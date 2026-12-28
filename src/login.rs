@@ -968,7 +968,7 @@ fn not_a_member(s: &Shared, p: &Provider) -> Response<Body> {
         )
     };
     let message = format!(
-        "GitHub didn't show nauth that you belong to an organisation that can sign in here{which}. \
+        "GitHub didn't show that you belong to an organisation that can sign in here{which}. \
          If you're a member, {advice}"
     );
     s.pages.error_with_link(StatusCode::FORBIDDEN, "Not allowed", &message, (text, &url))
