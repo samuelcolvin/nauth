@@ -619,11 +619,11 @@ in, and nauth's own records of them. Enable this only if everyone with access to
 - In JSON and form bodies, nauth replaces the value of a field with `***` when its name matches a list of secret names,
   including `client_secret`, `access_token`, `refresh_token` and `code`.
   JSON is parsed and serialised again to do this, so whitespace and field order can differ from the original.
-- A body that is neither JSON nor a form, is compressed, or is longer than 256 KiB is not recorded, because nauth cannot
-  mask it.
+- A body is not recorded when it is neither a JSON object or array nor a form, is compressed, is longer than 256 KiB, or
+  was not read to the end, because nauth cannot mask it.
 - `http.request.body.note` and `http.response.body.note` give the reason when a body is not recorded.
-- With `record_http_bodies`, a span ends when the response body ends or passes 256 KiB. Without it, a span ends when the
-  response headers arrive.
+- With `record_http_bodies`, a span ends when the response body has been read. Without it, a span ends when the response
+  headers arrive.
 
 nauth also reads these OpenTelemetry variables, from the environment only and not from `--env-file`:
 

@@ -421,16 +421,14 @@ impl<B: Body<Data = Bytes> + Unpin> Body for Recorded<B> {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
         let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
         if let Some(mut capture) = self.capture.take() {
-            if let Some(Ok(frame)) = &frame
-                && let Some(data) = frame.data_ref()
-            {
-                capture.push(data);
-            }
-            // a body that is longer is recorded now, so that a stream does not keep the span open
-            if frame.is_none() || self.inner.is_end_stream() || capture.extent == Extent::Start {
-                capture.finish();
-            } else if !matches!(frame, Some(Err(_))) {
-                self.capture = Some(capture);
+            match &frame {
+                None => capture.finish(),
+                Some(Ok(frame)) => {
+                    frame.data_ref().into_iter().for_each(|data| capture.push(data));
+                    self.capture = Some(capture);
+                }
+                // dropping the capture records that the body was not read to the end
+                Some(Err(_)) => {}
             }
         }
         Poll::Ready(frame)
