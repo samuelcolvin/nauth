@@ -61,6 +61,8 @@ struct IdpState {
     down: bool,
     /// how many tokens were issued, which numbers the next one
     issued: usize,
+    /// how many times nauth read GitHub's `/user`
+    users_fetched: usize,
     /// how long the token endpoint waits before it answers
     token_delay: std::time::Duration,
     /// how long GitHub's `/user/emails` waits before it answers
@@ -224,7 +226,9 @@ async fn idp() -> Idp {
     }
     async fn user(State((st, _)): State<S>, h: axum::http::HeaderMap) -> impl IntoResponse {
         let t = h["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
-        let login = st.lock().unwrap().tokens.get(&t).and_then(|p| p.login.clone()).unwrap_or_else(|| "ada".into());
+        let mut st = st.lock().unwrap();
+        st.users_fetched += 1;
+        let login = st.tokens.get(&t).and_then(|p| p.login.clone()).unwrap_or_else(|| "ada".into());
         axum::Json(json!({"login": login, "name": null, "avatar_url": "https://example.com/a.png"}))
     }
     /// `/users/{login}/orgs`: the public memberships of the account that the token is for
@@ -1590,6 +1594,34 @@ async fn github_outage_is_not_a_refusal() {
 /// As [`site_rechecking`], but a user is refused only an hour after the last confirmation.
 async fn site_rechecking_long(idp: &Idp) -> Nauth {
     site_full(idp, "[lifetimes]\nrecheck = \"1s\"\nrecheck_limit = \"1h\"\n", "", "").await
+}
+
+/// A check reads `/user` only for the login that `read_orgs = "public"` needs, since the name and avatar are kept
+/// only at a sign-in. It asks for the organisations without waiting for the email.
+#[tokio::test]
+async fn a_github_check_reads_only_what_it_needs() {
+    for (read_orgs, users) in [("off", 0), ("all", 0), ("public", 1)] {
+        let idp = idp().await;
+        let n = site_rechecking(&idp, "", &format!("read_orgs = \"{read_orgs}\"")).await;
+        add_user(&n, "ada@example.com").await;
+        let person = member("ada@example.com", &[("acme", "active")]);
+        let session = sign_in(&n, &idp, "github", person, "/").await.session.unwrap();
+        let before = {
+            let mut st = idp.state.lock().unwrap();
+            assert_eq!(st.users_fetched, 1, "{read_orgs}");
+            st.emails_delay = std::time::Duration::from_millis(1000);
+            st.orgs_fetched
+        };
+        tokio::time::sleep(AFTER_RECHECK).await;
+        let during = async {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            idp.state.lock().unwrap().orgs_fetched - before
+        };
+        let (status, orgs) = tokio::join!(with_session(&n, &session), during);
+        assert_eq!((status, orgs), (200, usize::from(read_orgs != "off")), "{read_orgs}");
+        assert_eq!(idp.state.lock().unwrap().users_fetched - 1, users, "{read_orgs}");
+        n.shutdown().await;
+    }
 }
 
 /// A GitHub access token that has not expired is used as it is, and the refresh token is kept for later.

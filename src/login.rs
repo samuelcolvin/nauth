@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Query, RawQuery, State};
+use futures_util::future::join;
 use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -576,7 +577,7 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
             None => Err("no id_token".into()),
         },
         (Method::Github, Ok(t)) => match t.access_token.as_deref() {
-            Some(access) => github_verified(&s.login, p, access).await.map_err(|e| e.to_string()),
+            Some(access) => github_verified(&s.login, p, access, true).await.map_err(|e| e.to_string()),
             None => Err("no access_token".into()),
         },
     };
@@ -842,11 +843,12 @@ fn github_says_nothing(status: StatusCode, headers: &HeaderMap) -> bool {
         || headers.get("x-ratelimit-remaining").is_some_and(|left| left == "0")
 }
 
-/// Reads what GitHub says about the account that `token` is for: the primary email from `/user/emails`, and the
-/// name and avatar from `/user`. With `login.github.read_orgs`, also the person's organisations: `all` reads the
-/// active memberships from `/user/memberships/orgs`, and `public` the public ones from `/users/{login}/orgs`.
-/// A failure to read the email or the organisations is an error.
-async fn github_verified(login: &Login, p: &Provider, token: &str) -> Result<Verified, Failure> {
+/// Reads what GitHub says about the account that `token` is for: the primary email from `/user/emails`, and with
+/// `profile` the name and avatar from `/user`. With `login.github.read_orgs`, also the person's organisations: `all`
+/// reads the active memberships from `/user/memberships/orgs`, and `public` the public ones from
+/// `/users/{login}/orgs`, which needs `/user` for the login. Requests that do not need each other's answer are sent
+/// together. A failure to read the email or the organisations is an error.
+async fn github_verified(login: &Login, p: &Provider, token: &str, profile: bool) -> Result<Verified, Failure> {
     let api = p.api_url.trim_end_matches('/');
     let get = async |path: &str| {
         let r = login
@@ -868,28 +870,14 @@ async fn github_verified(login: &Login, p: &Provider, token: &str) -> Result<Ver
         }
     };
     let unknown = |e: reqwest::Error| Failure::Unknown(e.to_string());
-    let emails: Vec<GithubEmail> = get("/user/emails").await?.json().await.map_err(unknown)?;
-    // only the verified primary address counts
-    let primary = emails.into_iter().find(|e| e.primary).ok_or_else(|| Failure::Refused("no primary email".into()))?;
-    let (user, user_failure): (Option<GithubUser>, Option<Failure>) = match get("/user").await {
-        Ok(r) => (r.json().await.ok(), None),
-        Err(e) => (None, Some(e)),
+    let read_primary = async {
+        let emails: Vec<GithubEmail> = get("/user/emails").await?.json().await.map_err(unknown)?;
+        // only the verified primary address counts
+        emails.into_iter().find(|e| e.primary).ok_or_else(|| Failure::Refused("no primary email".into()))
     };
-    // the list to read, up to its page parameters
-    let list = match p.read_orgs {
-        ReadOrgs::Off => None,
-        ReadOrgs::All => Some("/user/memberships/orgs?state=active&".to_string()),
-        ReadOrgs::Public => {
-            // GitHub lists only public memberships here, whatever the token; the login is the token's own account
-            let login = user.as_ref().and_then(|u| u.login.as_deref()).filter(|login| login_for_path(login));
-            let Some(login) = login else {
-                return Err(user_failure
-                    .unwrap_or_else(|| Failure::Refused("GitHub did not return the account's login".into())));
-            };
-            Some(format!("/users/{login}/orgs?"))
-        }
-    };
-    let github_orgs = if let Some(list) = list {
+    let read_user = async || -> Result<GithubUser, Failure> { get("/user").await?.json().await.map_err(unknown) };
+    // `list` is the path of the list to read, up to its page parameters
+    let read_orgs = async |list: &str| {
         let mut orgs = Vec::new();
         for page in 1..=ORGS_PAGES {
             let body =
@@ -913,10 +901,32 @@ async fn github_verified(login: &Login, p: &Provider, token: &str) -> Result<Ver
         }
         orgs.sort();
         orgs.dedup();
-        Some(orgs)
-    } else {
-        None
+        Ok(orgs)
     };
+    let read_account = async {
+        // a sign-in goes on without the name and avatar when GitHub does not give them
+        let read_profile = async { if profile { read_user().await.ok() } else { None } };
+        match p.read_orgs {
+            ReadOrgs::Off => Ok((read_profile.await, None)),
+            ReadOrgs::All => {
+                let (user, orgs) = join(read_profile, read_orgs("/user/memberships/orgs?state=active&")).await;
+                Ok((user, Some(orgs?)))
+            }
+            ReadOrgs::Public => {
+                // GitHub lists only public memberships here, whatever the token; the login is the token's own account
+                let user = read_user().await?;
+                let Some(name) = user.login.as_deref().filter(|name| login_for_path(name)) else {
+                    return Err(Failure::Refused("GitHub did not return the account's login".into()));
+                };
+                let orgs = read_orgs(&format!("/users/{name}/orgs?")).await?;
+                Ok((Some(user), Some(orgs)))
+            }
+        }
+    };
+    let (primary, account) = join(read_primary, read_account).await;
+    // the email first: when both failed, which failure counts does not depend on which answer came first
+    let primary = primary?;
+    let (user, github_orgs) = account?;
     Ok(Verified {
         email: primary.email,
         email_verified: primary.verified,
@@ -997,7 +1007,7 @@ pub async fn renew(login: &Login, p: &Provider, method: Method, tokens: Provider
 }
 
 /// The second step: what the provider says about the person now. Google: the ID token that [`renew`] got. GitHub:
-/// the account, read as at sign-in.
+/// the account, read as at sign-in but for the name and avatar.
 pub async fn read_person(login: &Login, p: &Provider, method: Method, renewed: &Renewed) -> Result<Verified, Failure> {
     match method {
         Method::Google => match renewed.id_token.as_deref() {
@@ -1005,7 +1015,8 @@ pub async fn read_person(login: &Login, p: &Provider, method: Method, renewed: &
             None => Err(Failure::Unknown("the refresh gave no id_token".into())),
         },
         Method::Github => match renewed.tokens.access.as_deref() {
-            Some(access) => github_verified(login, p, access).await,
+            // the name and avatar are only kept at a sign-in
+            Some(access) => github_verified(login, p, access, false).await,
             None => Err(Failure::Refused("no access token is kept".into())),
         },
     }
