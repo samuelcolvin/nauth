@@ -231,6 +231,8 @@ What happens next depends on the answer:
 - The provider gives no answer (it cannot be reached, answers 5xx or limits the rate): nothing changes while the last
   confirmation is younger than `lifetimes.recheck_limit` (2 hours).
   After that the person's keys are refused and kept, and they work again at the provider's next confirmation.
+  The OAuth token endpoint then answers 503 `temporarily_unavailable` and leaves the client's code or refresh token
+  unused, so the client can send it again.
 
 A person who has signed in with both Google and GitHub keeps their keys while either confirms them.
 A user who has never signed in, such as one made with `nauth users add` for a static token, has no provider to ask

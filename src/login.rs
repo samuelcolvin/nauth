@@ -964,59 +964,50 @@ pub fn access_expired(tokens: &ProviderTokens) -> bool {
     tokens.refresh.is_some() && tokens.access_expires.is_some_and(|at| at <= now().saturating_add(60))
 }
 
-/// What asking a provider about a user gave.
-pub struct Asked {
-    /// the tokens that replace the ones in the link, when the provider issued new ones. They are kept whatever
-    /// `answer` is, because the provider no longer accepts the old ones.
-    pub rotated: Option<ProviderTokens>,
-    /// what the provider says about the person now
-    pub answer: Result<Verified, Failure>,
+/// The tokens to ask a provider with, after [`renew`].
+pub struct Renewed {
+    pub tokens: ProviderTokens,
+    /// `tokens` holds new ones, which the caller must keep: the provider may no longer accept the ones before
+    pub replaced: bool,
+    /// Google: the ID token that came with the refresh
+    id_token: Option<String>,
 }
 
-/// Asks a provider about the person behind a link, with the tokens kept at their sign-in.
-///
-/// Google: uses the refresh token, and reads the ID token that comes back. GitHub: replaces an access token that
-/// has expired, then reads the account as at sign-in.
-pub async fn ask(login: &Login, p: &Provider, method: Method, tokens: ProviderTokens) -> Asked {
+/// The first step of asking a provider about the person behind a link: uses the refresh token kept at their
+/// sign-in. Google's is always used, for the ID token that comes back; GitHub's only when the access token has
+/// expired.
+pub async fn renew(login: &Login, p: &Provider, method: Method, tokens: ProviderTokens) -> Result<Renewed, Failure> {
+    match (method, tokens.refresh.as_deref()) {
+        (Method::Google, None) => Err(Failure::Refused("no refresh token is kept".into())),
+        (Method::Google, Some(refresh_token)) => {
+            let t = refresh(login, p, refresh_token).await?;
+            // Google keeps the refresh token as it is, unless it sends another
+            let replaced = t.refresh_token.is_some();
+            let refresh = t.refresh_token.or(tokens.refresh);
+            Ok(Renewed { tokens: ProviderTokens { refresh, ..tokens }, replaced, id_token: t.id_token })
+        }
+        (Method::Github, Some(refresh_token)) if access_expired(&tokens) => {
+            let t = refresh(login, p, refresh_token).await?;
+            let tokens = ProviderTokens::from_response(method, &t)
+                .ok_or_else(|| Failure::Unknown("the refresh gave no access_token".into()))?;
+            Ok(Renewed { tokens, replaced: true, id_token: None })
+        }
+        (Method::Github, _) => Ok(Renewed { tokens, replaced: false, id_token: None }),
+    }
+}
+
+/// The second step: what the provider says about the person now. Google: the ID token that [`renew`] got. GitHub:
+/// the account, read as at sign-in.
+pub async fn read_person(login: &Login, p: &Provider, method: Method, renewed: &Renewed) -> Result<Verified, Failure> {
     match method {
-        Method::Google => {
-            let Some(refresh_token) = tokens.refresh.as_deref() else {
-                return Asked { rotated: None, answer: Err(Failure::Refused("no refresh token is kept".into())) };
-            };
-            match refresh(login, p, refresh_token).await {
-                Err(e) => Asked { rotated: None, answer: Err(e) },
-                Ok(t) => {
-                    let answer = match t.id_token.as_deref() {
-                        Some(id_token) => google_verified(login, p, id_token, None).await.map_err(Failure::Unknown),
-                        None => Err(Failure::Unknown("the refresh gave no id_token".into())),
-                    };
-                    // Google keeps the refresh token as it is, unless it sends another
-                    let rotated =
-                        t.refresh_token.clone().map(|r| ProviderTokens { refresh: Some(r), ..tokens.clone() });
-                    Asked { rotated, answer }
-                }
-            }
-        }
-        Method::Github => {
-            let (tokens, rotated) = match (access_expired(&tokens), tokens.refresh.as_deref()) {
-                (true, Some(refresh_token)) => match refresh(login, p, refresh_token).await {
-                    Ok(t) => match ProviderTokens::from_response(method, &t) {
-                        Some(new) => (new.clone(), Some(new)),
-                        None => {
-                            let e = Failure::Unknown("the refresh gave no access_token".into());
-                            return Asked { rotated: None, answer: Err(e) };
-                        }
-                    },
-                    Err(e) => return Asked { rotated: None, answer: Err(e) },
-                },
-                _ => (tokens, None),
-            };
-            let answer = match tokens.access.as_deref() {
-                Some(access) => github_verified(login, p, access).await,
-                None => Err(Failure::Refused("no access token is kept".into())),
-            };
-            Asked { rotated, answer }
-        }
+        Method::Google => match renewed.id_token.as_deref() {
+            Some(id_token) => google_verified(login, p, id_token, None).await.map_err(Failure::Unknown),
+            None => Err(Failure::Unknown("the refresh gave no id_token".into())),
+        },
+        Method::Github => match renewed.tokens.access.as_deref() {
+            Some(access) => github_verified(login, p, access).await,
+            None => Err(Failure::Refused("no access token is kept".into())),
+        },
     }
 }
 

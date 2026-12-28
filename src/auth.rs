@@ -17,6 +17,7 @@ use crate::identity::{Identity, Signer, Via};
 use crate::keys::{Key, Kind};
 use crate::model::{Cred, User, now};
 use crate::ops::Ops;
+use crate::recheck::Inactive;
 use crate::server::{App, plain};
 
 /// Where a key was presented. Each place accepts only some kinds, so a link cannot be used as a bearer token,
@@ -161,10 +162,16 @@ impl Auth {
         }
     }
 
+    /// [`Auth::confirmed_user`], for a caller that refuses the user whatever the reason.
+    async fn active_user(&self, id: &str, fresh: bool) -> Option<User> {
+        self.confirmed_user(id, fresh).await.ok()
+    }
+
     /// The user with that id, if the record exists, is active, and a provider they signed in with still confirms
-    /// them ([`crate::recheck::Rechecker::confirm`]). A store error is logged and gives `None`.
+    /// them ([`crate::recheck::Rechecker::confirm`]); otherwise whether that is final. A store error is logged and
+    /// gives [`Inactive::Unknown`].
     /// `fresh` reads the store itself, not the cache.
-    pub async fn active_user(&self, id: &str, fresh: bool) -> Option<User> {
+    pub async fn confirmed_user(&self, id: &str, fresh: bool) -> Result<User, Inactive> {
         let path = User::path(id);
         let read = if fresh {
             self.ops.store.get_fresh::<User>(&path).await.map(|found| found.map(|(u, _)| u))
@@ -173,15 +180,15 @@ impl Auth {
         };
         let user = match read {
             Ok(Some(u)) if u.active => u,
-            Ok(_) => return None,
+            Ok(_) => return Err(Inactive::Ended),
             Err(e) => {
                 tracing::error!(error = %e, "reading a user failed");
-                return None;
+                return Err(Inactive::Unknown);
             }
         };
         match &self.recheck {
             Some(recheck) => recheck.confirm(&self.ops, user).await,
-            None => Some(user),
+            None => Ok(user),
         }
     }
 

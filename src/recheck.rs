@@ -8,19 +8,18 @@
 //! are kept for when the provider answers again.
 
 use std::collections::{BTreeMap, HashMap};
-use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
+
+use tracing::Instrument as _;
 
 use crate::config::Config;
 use crate::login::{Failure, Login, Method, ProviderTokens, Verified};
 use crate::model::{ProviderLink, User, now, secs};
 use crate::ops::{OpError, Ops};
 
-/// How long one provider may take to answer before the answer counts as none.
+/// How long one step of asking a provider may take before the answer counts as none.
 const ASK_TIMEOUT: Duration = Duration::from_secs(10);
-/// How many locks the users share: two users with the same lock are asked about one after the other.
-const LOCKS: usize = 64;
 /// How long one instance has to replace a link's tokens before another may try, in seconds.
 const CLAIM_SECS: i64 = 300;
 
@@ -62,14 +61,27 @@ pub fn standing(links: &BTreeMap<String, ProviderLink>, at: i64, recheck: i64, l
     }
 }
 
+/// Why a user's keys do not work now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inactive {
+    /// the user is gone or deactivated, or every provider has refused them
+    Ended,
+    /// nothing says so: the store failed, or no provider has answered for `lifetimes.recheck_limit`. The keys are
+    /// kept, and may work again.
+    Unknown,
+}
+
+/// The user, if they are active, else [`Inactive::Ended`].
+fn active(user: User) -> Result<User, Inactive> {
+    if user.active { Ok(user) } else { Err(Inactive::Ended) }
+}
+
 /// What one provider's answer changes in a user's link to it.
 #[derive(Clone)]
 struct Change {
     slug: &'static str,
-    /// the link's tokens as they were read, to tell whether another instance has replaced them since
+    /// the link's tokens as this instance last read or wrote them, to tell whether another has replaced them since
     read: String,
-    /// the tokens that replace them
-    sealed: Option<String>,
     confirmed: bool,
     refused: bool,
     /// this instance marked the link as having its tokens replaced, and the mark goes with this write
@@ -78,39 +90,32 @@ struct Change {
 }
 
 impl Change {
-    /// What an answer, and the tokens that came with it, change in the link whose tokens were `read`.
-    fn new(slug: &'static str, read: &str, sealed: Option<String>, asked: Asked) -> Self {
+    /// What an answer changes in the link.
+    fn new(slug: &'static str, asked: Asked) -> Self {
         let refused = matches!(asked.answer, Err(Failure::Refused(_)));
         let (confirmed, github_orgs) = match asked.answer {
             Ok(v) => (true, v.github_orgs),
             Err(_) => (false, None),
         };
-        Self { slug, read: read.to_string(), sealed, confirmed, refused, claimed: asked.claimed, github_orgs }
+        Self { slug, read: asked.read, confirmed, refused, claimed: asked.claimed, github_orgs }
     }
 }
 
 /// What asking one provider about a user gave.
 struct Asked {
-    /// the tokens that replace the link's, when the provider issued new ones
-    rotated: Option<ProviderTokens>,
+    /// the link's tokens as the store has them after asking
+    read: String,
     answer: Result<Verified, Failure>,
-    /// this instance marked the link as having its tokens replaced
+    /// the link still has this instance's mark that its tokens are being replaced
     claimed: bool,
-}
-
-impl Asked {
-    /// An answer that came with no new tokens.
-    fn only(answer: Result<Verified, Failure>, claimed: bool) -> Self {
-        Self { rotated: None, answer, claimed }
-    }
 }
 
 pub struct Rechecker {
     config: Arc<Config>,
     login: Arc<Login>,
-    /// held while a user is asked about, so that concurrent requests for one user ask once; a user's lock is
-    /// chosen by a hash of their id
-    asking: Vec<tokio::sync::Mutex<()>>,
+    /// by user id, the lock held while a user is asked about, so that concurrent requests for one user ask once.
+    /// An entry whose lock nobody holds or waits for is removed when the next lock is taken.
+    asking: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// when a user's providers were last asked without a confirmation, so that a provider that is down is not
     /// asked again by every request. Holds only the attempts of the last retry time.
     attempted: Mutex<HashMap<String, Instant>>,
@@ -119,8 +124,7 @@ pub struct Rechecker {
 impl Rechecker {
     /// A rechecker for the providers in `config`, sending its requests with `login`'s HTTP client.
     pub fn new(config: Arc<Config>, login: Arc<Login>) -> Self {
-        let asking = (0..LOCKS).map(|_| tokio::sync::Mutex::default()).collect();
-        Self { config, login, asking, attempted: Mutex::default() }
+        Self { config, login, asking: Mutex::default(), attempted: Mutex::default() }
     }
 
     /// The times in `lifetimes`, in seconds.
@@ -128,23 +132,28 @@ impl Rechecker {
         (secs(self.config.lifetimes.recheck), secs(self.config.lifetimes.recheck_limit))
     }
 
-    /// Whether a user's keys work now: `Some` with the user's current record, or `None`.
+    /// Whether a user's keys work now: the user's current record, or why not.
     ///
     /// A user confirmed within `lifetimes.recheck`, or one with no links, passes without a request. Otherwise the
     /// providers are asked, at most once at a time for a user and at most once in `lifetimes.recheck` (a minute, if
     /// that is longer) after an attempt that confirmed nothing.
-    pub async fn confirm(&self, ops: &Ops, user: User) -> Option<User> {
+    pub async fn confirm(self: &Arc<Self>, ops: &Ops, user: User) -> Result<User, Inactive> {
         let (recheck, limit) = self.spans();
         match standing(&user.providers, now(), recheck, limit) {
-            Standing::NoLinks | Standing::Confirmed => Some(user),
-            Standing::Refused => None,
-            was @ (Standing::Due | Standing::Overdue) => {
-                if self.attempted_lately(&user.id) {
-                    (was == Standing::Due).then_some(user)
-                } else {
-                    let _asking = self.lock_for(&user.id).lock().await;
-                    self.ask_all(ops, &user.id).await
-                }
+            Standing::NoLinks | Standing::Confirmed => Ok(user),
+            Standing::Refused => Err(Inactive::Ended),
+            Standing::Due if self.attempted_lately(&user.id) => Ok(user),
+            Standing::Overdue if self.attempted_lately(&user.id) => Err(Inactive::Unknown),
+            Standing::Due | Standing::Overdue => {
+                let asking = self.lock_for(&user.id).lock_owned().await;
+                let (this, ops) = (self.clone(), ops.clone());
+                // A task of its own, because the request's future is dropped when the client disconnects. That
+                // would lose the tokens a provider has just issued in place of the ones nauth holds.
+                let asked = async move {
+                    let _asking = asking;
+                    this.ask_all(&ops, &user.id).await
+                };
+                tokio::spawn(asked.in_current_span()).await.unwrap_or(Err(Inactive::Unknown))
             }
         }
     }
@@ -176,31 +185,39 @@ impl Rechecker {
     }
 
     /// The lock that serialises the asking about this user.
-    fn lock_for(&self, user_id: &str) -> &tokio::sync::Mutex<()> {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        user_id.hash(&mut hasher);
-        // the remainder is below LOCKS, so it fits a usize and is an index
-        let index = usize::try_from(hasher.finish() % (LOCKS as u64)).unwrap_or(0);
-        &self.asking[index]
+    fn lock_for(&self, user_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut asking = self.asking.lock().unwrap_or_else(PoisonError::into_inner);
+        // mutants-equivalent: `> with >=` keeps the entries of locks that are gone, which only take memory
+        asking.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = asking.get(user_id).and_then(Weak::upgrade) {
+            lock
+        } else {
+            let lock = Arc::default();
+            asking.insert(user_id.to_string(), Arc::downgrade(&lock));
+            lock
+        }
     }
 
     /// Asks the providers about a user, most recently confirmed first, until one confirms; writes what they said
-    /// to the user's record; and returns the user if their keys work now.
-    async fn ask_all(&self, ops: &Ops, user_id: &str) -> Option<User> {
+    /// to the user's record; and returns the user if their keys work now. The caller holds the user's lock.
+    async fn ask_all(&self, ops: &Ops, user_id: &str) -> Result<User, Inactive> {
         let (recheck, limit) = self.spans();
         // the record as the store has it: another request or instance may have asked while this one waited
         let user = match ops.store.get_fresh::<User>(&User::path(user_id)).await {
             Ok(Some((user, _))) => user,
-            Ok(None) => return None,
+            Ok(None) => return Err(Inactive::Ended),
             Err(e) => {
                 tracing::error!(error = %e, "reading a user failed");
-                return None;
+                return Err(Inactive::Unknown);
             }
         };
         match standing(&user.providers, now(), recheck, limit) {
             // the user may have been deactivated since the cached record was read
-            Standing::NoLinks | Standing::Confirmed => return user.active.then_some(user),
-            Standing::Refused => return None,
+            Standing::NoLinks | Standing::Confirmed => return active(user),
+            Standing::Refused => return Err(Inactive::Ended),
+            // the request that held the lock before this one has asked, and learnt nothing
+            Standing::Due if self.attempted_lately(user_id) => return active(user),
+            Standing::Overdue if self.attempted_lately(user_id) => return Err(Inactive::Unknown),
             Standing::Due | Standing::Overdue => {}
         }
         let mut open: Vec<(&String, &ProviderLink)> = user.providers.iter().filter(|(_, link)| !link.refused).collect();
@@ -208,7 +225,7 @@ impl Rechecker {
         let mut changes = Vec::new();
         for (slug, link) in open {
             let Some(method) = Method::from_slug(slug) else { continue };
-            let mut asked = self.ask_one(ops, &user, method, link).await;
+            let asked = self.ask_one(ops, &user, method, link).await;
             match &asked.answer {
                 Ok(_) => {}
                 Err(Failure::Refused(why)) => {
@@ -218,9 +235,8 @@ impl Rechecker {
                     tracing::warn!(user = %user.id, provider = slug.as_str(), error = %why, "the provider gave no answer");
                 }
             }
-            let sealed = asked.rotated.take().and_then(|t| t.seal(&ops.secrets, &user.id, method).ok());
             let confirmed = asked.answer.is_ok();
-            changes.push(Change::new(method.slug(), &link.sealed, sealed, asked));
+            changes.push(Change::new(method.slug(), asked));
             if confirmed {
                 break;
             }
@@ -236,27 +252,31 @@ impl Rechecker {
         let now_stands = standing(&user.providers, now(), recheck, limit);
         self.note_attempt(&user.id, now_stands != Standing::Confirmed);
         match now_stands {
-            Standing::NoLinks | Standing::Confirmed | Standing::Due => user.active.then_some(user),
-            Standing::Overdue => None,
+            Standing::NoLinks | Standing::Confirmed | Standing::Due => active(user),
+            Standing::Overdue => Err(Inactive::Unknown),
             Standing::Refused => {
                 // every provider has said no: what the person holds goes, as when a user is deactivated
                 match ops.revoke_all(&user.id).await {
                     Ok(n) => tracing::info!(user = %user.id, revoked = n, "no provider confirms the user any more"),
                     Err(e) => tracing::error!(error = %e, "revoking a user's keys failed"),
                 }
-                None
+                Err(Inactive::Ended)
             }
         }
     }
 
     /// Asks one provider about a user, and applies the rule a sign-in applies to the answer: the provider must
     /// still give the user's address as verified, and a user that a sign-in created must still pass `signup.mode`.
+    /// Tokens that the provider issues in place of the link's are written to the store before anything else is
+    /// asked, because the provider may no longer accept the old ones.
     async fn ask_one(&self, ops: &Ops, user: &User, method: Method, link: &ProviderLink) -> Asked {
+        let failed = |why: Failure, claimed: bool| Asked { read: link.sealed.clone(), answer: Err(why), claimed };
+        let late = || Failure::Unknown("the provider did not answer in time".into());
         let Some(p) = crate::login::provider(&self.config, method) else {
-            return Asked::only(Err(Failure::Unknown(format!("login.{} is not configured", method.slug()))), false);
+            return failed(Failure::Unknown(format!("login.{} is not configured", method.slug())), false);
         };
         let Some(tokens) = ProviderTokens::open(&ops.secrets, &user.id, method, &link.sealed) else {
-            return Asked::only(Err(Failure::Refused("the kept tokens cannot be read".into())), false);
+            return failed(Failure::Refused("the kept tokens cannot be read".into()), false);
         };
         // GitHub accepts a refresh token once. The instance whose conditional write marks the link uses it, and
         // any other learns nothing this time: a second use would be refused, and read as GitHub refusing the person.
@@ -273,14 +293,30 @@ impl Rechecker {
                 })
                 .await;
             if let Err(e) = marked {
-                return Asked::only(Err(Failure::Unknown(e.to_string())), false);
+                return failed(Failure::Unknown(e.to_string()), false);
             }
         }
-        let Ok(asked) = tokio::time::timeout(ASK_TIMEOUT, crate::login::ask(&self.login, p, method, tokens)).await
-        else {
-            return Asked::only(Err(Failure::Unknown("the provider did not answer in time".into())), claimed);
+        let renewing = crate::login::renew(&self.login, p, method, tokens);
+        let renewed = if claimed {
+            // only the HTTP client's timeout: giving up on an answer that is on its way would lose the new tokens
+            renewing.await
+        } else {
+            tokio::time::timeout(ASK_TIMEOUT, renewing).await.unwrap_or_else(|_| Err(late()))
         };
-        let answer = asked.answer.and_then(|v| {
+        let renewed = match renewed {
+            Ok(renewed) => renewed,
+            Err(why) => return failed(why, claimed),
+        };
+        let read = if renewed.replaced {
+            match keep_tokens(ops, &user.id, method, &link.sealed, &renewed.tokens).await {
+                Ok(sealed) => sealed,
+                Err(e) => return failed(Failure::Unknown(format!("keeping the new tokens failed: {e}")), claimed),
+            }
+        } else {
+            link.sealed.clone()
+        };
+        let reading = crate::login::read_person(&self.login, p, method, &renewed);
+        let answer = tokio::time::timeout(ASK_TIMEOUT, reading).await.unwrap_or_else(|_| Err(late())).and_then(|v| {
             let same = v.email_verified && crate::ops::normalise_email(&v.email).is_ok_and(|e| e == user.email);
             if !same {
                 Err(Failure::Refused("the provider no longer gives the user's address as verified".into()))
@@ -290,8 +326,30 @@ impl Rechecker {
                 Ok(v)
             }
         });
-        Asked { rotated: asked.rotated, answer, claimed }
+        // a claim is only made to replace the tokens, and writing them removed the mark
+        Asked { read, answer, claimed: false }
     }
+}
+
+/// Writes tokens that a provider issued in place of the ones in a user's link, removes the mark that they are being
+/// replaced, and returns them as the link holds them. A link whose tokens are no longer `read` is left alone: the
+/// person has signed in again since.
+async fn keep_tokens(
+    ops: &Ops,
+    user_id: &str,
+    method: Method,
+    read: &str,
+    tokens: &ProviderTokens,
+) -> Result<String, OpError> {
+    let sealed = tokens.seal(&ops.secrets, user_id, method)?;
+    ops.update_user_retrying(user_id, |u| {
+        if let Some(link) = u.providers.get_mut(method.slug()).filter(|link| link.sealed == read) {
+            link.sealed.clone_from(&sealed);
+            link.rotating = None;
+        }
+    })
+    .await?;
+    Ok(sealed)
 }
 
 /// Writes what the providers said to a user's record, and returns the record as written.
@@ -305,9 +363,6 @@ async fn apply(ops: &Ops, user_id: &str, changes: Vec<Change>) -> Result<User, O
             let Some(link) = u.providers.get_mut(change.slug) else { continue };
             if link.sealed != change.read {
                 continue;
-            }
-            if let Some(sealed) = &change.sealed {
-                link.sealed.clone_from(sealed);
             }
             if change.claimed {
                 link.rotating = None;
