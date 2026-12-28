@@ -58,17 +58,17 @@ pub fn nauth_open(p: &str) -> bool {
     PARSED.is_open(p)
 }
 
-/// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own matcher,
-/// and with `/shop/account` and `/shop/bill*` private in any case, as for an upstream that ignores it.
+/// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own matcher.
 pub fn meant_open(seen: &str) -> bool {
-    let lower = seen.to_lowercase();
-    let under =
-        |path: &str, top: &str| path.strip_prefix(top).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-    seen == "/healthz"
-        || seen.starts_with("/free")
-        || under(seen, "/public")
-        || under(seen, "/shop/account/public")
-        || (under(seen, "/shop") && !under(&lower, "/shop/account") && !lower.starts_with("/shop/bill"))
+    let seen = seen.to_lowercase();
+    let path = seen.split(['?', '#']).next().unwrap_or("");
+    let names: Vec<&str> = path.split('/').map(|s| s.trim_end_matches([' ', '.'])).filter(|s| !s.is_empty()).collect();
+    match names[..] {
+        ["public", ..] | ["healthz" | "shop"] | ["shop", "account", "public", ..] => true,
+        ["shop", "account", ..] | [] => false,
+        ["shop", name, ..] => !name.starts_with("bill"),
+        [name, ..] => name.starts_with("free"),
+    }
 }
 
 /// The path each kind of upstream routes on.

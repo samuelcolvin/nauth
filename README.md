@@ -517,8 +517,12 @@ A path that no entry matches needs a credential, so with no `access` the whole a
   It also covers `/account`, so that the page at the top of a private section is not left open by mistake.
   To treat that page alone differently, put an entry for `/account` before it.
 - A path with no `*` is exact: `open:/favicon.ico` does not open `/favicon.ico/x`.
-- An `auth:` path also matches other spellings that an application may route to the same page: other letter case,
-  percent-encodings, `;params`, and a `/`, spaces or dots at the end. An `open:` path matches only as it is written.
+- Letter case and percent-encoding make no difference, and neither does a `/`, spaces or dots at the end:
+  `/account/*` covers `/Account/x` and `/%61ccount/x`.
+
+A path with a `;` (or `%3B`), or one that is percent-encoded twice, such as `/%2561ccount`, gets a 400 everywhere on the
+site, with a credential or without.
+Servers disagree about which page such a path names.
 
 nauth refuses to start if an entry can never apply because an earlier one matches the same paths, as with `open:/*`
 before `auth:/account/*`.

@@ -83,9 +83,14 @@ async fn a_private_part_of_an_open_site() {
     }
     user(&n, "ada@example.com").await;
     let t = token(&n, "ada@example.com").await;
-    for path in ["/account", "/account/x", "/%61ccount/x", "/Account/x", "/account;a=1/x", "/bill", "/Bills/x"] {
+    for path in ["/account", "/account/x", "/%61ccount/x", "/Account/x", "/bill", "/Bills/x"] {
         assert_eq!(get(&n, path, None).await.status(), 401, "{path}");
         assert_eq!(get(&n, path, Some(&t)).await.status(), 200, "{path}");
+    }
+    // servers disagree about what these name, so they are refused with a credential too
+    for path in ["/account;a=1/x", "/x;a=1", "/%2561ccount/x"] {
+        assert_eq!(get(&n, path, None).await.status(), 400, "{path}");
+        assert_eq!(get(&n, path, Some(&t)).await.status(), 400, "{path}");
     }
     n.shutdown().await;
 }

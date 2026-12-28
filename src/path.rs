@@ -15,8 +15,12 @@ pub enum PathError {
         "the path has a . or .. segment, or one followed by a character that is not a letter, a digit or one of ._-~"
     )]
     DotSegment,
-    #[error("the path has an encoded slash, dot or backslash, encoded once or twice")]
+    #[error("the path has an encoded slash, dot or backslash")]
     EncodedSeparator,
+    #[error("the path has a ;, which some servers cut a segment at")]
+    Semicolon,
+    #[error("the path is percent-encoded twice")]
+    EncodedTwice,
     #[error("the path has a backslash")]
     Backslash,
     #[error("the path has a control character")]
@@ -56,6 +60,8 @@ pub fn check(path: &str) -> Result<(), PathError> {
         let b = bytes[i];
         match b {
             b'\\' => return Err(PathError::Backslash),
+            // Tomcat, Jetty and Spring drop `;params` from a segment before routing, and most others do not
+            b';' => return Err(PathError::Semicolon),
             0..=0x1f | 0x7f => return Err(PathError::Control),
             b'%' => {
                 let (Some(h), Some(l)) =
@@ -66,6 +72,7 @@ pub fn check(path: &str) -> Result<(), PathError> {
                 let decoded = h * 16 + l;
                 match decoded {
                     b'/' | b'.' | b'\\' => return Err(PathError::EncodedSeparator),
+                    b';' => return Err(PathError::Semicolon),
                     0..=0x1f | 0x7f => return Err(PathError::Control),
                     _ => {}
                 }
@@ -81,13 +88,9 @@ pub fn check(path: &str) -> Result<(), PathError> {
     }
     if escaped {
         let once: Vec<u8> = percent_encoding::percent_decode(bytes).collect();
-        // an upstream that decodes twice reads `%252e`, or `%25%32%65`, as `.`
-        let separator_escape = |w: &[u8]| {
-            w[0] == b'%'
-                && matches!((hex(w[1]), hex(w[2])), (Some(h), Some(l)) if matches!(h * 16 + l, b'/' | b'.' | b'\\'))
-        };
-        if once.windows(3).any(separator_escape) {
-            return Err(PathError::EncodedSeparator);
+        // an upstream that decodes twice reads `%2561`, or `%25%36%31`, as `a`, and one that decodes once as `%61`
+        if once.windows(3).any(|w| w[0] == b'%' && hex(w[1]).is_some() && hex(w[2]).is_some()) {
+            return Err(PathError::EncodedTwice);
         }
         // an upstream that accepts overlong UTF-8 reads `%c0%ae` as `.`; no valid UTF-8 has that form
         if std::str::from_utf8(&once).is_err() {
@@ -102,9 +105,8 @@ pub fn check(path: &str) -> Result<(), PathError> {
             return Err(PathError::EmptySegment);
         }
         // A segment that starts with one or two dots must go on with a character of a name. Upstreams end a
-        // segment early in ways of their own: Tomcat, Jetty and Spring drop `;params`, some after decoding
-        // (`..%3B`); one that parses the decoded path as a URL again ends the path at `%23` or `%3F` and drops
-        // `%20` at its end. Each of those reads `..;x`, `..%23x` or `..%20` as `..`. Naming the characters that
+        // segment early in ways of their own: one that parses the decoded path as a URL again ends the path at
+        // `%23` or `%3F` and drops `%20` at its end, so it reads `..%23x` or `..%20` as `..`. Naming the characters that
         // may follow, and not the ones that may not, also refuses the ones nobody has listed.
         let after_dots = seg.strip_prefix("..").or_else(|| seg.strip_prefix('.'));
         if after_dots.is_some_and(|rest| !rest.bytes().next().is_some_and(name_character)) {
@@ -143,10 +145,11 @@ mod tests {
             "/a%2Bb",
             "/~user",
             "/a/b/c/",
-            // an encoded percent sign that is not the start of an encoded separator
+            // an encoded percent sign that is not the start of another escape
             "/100%25",
-            "/a%2541",
             "/a%25zz",
+            "/a%25z1",
+            "/a%251z",
             "/a%252",
             // an encoded `#` or `?` after something other than a dot segment
             "/a%23b",
@@ -190,10 +193,10 @@ mod tests {
             ("/a/../b", PathError::DotSegment),
             ("/a/./b", PathError::DotSegment),
             ("/a/..", PathError::DotSegment),
-            ("/public/..;/admin", PathError::DotSegment),
-            ("/a/.;x/b", PathError::DotSegment),
-            ("/public/..%3B/admin", PathError::DotSegment),
-            ("/public/..%3bx/admin", PathError::DotSegment),
+            ("/public/..;/admin", PathError::Semicolon),
+            ("/a/.;x/b", PathError::Semicolon),
+            ("/public/..%3B/admin", PathError::Semicolon),
+            ("/public/..%3bx/admin", PathError::Semicolon),
             ("/healthz/..%23555", PathError::DotSegment),
             ("/public/..%3F/admin", PathError::DotSegment),
             ("/public/..%3fx=1/admin", PathError::DotSegment),
@@ -204,7 +207,7 @@ mod tests {
             ("/public/..%20%20", PathError::DotSegment),
             ("/public/..%20/admin", PathError::DotSegment),
             ("/public/..%20%23x", PathError::DotSegment),
-            ("/public/..%20;x/admin", PathError::DotSegment),
+            ("/public/..%20;x/admin", PathError::Semicolon),
             // dots followed by anything that is not a letter, a digit or one of `._-~`, known to be read as the
             // end of the segment or not
             ("/a/..%20b", PathError::DotSegment),
@@ -230,13 +233,20 @@ mod tests {
             ("/a%", PathError::BadEscape),
             ("/a%2", PathError::BadEscape),
             ("/a%zz", PathError::BadEscape),
-            // encoded twice: an upstream that decodes twice would read a separator
-            ("/public/%252e%252e/admin", PathError::EncodedSeparator),
-            ("/public/%252E%252E/admin", PathError::EncodedSeparator),
-            ("/a%252fb", PathError::EncodedSeparator),
-            ("/a%255cb", PathError::EncodedSeparator),
-            ("/public/%25%32%65%25%32%65/admin", PathError::EncodedSeparator),
-            ("/a%252%65", PathError::EncodedSeparator),
+            ("/a;x=1/b", PathError::Semicolon),
+            ("/a;", PathError::Semicolon),
+            ("/a%3Bx", PathError::Semicolon),
+            // encoded twice: an upstream that decodes twice reads another path
+            ("/a%2541", PathError::EncodedTwice),
+            ("/a%25%34%31", PathError::EncodedTwice),
+            ("/a%253Bx", PathError::EncodedTwice),
+            ("/a%25252e", PathError::EncodedTwice),
+            ("/public/%252e%252e/admin", PathError::EncodedTwice),
+            ("/public/%252E%252E/admin", PathError::EncodedTwice),
+            ("/a%252fb", PathError::EncodedTwice),
+            ("/a%255cb", PathError::EncodedTwice),
+            ("/public/%25%32%65%25%32%65/admin", PathError::EncodedTwice),
+            ("/a%252%65", PathError::EncodedTwice),
             // not UTF-8 once decoded: overlong forms of `.` and `/`, a lone continuation byte, Latin-1
             ("/public/%c0%ae%c0%ae/admin", PathError::NotUtf8),
             ("/a%c0%afb", PathError::NotUtf8),
