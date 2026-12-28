@@ -1,6 +1,6 @@
 //! Forwards a request to the upstream over HTTP/1.1 and returns the response.
 //!
-//! Request and response bodies are streamed, not buffered. For a WebSocket upgrade the client gets the
+//! Request and response bodies are streamed, not buffered; `otel.record_bodies` keeps a copy of their start. For a WebSocket upgrade the client gets the
 //! upstream's 101 and bytes are then copied between the two connections. A streamed response or WebSocket is
 //! closed when its credential stops being valid, which is checked every [`RECHECK_EVERY`].
 
@@ -18,8 +18,10 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::headers::{self, Forwarding};
+use crate::outbound::{self, Capture, Content, Recorded, Side};
 use crate::upstream::Upstreams;
 
 /// Something that says, every so often, whether a long-lived request may go on:
@@ -35,6 +37,8 @@ pub struct Proxy {
     timeout: Duration,
     /// `upstream.websockets`: whether a WebSocket upgrade is passed on
     websockets: bool,
+    /// `otel.record_bodies`: whether the span of a request has its bodies
+    record_bodies: bool,
 }
 
 pub struct Outgoing<'a> {
@@ -44,7 +48,6 @@ pub struct Outgoing<'a> {
     /// the path and query to send: normalised, `auth` removed
     pub path_and_query: &'a str,
     pub jwt: Option<String>,
-    pub traceparent: Option<String>,
     pub recheck: Option<Recheck>,
 }
 
@@ -63,12 +66,13 @@ impl Proxy {
     /// # Arguments
     /// * `timeout` - bounds the wait for the upstream's response headers, not for the body
     /// * `websockets` - whether a WebSocket upgrade is passed on; without it one gets a 403
-    pub fn new(upstreams: Arc<Upstreams>, timeout: Duration, websockets: bool) -> Self {
+    /// * `record_bodies` - whether the request and response bodies go on the span, except a WebSocket's
+    pub fn new(upstreams: Arc<Upstreams>, timeout: Duration, websockets: bool, record_bodies: bool) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
         let client = Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector);
-        Self { client, upstreams, timeout, websockets }
+        Self { client, upstreams, timeout, websockets, record_bodies }
     }
 
     /// The targets this proxy forwards to.
@@ -77,7 +81,8 @@ impl Proxy {
     }
 
     /// Sends `req` to the next healthy target and returns its response. [`headers::to_upstream`] rewrites the
-    /// request headers and [`headers::to_client`] the response headers.
+    /// request headers and [`headers::to_client`] the response headers. The request has a span, which the
+    /// `traceparent` sent to the upstream names.
     /// Returns 503 when no target is healthy, 504 when the upstream does not answer in time, 502 when the
     /// request fails, and 403 for a WebSocket upgrade when `upstream.websockets` is off.
     pub async fn forward(&self, mut req: Request<Body>, out: Outgoing<'_>) -> Response<Body> {
@@ -96,6 +101,8 @@ impl Proxy {
             Ok(u) => u,
             Err(_) => return error(StatusCode::BAD_REQUEST, "bad request target\n"),
         };
+        let span = outbound::span(req.method(), host, Some(port), uri.path());
+        let traceparent = crate::telemetry::traceparent(&span);
         *req.uri_mut() = uri;
         // the upstream sees HTTP/1.1 whatever the client spoke
         *req.version_mut() = http::Version::HTTP_11;
@@ -104,7 +111,7 @@ impl Proxy {
             host: out.host,
             peer: out.peer,
             jwt: out.jwt.as_deref(),
-            traceparent: out.traceparent.as_deref(),
+            traceparent: traceparent.as_deref(),
             websocket,
         };
         headers::to_upstream(req.headers_mut(), &f);
@@ -112,16 +119,25 @@ impl Proxy {
             req.headers_mut().insert(header::HOST, v);
         }
 
-        let resp = match tokio::time::timeout(self.timeout, self.client.request(req)).await {
+        let record = self.record_bodies && !websocket;
+        if record {
+            let capture = Capture::new(&span, Side::Request, Content::Application, req.headers());
+            req = req.map(|body| Body::new(Recorded::new(body, capture)));
+        }
+        let sent = self.client.request(req).instrument(span.clone());
+        let resp = match tokio::time::timeout(self.timeout, sent).await {
             Err(_) => {
+                outbound::failed(&span, "timeout");
                 return error(StatusCode::GATEWAY_TIMEOUT, "the upstream did not answer in time\n");
             }
             Ok(Err(e)) => {
+                outbound::failed(&span, if e.is_connect() { "connect" } else { "other" });
                 tracing::warn!(error = %e, "the upstream request failed");
                 return error(StatusCode::BAD_GATEWAY, "the upstream request failed\n");
             }
             Ok(Ok(r)) => r,
         };
+        outbound::answered(&span, resp.status());
 
         if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
             let Some(client_upgrade) = client_upgrade else {
@@ -138,8 +154,13 @@ impl Proxy {
         }
 
         let (mut parts, body) = resp.into_parts();
+        let body = if record {
+            let capture = Capture::new(&span, Side::Response, Content::Application, &parts.headers);
+            Body::new(Recorded::new(body, capture))
+        } else {
+            Body::new(body)
+        };
         headers::to_client(&mut parts.headers, false);
-        let body = Body::new(body);
         let body = match out.recheck {
             Some(recheck) => Body::new(Rechecked::new(body, recheck)),
             None => body,

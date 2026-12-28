@@ -21,6 +21,7 @@ use crate::endpoints::Shared;
 use crate::keys::{Key, Kind};
 use crate::model::{Cred, User, now, secs};
 use crate::ops::{NewUser, OpError, Ops};
+use crate::outbound::Http;
 
 pub const SIGNIN_COOKIE: &str = "__Host-nauth-signin";
 const SIGNIN_TTL: i64 = 600;
@@ -335,7 +336,7 @@ impl GoogleKeys {
 
     /// The JWK with that `kid`. Fetches `url` if the key is not among those held, unless `url` was fetched in the
     /// last minute.
-    async fn find(&self, http: &reqwest::Client, url: &str, kid: &str) -> Result<serde_json::Value, String> {
+    async fn find(&self, http: &Http, url: &str, kid: &str) -> Result<serde_json::Value, String> {
         let fresh = {
             let k = self.keys.read().await;
             if let Some(found) = k.0.iter().find(|j| j["kid"] == kid) {
@@ -347,8 +348,7 @@ impl GoogleKeys {
             return Err(format!("unknown key {kid}"));
         }
         let jwks: serde_json::Value = http
-            .get(url)
-            .send()
+            .send(http.get(url), None)
             .await
             .map_err(|e| e.to_string())?
             .error_for_status()
@@ -370,13 +370,13 @@ impl Default for GoogleKeys {
 }
 
 pub struct Login {
-    pub http: reqwest::Client,
+    pub http: Http,
     pub google_keys: GoogleKeys,
 }
 
 impl Login {
     /// The state sign-in needs: the outbound HTTP client and Google's keys.
-    pub fn new(http: reqwest::Client) -> Self {
+    pub fn new(http: Http) -> Self {
         Self { http, google_keys: GoogleKeys::new() }
     }
 }
@@ -675,14 +675,8 @@ async fn token_answer(
     p: &Provider,
     form: &[(&str, &str)],
 ) -> Result<(StatusCode, TokenResponse), Failure> {
-    let r = login
-        .http
-        .post(&p.token_url)
-        .header(header::ACCEPT, "application/json")
-        .form(form)
-        .send()
-        .await
-        .map_err(|e| Failure::Unknown(e.to_string()))?;
+    let request = login.http.post(&p.token_url).header(header::ACCEPT, "application/json").form(form);
+    let r = login.http.send(request, None).await.map_err(|e| Failure::Unknown(e.to_string()))?;
     let status = r.status();
     let t = r.json().await.map_err(|e| Failure::Unknown(format!("token response ({status}): {e}")))?;
     Ok((status, t))
@@ -857,15 +851,15 @@ fn github_says_nothing(status: StatusCode, headers: &HeaderMap) -> bool {
 async fn github_verified(login: &Login, p: &Provider, token: &str, profile: bool) -> Result<Verified, Failure> {
     let api = p.api_url.trim_end_matches('/');
     let get = async |path: &str| {
-        let r = login
+        let request = login
             .http
-            .get(format!("{api}{path}"))
+            .get(&format!("{api}{path}"))
             .bearer_auth(token)
             .header(header::ACCEPT, "application/vnd.github+json")
-            .header("x-github-api-version", "2022-11-28")
-            .send()
-            .await
-            .map_err(|e| Failure::Unknown(e.to_string()))?;
+            .header("x-github-api-version", "2022-11-28");
+        // the span does not name the person
+        let shown = path.starts_with("/users/").then_some("/users/{login}/orgs");
+        let r = login.http.send(request, shown).await.map_err(|e| Failure::Unknown(e.to_string()))?;
         let why = format!("GitHub answered {} to {}", r.status(), r.url().path());
         if r.status().is_success() {
             Ok(r)
@@ -1093,7 +1087,7 @@ pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Bod
 }
 
 /// A [`Login`] in an `Arc`, as [`crate::endpoints::Shared`] holds it.
-pub fn shared_login(http: reqwest::Client) -> Arc<Login> {
+pub fn shared_login(http: Http) -> Arc<Login> {
     Arc::new(Login::new(http))
 }
 

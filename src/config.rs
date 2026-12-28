@@ -416,6 +416,8 @@ struct OtelFile {
     headers: Headers,
     #[serde(default)]
     incoming_traceparent: IncomingTraceparent,
+    #[serde(default)]
+    record_bodies: bool,
 }
 
 /// The colours of nauth's pages: `auto` follows the browser's `prefers-color-scheme`.
@@ -892,7 +894,7 @@ fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 48] = [
+const ORDER: [&str; 49] = [
     "env_file",
     "secret",
     "site.url",
@@ -922,6 +924,7 @@ const ORDER: [&str; 48] = [
     "otel.endpoint",
     "otel.headers",
     "otel.incoming_traceparent",
+    "otel.record_bodies",
     "pages.name",
     "pages.heading",
     "pages.subheading",
@@ -1265,6 +1268,8 @@ pub struct Config {
     pub service_name: String,
     pub lifetimes: Lifetimes,
     pub incoming_traceparent: IncomingTraceparent,
+    /// `otel.record_bodies`: whether the spans of outbound requests have the bodies, see [`crate::outbound`]
+    pub record_bodies: bool,
     pub pages: Pages,
     pub limits: Limits,
     pub paths: Paths,
@@ -1520,6 +1525,7 @@ impl Config {
             _ => None,
         };
         let incoming_traceparent = otel_file.incoming_traceparent;
+        let record_bodies = otel_file.record_bodies;
         let otel = resolve_otel(otel_file, &over.otel_env, logfire_token.is_some())?;
         let service_name = set_value(over.otel_env.service_name.as_ref()).unwrap_or("nauth").to_string();
 
@@ -1660,6 +1666,7 @@ impl Config {
             env_file: over.env_file.clone().or(file.env_file),
             lifetimes,
             incoming_traceparent,
+            record_bodies,
             pages,
             limits,
             paths,
@@ -1751,6 +1758,7 @@ impl Config {
             None => add("otel.endpoint", NOT_SET.to_string()),
         }
         add("otel.incoming_traceparent", format!("{:?}", self.incoming_traceparent).to_lowercase());
+        add("otel.record_bodies", self.record_bodies.to_string());
         add("pages.name", self.pages.name.clone());
         add("pages.heading", self.pages.heading.clone());
         add("pages.subheading", self.pages.subheading.clone().unwrap_or_else(|| NOT_SET.to_string()));
@@ -2240,6 +2248,7 @@ url = "memory://"
             ("otel.endpoint", "http://otel:4318"),
             ("otel.headers", "Authorization"),
             ("otel.incoming_traceparent", "ignore"),
+            ("otel.record_bodies", "false"),
             ("pages.name", "app.example.com"),
             ("pages.heading", "Sign in"),
             ("pages.subheading", NOT_SET),
@@ -2876,6 +2885,11 @@ url = "memory://"
         let c = at("incoming_traceparent = \"respect\"\n", &Env::default(), &none).unwrap();
         assert_eq!(c.incoming_traceparent, IncomingTraceparent::Respect);
         assert_eq!(shown(&c, "otel.incoming_traceparent"), Some(("respect".to_string(), true)));
+        // the bodies of outbound requests are recorded only when the file says so
+        assert!(!c.record_bodies);
+        let c = at("record_bodies = true\n", &Env::default(), &none).unwrap();
+        assert!(c.record_bodies);
+        assert_eq!(shown(&c, "otel.record_bodies"), Some(("true".to_string(), true)));
         let old = format!("{MIN}\n[tracing]\nincoming_traceparent = \"respect\"\n");
         assert!(Config::parse(&old, Path::new("nauth.toml"), &Env::default()).is_err());
 

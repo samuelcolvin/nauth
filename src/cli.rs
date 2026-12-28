@@ -20,6 +20,7 @@ use crate::crypto::Secrets;
 use crate::identity::Signer;
 use crate::model::ClientKind;
 use crate::ops::{NewUser, Ops};
+use crate::outbound::Http;
 use crate::pages::Favicon;
 use crate::proxy::Proxy;
 use crate::server::App;
@@ -383,8 +384,15 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
 /// The store and secrets, for the commands that act on the store directly. No cache: each command runs once.
 pub fn ops(config: &Config) -> Result<Ops, CliError> {
     let secrets = Arc::new(Secrets::new(config.secret()?).map_err(other)?);
-    let store = Store::open(&config.store_url, &config.store_options, std::time::Duration::ZERO).map_err(other)?;
+    let ttl = std::time::Duration::ZERO;
+    let store =
+        Store::open_recording(&config.store_url, &config.store_options, ttl, config.record_bodies).map_err(other)?;
     Ok(Ops::new(store, secrets))
+}
+
+/// The client for Google, GitHub and `pages.favicon`.
+fn http_client(config: &Config) -> Result<Http, CliError> {
+    Ok(Http::new(crate::tls::http_client().map_err(other)?, config.record_bodies))
 }
 
 /// The address a child reaches nauth on: the listening address, or loopback of the same family when nauth listens on
@@ -624,9 +632,9 @@ async fn check_upstream(config: &Config) -> Found {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(other)?;
-            let r = client
-                .get(url.clone())
-                .send()
+            let http = Http::new(client, config.record_bodies);
+            let r = http
+                .send(http.get(url.as_str()), None)
                 .await
                 .map_err(|e| other(format!("{url} did not answer: {}", root_cause(&e))))?;
             Ok((Mark::Passed, format!("{url}\nanswered {}", r.status())))
@@ -676,7 +684,7 @@ async fn check_login(
 }
 
 /// The favicon part of `nauth check`: fetches a `pages.favicon` URL as `serve` does.
-async fn check_favicon(http: &reqwest::Client, url: &str) -> Found {
+async fn check_favicon(http: &Http, url: &str) -> Found {
     let f = Favicon::fetch(http, url).await.map_err(other)?;
     Ok((Mark::Passed, format!("{url}\nserved as {}, {} bytes", f.name, f.size())))
 }
@@ -712,7 +720,7 @@ async fn check(config: &Config) -> Result<(), CliError> {
         return Err(other("failed: certificates; the other parts were not tried"));
     }
     report("store", check_store(config).await);
-    let http = crate::tls::http_client().map_err(other)?;
+    let http = http_client(config)?;
     let login = Login::new(http.clone());
     for method in [Method::Google, Method::Github] {
         if let Some(provider) = crate::login::provider(config, method) {
@@ -988,7 +996,9 @@ async fn launch(
     };
     generate_secret(&mut config)?;
     let secrets = Arc::new(Secrets::new(config.secret()?).map_err(other)?);
-    let store = Store::open(&config.store_url, &config.store_options, config.lifetimes.cache).map_err(other)?;
+    let store =
+        Store::open_recording(&config.store_url, &config.store_options, config.lifetimes.cache, config.record_bodies)
+            .map_err(other)?;
     store.probe().await.map_err(other)?;
     let signer = Arc::new(
         Signer::load(
@@ -1019,9 +1029,9 @@ async fn launch(
             (u, Some(done))
         }
     };
-    let proxy = Proxy::new(upstreams, config.limits.upstream_timeout, config.websockets);
+    let proxy = Proxy::new(upstreams, config.limits.upstream_timeout, config.websockets, config.record_bodies);
     let config = Arc::new(config);
-    let http = crate::tls::http_client().map_err(other)?;
+    let http = http_client(&config)?;
     // a favicon that cannot be fetched is a warning: nauth still starts, and its pages have no favicon.
     // A path is the upstream's to serve, so nothing is fetched for it.
     let favicon = match config.pages.favicon.as_ref().filter(|f| !f.starts_with('/')) {

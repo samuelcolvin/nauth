@@ -198,14 +198,12 @@ pub async fn forward(
     recheck: Option<crate::proxy::Recheck>,
 ) -> Response<Body> {
     let site = &app.config.site;
-    let traceparent = crate::telemetry::traceparent(&tracing::Span::current());
     let out = Outgoing {
         peer,
         proto: if site.https { "https" } else { "http" },
         host: &site.host,
         path_and_query,
         jwt,
-        traceparent,
         recheck,
     };
     app.proxy.forward(req, out).await

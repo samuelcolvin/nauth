@@ -41,6 +41,38 @@ fn map(e: object_store::Error) -> StoreError {
     }
 }
 
+/// Opens the cloud store at `url`, and returns it with the path in the URL. This is `object_store::parse_url_opts`,
+/// which has no way to set the client, with one that sends each request in a span. An option that the kind of store
+/// does not read is ignored, as there.
+fn cloud(
+    url: &url::Url,
+    options: &[(String, String)],
+    record_bodies: bool,
+) -> object_store::Result<(Arc<dyn ObjectStore>, Path)> {
+    use object_store::ObjectStoreScheme;
+    macro_rules! build {
+        ($builder:ty) => {{
+            let builder = <$builder>::new()
+                .with_url(url.to_string())
+                .with_http_connector(crate::outbound::Connector { record_bodies });
+            let builder = options.iter().fold(builder, |b, (key, value)| match key.to_ascii_lowercase().parse() {
+                Ok(key) => b.with_config(key, value),
+                Err(_) => b,
+            });
+            Arc::new(builder.build()?)
+        }};
+    }
+    let (scheme, path) = ObjectStoreScheme::parse(url)?;
+    let store: Arc<dyn ObjectStore> = match scheme {
+        ObjectStoreScheme::AmazonS3 => build!(object_store::aws::AmazonS3Builder),
+        ObjectStoreScheme::GoogleCloudStorage => build!(object_store::gcp::GoogleCloudStorageBuilder),
+        ObjectStoreScheme::MicrosoftAzure => build!(object_store::azure::MicrosoftAzureBuilder),
+        // no kind of store that sends HTTP requests, or one that this build does not have
+        _ => Arc::from(object_store::parse_url_opts(url, options.iter().cloned())?.0),
+    };
+    Ok((store, path))
+}
+
 /// How long an unknown path is remembered as missing.
 const MISSING_TTL: Duration = Duration::from_secs(5);
 
@@ -142,6 +174,16 @@ impl Store {
     /// * `options` - the backend's settings (`NAUTH_STORE_*` with the prefix removed)
     /// * `cache_ttl` - how long [`Store::get`] may return a cached record; zero turns the cache off
     pub fn open(url: &str, options: &[(String, String)], cache_ttl: Duration) -> Result<Self, StoreError> {
+        Self::open_recording(url, options, cache_ttl, false)
+    }
+
+    /// [`Store::open`], with `record_bodies` (`otel.record_bodies`) for the spans of a cloud store's requests.
+    pub fn open_recording(
+        url: &str,
+        options: &[(String, String)],
+        cache_ttl: Duration,
+        record_bodies: bool,
+    ) -> Result<Self, StoreError> {
         let parsed = url::Url::parse(url).map_err(|e| StoreError::Config(format!("{url}: {e}")))?;
         let (inner, local): (Arc<dyn ObjectStore>, bool) = match parsed.scheme() {
             "memory" => (Arc::new(object_store::memory::InMemory::new()), false),
@@ -157,9 +199,9 @@ impl Store {
                 (Arc::new(fs), true)
             }
             _ => {
-                let (store, prefix) = object_store::parse_url_opts(&parsed, options.iter().cloned()).map_err(map)?;
+                let (store, prefix) = cloud(&parsed, options, record_bodies).map_err(map)?;
                 let store: Arc<dyn ObjectStore> = if prefix.as_ref().is_empty() {
-                    Arc::from(store)
+                    store
                 } else {
                     Arc::new(object_store::prefix::PrefixStore::new(store, prefix))
                 };

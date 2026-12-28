@@ -599,6 +599,30 @@ headers = { X-Tenant = "example" }               # sent with every export
 The token is `NAUTH_LOGFIRE_TOKEN`, or `logfire_token` in `[otel]`.
 `incoming_traceparent = "respect"` in `[otel]` continues the trace that a request's `traceparent` header names; by
 default nauth ignores the header and starts a trace.
+Each request to nauth has a span, and so has each HTTP request that nauth sends: to Google and GitHub, to the
+application, to an `s3://`, `gs://` or `az://` store, and for `pages.favicon`.
+A span has the method, the server, the path and the status, and never the query or a header.
+The `traceparent` that the application gets names the span of nauth's request to it.
+
+`record_bodies = true` in `[otel]` adds the request and response bodies of the requests nauth sends to their spans, as
+`http.request.body.text` and `http.response.body.text`.
+It is off by default.
+**The bodies hold personal data, and those of the application hold whatever people send it, so everyone who can read
+the traces can read that.**
+
+- In JSON and forms, `***` replaces the value of each field whose name says it holds a secret, such as
+  `client_secret`, `access_token`, `code` or `password`. JSON is written again, so its spacing and the order of its
+  fields can change.
+- A body from Google, GitHub or the store, or sent to them, that is neither JSON nor a form is not recorded, because
+  nauth cannot tell which part of it is secret.
+- Other text to and from the application is recorded as it is, secrets included.
+- nauth keeps the first 256 KiB of a body. A longer one is recorded in part for the application, with nothing masked,
+  and not at all for the others.
+- Compressed bodies, bytes that are not text and WebSocket messages are not recorded.
+- `http.request.body.note` and `http.response.body.note` say why a body is missing or incomplete.
+- The span stays open until the body ends or reaches 256 KiB, so it includes the time to read the response.
+  Without `record_bodies` it ends when the response's headers arrive.
+
 nauth also reads these OpenTelemetry variables, from the environment only and not from `--env-file`:
 
 | Variable                      | Effect                                                                       |

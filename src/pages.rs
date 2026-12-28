@@ -60,8 +60,8 @@ fn favicon_kind(content_type: &str) -> Option<(&'static str, &'static str)> {
 impl Favicon {
     /// Fetches `url` once. The response must be a 200 (`http` follows no redirect) with the `Content-Type` of an
     /// ICO, PNG or SVG image and a body of at most `FAVICON_MAX` bytes.
-    pub async fn fetch(http: &reqwest::Client, url: &str) -> Result<Self, String> {
-        let mut r = http.get(url).send().await.map_err(|e| format!("{url} could not be fetched: {e}"))?;
+    pub async fn fetch(http: &crate::outbound::Http, url: &str) -> Result<Self, String> {
+        let mut r = http.send(http.get(url), None).await.map_err(|e| format!("{url} could not be fetched: {e}"))?;
         if r.status() != StatusCode::OK {
             return Err(format!("{url} answered {}", r.status()));
         }

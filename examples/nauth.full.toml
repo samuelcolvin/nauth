@@ -102,6 +102,9 @@ endpoint = "https://logfire-us.pydantic.dev"
 headers = { X-Tenant = "example" }
 # "respect" continues the trace of a request's traceparent header; default value `ignore`
 incoming_traceparent = "ignore"
+# add the bodies of the requests nauth sends, and of the responses, to their spans; default value `false`
+# WARNING: they hold personal data and what people send the application; only fields named like a secret are masked
+record_bodies = false
 
 [pages]
 # shown on nauth's pages; default value is the site's host
