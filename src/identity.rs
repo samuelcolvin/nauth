@@ -236,7 +236,7 @@ impl Keys {
         let set = self.loaded();
         let age = set.loaded_at.elapsed();
         // mutants-equivalent: `< with <=` differs only for keys of exactly that age
-        // mutants-equivalent: `< with ==` starts a task that finds the keys are not old and reads nothing
+        // mutants-equivalent: `< with ==` starts a task that rereads the keys only if they are old by the time it runs
         if age < self.refresh {
             set
         // mutants-equivalent: `< with <=` differs only for keys of exactly that age
