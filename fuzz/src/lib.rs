@@ -58,35 +58,25 @@ pub fn nauth_open(p: &str) -> bool {
     PARSED.is_open(p)
 }
 
-/// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own matcher.
-/// nauth decodes a path twice, so a path that the upstream leaves encoded is tried decoded too.
+/// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own
+/// matcher, and with `/shop/account` and `/shop/bill*` private in any case, as for an upstream that ignores it.
 pub fn meant_open(seen: &str) -> bool {
-    let open = |path: &str| {
-        let path = path.to_lowercase();
-        let names: Vec<&str> = path
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .split('/')
-            .map(|s| s.split(';').next().unwrap_or("").trim_end_matches([' ', '.']))
-            .filter(|s| !s.is_empty())
-            .collect();
-        match names[..] {
-            ["public", ..] | ["healthz" | "shop"] | ["shop", "account", "public", ..] => true,
-            ["shop", "account", ..] | [] => false,
-            ["shop", name, ..] => !name.starts_with("bill"),
-            [name, ..] => name.starts_with("free"),
-        }
-    };
-    open(seen) || open(&percent_decode_str(seen).decode_utf8_lossy())
+    let lower = seen.to_lowercase();
+    let under =
+        |path: &str, top: &str| path.strip_prefix(top).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    seen == "/healthz"
+        || seen.starts_with("/free")
+        || under(seen, "/public")
+        || under(seen, "/shop/account/public")
+        || (under(seen, "/shop") && !under(&lower, "/shop/account") && !lower.starts_with("/shop/bill"))
 }
 
 /// The path each kind of upstream routes on.
 pub fn upstream_views(raw: &str) -> Vec<(&'static str, String)> {
     let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();
     let no_params: String = raw.split('/').map(|seg| seg.split(';').next().unwrap_or("")).collect::<Vec<_>>().join("/");
-    // joined as text: `Url::join` reads the `//` that `/;x/a` leaves as the start of a host
-    let resolve = |p: &str| url::Url::parse(&format!("http://h{p}")).map(|u| u.path().to_string()).unwrap_or_default();
+    let resolve =
+        |p: &str| url::Url::parse("http://h").unwrap().join(p).map(|u| u.path().to_string()).unwrap_or_default();
     vec![
         ("decoded (Python, Node, Go)", decode(raw)),
         ("WHATWG URL", decode(&resolve(raw))),

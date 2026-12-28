@@ -70,7 +70,6 @@ async fn keys_never_logged() {
     client().get(n.url("/x")).bearer_auth(&token).send().await.unwrap();
     client().get(n.url(&format!("/doc?auth={link}"))).send().await.unwrap();
     client().get(n.url(&format!("/other?auth={link}"))).send().await.unwrap();
-    client().get(n.url(&format!("/a;b?auth={link}"))).send().await.unwrap();
     client().get(n.url("/x")).header("cookie", format!("__Host-nauth={session}")).send().await.unwrap();
     client().get(n.url("/x")).bearer_auth(&bad).send().await.unwrap();
     client()
@@ -82,8 +81,6 @@ async fn keys_never_logged() {
     n.shutdown().await;
 
     let logs = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
-    // the response to an ambiguous path does not name the setting that refuses it, so the log does
-    assert!(logs.lines().any(|l| l.contains(" WARN ") && l.contains("site.ambiguous_path_error")), "{logs}");
     for path in ["/x", "/doc", "/other", "/auth/login/oauth/token"] {
         assert!(logs.contains(&format!("url.path={path} ")), "no span of {path} was captured: {logs}");
     }

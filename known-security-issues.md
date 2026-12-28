@@ -200,23 +200,16 @@ asks for the same URL.**
 
 ## Path checks cover the decodings nauth knows of
 
-nauth refuses a path with a dot segment or an encoded separator, encoded once or twice, and one that is not UTF-8 once
-decoded.
-It also refuses a path with a `;` or one that is percent-encoded twice, unless `site.ambiguous_path_error` is false.
-With that setting false it does not model an upstream that decodes three times.
-With either setting it does not model an upstream that normalises Unicode before routing (a fullwidth `．` or
+nauth refuses a path with a dot segment or an encoded separator, encoded once or twice, and a path that is not UTF-8
+once decoded.
+It does not model an upstream that decodes three times, that normalises Unicode before routing (a fullwidth `．` or
 `／`), or that trims trailing dots and spaces from a segment as Windows does.
 With such an upstream, a path under an `open:` prefix or a link's prefix could be routed outside it.
 
-The entries of `site.access` ignore letter case, percent-encoding, spaces and dots at the end of a segment, and what
-follows an encoded `?` or `#`.
-An application that gives such spellings pages of their own has them opened together: `open:/public/*` also opens
-`/Public/x`, and `open:/healthz` also opens `/healthz%3F/x`.
-With `site.ambiguous_path_error` false the entries also ignore `;params` and a second percent-encoding, so
-`open:/public/*` opens `/public;a/x` and `/;a/public/x`.
-
-An `auth:` entry that comes before a wider `open:` one does not match a second address that the application gives the
-same page, such as a rewritten URL, or `/account.json` with `auth:/account/*` (`auth:/account*` matches that one).
+An `auth:` entry of `site.access` that comes before a wider `open:` one has more to cover.
+It also matches other letter case, percent-encodings, `;params`, and spaces and dots at the end of a segment.
+It does not match a second address that the application gives the same page, such as a rewritten URL, or
+`/account.json` with `auth:/account/*` (`auth:/account*` matches that one).
 Listing only what is open has no such gap, because a path that no entry matches needs a credential.
 
 **Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under an

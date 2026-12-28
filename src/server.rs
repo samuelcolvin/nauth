@@ -162,13 +162,6 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
     if let Err(e) = crate::path::check(path) {
         return plain(StatusCode::BAD_REQUEST, &format!("bad request: {e}"));
     }
-    if app.config.ambiguous_path_error
-        && let Err(e) = crate::path::check_ambiguous(path)
-    {
-        // the caller cannot change the setting, so only the log names it
-        tracing::warn!(reason = %e, "refused an ambiguous URL path, see site.ambiguous_path_error in the README");
-        return plain(StatusCode::BAD_REQUEST, "Bad Request: the URL path is ambiguous");
-    }
     let host_ok = requested_host(&req).is_some_and(|h| h.eq_ignore_ascii_case(&app.config.site.host));
     // the JWKS is public, and a subprocess fetches it from nauth's loopback address
     let jwks = req.method() == Method::GET && path == crate::path::JWKS;

@@ -122,20 +122,13 @@ pub fn path(s: &str) {
     }
 }
 
-/// A path nauth accepts as open is meant to be open however the upstream reads it. It decodes to UTF-8, and
-/// with `site.ambiguous_path_error` it then has no `;` and decoding it again changes nothing.
+/// A path nauth accepts as open is meant to be open however the upstream reads it, and decodes to UTF-8.
 fn path_as_sent(raw: &str) {
     // only what a request can carry: hyper parses the target with the http crate
     if http::uri::PathAndQuery::try_from(raw).is_err() || nauth::path::check(raw).is_err() {
         return;
     }
-    let Ok(once) = percent_encoding::percent_decode_str(raw).decode_utf8() else {
-        panic!("{raw:?} is not UTF-8 once decoded");
-    };
-    if nauth::path::check_ambiguous(raw).is_ok() {
-        assert!(!once.contains(';'), "{raw:?} has a ;");
-        assert_eq!(percent_encoding::percent_decode_str(&once).decode_utf8_lossy(), once, "{raw:?} is encoded twice");
-    }
+    assert!(percent_encoding::percent_decode_str(raw).decode_utf8().is_ok(), "{raw:?} is not UTF-8 once decoded");
     if nauth_open(raw) {
         for (how, seen) in upstream_views(raw) {
             assert!(meant_open(&seen), "{raw:?} is open to nauth, but {how} routes it to {seen:?}");

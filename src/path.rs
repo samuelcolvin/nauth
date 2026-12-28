@@ -1,5 +1,5 @@
-//! Checks on request paths: [`check`] refuses any path that is not already normalised, [`check_ambiguous`] one that
-//! servers read in different ways, and [`is_reserved`] matches the fixed paths nauth answers itself.
+//! Checks on request paths: [`check`] refuses any path that is not already normalised, and [`is_reserved`]
+//! matches the fixed paths nauth answers itself.
 //!
 //! nauth never rewrites a path: a path is either already normal, and then exactly that string is matched and
 //! forwarded, or it is refused with a 400. So nauth and the upstream cannot disagree about which path was asked
@@ -17,10 +17,6 @@ pub enum PathError {
     DotSegment,
     #[error("the path has an encoded slash, dot or backslash, encoded once or twice")]
     EncodedSeparator,
-    #[error("the path has a ;, which some servers cut a segment at")]
-    Semicolon,
-    #[error("the path is percent-encoded twice, and some servers decode it twice")]
-    EncodedTwice,
     #[error("the path has a backslash")]
     Backslash,
     #[error("the path has a control character")]
@@ -116,23 +112,6 @@ pub fn check(path: &str) -> Result<(), PathError> {
         }
     }
     Ok(())
-}
-
-/// Refuses a path that servers read in different ways: one with a `;`, plain or encoded, or that is percent-encoded
-/// twice. Requests go through it unless `site.ambiguous_path_error` is false. `path` must have passed [`check`], which
-/// refuses the forms of these that hide a dot segment or a separator in any case.
-pub fn check_ambiguous(path: &str) -> Result<(), PathError> {
-    let once: Vec<u8> = percent_encoding::percent_decode_str(path).collect();
-    if once.contains(&b';') {
-        // Tomcat, Jetty and Spring drop `;params` from a segment before routing, and most others do not
-        Err(PathError::Semicolon)
-    } else if once.windows(3).any(|w| w[0] == b'%' && hex(w[1]).is_some() && hex(w[2]).is_some()) {
-        // `%2561`, or `%25%36%31`, is the text `%61`: RFC 3986 section 2.4 allows one decoding. Some upstreams, or a
-        // proxy and an upstream together, decode twice and read `a`
-        Err(PathError::EncodedTwice)
-    } else {
-        Ok(())
-    }
 }
 
 /// Where the public signing keys are served. Not a registered well-known name, but where a JWKS usually is.
@@ -271,24 +250,6 @@ mod tests {
         ];
         for (p, e) in cases {
             assert_eq!(check(p), Err(e), "{p:?}");
-        }
-    }
-
-    #[test]
-    fn ambiguous() {
-        for p in ["/", "/a%20b", "/a%3Fb", "/100%25", "/a%25zz", "/a%25z1", "/a%251z", "/a%252", "/jos%C3%A9"] {
-            assert_eq!(check_ambiguous(p), Ok(()), "{p}");
-        }
-        for (p, e) in [
-            ("/a;x=1/b", PathError::Semicolon),
-            ("/a;", PathError::Semicolon),
-            ("/a%3Bx", PathError::Semicolon),
-            ("/a%2541", PathError::EncodedTwice),
-            ("/a%25%34%31", PathError::EncodedTwice),
-            ("/a%253Bx", PathError::EncodedTwice),
-        ] {
-            assert_eq!(check(p), Ok(()), "{p}");
-            assert_eq!(check_ambiguous(p), Err(e), "{p}");
         }
     }
 

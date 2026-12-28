@@ -21,11 +21,6 @@ port = 8080
 # paths that need a sign-in (`auth:`) or not (`open:`): the first match wins, `*` at the end matches any text,
 # and a path that nothing matches needs one; default value `[]`
 access = ["open:/healthz", "auth:/public/drafts*", "open:/public/*"]
-# refuse, with a 400, a path that servers read in different ways: one with a `;`, or percent-encoded twice;
-# default value `true`
-# WARNING: leave this true unless you are sure what it does and how your upstream server processes URLs. With false, a
-# path that the upstream reads differently from nauth can open a private page to people who are not signed in
-ambiguous_path_error = true
 
 # leave the table out to give the upstream on the command line: nauth serve -- uv run server.py
 [upstream]

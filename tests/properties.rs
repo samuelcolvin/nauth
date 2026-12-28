@@ -99,27 +99,17 @@ fn nauth_open(p: &str) -> bool {
     PARSED.is_open(p)
 }
 
-/// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own matcher.
-/// nauth decodes a path twice, so a path that the upstream leaves encoded is tried decoded too.
+/// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own
+/// matcher, and with `/shop/account` and `/shop/bill*` private in any case, as for an upstream that ignores it.
 fn meant_open(seen: &str) -> bool {
-    let open = |path: &str| {
-        let path = path.to_lowercase();
-        let names: Vec<&str> = path
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .split('/')
-            .map(|s| s.split(';').next().unwrap_or("").trim_end_matches([' ', '.']))
-            .filter(|s| !s.is_empty())
-            .collect();
-        match names[..] {
-            ["public", ..] | ["healthz" | "shop"] | ["shop", "account", "public", ..] => true,
-            ["shop", "account", ..] | [] => false,
-            ["shop", name, ..] => !name.starts_with("bill"),
-            [name, ..] => name.starts_with("free"),
-        }
-    };
-    open(seen) || open(&percent_decode_str(seen).decode_utf8_lossy())
+    let lower = seen.to_lowercase();
+    let under =
+        |path: &str, top: &str| path.strip_prefix(top).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    seen == "/healthz"
+        || seen.starts_with("/free")
+        || under(seen, "/public")
+        || under(seen, "/shop/account/public")
+        || (under(seen, "/shop") && !under(&lower, "/shop/account") && !lower.starts_with("/shop/bill"))
 }
 
 /// The path an upstream routes on.
@@ -127,8 +117,8 @@ fn upstream_views(raw: &str) -> Vec<(&'static str, String)> {
     let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();
     // Tomcat, Jetty and Spring: `;params` are removed from each segment, then dot segments resolved
     let no_params: String = raw.split('/').map(|seg| seg.split(';').next().unwrap_or("")).collect::<Vec<_>>().join("/");
-    // joined as text: `Url::join` reads the `//` that `/;x/a` leaves as the start of a host
-    let resolve = |p: &str| url::Url::parse(&format!("http://h{p}")).map(|u| u.path().to_string()).unwrap_or_default();
+    let resolve =
+        |p: &str| url::Url::parse("http://h").unwrap().join(p).map(|u| u.path().to_string()).unwrap_or_default();
     vec![
         ("decoded (Python, Node, Go)", decode(raw)),
         ("WHATWG URL", decode(&resolve(raw))),
@@ -225,6 +215,27 @@ proptest! {
         }
     }
 
+    /// No spelling of a path under `auth:` that some upstream routes there is open, although `open:/shop/*` is later.
+    #[test]
+    fn no_spelling_of_a_private_path_is_open(
+        before in prop::sample::select(&["", "/;x", "/%20", "/..."][..]),
+        name in prop::sample::select(&["account", "bill", "bills"][..]),
+        how in prop::collection::vec(0..4_u8, 7),
+        after in prop::sample::select(
+            &["", "/", "/x", ";x", ";x/y", "%3Bx", "%253Bx", "%20", ".", "%23x", "%3Fx/y", "%253Fx"][..]
+        ),
+    ) {
+        let name: String = name.chars().zip(how).map(|(c, how)| match how {
+            0 => c.to_string(),
+            1 => c.to_uppercase().to_string(),
+            2 => format!("%{:02x}", u32::from(c)),
+            _ => format!("%25{:02x}", u32::from(c)),
+        }).collect();
+        let raw = format!("/shop{before}/{name}{after}");
+        prop_assert_eq!(nauth::path::check(&raw), Ok(()), "{}", raw);
+        prop_assert!(!nauth_open(&raw), "{raw:?} is open");
+    }
+
     /// A path nauth accepts is UTF-8 once decoded, so no overlong form of `.` or `/` reaches an upstream that
     /// would accept one.
     #[test]
@@ -232,13 +243,6 @@ proptest! {
         let raw = format!("/{}", segs.join("/"));
         if nauth::path::check(&raw).is_ok() {
             prop_assert!(percent_decode_str(&raw).decode_utf8().is_ok(), "{raw:?}");
-        }
-
-        // with `site.ambiguous_path_error`: no `;`, and an upstream that decodes again reads the same path
-        if nauth::path::check(&raw).is_ok() && nauth::path::check_ambiguous(&raw).is_ok() {
-            let once = percent_decode_str(&raw).decode_utf8_lossy();
-            prop_assert!(!once.contains(';'), "{raw:?}");
-            prop_assert_eq!(percent_decode_str(&once).decode_utf8_lossy(), &once[..], "{:?}", raw);
         }
     }
 
