@@ -593,8 +593,8 @@ async fn github_orgs_public() {
 #[tokio::test]
 async fn github_orgs_refusal() {
     let idp = idp().await;
-    let grant = "try again and click Grant next to the organisation.";
-    let public = "make your membership public on the organisation's People page, then try again.";
+    let grant = "try again and click Grant next to the required organisation.";
+    let public = "make your membership public on the required organisation's People page, then try again.";
     for (read_orgs, show, advice, link) in [
         ("all", false, grant, "https://github.com/settings/connections/applications/github-id"),
         ("all", true, grant, "https://github.com/settings/connections/applications/github-id"),
@@ -609,7 +609,7 @@ async fn github_orgs_refusal() {
         assert_eq!(o.resp.status(), 403, "{case}");
         assert!(o.session.is_none(), "{case}");
         let html = o.resp.text().await.unwrap().replace("&#x27;", "'").replace("&#39;", "'").replace("&#x2f;", "/");
-        let which = if show { " (pydantic, acme)" } else { "" };
+        let which = if show { " (<code>pydantic</code> or <code>acme</code>)" } else { "" };
         let message = format!(
             "GitHub didn't show that you belong to an organisation that can sign in here{which}. \
              If you're a member, {advice}"

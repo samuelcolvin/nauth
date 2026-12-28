@@ -248,11 +248,12 @@ impl Pages {
     }
 
     /// The error page with a button that opens another site: `text` is the button's label and `url` its address.
+    /// `message` is escaped unless it is a safe string, which is HTML.
     pub fn error_with_link(
         &self,
         status: StatusCode,
         title: &str,
-        message: &str,
+        message: &minijinja::Value,
         (text, url): (&str, &str),
     ) -> Response<Body> {
         let link = minijinja::context! { text, url };
