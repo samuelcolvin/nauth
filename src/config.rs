@@ -887,7 +887,7 @@ fn mask_url(text: &str) -> String {
 }
 
 /// A command as one line, with quotes around an argument that is empty or has a space in it.
-fn command_text(argv: &[String]) -> String {
+pub(crate) fn command_text(argv: &[String]) -> String {
     let quote = |a: &String| if a.is_empty() || a.contains(' ') { format!("{a:?}") } else { a.clone() };
     argv.iter().map(quote).collect::<Vec<_>>().join(" ")
 }

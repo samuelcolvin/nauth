@@ -636,6 +636,17 @@ nauth also reads these OpenTelemetry variables, from the environment only and no
 A Logfire token is sent to whichever endpoint is set, including one from `OTEL_EXPORTER_OTLP_ENDPOINT`.
 The headers of `OTEL_EXPORTER_OTLP_HEADERS` are used only when there is an endpoint.
 
+nauth exports spans and events of level `info` and above.
+`RUST_LOG` overrides that, for example `RUST_LOG=debug`, which includes what nauth's HTTP libraries log.
+
+With an upstream command, each start of a process has a span named `starting the upstream <command>`, which ends when
+the process accepts connections.
+The first starts are inside `nauth launch`, and a restart is a trace of its own.
+The span has the command's arguments, so do not pass a secret to the application in one.
+
+A shutdown is one trace, `nauth shutdown`, with a span for the wait for requests in flight and one for stopping the
+processes of the upstream command.
+
 At start, `nauth serve` and `nauth check` test that the store enforces conditional writes, and refuse to run if it
 does not.
 GCS through its S3-compatible API ignores them, so use a `gs://` URL for GCS.
