@@ -600,28 +600,28 @@ The token is `NAUTH_LOGFIRE_TOKEN`, or `logfire_token` in `[otel]`.
 `incoming_traceparent = "respect"` in `[otel]` continues the trace that a request's `traceparent` header names; by
 default nauth ignores the header and starts a trace.
 `nauth serve` and `nauth check` export traces.
-nauth opens a span for each request it handles and for each HTTP request it sends: to Google and GitHub, to the
-application, to an `s3://`, `gs://` or `az://` store, and for `pages.favicon`.
-The span of an outbound request records the method, server, path and response status.
+nauth opens a span for each request it handles, and for each HTTP request it sends to another service: Google, GitHub,
+an `s3://`, `gs://` or `az://` store with the service that gives nauth its credentials, and the server of
+`pages.favicon`.
+A request to the application has no span of its own.
+Its `traceparent` header names the span of the request that nauth received.
+The span of a request to another service records the method, server, path and response status.
 It does not record the query string or the headers, which can contain credentials.
-The `traceparent` header sent to the application names the span of that outbound request.
 
-`record_http_bodies = true` in `[otel]` records the request and response bodies of outbound requests in the span
-attributes `http.request.body.text` and `http.response.body.text`.
+`record_http_bodies = true` in `[otel]` records the request and response bodies of the requests to other services in the
+span attributes `http.request.body.text` and `http.response.body.text`.
 The default is `false`.
+Bodies sent to and from the application are never recorded.
 
-**Recorded bodies contain personal data, and anything users send to the application, including passwords in fields that
-nauth does not mask. Enable this only if everyone with access to the traces may read that data.**
+**Recorded bodies contain personal data: the names, email addresses and GitHub organisations of the people who sign
+in, and nauth's own records of them. Enable this only if everyone with access to the traces may read that data.**
 
 - In JSON and form bodies, nauth replaces the value of a field with `***` when its name matches a list of secret names,
-  including `client_secret`, `access_token`, `code` and `password`.
+  including `client_secret`, `access_token`, `refresh_token` and `code`.
   JSON is parsed and serialised again to do this, so whitespace and field order can differ from the original.
-- For Google, GitHub and the store, a body that is neither JSON nor a form is not recorded, because nauth cannot mask
-  it. For the application, it is recorded unmasked if it is UTF-8 text.
-- The limit is 256 KiB per body. For the application, the first 256 KiB of a longer body are recorded unmasked. For
-  Google, GitHub and the store, a longer body is not recorded.
-- Compressed bodies, binary bodies and WebSocket messages are not recorded.
-- `http.request.body.note` and `http.response.body.note` give the reason when a body is missing or incomplete.
+- A body that is neither JSON nor a form, is compressed, or is longer than 256 KiB is not recorded, because nauth cannot
+  mask it.
+- `http.request.body.note` and `http.response.body.note` give the reason when a body is not recorded.
 - With `record_http_bodies`, a span ends when the response body ends or passes 256 KiB. Without it, a span ends when the
   response headers arrive.
 

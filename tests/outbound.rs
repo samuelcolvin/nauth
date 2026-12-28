@@ -199,77 +199,33 @@ async fn requests_of_nauth_itself() {
     assert!(!format!("{:?}", all()).contains("zzqq"), "{:#?}", all());
 }
 
-/// The upstream's request is a child of the `request` span, and is the span that `traceparent` names. With
-/// `otel.record_http_bodies` it has the bodies the application was sent and answered with.
+/// A request to the upstream has no span, and its bodies are not recorded. The `traceparent` it carries names the
+/// span of the request nauth was sent.
 #[tokio::test]
-async fn requests_to_the_upstream() {
-    exported();
-    for record in [false, true] {
-        let up = upstream().await;
-        let extra = format!("[otel]\nrecord_http_bodies = {record}\n");
-        let n = nauth_with(&format!("url = \"http://{up}\""), &["/"], &extra, BTreeMap::new()).await;
-        let r = client().post(n.url("/a?key=zzqq")).body("plain text").send().await.unwrap();
-        let echo: serde_json::Value = r.json().await.unwrap();
-        // the body is sent on as it was, with its length
-        assert_eq!((&echo["body"], &echo["headers"]["content-length"][0]), (&"plain text".into(), &"10".into()));
-        let s = &requests_to(up, 1).await[0];
-        assert_eq!((s.name.as_str(), &s.kind), ("POST 127.0.0.1/a", &SpanKind::Client));
-        assert_eq!((s.get("url.path"), s.get("http.response.status_code")), (Some("/a"), Some("200")));
-        let traceparent = echo["headers"]["traceparent"][0].as_str().unwrap();
-        assert_eq!(traceparent.split('-').nth(2), Some(s.id.to_string().as_str()));
-        if record {
-            assert_eq!(s.bodies()[..2], [Some("plain text"), None]);
-            assert!(s.bodies()[2].unwrap().contains("\"body\":\"plain text\""), "{s:?}");
-        } else {
-            assert_eq!(s.bodies(), [None; 4]);
-        }
-        for _ in 0..200 {
-            if all().iter().any(|p| p.id == s.parent) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let parent = all().into_iter().find(|p| p.id == s.parent).expect("the request span");
-        assert_eq!(parent.name, "POST /a");
-
-        // a password in the application's own form
-        let login = [("user", "ada"), ("password", "hunter2")];
-        client().post(n.url("/login")).form(&login).send().await.unwrap().bytes().await.unwrap();
-        let s = requests_to(up, 2).await.pop().unwrap();
-        assert_eq!(s.bodies()[0], record.then_some("user=ada&password=***"));
-        // a stream is passed on and recorded whole
-        let sse = client().get(n.url("/sse")).send().await.unwrap().text().await.unwrap();
-        assert_eq!(sse, "data: 0\n\ndata: 1\n\ndata: 2\n\n");
-        let s = requests_to(up, 3).await.pop().unwrap();
-        assert_eq!(s.bodies(), [None, None, record.then_some(sse.as_str()), None]);
-        // a WebSocket has a span with the 101 and no body
-        let ws = format!("{}/ws", n.origin.replace("http://", "ws://"));
-        let (socket, _) = tokio_tungstenite::connect_async(ws).await.unwrap();
-        drop(socket);
-        let s = requests_to(up, 4).await.pop().unwrap();
-        assert_eq!((s.get("http.response.status_code"), s.bodies()), (Some("101"), [None; 4]));
-        n.shutdown().await;
-    }
-}
-
-/// An upstream that does not answer in time, and one that cannot be reached.
-#[tokio::test]
-async fn upstreams_that_do_not_answer() {
+async fn requests_to_the_upstream_have_no_span() {
     exported();
     let up = upstream().await;
-    let extra = "[limits]\nupstream_timeout = \"1s\"\n";
+    let extra = "[otel]\nrecord_http_bodies = true\n";
     let n = nauth_with(&format!("url = \"http://{up}\""), &["/"], extra, BTreeMap::new()).await;
-    assert_eq!(client().get(n.url("/slow")).send().await.unwrap().status(), 504);
-    let s = &requests_to(up, 1).await[0];
-    assert_eq!((s.get("error.type"), s.error), (Some("timeout"), true));
+    let body = serde_json::json!({"text": "zzqq"}).to_string();
+    let r = client().post(n.url("/a")).header("content-type", "application/json").body(body).send().await.unwrap();
+    let echo: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(echo["body"], "{\"text\":\"zzqq\"}");
+    let traceparent = echo["headers"]["traceparent"][0].as_str().unwrap();
+    let id = traceparent.split('-').nth(2).unwrap();
     n.shutdown().await;
-
-    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-    let n = nauth_with(&format!("url = \"http://{free}\""), &["/"], "", BTreeMap::new()).await;
-    assert_eq!(client().get(n.url("/x")).send().await.unwrap().status(), 502);
-    let s = &requests_to(free, 1).await[0];
-    assert_eq!((s.get("error.type"), s.error), (Some("connect"), true));
-    n.shutdown().await;
+    for _ in 0..200 {
+        if all().iter().any(|s| s.id.to_string() == id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let spans = all();
+    let request = spans.iter().find(|s| s.id.to_string() == id).expect("the request span");
+    assert_eq!(request.name, "POST /a");
+    let port = up.port().to_string();
+    assert!(!spans.iter().any(|s| s.parent == request.id || s.get("server.port") == Some(&port)), "{spans:#?}");
+    assert!(!format!("{spans:?}").contains("zzqq"), "{spans:#?}");
 }
 
 /// The requests of a cloud store: S3's here, from a server that holds one object at a time.

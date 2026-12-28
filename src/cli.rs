@@ -632,9 +632,9 @@ async fn check_upstream(config: &Config) -> Found {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(other)?;
-            let http = Http::new(client, config.record_http_bodies);
-            let r = http
-                .send(http.get(url.as_str()), None)
+            let r = client
+                .get(url.clone())
+                .send()
                 .await
                 .map_err(|e| other(format!("{url} did not answer: {}", root_cause(&e))))?;
             Ok((Mark::Passed, format!("{url}\nanswered {}", r.status())))
@@ -1033,7 +1033,7 @@ async fn launch(
             (u, Some(done))
         }
     };
-    let proxy = Proxy::new(upstreams, config.limits.upstream_timeout, config.websockets, config.record_http_bodies);
+    let proxy = Proxy::new(upstreams, config.limits.upstream_timeout, config.websockets);
     let config = Arc::new(config);
     let http = http_client(&config)?;
     // a favicon that cannot be fetched is a warning: nauth still starts, and its pages have no favicon.

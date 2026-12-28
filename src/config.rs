@@ -1268,7 +1268,8 @@ pub struct Config {
     pub service_name: String,
     pub lifetimes: Lifetimes,
     pub incoming_traceparent: IncomingTraceparent,
-    /// `otel.record_http_bodies`: whether the spans of outbound requests have the bodies, see [`crate::outbound`]
+    /// `otel.record_http_bodies`: whether the spans of requests to other services have the bodies, see
+    /// [`crate::outbound`]
     pub record_http_bodies: bool,
     pub pages: Pages,
     pub limits: Limits,

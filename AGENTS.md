@@ -92,7 +92,8 @@ A request goes through these steps:
 5. `proxy::Proxy::forward` sends the request to the upstream.
    `headers::to_upstream` and `headers::to_client` rewrite the headers in each direction.
 
-`outbound` opens a span for each HTTP request nauth sends. Send requests with `outbound::Http`, not `reqwest::Client`.
+`outbound` opens a span for each HTTP request nauth sends to another service: send it with `outbound::Http`, not
+`reqwest::Client`. A request to the upstream has no span, and `traceparent` names the span of the incoming request.
 Spans must not record query strings, headers or error messages, which can contain credentials.
 `otel.record_http_bodies` masks fields by name, so add the name of any new secret field to `outbound::sensitive`.
 

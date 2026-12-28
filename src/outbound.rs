@@ -1,15 +1,13 @@
-//! Spans for the HTTP requests nauth sends: to Google and GitHub, to the upstream, to a cloud object store, and for
-//! `pages.favicon`. The exports of the spans themselves have none.
+//! Spans for the HTTP requests nauth sends to other services: Google, GitHub, a cloud object store with the service
+//! that gives nauth its credentials, and the server of `pages.favicon`.
+//! A request to the upstream has no span here, and neither have the exports of the spans themselves.
 //!
 //! [`Http`] sends a request with `reqwest`, and [`Connector`] gives `object_store` a client that does the same.
-//! `proxy::Proxy` sends its own requests and uses [`span`], [`answered`], [`failed`] and [`Recorded`].
 //!
 //! A span has the method, the server, the path and the status. It never has the query, a header or the text of an
-//! error, which can hold a credential. With `otel.record_http_bodies` it also has the bodies, as `render` writes them:
-//! the values of fields that hold a secret are masked (`sensitive`), and a body of nauth's own requests that cannot
-//! be masked is left out.
+//! error, which can hold a credential. With `otel.record_http_bodies` it also has the bodies that are JSON or a form,
+//! with the values of fields that hold a secret masked (`sensitive`). Any other body is left out.
 
-use std::borrow::Cow;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -28,20 +26,11 @@ use tracing::{Instrument as _, Span};
 /// The most of one body that is kept in memory and recorded.
 pub const BODY_MAX: usize = 256 * 1024;
 
-/// Whose bodies a request carries, which decides what happens to one that cannot be masked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Content {
-    /// nauth's own requests, whose bodies hold client secrets, tokens and credentials: left out
-    Own,
-    /// a request passed on to the application: recorded when it is text
-    Application,
-}
-
 /// Opens the span of one request, as a child of the current span.
 ///
 /// # Arguments
 /// * `path` - the path without the query, or a template of it when the path names a person
-pub fn span(method: &Method, host: &str, port: Option<u16>, path: &str) -> Span {
+fn span(method: &Method, host: &str, port: Option<u16>, path: &str) -> Span {
     tracing::info_span!(
         "http request",
         otel.name = %format!("{method} {host}{path}"),
@@ -62,7 +51,7 @@ pub fn span(method: &Method, host: &str, port: Option<u16>, path: &str) -> Span 
 
 /// Records the status of the response. A 5xx marks the span as an error. A 4xx does not: a record that is not in the
 /// store is a 404, and one that changed since it was read a 412.
-pub fn answered(span: &Span, status: StatusCode) {
+fn answered(span: &Span, status: StatusCode) {
     span.record("http.response.status_code", status.as_u16());
     if status.is_server_error() {
         span.record("otel.status_code", "ERROR");
@@ -71,12 +60,12 @@ pub fn answered(span: &Span, status: StatusCode) {
 
 /// Records that no response came. `kind` is `timeout`, `connect` or `other`, and not the error's text, which can
 /// have the URL with its query.
-pub fn failed(span: &Span, kind: &'static str) {
+fn failed(span: &Span, kind: &'static str) {
     span.record("error.type", kind);
     span.record("otel.status_code", "ERROR");
 }
 
-/// The `reqwest` client for nauth's own requests, which sends each one in a span.
+/// The `reqwest` client for requests to other services, which sends each one in a span.
 #[derive(Clone)]
 pub struct Http {
     client: reqwest::Client,
@@ -113,7 +102,7 @@ impl Http {
         if self.record_http_bodies
             && let Some(body) = request.body().and_then(reqwest::Body::as_bytes)
         {
-            Capture::new(&span, Side::Request, Content::Own, request.headers()).whole(body);
+            Capture::new(&span, Side::Request, request.headers()).whole(body);
         }
         match self.client.execute(request).instrument(span.clone()).await {
             Ok(r) => {
@@ -143,7 +132,7 @@ fn reqwest_failure(e: &reqwest::Error) -> &'static str {
 fn recorded(r: reqwest::Response, span: &Span) -> reqwest::Response {
     let url = r.url().clone();
     let (parts, body) = http::Response::from(r).into_parts();
-    let capture = Capture::new(span, Side::Response, Content::Own, &parts.headers);
+    let capture = Capture::new(span, Side::Response, &parts.headers);
     let body = reqwest::Body::wrap(Recorded::new(body, capture));
     // the URL is an extension that only the builder can set
     let mut with_url = http::Response::new(());
@@ -185,7 +174,7 @@ impl StoreHttp {
         let uri = request.uri();
         let span = span(request.method(), uri.host().unwrap_or_default(), uri.port_u16(), uri.path());
         if self.record_http_bodies {
-            let mut capture = Capture::new(&span, Side::Request, Content::Own, request.headers());
+            let mut capture = Capture::new(&span, Side::Request, request.headers());
             // a clone shares the bytes, and the body it is read from is in memory
             let mut body = request.body().clone();
             while let Some(Ok(frame)) = body.frame().await {
@@ -197,7 +186,7 @@ impl StoreHttp {
             Ok(r) => {
                 answered(&span, r.status());
                 Ok(if self.record_http_bodies {
-                    let capture = Capture::new(&span, Side::Response, Content::Own, r.headers());
+                    let capture = Capture::new(&span, Side::Response, r.headers());
                     r.map(|body| HttpResponseBody::new(Recorded::new(body, capture)))
                 } else {
                     r
@@ -234,7 +223,7 @@ impl HttpService for StoreHttp {
 
 /// Which of a request's two bodies a [`Capture`] records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
+enum Side {
     Request,
     Response,
 }
@@ -261,10 +250,9 @@ enum Extent {
 
 /// Collects a body's bytes, up to [`BODY_MAX`], and records them on the span when dropped.
 /// It keeps the span open until then.
-pub struct Capture {
+struct Capture {
     span: Span,
     side: Side,
-    content: Content,
     /// `Content-Type` is `application/x-www-form-urlencoded`
     form: bool,
     /// `Content-Encoding` is set, so the bytes are compressed
@@ -275,13 +263,12 @@ pub struct Capture {
 
 impl Capture {
     /// An empty capture for the body that `headers` describe.
-    pub fn new(span: &Span, side: Side, content: Content, headers: &HeaderMap) -> Self {
+    fn new(span: &Span, side: Side, headers: &HeaderMap) -> Self {
         let kind = headers.get(header::CONTENT_TYPE).map_or(&[][..], |v| v.as_bytes());
         let kind = kind.split(|b| *b == b';').next().unwrap_or_default().trim_ascii();
         Self {
             span: span.clone(),
             side,
-            content,
             form: kind.eq_ignore_ascii_case(b"application/x-www-form-urlencoded"),
             encoded: headers.contains_key(header::CONTENT_ENCODING),
             bytes: Vec::new(),
@@ -317,11 +304,11 @@ impl Drop for Capture {
         let (text, note) = if self.encoded && !self.bytes.is_empty() {
             (None, Some("not recorded: compressed"))
         } else {
-            render(self.content, self.form, &self.bytes, self.extent)
+            render(self.form, &self.bytes, self.extent)
         };
         let (text_attribute, note_attribute) = self.side.attributes();
         if let Some(text) = text {
-            self.span.record(text_attribute, &*text);
+            self.span.record(text_attribute, text);
         }
         if let Some(note) = note {
             self.span.record(note_attribute, note);
@@ -329,38 +316,17 @@ impl Drop for Capture {
     }
 }
 
-/// What the span gets for a body: its text, and a note when that is not all of it. JSON and forms are recorded with
-/// their secrets masked ([`mask`]), which needs the whole body. Any other body, or part of one, is recorded as it is
-/// for [`Content::Application`], and left out for [`Content::Own`].
-fn render(content: Content, form: bool, bytes: &[u8], extent: Extent) -> (Option<Cow<'_, str>>, Option<&'static str>) {
-    let masked = if extent == Extent::Whole { mask(form, bytes) } else { None };
-    if bytes.is_empty() {
-        (None, (extent == Extent::CutShort).then_some("not recorded: it was not read to the end"))
-    } else if let Some(masked) = masked {
-        (Some(Cow::Owned(masked)), None)
-    } else if content == Content::Own {
-        let why = match extent {
-            Extent::Whole => "not recorded: neither JSON nor a form",
-            Extent::Start => "not recorded: longer than 256 KiB",
-            Extent::CutShort => "not recorded: it was not read to the end",
-        };
-        (None, Some(why))
-    } else {
-        let text = match std::str::from_utf8(bytes) {
-            Ok(text) => Some(text),
-            // the end of a part can be in the middle of a character
-            Err(e) if extent != Extent::Whole && e.error_len().is_none() => {
-                std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()
-            }
-            Err(_) => None,
-        };
-        let note = match (text, extent) {
-            (None, _) => Some("not recorded: not text"),
-            (_, Extent::Whole) => None,
-            (_, Extent::Start) => Some("only the first 256 KiB"),
-            (_, Extent::CutShort) => Some("only what was read"),
-        };
-        (text.map(Cow::Borrowed), note)
+/// What the span gets for a body: its text with the secrets masked ([`mask`]), or a note that says why it is left out.
+/// Masking needs the whole body. An empty body gets neither.
+fn render(form: bool, bytes: &[u8], extent: Extent) -> (Option<String>, Option<&'static str>) {
+    match extent {
+        Extent::Whole if bytes.is_empty() => (None, None),
+        Extent::Whole => match mask(form, bytes) {
+            Some(masked) => (Some(masked), None),
+            None => (None, Some("not recorded: neither JSON nor a form")),
+        },
+        Extent::Start => (None, Some("not recorded: longer than 256 KiB")),
+        Extent::CutShort => (None, Some("not recorded: it was not read to the end")),
     }
 }
 
@@ -401,7 +367,7 @@ fn mask_json(value: &mut serde_json::Value) {
 
 /// Whether a field with this name can hold a secret, whatever the case. It covers the fields of the providers' token
 /// endpoints (`client_secret`, `code`, `code_verifier`, `refresh_token`), of nauth's records (`hash`, `sealed`), of the
-/// credentials a cloud gives its machines, and the usual names in an application, such as `password`.
+/// credentials a cloud gives its machines, and other usual names for a secret, such as `password`.
 fn sensitive(name: &str) -> bool {
     const PARTS: [&str; 17] = [
         "secret",
@@ -428,7 +394,7 @@ fn sensitive(name: &str) -> bool {
 }
 
 /// A body that is recorded as it is read. The bytes, the frames and the size hint are those of `inner`.
-pub struct Recorded<B> {
+struct Recorded<B> {
     inner: B,
     /// `None` once the body has been recorded
     capture: Option<Capture>,
@@ -436,7 +402,7 @@ pub struct Recorded<B> {
 
 impl<B: Body> Recorded<B> {
     /// Records `inner` with `capture`.
-    pub fn new(inner: B, capture: Capture) -> Self {
+    fn new(inner: B, capture: Capture) -> Self {
         // nobody has to read a body that is empty
         let capture = if inner.is_end_stream() {
             capture.finish();
@@ -484,9 +450,8 @@ mod tests {
     use super::*;
 
     /// The text and the note that a whole body gets.
-    fn whole(content: Content, form: bool, body: &str) -> (Option<String>, Option<&'static str>) {
-        let (text, note) = render(content, form, body.as_bytes(), Extent::Whole);
-        (text.map(Cow::into_owned), note)
+    fn whole(form: bool, body: &str) -> (Option<String>, Option<&'static str>) {
+        render(form, body.as_bytes(), Extent::Whole)
     }
 
     #[test]
@@ -522,59 +487,40 @@ mod tests {
         for name in ["email", "login", "error", "grant_type", "code_challenge", "keys", "kid", "state", "name", ""] {
             assert!(!sensitive(name), "{name}");
         }
-        for content in [Content::Own, Content::Application] {
-            let json = r#"{"a":[{"access_token":"zzqq","n":1}],"code":{"x":"zzqq"},"email":"ada@example.com"}"#;
-            let want = r#"{"a":[{"access_token":"***","n":1}],"code":"***","email":"ada@example.com"}"#;
-            assert_eq!(whole(content, false, json), (Some(want.into()), None));
-            let form = "grant_type=refresh_token&refresh_token=zz%71q&client_id=a%20b";
-            let want = "grant_type=refresh_token&refresh_token=***&client_id=a+b";
-            assert_eq!(whole(content, true, form), (Some(want.into()), None));
-            // a name given twice in one object does not hide the first value
-            let twice = whole(content, false, r#"{"a":{"token":"zzqq"},"a":1}"#).0.unwrap();
-            assert!(!twice.contains("zzqq"), "{twice}");
-        }
+        let json = r#"{"a":[{"access_token":"zzqq","n":1}],"code":{"x":"zzqq"},"email":"ada@example.com"}"#;
+        let want = r#"{"a":[{"access_token":"***","n":1}],"code":"***","email":"ada@example.com"}"#;
+        assert_eq!(whole(false, json), (Some(want.into()), None));
+        let form = "grant_type=refresh_token&refresh_token=zz%71q&client_id=a%20b";
+        let want = "grant_type=refresh_token&refresh_token=***&client_id=a+b";
+        assert_eq!(whole(true, form), (Some(want.into()), None));
+        // a name given twice in one object does not hide the first value
+        let twice = whole(false, r#"{"a":{"token":"zzqq"},"a":1}"#).0.unwrap();
+        assert!(!twice.contains("zzqq"), "{twice}");
     }
 
-    /// A body that cannot be masked is left out of nauth's own requests, and recorded for the application.
+    /// A body that cannot be masked is left out, and so is a part of one that could be.
     #[test]
     fn bodies_that_cannot_be_masked() {
-        use Content::{Application, Own};
-        let neither = Some("not recorded: neither JSON nor a form");
         for body in ["<Secret>zzqq</Secret>", "\"zzqq\"", "code=zzqq"] {
-            assert_eq!(whole(Own, false, body), (None, neither), "{body}");
-            assert_eq!(whole(Application, false, body), (Some(body.into()), None));
+            assert_eq!(whole(false, body), (None, Some("not recorded: neither JSON nor a form")), "{body}");
         }
-        let json = br#"{"token":"zzqq"}"#;
-        for (extent, own, application) in [
-            (Extent::Start, "not recorded: longer than 256 KiB", "only the first 256 KiB"),
-            (Extent::CutShort, "not recorded: it was not read to the end", "only what was read"),
+        for (extent, note) in [
+            (Extent::Start, "not recorded: longer than 256 KiB"),
+            (Extent::CutShort, "not recorded: it was not read to the end"),
         ] {
-            assert_eq!(render(Own, false, json, extent), (None, Some(own)));
-            let (text, note) = render(Application, false, json, extent);
-            assert_eq!((text.unwrap().as_bytes(), note), (&json[..], Some(application)));
+            assert_eq!(render(false, br#"{"token":"zzqq"}"#, extent), (None, Some(note)));
         }
-        assert_eq!(whole(Own, false, ""), (None, None));
-        assert_eq!(whole(Application, true, ""), (None, None));
+        assert_eq!(whole(false, ""), (None, None));
+        assert_eq!(whole(true, ""), (None, None));
         // nothing was read of a body that is not empty
         let unread = (None, Some("not recorded: it was not read to the end"));
-        assert_eq!(render(Own, false, b"", Extent::CutShort), unread);
-        assert_eq!(render(Application, false, b"", Extent::CutShort), unread);
-    }
-
-    /// A part of a body can end in the middle of a character. Bytes that are not UTF-8 are left out.
-    #[test]
-    fn text_and_other_bytes() {
-        let cut = &"é€".as_bytes()[..4];
-        assert_eq!(render(Content::Application, false, cut, Extent::Start).0.as_deref(), Some("é"));
-        let not_text = (None, Some("not recorded: not text"));
-        assert_eq!(render(Content::Application, false, cut, Extent::Whole), not_text);
-        assert_eq!(render(Content::Application, false, b"a\xffb", Extent::Start), not_text);
+        assert_eq!(render(false, b"", Extent::CutShort), unread);
     }
 
     /// The wrapped body says how long it is and when it has ended, which hyper reads to send `Content-Length`.
     #[test]
     fn a_recorded_body_is_described_as_it_was() {
-        let capture = Capture::new(&Span::none(), Side::Request, Content::Own, &HeaderMap::new());
+        let capture = Capture::new(&Span::none(), Side::Request, &HeaderMap::new());
         let mut body = Recorded::new(http_body_util::Full::new(Bytes::from_static(b"abc")), capture);
         assert_eq!((body.size_hint().exact(), body.is_end_stream()), (Some(3), false));
         let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -585,7 +531,7 @@ mod tests {
 
     #[test]
     fn keeps_no_more_than_the_limit() {
-        let mut c = Capture::new(&Span::none(), Side::Request, Content::Own, &HeaderMap::new());
+        let mut c = Capture::new(&Span::none(), Side::Request, &HeaderMap::new());
         c.push(&vec![b'a'; BODY_MAX - 1]);
         c.push(b"b");
         assert_eq!((c.bytes.len(), c.extent), (BODY_MAX, Extent::CutShort));

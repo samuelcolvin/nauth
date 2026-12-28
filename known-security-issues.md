@@ -231,14 +231,13 @@ credential.**
 
 ## Recorded bodies can hold secrets
 
-`otel.record_http_bodies` records the bodies of outbound HTTP requests in their spans. It is off by default.
+`otel.record_http_bodies` records the bodies of nauth's requests to Google, GitHub and the store in their spans.
+It is off by default, and does not record the bodies of requests to the application.
 nauth masks a JSON or form field only when its name matches the list in `outbound::sensitive`, so a secret in a field
 with another name is recorded.
-Application bodies are recorded unmasked when they are neither JSON nor a form, or are longer than 256 KiB, in which
-case the first 256 KiB are recorded.
 
-**Potential impact: anyone with access to the traces can read personal data and credentials sent to or from the
-application.**
+**Potential impact: anyone with access to the traces can read the personal data of the people who sign in, and a secret
+that Google, GitHub or the store sends in a field whose name is not in the list.**
 
 ## The application can read nauth's secrets
 
