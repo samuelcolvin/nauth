@@ -156,7 +156,8 @@ copies each compile every dependency first.
 Results go to `mutants.out/`: the survivors and timeouts that no comment accounts for are in `unexplained.txt` and
 `unexplained-timeout.txt`.
 
-The `mutants` job in CI runs `make mutants-diff` on a pull request that changes `src`.
+The `mutants` job in CI runs `make mutants-diff` on a pull request that changes `src`, split over four runners.
+Each lists its own survivors in its summary.
 `check` needs it, so a survivor that no comment accounts for blocks the merge. Treat it as a missing test:
 
 1. If the survivor changes behaviour a caller could see, write a test that fails with the mutant, then rerun that
