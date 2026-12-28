@@ -59,7 +59,8 @@ or the environment set, with `***` in place of each secret.
 When the configuration is refused, they print what it sets and then the error.
 `check` then tries each part and prints a list on stdout: `✓` for a part that passed, `!` for a warning and `✗` for
 a failure.
-A part that fails does not stop the ones after it, and `check` exits 1 if any failed:
+A part that fails does not stop the ones after it, except that nothing is tried without system certificates, and
+`check` exits 1 if any failed:
 
 - the store, by writing to it, which tests the `NAUTH_STORE_*` credentials and that it enforces conditional writes.
   An `s3://`, `gs://` or `az://` store with no `NAUTH_STORE_*` variable is not tried, which is a warning;

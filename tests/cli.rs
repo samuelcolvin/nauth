@@ -25,6 +25,30 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
+/// With no system certificates `check` says so and exits 1 without trying the parts after it, which would panic when
+/// they build an HTTPS client.
+#[test]
+#[cfg_attr(target_vendor = "apple", ignore = "nauth reads no certificate files on Apple systems")]
+fn check_stops_without_certificates() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("none.pem"), "").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
+        .arg("check")
+        .current_dir(dir.path())
+        .env_remove("NAUTH_CONFIG")
+        .env_remove("SSL_CERT_DIR")
+        .env("SSL_CERT_FILE", dir.path().join("none.pem"))
+        .env("NO_COLOR", "1")
+        .env("NAUTH_SECRET", format!("NAUTH_SECRET_{}", "x".repeat(40)))
+        .output()
+        .unwrap();
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(1), "{out}{err}");
+    assert!(out.contains("✗ certificates   the system certificate store is empty"), "{out}{err}");
+    assert!(!out.contains("store   ") && !err.contains("panicked"), "{out}{err}");
+    assert!(err.contains("ERROR: failed: certificates; the other parts were not tried"), "{err}");
+}
+
 /// With no `nauth.toml` every command uses the defaults: the site is `http://localhost:8080` and the store is
 /// `./nauth-store`, which `users add` writes and `users list` then reads.
 #[test]

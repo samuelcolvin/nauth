@@ -683,7 +683,8 @@ async fn check_favicon(http: &reqwest::Client, url: &str) -> Found {
 
 /// `nauth check`: tries each part of the configuration and prints how it went ([`check_text`]): the site's origin,
 /// the system certificate store, the object store, each configured sign-in provider, the favicon when it is a URL,
-/// and the upstream. A part that fails does not stop the ones after it; the error names every part that failed.
+/// and the upstream. A part that fails does not stop the ones after it, and the error names every part that failed.
+/// An empty certificate store does stop them, because building an HTTPS client then panics.
 async fn check(config: &Config) -> Result<(), CliError> {
     use crate::login::{Login, Method};
     // without the secret there is nothing to try
@@ -705,7 +706,11 @@ async fn check(config: &Config) -> Result<(), CliError> {
     out(if colour { "\n\x1b[1mchecks\x1b[0m" } else { "\nchecks" });
     report("configuration", Ok((Mark::Passed, config.site.origin.clone())));
     let certificates = crate::tls::check_system_store();
+    let no_certificates = certificates.is_err();
     report("certificates", certificates.map(|found| (Mark::Passed, found)).map_err(CliError::Other));
+    if no_certificates {
+        return Err(other("failed: certificates; the other parts were not tried"));
+    }
     report("store", check_store(config).await);
     let http = crate::tls::http_client().map_err(other)?;
     let login = Login::new(http.clone());
