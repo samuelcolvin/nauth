@@ -136,10 +136,10 @@ fn path_as_sent(raw: &str) {
     let exact = nauth::model::Cred { path: Some("/doc".into()), ..Default::default() };
     let under = nauth::model::Cred { prefix: true, ..exact.clone() };
     for (how, seen) in upstream_views(raw) {
-        if nauth::auth::link_matches(&exact, raw, &http::Method::GET) {
+        if nauth::auth::covers(&exact, raw, &http::Method::GET) {
             assert_eq!(seen, "/doc", "a link for /doc covers {raw:?}, which {how} routes elsewhere");
         }
-        if nauth::auth::link_matches(&under, raw, &http::Method::GET) {
+        if nauth::auth::covers(&under, raw, &http::Method::GET) {
             assert!(seen == "/doc" || seen.starts_with("/doc/"), "a link under /doc covers {raw:?}; {how}: {seen:?}");
         }
     }

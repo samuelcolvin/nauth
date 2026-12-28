@@ -41,17 +41,20 @@ async fn keys_never_logged() {
     let ops = n.ops();
     let u =
         ops.create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
-    let token = ops.create_token("ada@example.com", "t", None).await.unwrap().key;
+    let token =
+        ops.create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "t", ttl: None }).await.unwrap().key;
     let link = ops
-        .create_link(
+        .create_cred(
             &u.id,
-            "/doc",
-            false,
-            vec![],
-            std::time::Duration::from_secs(60),
-            std::time::Duration::from_secs(600),
-            &nauth::config::Paths::default(),
-            None,
+            nauth::ops::NewCred::Link(nauth::ops::NewLink {
+                path: "/doc",
+                prefix: false,
+                methods: vec![],
+                data: None,
+                ttl: None,
+                max: std::time::Duration::from_secs(600),
+                paths: &nauth::config::Paths::default(),
+            }),
         )
         .await
         .unwrap()

@@ -21,7 +21,7 @@ async fn user(n: &Nauth, email: &str) -> nauth::model::User {
 }
 
 async fn token(n: &Nauth, email: &str) -> String {
-    n.ops().create_token(email, "test", None).await.unwrap().key
+    n.ops().create_cred(email, nauth::ops::NewCred::Token { name: "test", ttl: None }).await.unwrap().key
 }
 
 async fn get(n: &Nauth, path: &str, bearer: Option<&str>) -> reqwest::Response {

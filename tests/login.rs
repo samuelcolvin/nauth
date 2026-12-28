@@ -821,7 +821,8 @@ async fn configured_paths() {
     ops.create_user(nauth::ops::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() })
         .await
         .unwrap();
-    let token = ops.create_token("ada@example.com", "t", None).await.unwrap().key;
+    let token =
+        ops.create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "t", ttl: None }).await.unwrap().key;
 
     let html = client().get(n.url("/signin?next=%2Fdocs")).send().await.unwrap().text().await.unwrap();
     assert!(html.contains("href=\"/signin/google?next=%2Fdocs\""), "{html}");
@@ -1505,8 +1506,10 @@ async fn google_refusal_ends_every_key() {
     let n = site_rechecking(&idp, "", "").await;
     let (ada, _bob) = (add_user(&n, "ada@example.com").await, add_user(&n, "bob@example.com").await);
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
-    let token = n.ops().create_token("ada@example.com", "t", None).await.unwrap().key;
-    let bobs = n.ops().create_token("bob@example.com", "t", None).await.unwrap().key;
+    let token =
+        n.ops().create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "t", ttl: None }).await.unwrap().key;
+    let bobs =
+        n.ops().create_cred("bob@example.com", nauth::ops::NewCred::Token { name: "t", ttl: None }).await.unwrap().key;
     let link = n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].clone();
     assert!(!link.refused && !link.sealed.is_empty() && !link.sealed.contains("1//rt-"));
 
@@ -1521,11 +1524,16 @@ async fn google_refusal_ends_every_key() {
     idp.state.lock().unwrap().refresh.clear();
     tokio::time::sleep(AFTER_RECHECK).await;
     assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (401, 401));
-    assert_eq!(n.ops().list_tokens(Some(&ada.id)).await.unwrap().len(), 0);
+    assert_eq!(n.ops().list_creds(nauth::keys::Kind::Token, Some(&ada.id)).await.unwrap().len(), 0);
     assert_eq!(n.ops().sessions(&ada.id).await.unwrap().len(), 0);
     assert!(n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].refused);
     // the user is still active, and a new token does not get past the refusal
-    let later = n.ops().create_token("ada@example.com", "later", None).await.unwrap().key;
+    let later = n
+        .ops()
+        .create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "later", ttl: None })
+        .await
+        .unwrap()
+        .key;
     assert_eq!(with_token(&n, &later).await, 401);
     // Bob has no provider to ask
     assert_eq!(with_token(&n, &bobs).await, 200);
@@ -1574,7 +1582,8 @@ async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
     let bob = Person { email: "bob@example.com".into(), ..ada_person() };
     let bobs = sign_in(&n, &idp, "google", bob, "/").await.session.unwrap();
-    let token = n.ops().create_token("ada@example.com", "t", None).await.unwrap().key;
+    let token =
+        n.ops().create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "t", ttl: None }).await.unwrap().key;
     idp.state.lock().unwrap().down = true;
     let before = idp.state.lock().unwrap().token_requests;
     tokio::time::sleep(AFTER_RECHECK).await;
@@ -1588,7 +1597,7 @@ async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (401, 401));
     let user = n.ops().user(&ada.id).await.unwrap().unwrap();
     assert!(!user.providers["google"].refused);
-    assert_eq!(n.ops().list_tokens(Some(&ada.id)).await.unwrap().len(), 1);
+    assert_eq!(n.ops().list_creds(nauth::keys::Kind::Token, Some(&ada.id)).await.unwrap().len(), 1);
     assert_eq!(n.ops().sessions(&ada.id).await.unwrap().len(), 1);
     // a person who signs out now has no session left that would work again after the outage
     let sign_out = client().post(n.url("/auth/logout")).header("cookie", format!("__Host-nauth={bobs}"));

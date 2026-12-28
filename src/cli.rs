@@ -19,7 +19,7 @@ use crate::config::{Config, Env, Overrides, Setting, Upstream};
 use crate::crypto::Secrets;
 use crate::identity::Signer;
 use crate::model::ClientKind;
-use crate::ops::{NewUser, Ops};
+use crate::ops::{NewCred, NewLink, NewUser, Ops};
 use crate::outbound::Http;
 use crate::pages::Favicon;
 use crate::proxy::Proxy;
@@ -138,9 +138,9 @@ pub enum LinksCmd {
     Create {
         user: String,
         path: String,
-        /// how long it works, like 1h; at most lifetimes.link_max
+        /// how long it works, like 30m; 1h if omitted, and at most lifetimes.link_max
         #[arg(long)]
-        expires: String,
+        expires: Option<String>,
         /// also under the path, not only the path itself
         #[arg(long)]
         prefix: bool,
@@ -799,15 +799,21 @@ fn without_tokens(mut user: crate::model::User) -> crate::model::User {
     user
 }
 
+/// Parses `--expires`, a duration written as in `nauth.toml`.
+fn ttl(expires: Option<&str>) -> Result<Option<std::time::Duration>, CliError> {
+    expires.map(|e| crate::config::Span::parse(e).map(|s| s.0)).transpose().map_err(CliError::Other)
+}
+
 /// `nauth tokens`: create, list or revoke a bearer token. `revoke` takes the token's id or the whole token.
 async fn tokens(o: &Ops, c: TokensCmd) -> Result<(), CliError> {
     match c {
         TokensCmd::Create { user, name, expires } => {
-            let ttl =
-                expires.map(|e| crate::config::Span::parse(&e).map(|s| s.0)).transpose().map_err(CliError::Other)?;
-            json(&o.create_token(&user, &name, ttl).await.map_err(other)?);
+            let new = NewCred::Token { name: &name, ttl: ttl(expires.as_deref())? };
+            json(&o.create_cred(&user, new).await.map_err(other)?);
         }
-        TokensCmd::List { user } => json(&o.list_tokens(user.as_deref()).await.map_err(other)?),
+        TokensCmd::List { user } => {
+            json(&o.list_creds(crate::keys::Kind::Token, user.as_deref()).await.map_err(other)?);
+        }
         TokensCmd::Revoke { id } => {
             let id = crate::keys::Key::parse(&id).map_or(id, |k| k.id);
             if !o.revoke(crate::keys::Kind::Token, &id).await.map_err(other)? {
@@ -902,15 +908,14 @@ async fn links(config: &Config, c: LinksCmd) -> Result<(), CliError> {
     let o = ops(config)?;
     match c {
         LinksCmd::Create { user, path, expires, prefix, methods, data } => {
-            let ttl = crate::config::Span::parse(&expires).map_err(CliError::Other)?.0;
+            let ttl = ttl(expires.as_deref())?;
             let data = data.map(|d| serde_json::from_str(&d)).transpose().map_err(|e| other(format!("--data: {e}")))?;
-            let c = o
-                .create_link(&user, &path, prefix, methods, ttl, config.lifetimes.link_max, &config.paths, data)
-                .await
-                .map_err(other)?;
+            let max = config.lifetimes.link_max;
+            let new = NewLink { path: &path, prefix, methods, data, ttl, max, paths: &config.paths };
+            let c = o.create_cred(&user, NewCred::Link(new)).await.map_err(other)?;
             json(&serde_json::json!({"url": format!("{}?auth={}", config.site.url(&path), c.key), "link": c.record}));
         }
-        LinksCmd::List { user } => json(&o.list_links(user.as_deref()).await.map_err(other)?),
+        LinksCmd::List { user } => json(&o.list_creds(crate::keys::Kind::Link, user.as_deref()).await.map_err(other)?),
         LinksCmd::Revoke { id } => {
             let id = crate::keys::Key::parse(&id).map_or(id, |k| k.id);
             if !o.revoke(crate::keys::Kind::Link, &id).await.map_err(other)? {

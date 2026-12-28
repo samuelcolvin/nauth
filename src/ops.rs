@@ -58,6 +58,63 @@ pub struct Created<T> {
     pub record: T,
 }
 
+/// How long a link works when its creator gives no lifetime, or `lifetimes.link_max` if that is shorter.
+pub const DEFAULT_LINK_TTL: Duration = Duration::from_hours(1);
+
+/// A token or a link to create with [`Ops::create_cred`].
+pub enum NewCred<'a> {
+    /// A bearer token, for every path and method. `name` must not be empty, and with a `ttl` of `None` the token does
+    /// not expire.
+    Token { name: &'a str, ttl: Option<Duration> },
+    /// A key that works as the `auth` query parameter, on one path.
+    Link(NewLink<'a>),
+}
+
+/// What a new link allows, and the configured limits it is checked against.
+pub struct NewLink<'a> {
+    /// the path the link is for, which may not be one of nauth's own
+    pub path: &'a str,
+    /// also allow every path under `path`
+    pub prefix: bool,
+    /// the HTTP methods allowed; empty means GET and HEAD
+    pub methods: Vec<String>,
+    /// JSON given to the upstream in the `nauth_link` claim, at most 4 KiB
+    pub data: Option<serde_json::Value>,
+    /// how long the link works: more than zero and at most `max`; `None` is [`DEFAULT_LINK_TTL`]
+    pub ttl: Option<Duration>,
+    /// `lifetimes.link_max`
+    pub max: Duration,
+    /// the configured `[paths]`, used to refuse a reserved `path`
+    pub paths: &'a crate::config::Paths,
+}
+
+impl NewLink<'_> {
+    /// The link's record, without its user, and its lifetime. `Invalid` if a field breaks its rule.
+    fn checked(self) -> Result<(Cred, Duration), OpError> {
+        let Self { path, prefix, methods, data, ttl, max, paths } = self;
+        crate::path::check(path).map_err(|e| OpError::Invalid(format!("path {path:?}: {e}")))?;
+        if paths.is_reserved(path) {
+            return Err(OpError::Invalid(format!("{path} is nauth's own")));
+        }
+        // a request path never holds these, so the link would match nothing and its URL would be misread
+        if path.contains(['?', '#']) {
+            return Err(OpError::Invalid(format!("path {path:?} must be a path, with no query or fragment")));
+        }
+        let ttl = ttl.unwrap_or(DEFAULT_LINK_TTL.min(max));
+        if ttl.is_zero() || ttl > max {
+            return Err(OpError::Invalid(format!("a link must expire within {}s", max.as_secs())));
+        }
+        let methods: Vec<String> = methods.into_iter().map(|m| m.to_ascii_uppercase()).collect();
+        if methods.iter().any(|m| m.is_empty() || !m.bytes().all(|b| b.is_ascii_uppercase())) {
+            return Err(OpError::Invalid("methods must be HTTP method names".into()));
+        }
+        if data.as_ref().is_some_and(|d| d.to_string().len() > 4096) {
+            return Err(OpError::Invalid("a link's data must be at most 4 KiB of JSON".into()));
+        }
+        Ok((Cred { path: Some(path.to_string()), prefix, methods, data, ..Cred::default() }, ttl))
+    }
+}
+
 /// A key that someone presents, as the store has it: [`Ops::presented`].
 pub struct Presented {
     pub cred: Cred,
@@ -670,7 +727,7 @@ impl Ops {
     }
 
     /// The tokens or the links of a user.
-    pub async fn creds_of(&self, user_id: &str, kind: Kind) -> Result<Vec<CredInfo>, OpError> {
+    async fn creds_of(&self, user_id: &str, kind: Kind) -> Result<Vec<CredInfo>, OpError> {
         let mut out = Vec::new();
         for marker in self.store.list(&format!("{}/{kind}", index_prefix(user_id))).await? {
             let id = marker.rsplit('/').next().unwrap_or_default();
@@ -737,34 +794,39 @@ impl Ops {
         Ok(records.len())
     }
 
-    // ---- static bearer tokens ----
+    // ---- tokens and links ----
 
-    /// Creates a bearer token for a user, given by id or email. `name` must not be empty, and a `ttl` of `None` gives
-    /// a token that does not expire. The returned `key` is the only copy of the secret.
-    pub async fn create_token(
-        &self,
-        user: &str,
-        name: &str,
-        ttl: Option<Duration>,
-    ) -> Result<Created<CredInfo>, OpError> {
+    /// Creates a bearer token or a link for a user, given by id or email. The returned `key` is the only copy of the
+    /// secret. A link is refused for a user who is not active.
+    pub async fn create_cred(&self, user: &str, new: NewCred<'_>) -> Result<Created<CredInfo>, OpError> {
         let user = self.find_user(user).await?;
-        if name.trim().is_empty() {
-            return Err(OpError::Invalid("a token needs a name".into()));
-        }
-        let cred = Cred { user_id: Some(user.id), name: Some(name.trim().to_string()), ..Cred::default() };
-        let key = self.issue(Kind::Token, cred.clone(), ttl).await?;
+        let (kind, cred, ttl) = match new {
+            NewCred::Token { name, .. } if name.trim().is_empty() => {
+                return Err(OpError::Invalid("a token needs a name".into()));
+            }
+            NewCred::Token { name, ttl } => {
+                (Kind::Token, Cred { name: Some(name.trim().to_string()), ..Cred::default() }, ttl)
+            }
+            NewCred::Link(_) if !user.active => {
+                return Err(OpError::Invalid(format!("{} is not active", user.email)));
+            }
+            NewCred::Link(link) => {
+                let (cred, ttl) = link.checked()?;
+                (Kind::Link, cred, Some(ttl))
+            }
+        };
+        let cred = Cred { user_id: Some(user.id), ..cred };
+        let key = self.issue(kind, cred.clone(), ttl).await?;
         let rec = self.store.get::<Cred>(&key.path()).await?.unwrap_or(cred);
         Ok(Created { key: key.reveal().to_string(), record: CredInfo::new(&key.id, &rec) })
     }
 
-    /// Every bearer token, or only those of one user (an id or an email), oldest first.
-    pub async fn list_tokens(&self, user: Option<&str>) -> Result<Vec<CredInfo>, OpError> {
+    /// Every token or every link, or only those of one user (an id or an email), oldest first. `kind` is
+    /// [`Kind::Token`] or [`Kind::Link`]: keys of the other kinds have no records of their own to list.
+    pub async fn list_creds(&self, kind: Kind, user: Option<&str>) -> Result<Vec<CredInfo>, OpError> {
         match user {
-            Some(u) => {
-                let user = self.find_user(u).await?;
-                self.creds_of(&user.id, Kind::Token).await
-            }
-            None => self.list_kind(Kind::Token).await,
+            Some(who) => self.creds_of(&self.find_user(who).await?.id, kind).await,
+            None => self.list_kind(kind).await,
         }
     }
 
@@ -812,71 +874,6 @@ impl Ops {
         let id = self.find_user(who).await?.id;
         let read = self.store.get_fresh::<User>(&User::path(&id)).await?;
         read.map(|(user, _)| user).ok_or_else(|| OpError::NotFound(format!("user {who}")))
-    }
-
-    // ---- temporary links ----
-
-    /// Creates a link: a key that, sent as the `auth` query parameter, authenticates as `user` on one path.
-    ///
-    /// # Arguments
-    /// * `user` - the id or email of an active user
-    /// * `path` - the path the link is for, which may not be one of nauth's own
-    /// * `prefix` - also allow every path under `path`
-    /// * `methods` - the HTTP methods allowed; empty means GET and HEAD
-    /// * `ttl` - how long the link is valid: more than zero and at most `max`
-    /// * `max` - `lifetimes.link_max`
-    /// * `paths` - the configured `[paths]`, used to refuse a reserved `path`
-    /// * `data` - JSON given to the upstream in the `nauth_link` claim, at most 4 KiB
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_link(
-        &self,
-        user: &str,
-        path: &str,
-        prefix: bool,
-        methods: Vec<String>,
-        ttl: Duration,
-        max: Duration,
-        paths: &crate::config::Paths,
-        data: Option<serde_json::Value>,
-    ) -> Result<Created<CredInfo>, OpError> {
-        let user = self.find_user(user).await?;
-        if !user.active {
-            return Err(OpError::Invalid(format!("{} is not active", user.email)));
-        }
-        crate::path::check(path).map_err(|e| OpError::Invalid(format!("path {path:?}: {e}")))?;
-        if paths.is_reserved(path) {
-            return Err(OpError::Invalid(format!("{path} is nauth's own")));
-        }
-        // a request path never holds these, so the link would match nothing and its URL would be misread
-        if path.contains(['?', '#']) {
-            return Err(OpError::Invalid(format!("path {path:?} must be a path, with no query or fragment")));
-        }
-        if ttl.is_zero() || ttl > max {
-            return Err(OpError::Invalid(format!("a link must expire within {}s", max.as_secs())));
-        }
-        let methods: Vec<String> = methods.into_iter().map(|m| m.to_ascii_uppercase()).collect();
-        if methods.iter().any(|m| m.is_empty() || !m.bytes().all(|b| b.is_ascii_uppercase())) {
-            return Err(OpError::Invalid("methods must be HTTP method names".into()));
-        }
-        if data.as_ref().is_some_and(|d| d.to_string().len() > 4096) {
-            return Err(OpError::Invalid("a link's data must be at most 4 KiB of JSON".into()));
-        }
-        let cred =
-            Cred { user_id: Some(user.id), path: Some(path.to_string()), prefix, methods, data, ..Cred::default() };
-        let key = self.issue(Kind::Link, cred.clone(), Some(ttl)).await?;
-        let rec = self.store.get::<Cred>(&key.path()).await?.unwrap_or(cred);
-        Ok(Created { key: key.reveal().to_string(), record: CredInfo::new(&key.id, &rec) })
-    }
-
-    /// Every link, or only those of one user (an id or an email), oldest first.
-    pub async fn list_links(&self, user: Option<&str>) -> Result<Vec<CredInfo>, OpError> {
-        match user {
-            Some(u) => {
-                let user = self.find_user(u).await?;
-                self.creds_of(&user.id, Kind::Link).await
-            }
-            None => self.list_kind(Kind::Link).await,
-        }
     }
 
     /// Every credential of one kind, oldest first, from a listing of `cred/<kind>/`.
