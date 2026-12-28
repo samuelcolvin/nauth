@@ -246,6 +246,28 @@ fn base62(mut n: u64) -> [u8; ID_TAG] {
     out
 }
 
+/// Reverses [`base62`]. `None` for text that it does not give.
+fn from_base62(text: &[u8]) -> Option<u64> {
+    let digit = |c: &u8| ALPHANUMERIC.iter().position(|a| a == c).and_then(|n| u64::try_from(n).ok());
+    let n = text.iter().try_fold(0u64, |n, c| n.checked_mul(62)?.checked_add(digit(c)?))?;
+    (base62(n) == text).then_some(n)
+}
+
+/// The length of [`uuid_text`].
+pub const UUID_TEXT_LEN: usize = 2 * ID_TAG;
+
+/// A UUID as [`UUID_TEXT_LEN`] letters and digits: each half in base 62.
+pub fn uuid_text(id: uuid::Uuid) -> String {
+    let (high, low) = id.as_u64_pair();
+    [high, low].into_iter().flat_map(base62).map(char::from).collect()
+}
+
+/// Reverses [`uuid_text`]. `None` for text that it does not give.
+pub fn uuid_from_text(text: &str) -> Option<uuid::Uuid> {
+    let (high, low) = text.as_bytes().split_at_checked(ID_TAG)?;
+    Some(uuid::Uuid::from_u64_pair(from_base62(high)?, from_base62(low)?))
+}
+
 /// Appends the letter or digit of each of `bytes` that has one to `out`, and stops when `out` has `len`
 /// characters.
 fn push_alphanumeric(out: &mut String, len: usize, bytes: &[u8]) {
@@ -267,8 +289,8 @@ fn random_alphanumeric(len: usize) -> Result<String, CryptoError> {
     Err(CryptoError::Random)
 }
 
-/// [`TOKEN_LEN`] random letters and digits: `NAUTH_SECRET` after its prefix, the secret of a key, and the `state`, `nonce` and
-/// PKCE verifier of a sign-in. No other character, so that a terminal selects the whole of it as one word.
+/// [`TOKEN_LEN`] random letters and digits: `NAUTH_SECRET` after its prefix, the secret of a key, and the `state`,
+/// `nonce` and PKCE verifier of a sign-in. No other character, so that a terminal selects the whole of it as one word.
 pub fn random_token() -> Result<String, CryptoError> {
     random_alphanumeric(TOKEN_LEN)
 }
@@ -329,6 +351,11 @@ mod tests {
             (u64::MAX, "V8qRkBGKRiP"),
         ] {
             assert_eq!(std::str::from_utf8(&base62(n)), Ok(want), "{n}");
+            assert_eq!(from_base62(want.as_bytes()), Some(n));
+        }
+        // one more than the largest, a character that is not one, and text that is too short
+        for bad in ["V8qRkBGKRiQ", "99999999999", "AAAAAAAAAA-", "A"] {
+            assert_eq!(from_base62(bad.as_bytes()), None, "{bad}");
         }
     }
 }

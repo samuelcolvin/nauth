@@ -368,7 +368,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Sessions(c) => sessions(&ops(&config)?, c).await,
         Command::Links(c) => links(&config, c).await,
         Command::Sweep => {
-            json(&crate::sweep::sweep(&ops(&config)?, crate::model::now()).await.map_err(other)?);
+            json(&crate::sweep::sweep(&ops(&config)?, crate::model::now(), 0).await.map_err(other)?);
             Ok(())
         }
         Command::ResetSecret { confirm } => {
@@ -792,6 +792,7 @@ async fn set_active(o: &Ops, user: &str, active: bool) -> Result<(), CliError> {
 
 /// A user as the CLI prints one: each provider link without its encrypted tokens, which are of no use to a reader.
 fn without_tokens(mut user: crate::model::User) -> crate::model::User {
+    user.sessions.clear();
     for link in user.providers.values_mut() {
         link.sealed.clear();
     }
@@ -883,7 +884,7 @@ async fn clients(o: &Ops, c: ClientsCmd) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `nauth sessions`: list or revoke a user's sessions, access tokens and refresh tokens.
+/// `nauth sessions`: list or end a user's sessions and OAuth grants.
 async fn sessions(o: &Ops, c: SessionsCmd) -> Result<(), CliError> {
     match c {
         SessionsCmd::List { user } => json(&o.sessions(&user).await.map_err(other)?),
@@ -926,11 +927,11 @@ async fn keys(config: &Config, c: KeysCmd) -> Result<(), CliError> {
     let o = ops(config)?;
     match c {
         KeysCmd::List => {
-            let list: Vec<_> = o
-                .store
-                .list_records::<crate::model::SigningKey>("keys")
-                .await
-                .map_err(other)?
+            let record =
+                o.store.get::<crate::model::SigningKeys>(crate::model::SigningKeys::PATH).await.map_err(other)?;
+            let list: Vec<_> = record
+                .unwrap_or_default()
+                .keys
                 .into_iter()
                 .map(|k| serde_json::json!({"kid": k.kid, "created": k.created, "retire_after": k.retire_after}))
                 .collect();
@@ -1033,16 +1034,10 @@ async fn launch(
     .map_err(other)?;
     store.probe().await.map_err(other)?;
     let signer = Arc::new(
-        Signer::load(
-            store.clone(),
-            secrets.clone(),
-            config.site.origin.clone(),
-            config.lifetimes.identity_jwt,
-            config.lifetimes.cache,
-        )
-        .await
-        .map_err(other)?
-        .with_github_orgs(config.github.as_ref().is_some_and(|p| p.read_orgs != crate::config::ReadOrgs::Off)),
+        Signer::load(store.clone(), secrets.clone(), config.site.origin.clone(), config.lifetimes.identity_jwt)
+            .await
+            .map_err(other)?
+            .with_github_orgs(config.github.as_ref().is_some_and(|p| p.read_orgs != crate::config::ReadOrgs::Off)),
     );
     let ops = Ops::new(store, secrets);
     tokio::spawn(crate::sweep::run(ops.clone(), stop.clone()));

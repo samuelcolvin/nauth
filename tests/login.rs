@@ -1356,7 +1356,7 @@ async fn admit(
     v: &nauth::login::Verified,
 ) -> Result<nauth::model::User, nauth::login::Refused> {
     nauth::login::admit(ops, config, method, v, None).await.map(|admitted| {
-        assert!(!admitted.linked);
+        assert!(admitted.session.is_none());
         admitted.user
     })
 }
@@ -1365,9 +1365,8 @@ async fn admit(
 /// and not at all while the cache has what they need.
 #[tokio::test]
 async fn signing_in_and_out_reads_the_store_as_little_as_possible() {
-    use nauth::keys::Kind;
     use nauth::login::{Method, ProviderTokens, Verified};
-    use nauth::model::{Cred, User};
+    use nauth::model::User;
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n[signup]\nmode = \"open\"\n";
     let env = nauth::config::Env::from_map(BTreeMap::new());
     let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
@@ -1378,19 +1377,18 @@ async fn signing_in_and_out_reads_the_store_as_little_as_possible() {
     for (access, reads) in [("first", 1), ("second", 0)] {
         let before = store.reads();
         let admitted = nauth::login::admit(&ops, &config, Method::Github, &v, Some(&tokens(access))).await.unwrap();
-        assert!(admitted.linked);
-        let user = admitted.user;
+        let (user, key) = (admitted.user, admitted.session.unwrap());
         let kept = ProviderTokens::open(&ops.secrets, &user.id, Method::Github, &user.providers["github"].sealed);
         assert_eq!(kept.unwrap().access.as_deref(), Some(access));
         assert!(nauth::model::now() - user.providers["github"].checked < 60);
-        let cred = Cred { user_id: Some(user.id.clone()), ..Cred::default() };
-        let key = ops.issue(Kind::Session, cred, None).await.unwrap();
-        // the first request finds what the sign-in wrote
-        assert!(store.get::<Cred>(&key.path()).await.unwrap().is_some());
-        assert_eq!(store.get::<User>(&User::path(&user.id)).await.unwrap(), Some(user.clone()));
-        assert!(ops.revoke_presented(&key).await.unwrap().is_some());
+        // the first request finds what the sign-in wrote, in the one record that it needs
+        let found = ops.presented(&key, false).await.unwrap().unwrap();
+        assert_eq!(found.user.unwrap().0, user);
+        assert!(found.cred.expires.is_some_and(|at| at > nauth::model::now()));
+        assert!(ops.end_presented(&key).await.unwrap().is_some());
         assert_eq!(store.reads() - before, reads, "{access}");
-        assert_eq!(store.get_fresh::<User>(&User::path(&user.id)).await.unwrap().unwrap().0, user);
+        let stored = store.get_fresh::<User>(&User::path(&user.id)).await.unwrap().unwrap().0;
+        assert_eq!((stored.sessions.len(), stored.providers), (0, user.providers));
         assert_eq!(store.list("cred").await.unwrap().len() + store.list("index").await.unwrap().len(), 0);
     }
 }
@@ -1401,14 +1399,17 @@ async fn only_the_holder_of_a_session_ends_it() {
     use nauth::keys::{Key, Kind};
     let ops =
         nauth::ops::Ops::new(nauth::store::Store::memory(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
-    let key = ops.issue(Kind::Session, nauth::model::Cred::default(), None).await.unwrap();
+    let new = nauth::ops::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() };
+    let user = ops.create_user(new).await.unwrap();
+    let cred = nauth::model::Cred { user_id: Some(user.id), ..Default::default() };
+    let key = ops.issue(Kind::Session, cred, None).await.unwrap();
     let mut wrong = Key::generate(Kind::Session, &ops.secrets).unwrap();
     // an id with no record, then the session's id with another secret
-    assert!(ops.revoke_presented(&wrong).await.unwrap().is_none());
+    assert!(ops.end_presented(&wrong).await.unwrap().is_none());
     wrong.id.clone_from(&key.id);
-    assert!(ops.revoke_presented(&wrong).await.unwrap().is_none());
-    assert!(ops.revoke_presented(&key).await.unwrap().is_some());
-    assert!(ops.revoke_presented(&key).await.unwrap().is_none());
+    assert!(ops.end_presented(&wrong).await.unwrap().is_none());
+    assert!(ops.end_presented(&key).await.unwrap().is_some());
+    assert!(ops.end_presented(&key).await.unwrap().is_none());
 }
 
 /// A user that a sign-in created and `signup.mode` no longer admits keeps the link they had: the tokens of a refused
@@ -1790,6 +1791,28 @@ async fn a_github_check_reads_only_what_it_needs() {
     }
 }
 
+/// A confirmation is kept in memory while the stored one is younger than half of `recheck_limit`: the check writes
+/// nothing, and the next request does not ask again.
+#[tokio::test]
+async fn a_confirmation_is_not_written_while_the_stored_one_is_young() {
+    let idp = idp().await;
+    let n = site_full(&idp, "[lifetimes]\nrecheck = \"5s\"\nrecheck_limit = \"1h\"\n", "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let path = nauth::model::User::path(&ada.id);
+    let ops = n.ops();
+    let stored = async || ops.store.get_fresh::<Value>(&path).await.unwrap().unwrap().0;
+    let before = stored().await;
+    tokio::time::sleep(std::time::Duration::from_millis(6100)).await;
+    let asked = idp.state.lock().unwrap().refreshes;
+    for _ in 0..3 {
+        assert_eq!(with_session(&n, &session).await, 200);
+        assert_eq!(idp.state.lock().unwrap().refreshes, asked + 1);
+    }
+    assert_eq!(stored().await, before);
+    n.shutdown().await;
+}
+
 /// A GitHub access token that has not expired is used as it is, and the refresh token is kept for later.
 #[tokio::test]
 async fn github_token_that_has_not_expired_is_not_refreshed() {
@@ -1837,7 +1860,15 @@ async fn a_client_that_disconnects_does_not_stop_the_check() {
     add_user(&n, "ada@example.com").await;
     let ada = Person { expiring: Some(1), ..member("ada@example.com", &[]) };
     let session = sign_in(&n, &idp, "github", ada, "/").await.session.unwrap();
-    let before = n.ops().find_user("ada@example.com").await.unwrap().providers["github"].clone();
+    // a confirmation is written when the stored one is older than half of the limit
+    let user = n.ops().find_user("ada@example.com").await.unwrap();
+    let long_ago = nauth::model::now() - 2000;
+    let user = n
+        .ops()
+        .update_user_retrying(&user.id, |u| u.providers.get_mut("github").unwrap().checked = long_ago)
+        .await
+        .unwrap();
+    let before = user.providers["github"].clone();
     // the client leaves while the token endpoint is answering
     {
         let mut st = idp.state.lock().unwrap();
@@ -1863,7 +1894,7 @@ async fn a_client_that_disconnects_does_not_stop_the_check() {
     assert_ne!(during.sealed, before.sealed);
     assert_eq!((during.rotating, during.checked), (None, before.checked));
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    assert!(stored().await.checked > before.checked);
+    assert!(stored().await.checked > before.checked + 1000);
     {
         let mut st = idp.state.lock().unwrap();
         (st.token_delay, st.emails_delay) = Default::default();
@@ -1928,7 +1959,7 @@ async fn requests_that_wait_for_a_refusal_are_refused() {
 
 /// While an outage has lasted past `lifetimes.recheck_limit`, the token endpoint answers 503 and does not use up
 /// the client's refresh token or code, so both work once the provider answers. A refresh token that was used
-/// before still ends its chain, and a refused person gets `invalid_grant`.
+/// before still ends its grant, and a refused person gets `invalid_grant`.
 #[tokio::test]
 async fn an_outage_does_not_use_up_a_refresh_token_or_a_code() {
     use nauth::keys::Kind;
@@ -1940,11 +1971,10 @@ async fn an_outage_does_not_use_up_a_refresh_token_or_a_code() {
     let r = client().post(n.url("/auth/login/oauth/register")).json(&registration).send().await.unwrap();
     let client_id = r.json::<Value>().await.unwrap()["client_id"].as_str().unwrap().to_string();
     let verifier = "v".repeat(43);
-    let issue = async |kind: Kind, family: &str| {
+    let issue = async |kind: Kind| {
         let cred = nauth::model::Cred {
             user_id: Some(ada.id.clone()),
             client_id: Some(client_id.clone()),
-            family: Some(family.into()),
             redirect_uri: Some("http://127.0.0.1/cb".into()),
             code_challenge: Some(s256(&verifier)),
             ..Default::default()
@@ -1967,8 +1997,8 @@ async fn an_outage_does_not_use_up_a_refresh_token_or_a_code() {
         let r = client().post(n.url("/auth/login/oauth/token")).form(&form).send().await.unwrap();
         (r.status().as_u16(), r.json::<Value>().await.unwrap())
     };
-    let (code, first) = (issue(Kind::Code, "a").await, issue(Kind::Refresh, "b").await);
-    let used = issue(Kind::Refresh, "c").await;
+    let (code, first) = (issue(Kind::Code).await, issue(Kind::Refresh).await);
+    let used = issue(Kind::Refresh).await;
     let (status, answer) = grant(Kind::Refresh, &used).await;
     assert_eq!(status, 200, "{answer}");
     let after_used = answer["refresh_token"].as_str().unwrap().to_string();
@@ -1991,7 +2021,7 @@ async fn an_outage_does_not_use_up_a_refresh_token_or_a_code() {
     }
     assert_eq!(grant(Kind::Refresh, &after_used).await.0, 400);
 
-    let (code, last) = (issue(Kind::Code, "d").await, issue(Kind::Refresh, "e").await);
+    let (code, last) = (issue(Kind::Code).await, issue(Kind::Refresh).await);
     idp.state.lock().unwrap().refresh.clear();
     tokio::time::sleep(AFTER_RECHECK).await;
     for (kind, key) in [(Kind::Code, &code), (Kind::Refresh, &last)] {

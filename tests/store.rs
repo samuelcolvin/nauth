@@ -10,43 +10,50 @@ mod store {
     use nauth::model::Cred;
     use nauth::store::*;
 
-    async fn race(store: Store) {
-        store.put("cred/code/x.json", &Cred { kind: "code".into(), ..Cred::default() }).await.unwrap();
+    fn cred(kind: &str) -> Cred {
+        Cred { kind: kind.into(), ..Cred::default() }
+    }
+
+    /// Two handles on one directory, as two processes have. The first caches records for `cache`, the second not.
+    fn two(dir: &tempfile::TempDir, cache: Duration) -> (Store, Store) {
+        let url = format!("file://{}", dir.path().display());
+        (Store::open(&url, &[], cache).unwrap(), Store::open(&url, &[], Duration::ZERO).unwrap())
+    }
+
+    /// Of many updates from one version, made through both handles, one succeeds.
+    async fn race(a: Store, b: Store) {
+        a.create("a.json", &cred("first")).await.unwrap();
+        let (_, version) = a.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
         let mut tasks = Vec::new();
-        for _ in 0..16 {
-            let s = store.clone();
+        for i in 0..16 {
+            let (s, version) = (if i % 2 == 0 { a.clone() } else { b.clone() }, version.clone());
             tasks.push(tokio::spawn(async move {
-                s.consume::<Cred, _>("cred/code/x.json", |c| {
-                    if c.used.is_some() {
-                        return false;
-                    }
-                    c.used = Some(1);
-                    true
-                })
-                .await
-                .unwrap()
-                .is_some()
+                match s.update("a.json", &cred(&i.to_string()), version).await {
+                    Ok(()) => Some(i.to_string()),
+                    Err(StoreError::Precondition) => None,
+                    Err(e) => panic!("{e}"),
+                }
             }));
         }
-        let mut wins = 0;
+        let mut won = Vec::new();
         for t in tasks {
-            wins += usize::from(t.await.unwrap());
+            won.extend(t.await.unwrap());
         }
-        assert_eq!(wins, 1);
-        let again = store.consume::<Cred, _>("cred/code/x.json", |c| c.used.is_none()).await.unwrap();
-        assert!(again.is_none());
+        let (now, _) = b.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
+        assert_eq!(won, [now.kind]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn single_use_memory() {
-        race(Store::memory()).await;
+    async fn one_update_wins_in_memory() {
+        let s = Store::memory();
+        race(s.clone(), s).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn single_use_local() {
+    async fn one_update_wins_in_a_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let url = format!("file://{}", dir.path().display());
-        race(Store::open(&url, &[], Duration::from_secs(30)).unwrap()).await;
+        let (a, b) = two(&dir, Duration::from_secs(30));
+        race(a, b).await;
     }
 
     /// The records hold email addresses, the hashes of keys and the encrypted signing key.
@@ -67,25 +74,104 @@ mod store {
         assert_eq!(mode(&shared), 0o750);
     }
 
-    /// On a directory, a record deleted (as a revocation does) cannot be claimed, whatever markers exist.
+    /// An update of a record that was deleted meanwhile, as a revocation does, does not write it back.
     #[tokio::test]
-    async fn deleted_record_cannot_be_consumed_locally() {
+    async fn deleted_record_is_not_written_back() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&format!("file://{}", dir.path().display()), &[], Duration::ZERO).unwrap();
-        let path = "cred/refresh/x.json";
-        let unused = |c: &mut Cred| {
-            let fresh = c.used.is_none();
-            c.used = Some(1);
-            fresh
-        };
-        store.put(path, &Cred { kind: "refresh".into(), ..Cred::default() }).await.unwrap();
-        assert!(store.consume::<Cred, _>(path, unused).await.unwrap().is_some());
-        assert!(store.consume::<Cred, _>(path, unused).await.unwrap().is_none());
-        // the revocation: the record, then its marker
-        store.delete(path).await.unwrap();
-        store.delete(&format!("{path}.used")).await.unwrap();
-        assert!(store.consume::<Cred, _>(path, unused).await.unwrap().is_none());
-        assert!(store.get_fresh::<Cred>(path).await.unwrap().is_none(), "the record was not written back");
+        for store in [Store::memory(), two(&dir, Duration::from_secs(30)).0] {
+            store.create("a.json", &cred("one")).await.unwrap();
+            let (_, version) = store.get_versioned::<Cred>("a.json").await.unwrap().unwrap();
+            store.delete("a.json").await.unwrap();
+            assert!(matches!(store.update("a.json", &cred("two"), version).await, Err(StoreError::Precondition)));
+            assert!(store.get_fresh::<Cred>("a.json").await.unwrap().is_none());
+        }
+    }
+
+    /// Once the cache is old, one listing says for all the records in use whether they are current: those that are need
+    /// no read of their own, and one that another process changed or deleted is not served any longer.
+    #[tokio::test]
+    async fn one_listing_revalidates_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttl = Duration::from_millis(500);
+        let (cached, other) = two(&dir, ttl);
+        let paths = ["a.json", "b.json", "c.json", "d.json"];
+        for path in paths {
+            other.create(path, &cred("one")).await.unwrap();
+        }
+        let kind = async |path: &str| cached.get::<Cred>(path).await.unwrap().map(|c| c.kind);
+        for path in paths {
+            assert_eq!(kind(path).await.as_deref(), Some("one"));
+        }
+        assert_eq!(cached.reads(), 4);
+        tokio::time::sleep(ttl).await;
+        for path in paths {
+            assert_eq!(kind(path).await.as_deref(), Some("one"));
+        }
+        assert_eq!(cached.reads(), 5, "one listing");
+
+        let (_, version) = other.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
+        other.update("a.json", &cred("two"), version).await.unwrap();
+        other.delete("b.json").await.unwrap();
+        tokio::time::sleep(ttl).await;
+        assert_eq!(kind("a.json").await.as_deref(), Some("two"));
+        assert_eq!(kind("b.json").await, None);
+        assert_eq!((kind("c.json").await.as_deref(), kind("d.json").await.as_deref()), (Some("one"), Some("one")));
+        assert_eq!(cached.reads(), 8, "a listing, and a read of each of the two");
+
+        // with one record in use, reading it costs no more than a listing would
+        tokio::time::sleep(2 * ttl).await;
+        assert_eq!(kind("c.json").await.as_deref(), Some("one"));
+        let (_, version) = other.get_fresh::<Cred>("c.json").await.unwrap().unwrap();
+        other.update("c.json", &cred("two"), version).await.unwrap();
+        assert_eq!(cached.reads(), 9);
+        tokio::time::sleep(2 * ttl).await;
+        assert_eq!(kind("c.json").await.as_deref(), Some("two"));
+        assert_eq!(cached.reads(), 10);
+    }
+
+    /// A listing that would take more requests than it saves stops early, and is not tried again for as many records.
+    #[tokio::test]
+    async fn a_large_store_is_not_listed_for_a_few_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttl = Duration::from_millis(700);
+        let (cached, _) = two(&dir, ttl);
+        for i in 0..1100 {
+            std::fs::write(dir.path().join(format!("{i:04}")), "").unwrap();
+        }
+        for path in ["a.json", "b.json"] {
+            cached.create(path, &cred("one")).await.unwrap();
+        }
+        // the first time a listing starts, and stops at the second page; then each record is read by itself
+        for reads in [3, 5] {
+            tokio::time::sleep(ttl).await;
+            for path in ["a.json", "b.json"] {
+                assert_eq!(cached.get::<Cred>(path).await.unwrap().unwrap().kind, "one");
+            }
+            assert_eq!(cached.reads(), reads);
+        }
+    }
+
+    /// A key that another process added to a cached record is found at once, and one that is not there is looked for
+    /// in the store once in 5 seconds.
+    #[tokio::test]
+    async fn a_key_added_elsewhere_is_found_in_a_cached_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cached, other) = two(&dir, Duration::from_secs(30));
+        other.create("a.json", &cred("one")).await.unwrap();
+        let holds =
+            async |kind: &str| cached.get_holding::<Cred>("a.json", kind, |c| c.kind == kind).await.unwrap().is_some();
+        assert!(holds("one").await);
+        let (_, version) = other.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
+        other.update("a.json", &cred("two"), version).await.unwrap();
+        assert!(holds("two").await);
+        assert_eq!(cached.reads(), 2);
+        assert!(!holds("three").await);
+        assert!(!holds("three").await);
+        assert_eq!(cached.reads(), 3);
+        // without a cache each look reads the store once
+        let before = other.reads();
+        assert!(other.get_holding::<Cred>("a.json", "x", |c| c.kind == "x").await.unwrap().is_none());
+        assert_eq!(other.reads(), before + 1);
     }
 
     #[tokio::test]
@@ -132,7 +218,6 @@ mod store {
     #[tokio::test]
     async fn own_write_is_cached_with_its_version() {
         let s = Store::memory();
-        let cred = |kind: &str| Cred { kind: kind.into(), ..Cred::default() };
         s.create("a.json", &cred("one")).await.unwrap();
         let (first, old) = s.get_versioned::<Cred>("a.json").await.unwrap().unwrap();
         assert_eq!((first.kind.as_str(), s.reads()), ("one", 0));
@@ -158,14 +243,13 @@ mod store {
 
     #[tokio::test]
     async fn cache_serves_until_ttl() {
-        // two handles on one directory: like two instances, or the CLI and a server
+        // like two instances, or the CLI and a server
         let dir = tempfile::tempdir().unwrap();
-        let url = format!("file://{}", dir.path().display());
-        let cached = Store::open(&url, &[], Duration::from_millis(300)).unwrap();
-        let other = Store::open(&url, &[], Duration::ZERO).unwrap();
-        other.put("a.json", &Cred { kind: "one".into(), ..Cred::default() }).await.unwrap();
+        let (cached, other) = two(&dir, Duration::from_millis(300));
+        other.create("a.json", &cred("one")).await.unwrap();
         assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "one");
-        other.put("a.json", &Cred { kind: "two".into(), ..Cred::default() }).await.unwrap();
+        let (_, version) = other.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
+        other.update("a.json", &cred("two"), version).await.unwrap();
         assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "one", "served from the cache");
         assert_eq!(other.get::<Cred>("a.json").await.unwrap().unwrap().kind, "two", "no cache at 0s");
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -175,7 +259,7 @@ mod store {
     #[tokio::test]
     async fn stale_update_refused() {
         let s = Store::memory();
-        s.put("u.json", &Cred::default()).await.unwrap();
+        s.create("u.json", &Cred::default()).await.unwrap();
         let (_, v) = s.get_fresh::<Cred>("u.json").await.unwrap().unwrap();
         s.update("u.json", &Cred { kind: "a".into(), ..Cred::default() }, v.clone()).await.unwrap();
         assert!(matches!(s.update("u.json", &Cred::default(), v).await, Err(StoreError::Precondition)));
@@ -252,11 +336,13 @@ mod ops {
         assert_eq!(o.user(&ada.id).await.unwrap().unwrap().providers["google"], link);
 
         assert_eq!(o.reset_secret(true).await.unwrap(), SecretReset { done: true, ..want });
-        for prefix in ["cred", "index", "clients", "keys"] {
+        for prefix in ["cred", "index", "clients", "grants"] {
             assert_eq!(o.store.list(prefix).await.unwrap(), Vec::<String>::new(), "{prefix}");
         }
         assert_eq!(o.store.list("emails").await.unwrap().len(), 2);
-        assert!(o.store.get_fresh::<Cred>(&session.path()).await.unwrap().is_none());
+        assert!(o.store.get_fresh::<nauth::model::SigningKeys>("signing-keys.json").await.unwrap().is_none());
+        assert!(o.user(&ada.id).await.unwrap().unwrap().sessions.is_empty());
+        assert!(old.presented(&session, true).await.unwrap().is_none());
         // the users are as they were
         let found = o.user_by_email("ada@example.com").await.unwrap().unwrap();
         assert_eq!((found.id.as_str(), found.active), (ada.id.as_str(), true));
@@ -437,7 +523,8 @@ mod ops {
     async fn revoking_sessions_takes_codes_and_leaves_tokens_and_links() {
         let o = ops();
         let u = o.create_user(new("ada@example.com")).await.unwrap();
-        let cred = || Cred { user_id: Some(u.id.clone()), ..Cred::default() };
+        let client = o.create_client(ClientKind::Service, "svc", vec![]).await.unwrap().record.client_id;
+        let cred = || Cred { user_id: Some(u.id.clone()), client_id: Some(client.clone()), ..Cred::default() };
         let hour = Some(Duration::from_hours(1));
         let mut gone = Vec::new();
         for kind in [Kind::Session, Kind::Access, Kind::Refresh, Kind::Code] {
@@ -446,8 +533,9 @@ mod ops {
         let kept =
             [o.issue(Kind::Token, cred(), None).await.unwrap(), o.issue(Kind::Link, cred(), hour).await.unwrap()];
         assert_eq!(o.revoke_sessions("ada@example.com").await.unwrap(), 4);
+        assert_eq!(o.store.list("grants").await.unwrap(), Vec::<String>::new());
         for k in &gone {
-            assert!(o.store.get_fresh::<Cred>(&k.path()).await.unwrap().is_none(), "{}", k.kind);
+            assert!(o.presented(k, false).await.unwrap().is_none(), "{}", k.kind);
         }
         for k in &kept {
             assert!(o.store.get_fresh::<Cred>(&k.path()).await.unwrap().is_some(), "{}", k.kind);
@@ -616,7 +704,10 @@ mod ops {
         assert_eq!(o.list_tokens(Some("a@b.com")).await.unwrap().len(), 1);
         let cred = Cred { user_id: Some(u.id.clone()), ..Cred::default() };
         o.issue(Kind::Session, cred, None).await.unwrap();
-        assert_eq!(o.revoke_all(&u.id).await.unwrap(), 2);
+        // the session is in the user's record, and the token has one of its own
+        assert_eq!(o.user(&u.id).await.unwrap().unwrap().sessions.len(), 1);
+        assert_eq!(o.delete_keys(&u.id).await.unwrap(), 1);
+        assert_eq!(o.store.list("index").await.unwrap(), Vec::<String>::new());
         // deleting the user frees the email address
         o.delete_user(&u.id).await.unwrap();
         o.create_user(new("a@b.com")).await.unwrap();
@@ -687,26 +778,42 @@ mod sweep {
             .await
             .unwrap();
         let short = Cred { user_id: Some(u.id.clone()), ..Cred::default() };
-        ops.issue(Kind::Session, short.clone(), Some(Duration::from_secs(10))).await.unwrap();
+        ops.issue(Kind::Link, short.clone(), Some(Duration::from_secs(10))).await.unwrap();
+        // a grant goes when each of its keys is used or expired
+        ops.issue(Kind::Code, short.clone(), Some(Duration::from_secs(10))).await.unwrap();
+        ops.issue(Kind::Refresh, short.clone(), Some(Duration::from_secs(60))).await.unwrap();
         let forever = ops.issue(Kind::Token, short, None).await.unwrap();
-        assert_eq!(sweep(&ops, now()).await.unwrap(), Swept::default());
-        let s = sweep(&ops, now() + 11).await.unwrap();
-        assert_eq!(s.keys, 1);
+        assert_eq!(sweep(&ops, now(), 0).await.unwrap(), Swept::default());
+        let s = sweep(&ops, now() + 11, 0).await.unwrap();
+        assert_eq!(s.keys, 2);
+        // a record written in the last day is left for the next sweep
+        assert_eq!(sweep(&ops, now() + 61, 86400).await.unwrap(), Swept::default());
+        assert_eq!(ops.store.list("grants").await.unwrap().len(), 1);
         assert!(ops.store.get::<Cred>(&forever.path()).await.unwrap().is_some());
         // the index markers went with the record
-        assert_eq!(ops.store.list(&index_prefix(&u.id)).await.unwrap().len(), 1);
+        assert_eq!(ops.store.list(&index_prefix(&u.id)).await.unwrap().len(), 2);
     }
 
-    /// A directory store's `.used` marker outlives its record when a claim loses to a revocation.
+    /// Earlier versions of nauth gave sessions, OAuth keys and signing keys records of their own.
     #[tokio::test]
-    async fn removes_used_markers_whose_record_is_gone() {
+    async fn removes_what_earlier_versions_left() {
         let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
-        let record = "cred/refresh/kept.json";
-        ops.store.put(record, &Cred { kind: "refresh".into(), used: Some(1), ..Cred::default() }).await.unwrap();
-        ops.store.create_marker(&format!("{record}.used")).await.unwrap();
-        ops.store.create_marker("cred/refresh/gone.json.used").await.unwrap();
-        sweep(&ops, now()).await.unwrap();
-        assert_eq!(ops.store.list("cred/refresh").await.unwrap(), [record.to_string(), format!("{record}.used")]);
+        let kept = ["cred/link/b.json", "cred/token/a.json", "emails/e", "index/u/grant/g", "index/u/token/a"];
+        let old = [
+            "cred/access/a.json",
+            "cred/code/b.json",
+            "cred/refresh/c.json",
+            "cred/refresh/c.json.used",
+            "cred/session/d.json",
+            "index/u/access/a",
+            "index/u/session/d",
+            "keys/k.json",
+        ];
+        for path in kept.iter().chain(&old) {
+            ops.store.create(path, &Cred::default()).await.unwrap();
+        }
+        sweep(&ops, now(), 86400).await.unwrap();
+        assert_eq!(ops.store.list("").await.unwrap(), kept);
     }
 
     #[tokio::test]
@@ -732,41 +839,39 @@ mod sweep {
         ops.store.create(&Client::path(&never.client_id), &never).await.unwrap();
         ops.store.create(&Client::path(&used.client_id), &used).await.unwrap();
         let admin = ops.create_client(ClientKind::Admin, "ops", vec![]).await.unwrap();
-        assert_eq!(sweep(&ops, t + UNUSED_CLIENT - 1).await.unwrap().clients, 0);
-        assert_eq!(sweep(&ops, t + UNUSED_CLIENT + 1).await.unwrap().clients, 1);
-        assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT - 1).await.unwrap().clients, 0);
-        assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT + 1).await.unwrap().clients, 1);
+        assert_eq!(sweep(&ops, t + UNUSED_CLIENT - 1, 0).await.unwrap().clients, 0);
+        assert_eq!(sweep(&ops, t + UNUSED_CLIENT + 1, 0).await.unwrap().clients, 1);
+        assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT - 1, 0).await.unwrap().clients, 0);
+        assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT + 1, 0).await.unwrap().clients, 1);
         assert!(ops.client(&admin.record.client_id).await.unwrap().is_some(), "only registered clients");
     }
 
-    /// `run` first sweeps between 60 and 315 seconds after it starts, and returns when `stop` is cancelled.
-    /// The clock is paused, so the sleeps take no real time.
+    /// `run` first sweeps between 60 and 315 seconds after it starts, and returns when `stop` is cancelled. Of several
+    /// instances one sweeps, and none again on the same day. The clock is paused, so the sleeps take no real time.
     #[tokio::test(start_paused = true)]
-    async fn run_sweeps_on_a_timer_until_stopped() {
+    async fn run_sweeps_once_a_day_until_stopped() {
         let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
-        let stale = Client {
-            client_id: format!(
-                "{}{}",
-                nauth::model::CLIENT_PREFIX,
-                ops.secrets.new_id(nauth::model::CLIENT_KIND).unwrap()
-            ),
-            kind: ClientKind::Dynamic,
-            name: "x".into(),
-            redirect_uris: vec![],
-            scopes: vec![],
-            secret_hash: None,
-            created: now() - UNUSED_CLIENT - 10,
-            last_token_expires: None,
-        };
-        let path = Client::path(&stale.client_id);
-        ops.store.create(&path, &stale).await.unwrap();
+        let old = "keys/old.json";
+        ops.store.create_marker(old).await.unwrap();
         let stop = tokio_util::sync::CancellationToken::new();
-        let task = tokio::spawn(run(ops.clone(), stop.clone()));
+        let first = tokio::spawn(run(ops.clone(), stop.clone()));
+        let there = async || ops.store.list("keys").await.unwrap() == [old];
         tokio::time::sleep(Duration::from_secs(59)).await;
-        assert!(ops.store.get_fresh::<Client>(&path).await.unwrap().is_some(), "swept before the first minute");
+        assert!(there().await, "swept before the first minute");
         tokio::time::sleep(Duration::from_secs(257)).await;
-        assert!(ops.store.get_fresh::<Client>(&path).await.unwrap().is_none(), "not swept");
+        assert!(!there().await, "not swept");
+
+        ops.store.create_marker(old).await.unwrap();
+        let second = tokio::spawn(run(ops.clone(), stop.clone()));
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        assert!(there().await, "swept twice in a day");
+        // a day later, as the claim tells the time
+        let (_, version) = ops.store.get_fresh::<serde_json::Value>(CLAIM).await.unwrap().unwrap();
+        ops.store.update(CLAIM, &serde_json::json!({"at": now() - 86400}), version).await.unwrap();
+        tokio::time::sleep(Duration::from_hours(24)).await;
+        assert!(!there().await, "not swept on the next day");
         stop.cancel();
-        task.await.unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
     }
 }

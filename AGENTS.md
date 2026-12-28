@@ -100,15 +100,21 @@ Spans must not record query strings, headers or error messages, which can contai
 All state is in an object store (`store`): a directory, S3, GCS or Azure. There is no database.
 `model` defines the records and their paths.
 Several instances run against one store with no coordination, so uniqueness and single use depend on conditional
-writes (`Store::create`, `Store::update`, `Store::consume`), and `Store::get` may return a record up to
-`lifetimes.cache` old.
+writes (`Store::create`, `Store::update`), and `Store::get` may return a record up to `lifetimes.cache` old.
 Code that must see the current record uses `Store::get_fresh`.
+A request to the store takes tens of milliseconds and is paid for, so put what is read or changed together in one
+record: a user's sessions are in `model::User`, and the code and tokens of an OAuth grant in `model::Grant`.
+Once the cache is old, `Store` revalidates every cached record with one listing, so a record nauth reads for each
+request must be read through `Store::get`, `get_versioned` or `get_holding`.
+`User::revocations` ends all of a user's grants in one write: a grant works only while its number is the user's.
+`sweep` runs once a day on one instance, and nothing may depend on it having run.
 
-Every credential has the form `nauth_<kind>_<id><secret>` (`keys`): 32 letters and digits of id, then 43 of secret.
+Every credential has the form `nauth_<kind>_<id><secret>` (`keys`): the id is 32 letters and digits, after the user's
+id for a session and the grant's id for an OAuth key, and the secret is 43.
 The store holds an HMAC of the secret, never the secret, and every key in `crypto::Secrets` is derived from
 `NAUTH_SECRET`.
-An id carries a tag that only this `NAUTH_SECRET` can make, so an id nauth did not issue is refused without reading
-the store.
+An id carries a tag that only this `NAUTH_SECRET` can make, for the kind and the user or grant, so an id nauth did not
+issue is refused without reading the store.
 
 A user's record keeps the provider's tokens from each sign-in, encrypted (`model::ProviderLink`).
 `recheck::Rechecker::confirm` runs in `Auth::confirmed_user`, which every key that names a user passes through, and asks

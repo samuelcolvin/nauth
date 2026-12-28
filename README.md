@@ -142,16 +142,22 @@ The upstream cannot set a cookie named `__Host-nauth*`, nor one with no name who
 | `?auth=` query parameter | temporary link     | `nauth links create`, or the admin API  |
 
 Every key has the form `nauth_<kind>_<id><secret>`.
-After the kind a key is 75 letters and digits: the id is the first 32, and the secret is the other 43, which is 256
-random bits.
+After the kind a key is letters and digits only.
+The last 43 are the secret, which is 256 random bits, and the 32 before them are the key's own id.
+In a session the user's id comes first, as 22 characters, and in an OAuth access token, refresh token or code the id
+of its grant, which is 32.
 `nauth secret` prints `NAUTH_SECRET_` and a value of the same form as the secret.
-The store holds the record at `cred/<kind>/<id>.json` with an HMAC of the secret, keyed from `NAUTH_SECRET`.
+The store holds an HMAC of the secret, keyed from `NAUTH_SECRET`: for a session in the user's record
+(`users/<id>.json`), for the keys of an OAuth grant in the grant's (`grants/<id>.json`), and for a static token or a
+link in a record of its own (`cred/<kind>/<id>.json`).
+A user has at most 100 sessions and a grant at most 10 access tokens; one more ends the oldest.
 Someone who can read the store gets no usable key.
 Someone who can write it cannot make a key, nor publish a signing key (the JWKS is made from the private keys, which
 are encrypted under `NAUTH_SECRET`), but can change who has access: records are not signed, so they could change a
 user's email, a token's owner or a client's scopes.
 Give write access to the store only to what you would let administer nauth.
-The id ends in a tag, an HMAC of the kind and the id's random part, also keyed from `NAUTH_SECRET`.
+The id ends in a tag, an HMAC of the kind, the user or grant, and the id's random part, also keyed from
+`NAUTH_SECRET`.
 nauth checks the tag before reading the store, so an id it did not issue costs no store request.
 OAuth client ids carry the same tag.
 Each place accepts only its own kinds: a link does not work as a bearer token, and a token does not work in a URL.
@@ -237,6 +243,11 @@ What happens next depends on the answer:
   After that the person's keys are refused and kept, and they work again at the provider's next confirmation.
   The OAuth token endpoint then answers 503 `temporarily_unavailable` and leaves the client's code or refresh token
   unused, so the client can send it again.
+
+An instance keeps confirmations in memory, and writes one to the user's record when the one there is older than half of
+`lifetimes.recheck_limit`.
+So each instance asks the provider for itself, and after a restart nauth can count up to that much of the limit as
+already passed.
 
 A person who has signed in with both Google and GitHub keeps their keys while either confirms them.
 A user who has never signed in, such as one made with `nauth users add` for a static token, has no provider to ask
@@ -341,7 +352,7 @@ redirector by a client anyone can register.
 A client with scopes always gets a token limited to them.
 
 - Authorization code with PKCE `S256` (required), refresh tokens that rotate on every use, and client credentials.
-- Reusing a code or an old refresh token revokes every token in its chain.
+- Presenting a used code or an old refresh token deletes the grant with every token in it.
 - `resource` (RFC 8707) must be the site URL or a URL under it.
   The site is one resource: an access token is accepted on every path, whatever path `resource` named.
   An application that gives an OAuth client less than the person reads `nauth_via` and `client_id` in the JWT.
@@ -378,8 +389,10 @@ for a one-hour token, then calls:
 
 Users are managed with `nauth users` only: the admin API has no endpoint for them.
 Deactivating or deleting a user revokes everything they hold.
-Revoking a user's sessions revokes their sessions, access tokens, refresh tokens and any authorization code not yet
-exchanged; their bearer tokens and links stay.
+Revoking a user's sessions ends their sessions and OAuth grants, with every access token, refresh token and code; their
+bearer tokens and links stay.
+In the list of a user's sessions an entry's `kind` is `session` or `grant`, and a grant stands for one client's access
+with all its tokens.
 No endpoint or command accepts a secret chosen by the caller: nauth generates every secret and shows it once.
 
 ### Temporary links
@@ -653,9 +666,23 @@ processes of the upstream command.
 At start, `nauth serve` and `nauth check` test that the store enforces conditional writes, and refuse to run if it
 does not.
 GCS through its S3-compatible API ignores them, so use a `gs://` URL for GCS.
-A `file://` store is for one instance: a local directory cannot update a record only if it is unchanged, so updates
-there are last write wins (single-use codes and refresh tokens are still used once).
+A `file://` store is for one instance.
+nauth and its commands lock the file `.lock` in the directory while they change a record, so the file system must
+support file locks.
 nauth creates the directory, if it does not exist, with mode `0700`.
+
+nauth keeps the records it uses in memory for `lifetimes.cache`.
+After that, the next request that needs one makes nauth list the store, once for all the records in memory, and read
+again only the records that changed.
+Without requests nauth sends the store nothing, apart from a sweep.
+A listing takes one request for each 1,000 objects.
+With more than 5,000 objects, or when a listing would take as many requests as there are records in use, nauth reads
+each record in use again instead.
+
+Once a day one of the instances sweeps the store: it deletes expired tokens, links and grants, clients that registered
+themselves and are no longer used, and signing keys that were rotated out.
+An expired credential is refused whether or not it has been swept.
+`nauth sweep` does the same at once.
 
 nauth verifies outbound TLS with the operating system's certificates.
 In a minimal container image, install `ca-certificates`, as
