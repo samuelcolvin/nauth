@@ -1259,7 +1259,7 @@ pub struct Limits {
 pub struct Config {
     pub site: Site,
     pub listen: SocketAddr,
-    /// `site.access`: which paths need no credential
+    /// `site.access`: the ordered rules for which paths are open and which need a credential
     pub access: Access,
     /// `None` when neither `[upstream]` nor `serve -- ...` names one, which only `serve` minds
     pub upstream: Option<Upstream>,

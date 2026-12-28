@@ -35,6 +35,10 @@ const PATH: &[&str] = &[
     "account",
     "%61ccount",
     "Account",
+    "bill",
+    "%62ill",
+    "Bills",
+    "free",
     "a",
     "x=1",
     "%20",
@@ -79,8 +83,15 @@ fn byte_pieces(set: &'static [&'static [u8]], max: usize) -> impl Strategy<Value
 }
 const COOKIE: &[&str] = &["__Host-nauth", "__Host-nauth-signin", "=", ";", ",", " ", "\"", "a", "b=1", "\t", "x"];
 const QUERY: &[&str] = &["auth", "=", "&", ";", "a", "b=1", "%61uth", "+", "%26", "%3d", "nauth_link_k", "%20", "AUTH"];
-const ACCESS: [&str; 5] =
-    ["open:/public/*", "open:/healthz", "open:/shop/account/public/*", "auth:/shop/account/*", "open:/shop/*"];
+const ACCESS: [&str; 7] = [
+    "open:/public/*",
+    "open:/healthz",
+    "open:/free*",
+    "open:/shop/account/public/*",
+    "auth:/shop/account/*",
+    "auth:/shop/bill*",
+    "open:/shop/*",
+];
 
 /// Whether nauth forwards the path with no credential when `site.access` is [`ACCESS`].
 fn nauth_open(p: &str) -> bool {
@@ -89,14 +100,16 @@ fn nauth_open(p: &str) -> bool {
 }
 
 /// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own matcher,
-/// and with `/shop/account` private in any case, as for an upstream that ignores it.
+/// and with `/shop/account` and `/shop/bill*` private in any case, as for an upstream that ignores it.
 fn meant_open(seen: &str) -> bool {
     let lower = seen.to_lowercase();
-    let account = lower == "/shop/account" || lower.starts_with("/shop/account/");
+    let under =
+        |path: &str, top: &str| path.strip_prefix(top).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
     seen == "/healthz"
-        || seen.starts_with("/public/")
-        || seen.starts_with("/shop/account/public/")
-        || (seen.starts_with("/shop/") && !account)
+        || seen.starts_with("/free")
+        || under(seen, "/public")
+        || under(seen, "/shop/account/public")
+        || (under(seen, "/shop") && !under(&lower, "/shop/account") && !lower.starts_with("/shop/bill"))
 }
 
 /// The path an upstream routes on.
@@ -165,7 +178,7 @@ fn nothing_around_a_dot_segment_leaves_the_open_prefix() {
         http::uri::PathAndQuery::try_from(raw).is_ok() && nauth::path::check(raw).is_ok() && nauth_open(raw)
     };
     let mut left = Vec::new();
-    for prefix in ["/public/", "/shop/", "/shop/account/public/"] {
+    for prefix in ["/public/", "/free", "/shop/", "/shop/account/public/"] {
         for dots in ["..", "."] {
             for text in &around {
                 for raw in [format!("{prefix}{dots}{text}"), format!("{prefix}{text}{dots}")] {
@@ -191,7 +204,7 @@ proptest! {
     /// A path nauth treats as open is meant to be open however the upstream reads it.
     #[test]
     fn open_paths_agree_with_the_upstream(
-        top in prop::sample::select(&["/", "/shop/", "/shop/account/"][..]),
+        top in prop::sample::select(&["/", "/shop/", "/shop/account/", "/shop/bill", "/free"][..]),
         segs in prop::collection::vec(pieces(PATH, 3), 1..6),
     ) {
         let raw = format!("{top}{}", segs.join("/"));

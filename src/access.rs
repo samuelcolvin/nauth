@@ -1,11 +1,13 @@
 //! `site.access`: which paths of the application need a credential, and which are open to anyone.
 //!
 //! Each entry is `open:` or `auth:` and a path, and the first entry that matches a request decides. A path that no
-//! entry matches needs a credential. A path ending in `/*` stands for everything under it, and any other is exact.
+//! entry matches needs a credential. A path that ends in `*` stands for every path that starts with the text before it,
+//! and one that ends in `/*` also for the path without that `/`. Any other path is exact.
 //!
 //! The two kinds match differently, so that a path nauth and the upstream read differently needs a credential. An
 //! `open:` entry matches only the path as it is written. An `auth:` entry also matches the other spellings that an
-//! upstream may route to the same place, see [`segments`].
+//! upstream may route to the same place: other letter case, percent-encodings, `;params`, and spaces and dots at the
+//! end of a segment.
 
 use percent_encoding::{percent_decode, percent_decode_str};
 
@@ -15,28 +17,35 @@ struct Entry {
     /// the entry as the file has it
     text: String,
     open: bool,
-    /// the path without its `*`, so it ends in `/` when `wildcard` is set
+    /// the path without its `*`
     path: String,
     wildcard: bool,
-    /// [`segments`] of `path`
-    segments: Vec<String>,
+    /// the [`segments`] of `path` that a request must have whole, each without what [`trim`] removes
+    whole: Vec<String>,
+    /// how the next segment must start: the text between the last `/` and the `*`, empty for `/*` and with no `*`
+    start: String,
 }
 
 /// The entries of `site.access` in order. The default has none, so every path needs a credential.
 #[derive(Debug, Clone, Default)]
 pub struct Access(Vec<Entry>);
 
-/// The segments of a path in one spelling for all the ways that upstreams read it: percent-decoded twice, in lower
-/// case, ended at an encoded `?` or `#`, and each segment without its `;params` and without spaces and dots at its end.
-/// Segments that are then empty are left out, so a `/` at the end makes no difference.
+/// The segments of a path in one spelling for the ways that upstreams read it: percent-decoded twice, in lower case,
+/// ended at an encoded `?` or `#`, and each segment without its `;params`.
 fn segments(path: &str) -> Vec<String> {
     let once: Vec<u8> = percent_decode_str(path).collect();
     let twice = percent_decode(&once).decode_utf8_lossy();
     let path = twice.split(['?', '#']).next().unwrap_or_default();
     path.split('/')
-        .map(|s| s.split(';').next().unwrap_or_default().trim_end_matches([' ', '.']).to_lowercase())
-        .filter(|s| !s.is_empty())
+        .map(|s| s.split(';').next().unwrap_or_default())
+        // not `str::to_lowercase`, which writes a sigma differently at the end of a word, so a prefix would not match
+        .map(|s| s.chars().flat_map(char::to_lowercase).collect())
         .collect()
+}
+
+/// A segment without the spaces and dots at its end, which some upstreams drop. They skip one that is then empty.
+fn trim(segment: &str) -> &str {
+    segment.trim_end_matches([' ', '.'])
 }
 
 impl Entry {
@@ -47,34 +56,61 @@ impl Entry {
             Some(("auth", path)) => (false, path),
             _ => return Err("it must start with open: or auth:".into()),
         };
-        let (path, wildcard) = match path.strip_suffix('*') {
-            Some(under) if under.ends_with('/') => (under, true),
-            _ => (path, false),
-        };
+        let (path, wildcard) = path.strip_suffix('*').map_or((path, false), |before| (before, true));
         if path.contains('*') {
-            return Err("it may have a * only as its last segment, as in /docs/*".into());
+            return Err("it may have a * only at its end, as in /docs/* or /docs*".into());
         }
         // a request path never holds these, so such an entry would match nothing
         if path.contains(['?', '#']) {
             return Err("it must be a path, with no query or fragment".into());
         }
-        crate::path::check(path).map_err(|e| e.to_string())?;
-        Ok(Self { text: text.into(), open, path: path.into(), wildcard, segments: segments(path) })
+        // with a letter in place of the `*`, so that `/.*` is not taken for a dot segment
+        let example = if wildcard { format!("{path}x") } else { path.into() };
+        crate::path::check(&example).map_err(|e| e.to_string())?;
+
+        let mut whole = segments(path);
+        let start = if wildcard { whole.pop().unwrap_or_default() } else { String::new() };
+        // the text after such a % decides what it decodes to, so there is no one spelling to compare
+        if start.contains('%') {
+            return Err("it may not have an encoded % in the segment that ends in *".into());
+        }
+        let whole = whole.iter().map(|s| trim(s).to_string()).filter(|s| !s.is_empty()).collect();
+        Ok(Self { text: text.into(), open, path: path.into(), wildcard, whole, start })
     }
 
-    /// Whether the entry applies to a request for `path`. `/docs/*` matches `/docs` itself only for `auth:`.
+    /// Whether the entry applies to a request for `path`.
     fn matches(&self, path: &str) -> bool {
-        match (self.open, self.wildcard) {
-            (true, true) => path.starts_with(&self.path),
-            (true, false) => path == self.path,
-            (false, true) => segments(path).starts_with(&self.segments),
-            (false, false) => segments(path) == self.segments,
-        }
+        let as_written = if self.wildcard {
+            path.starts_with(&self.path) || self.path.strip_suffix('/') == Some(path)
+        } else {
+            path == self.path
+        };
+        as_written || (!self.open && self.matches_respelled(path))
+    }
+
+    /// Whether some upstream may read `path` as one that the entry is written for, see [`segments`] and [`trim`].
+    fn matches_respelled(&self, path: &str) -> bool {
+        let segments = segments(path);
+        let mut rest = segments.iter().map(String::as_str);
+        let skipped = |s: &str| trim(s).is_empty();
+        self.whole.iter().all(|w| rest.by_ref().find(|s| !skipped(s)).is_some_and(|s| trim(s) == w))
+            && if !self.wildcard {
+                rest.all(skipped)
+            } else if self.start.is_empty() {
+                true
+            } else {
+                rest.find(|s| s.starts_with(&self.start) || !skipped(s)).is_some_and(|s| s.starts_with(&self.start))
+            }
     }
 
     /// Whether this entry matches every path that `later` is written for, so that `later` can never apply.
     fn hides(&self, later: &Self) -> bool {
-        (self.wildcard || !later.wildcard) && self.matches(&later.path)
+        if later.wildcard {
+            // `/a/*` matches `/a` but not `/ax`, so it does not hide `/a*`
+            self.wildcard && self.matches(&later.path) && self.matches(&format!("{}x", later.path))
+        } else {
+            self.matches(&later.path)
+        }
     }
 }
 
@@ -144,7 +180,8 @@ mod tests {
                 ("/accounts", true),
                 ("/account/public/x", true),
                 ("/account/public/", true),
-                ("/account/public", false),
+                ("/account/public", true),
+                ("/account/publicity", false),
                 ("/account/x", false),
                 ("/account/", false),
                 ("/account", false),
@@ -153,6 +190,34 @@ mod tests {
         // the reverse: private with an open part, and an open page at the top of a private area
         check(&["open:/api/status", "auth:/api/*"], &[("/api/status", true), ("/api/x", false), ("/x", false)]);
         check(&["open:/docs", "auth:/docs/*", "open:/*"], &[("/docs", true), ("/docs/", false), ("/docs/x", false)]);
+    }
+
+    /// `/a*` is every path that starts with `/a`, and `/a/*` is `/a` and what is under it, for both kinds.
+    #[test]
+    fn wildcards() {
+        let paths = |open: bool| {
+            [
+                ("/account", open),
+                ("/accounts", open),
+                ("/account.json", open),
+                ("/account/", open),
+                ("/account/sausage", open),
+                ("/accoun", !open),
+                ("/x/account", !open),
+            ]
+        };
+        check(&["open:/account*"], &paths(true));
+        check(&["auth:/account*", "open:/*"], &paths(false));
+        for (entries, open) in [(&["open:/a/*"][..], true), (&["auth:/a/*", "open:/*"], false)] {
+            check(entries, &[("/a", open), ("/a/", open), ("/a/b", open), ("/ab", !open), ("/a.json", !open)]);
+        }
+        check(
+            &["auth:/a/b*", "open:/*"],
+            &[("/a", true), ("/a/", true), ("/a/c", true), ("/a/b", false), ("/a/bc/d", false)],
+        );
+        // a dot before the `*` is part of the text to match
+        check(&["auth:/v1.*", "open:/*"], &[("/v1.2", false), ("/V1.2/x", false), ("/v10", true), ("/v1", true)]);
+        check(&["auth:/.*", "open:/*"], &[("/.env", false), ("/.git/x", false), ("/;x/.env", false), ("/env", true)]);
     }
 
     /// Without a `*` an entry is for one path, of either kind.
@@ -200,6 +265,22 @@ mod tests {
             assert!(!access.is_open(path), "{path}");
         }
         assert!(!parse(&["open:/docs/*"]).unwrap().is_open("/Docs/x"));
+
+        let access = parse(&["auth:/account*", "auth:/a/b c*", "auth:/%CE%91%CE%A3*", "open:/*"]).unwrap();
+        for path in [
+            "/%61ccounts",
+            "/%2561ccounts/x",
+            "/ACCOUNTS",
+            "/;x/accounts",
+            "/%20/accounts",
+            "/account;x",
+            "/a;x/b%20cd",
+            // the sigma ends the word in the entry and not here
+            "/%CE%B1%CF%83%CE%B1",
+        ] {
+            assert_eq!(crate::path::check(path), Ok(()), "{path}");
+            assert!(!access.is_open(path), "{path}");
+        }
     }
 
     #[test]
@@ -214,6 +295,10 @@ mod tests {
             (&["open:/a", "auth:/a"], "auth:/a", "open:/a"),
             (&["open:/a/*", "auth:/a/*"], "auth:/a/*", "open:/a/*"),
             (&["open:/a/*", "open:/a/*"], "open:/a/*", "open:/a/*"),
+            (&["open:/a/*", "open:/a"], "open:/a", "open:/a/*"),
+            (&["open:/a*", "auth:/a/*"], "auth:/a/*", "open:/a*"),
+            (&["open:/a*", "auth:/ab*"], "auth:/ab*", "open:/a*"),
+            (&["auth:/a*", "open:/a/b"], "open:/a/b", "auth:/a*"),
         ] {
             let e = parse(entries).unwrap_err();
             assert!(e.contains(&format!("{hidden:?} can never apply")) && e.contains(&format!("{by:?} before")), "{e}");
@@ -221,7 +306,11 @@ mod tests {
         for entries in [
             &["auth:/a", "auth:/a/*"][..],
             &["open:/a", "open:/a/*"],
-            &["open:/a/*", "open:/a"],
+            &["open:/a/*", "auth:/a*"],
+            &["auth:/a/*", "open:/a*"],
+            &["auth:/a/x*", "open:/a/*"],
+            &["open:/ab*", "auth:/a*"],
+            &["open:/a", "auth:/a*"],
             &["open:/a/b/*", "auth:/a/*", "open:/*"],
             &["open:/a/*", "auth:/*"],
         ] {
@@ -236,11 +325,12 @@ mod tests {
             ("public:/a", "must start with open: or auth:"),
             ("open:", "must start with /"),
             ("open: /a", "must start with /"),
-            ("open:*", "only as its last segment"),
-            ("open:/a*", "only as its last segment"),
-            ("open:/*/a", "only as its last segment"),
-            ("auth:/*/*", "only as its last segment"),
-            ("open:/a/**", "only as its last segment"),
+            ("open:*", "must start with /"),
+            ("open:/*/a", "only at its end"),
+            ("auth:/*/*", "only at its end"),
+            ("open:/a/**", "only at its end"),
+            ("auth:/a%25*", "encoded %"),
+            ("auth:/a%2*", "percent escape"),
             ("open:/a?x=1", "no query or fragment"),
             ("open:/a#b", "no query or fragment"),
             ("open:/a/../b", "segment"),

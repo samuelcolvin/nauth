@@ -18,9 +18,9 @@ url = "https://app.example.com"
 listen = "0.0.0.0:8080"
 # in place of `listen`, if set the listen address is `0.0.0.0:<port>`; unset by default
 port = 8080
-# paths that need a sign-in (`auth:`) or not (`open:`): the first match wins, `/*` at the end is everything under a path,
+# paths that need a sign-in (`auth:`) or not (`open:`): the first match wins, `*` at the end matches any text,
 # and a path that nothing matches needs one; default value `[]`
-access = ["open:/healthz", "open:/account/public/*", "auth:/account/*", "open:/*"]
+access = ["open:/healthz", "auth:/public/drafts*", "open:/public/*"]
 
 # leave the table out to give the upstream on the command line: nauth serve -- uv run server.py
 [upstream]

@@ -511,9 +511,11 @@ access = [
 The first entry that matches decides, so put the narrower ones first.
 A path that no entry matches needs a credential, so with no `access` the whole application does.
 
-- A path that ends in `/*` stands for everything under it. A `*` is allowed nowhere else.
-- Any other path is exact: `open:/favicon.ico` does not open `/favicon.ico/x`, and `open:/docs/*` does not open `/docs`.
-- `auth:/account/*` covers `/account` too. To open that page alone, put `open:/account` before it.
+- A path that ends in `*` stands for every path that starts with the text before it: `/account*` covers `/account`,
+  `/accounts`, `/account.json` and `/account/x`. A `*` is allowed nowhere else.
+- `/account/*` covers `/account` and everything under it, and not `/accounts`.
+  To treat that page alone differently, put an entry for `/account` before it.
+- A path with no `*` is exact: `open:/favicon.ico` does not open `/favicon.ico/x`.
 - An `auth:` path also matches other spellings that an application may route to the same page: other letter case,
   percent-encodings, `;params`, and a `/`, spaces or dots at the end. An `open:` path matches only as it is written.
 
@@ -522,8 +524,8 @@ before `auth:/account/*`.
 It also refuses an entry for one of its own paths, which are not affected by `access`.
 
 Where you can, list what is open and leave the rest to the default.
-With `open:/*` last, a private page is open under any other address that the application gives it, such as
-`/account.json`.
+With `open:/*` last, a private page is open under any other address that the application gives it.
+`auth:/account/*` does not cover `/account.json`, for example, and `auth:/account*` does.
 
 ### Running without a file
 

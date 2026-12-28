@@ -6,7 +6,9 @@ use http::{HeaderMap, HeaderName, HeaderValue, header};
 use nauth::crypto::{Purpose, Secrets};
 use nauth::headers::{COOKIE_NAME, Forwarding, JWT_HEADER, session_cookie, split_auth_param, to_client, to_upstream};
 
-use crate::{NEVER_FORWARDED, has_auth_param, has_nauth_cookie, meant_open, nauth_open, sets_nauth_cookie, upstream_views};
+use crate::{
+    NEVER_FORWARDED, has_auth_param, has_nauth_cookie, meant_open, nauth_open, sets_nauth_cookie, upstream_views,
+};
 
 const SITE: &str = "https://app.example.com";
 
@@ -112,7 +114,7 @@ pub fn path(s: &str) {
     // the request target's path ends at '?'
     let s = s.split(['?', '#']).next().unwrap_or("");
     path_as_sent(&format!("/{s}"));
-    for prefix in ["/public/", "/public/x/", "/shop/", "/shop/account/public/", "/doc/"] {
+    for prefix in ["/public/", "/public/x/", "/free", "/shop/", "/shop/account/public/", "/doc/"] {
         for dots in ["..", "."] {
             path_as_sent(&format!("{prefix}{dots}{s}"));
             path_as_sent(&format!("{prefix}{s}{dots}"));

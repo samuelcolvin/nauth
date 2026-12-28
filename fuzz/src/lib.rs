@@ -12,8 +12,15 @@ use nauth::headers::COOKIE_NAME;
 use percent_encoding::percent_decode_str;
 
 /// `site.access` of the nauth that the target runs.
-pub const ACCESS: [&str; 5] =
-    ["open:/public/*", "open:/healthz", "open:/shop/account/public/*", "auth:/shop/account/*", "open:/shop/*"];
+pub const ACCESS: [&str; 7] = [
+    "open:/public/*",
+    "open:/healthz",
+    "open:/free*",
+    "open:/shop/account/public/*",
+    "auth:/shop/account/*",
+    "auth:/shop/bill*",
+    "open:/shop/*",
+];
 
 /// Headers the README says no client can send to the upstream: frameworks read them in place of the request's own
 /// client address, host, path or method. Kept apart from nauth's own list, so a name dropped from that one fails.
@@ -52,14 +59,16 @@ pub fn nauth_open(p: &str) -> bool {
 }
 
 /// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own matcher,
-/// and with `/shop/account` private in any case, as for an upstream that ignores it.
+/// and with `/shop/account` and `/shop/bill*` private in any case, as for an upstream that ignores it.
 pub fn meant_open(seen: &str) -> bool {
     let lower = seen.to_lowercase();
-    let account = lower == "/shop/account" || lower.starts_with("/shop/account/");
+    let under =
+        |path: &str, top: &str| path.strip_prefix(top).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
     seen == "/healthz"
-        || seen.starts_with("/public/")
-        || seen.starts_with("/shop/account/public/")
-        || (seen.starts_with("/shop/") && !account)
+        || seen.starts_with("/free")
+        || under(seen, "/public")
+        || under(seen, "/shop/account/public")
+        || (under(seen, "/shop") && !under(&lower, "/shop/account") && !lower.starts_with("/shop/bill"))
 }
 
 /// The path each kind of upstream routes on.

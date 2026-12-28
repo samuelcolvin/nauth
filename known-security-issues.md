@@ -208,7 +208,8 @@ With such an upstream, a path under an `open:` prefix or a link's prefix could b
 
 An `auth:` entry of `site.access` that comes before a wider `open:` one has more to cover.
 It also matches other letter case, percent-encodings, `;params`, and spaces and dots at the end of a segment.
-It does not match a second address that the application gives the same page, such as `/account.json` or a rewritten URL.
+It does not match a second address that the application gives the same page, such as a rewritten URL, or `/account.json`
+with `auth:/account/*` (`auth:/account*` matches that one).
 Listing only what is open has no such gap, because a path that no entry matches needs a credential.
 
 **Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under an
