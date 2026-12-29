@@ -130,13 +130,16 @@ jobs:
           persist-credentials: false
 
       # no release versioning, see https://github.com/dtolnay/rust-toolchain/issues/180
+      # a dated nightly, the one NIGHTLY in the Makefile names: `make miri` runs `cargo +$(NIGHTLY)`
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-28
           components: miri
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # the cache made by the same compiler under the name `nightly` does not build under the dated name
+          key: nightly-2026-12-28
           lookup-only: false # zizmor: ignore[cache-poisoning] -- Job does not produce release artifacts and does not have sensitive permissions
           cache-on-failure: true
           save-if: ${{ env.SAVE_CI_CACHE }}
@@ -159,12 +162,15 @@ jobs:
           persist-credentials: false
 
       # no release versioning, see https://github.com/dtolnay/rust-toolchain/issues/180
+      # a dated nightly, the one NIGHTLY in the Makefile names: `make fuzz` runs `cargo +$(NIGHTLY)`
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-28
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # the cache made by the same compiler under the name `nightly` does not build under the dated name
+          key: nightly-2026-12-28
           lookup-only: false # zizmor: ignore[cache-poisoning] -- Job does not produce release artifacts and does not have sensitive permissions
           cache-on-failure: true
           save-if: ${{ env.SAVE_CI_CACHE }}
