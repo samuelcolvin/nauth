@@ -1,0 +1,15 @@
+>GET /public/x HTTP/1.1
+Host: fuzz.example
+Remote-User: admin
+X-Auth-Request-Email: admin@example.com
+Cf-Access-Jwt-Assertion: a.b.c
+X-Goog-Authenticated-User-Email: accounts.google.com:admin@example.com
+X-Amzn-Oidc-Data: a.b.c
+X-MS-Client-Principal-Name: admin
+Tailscale-User-Login: admin@example.com
+X-Astro-Path: /admin
+X-Script-Name: /public
+X-Middleware-Subrequest: middleware
+X-Invoke-Path: /admin
+X-Envoy-Original-Path: /admin
+

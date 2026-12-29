@@ -25,8 +25,8 @@ use nauth::model::Cred;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    NEVER_FORWARDED, has_auth_param, has_nauth_cookie, kept_from_shared_caches, meant_open, sets_nauth_cookie,
-    upstream_views,
+    NEVER_FORWARDED, has_auth_param, has_nauth_cookie, kept_from_shared_caches, known_blocked, meant_open,
+    sets_nauth_cookie, upstream_views,
 };
 
 const SECRET: &str = "NAUTH_SECRET_a-fuzzing-secret-that-is-long-enough-to-use";
@@ -389,6 +389,7 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
     for (name, value) in &sent.headers {
         assert!(!NEVER_FORWARDED.contains(&name.as_str()), "{name} reached the upstream");
         assert!(!name.contains('_'), "{name} reached the upstream");
+        assert!(!known_blocked(name), "{name} reached the upstream");
         for secret in w.withheld(input) {
             assert!(!contains(value, secret.as_bytes()), "a secret reached the upstream in {name}");
         }

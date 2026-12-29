@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use http::{HeaderMap, HeaderValue, header};
 use nauth::access::Access;
-use nauth::headers::{COOKIE_NAME, Forwarding, split_auth_param, to_client, to_upstream};
+use nauth::headers::{Blocked, COOKIE_NAME, Forwarding, split_auth_param, to_client, to_upstream};
 use percent_encoding::percent_decode_str;
 use proptest::prelude::*;
 
@@ -140,8 +140,32 @@ fn forwarding() -> Forwarding<'static> {
         jwt: None,
         traceparent: None,
         websocket: false,
+        blocked: &KNOWN,
     }
 }
+
+/// What nauth removes with no `[upstream]` setting for it.
+static KNOWN: Blocked = Blocked::known();
+
+/// The start of the names of header families that only a proxy or a platform sets. Kept apart from nauth's own
+/// list, so a prefix dropped from that one fails.
+const FAMILIES: &[&str] = &[
+    "x-forwarded-",
+    "x-auth-request-",
+    "x-authentik-",
+    "x-pomerium-",
+    "x-webauth-",
+    "cf-access-",
+    "x-goog-authenticated-user-",
+    "x-amzn-oidc-",
+    "x-ms-client-principal",
+    "tailscale-",
+    "x-consumer-",
+    "ssl-client-",
+    "x-envoy-",
+    "x-astro-",
+    "x-invoke-",
+];
 
 /// Paths that some upstream reads as leaving the open prefix, each found by the fuzzer or the property below.
 /// nauth refuses each, or else every upstream still reads it as open.
@@ -348,6 +372,19 @@ proptest! {
                 prop_assert!(!name.starts_with(COOKIE_NAME), "{values:?} forwarded as {s:?}");
             }
         }
+    }
+
+    /// No header in a family that only a proxy or a platform sets reaches the upstream as the client sent it.
+    #[test]
+    fn header_families_never_reach_the_upstream(prefix in prop::sample::select(FAMILIES), rest in "[a-z0-9-]{0,12}") {
+        let name = format!("{prefix}{rest}");
+        let mut h = HeaderMap::new();
+        h.append(http::HeaderName::from_bytes(name.as_bytes()).unwrap(), HeaderValue::from_static("the client's"));
+        to_upstream(&mut h, &forwarding());
+        // nauth sets three of the forwarding headers itself, to its own values
+        prop_assert!(h.get_all(&name).iter().all(|v| v != "the client's"), "{name} was forwarded");
+        let ours = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"].contains(&name.as_str());
+        prop_assert_eq!(h.contains_key(&name), ours, "{}", name);
     }
 
     /// The upstream cannot set a cookie the browser would store under nauth's name.

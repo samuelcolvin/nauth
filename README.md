@@ -128,6 +128,50 @@ The host headers are `X-Host`, `X-Original-Host` and `X-HTTP-Host-Override`.
 The path and method headers are `X-Original-URL`, `X-Rewrite-URL`, `X-Original-URI`, `X-Original-Method`,
 `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override`.
 A `_method` parameter in a query or form is the application's to refuse.
+
+nauth also removes headers that an application may trust because another proxy, a platform or its own framework
+sets them.
+They say who the person is according to another authenticating proxy (`Remote-User`, `X-Auth-Request-Email`,
+`Cf-Access-Jwt-Assertion`), carry a client certificate, give the client's address or scheme as a platform saw it, or
+are read by a framework in place of the request's own path or to skip its middleware (`X-Astro-Path`,
+`X-Script-Name`, `X-Middleware-Subrequest`).
+
+**This list is a best effort and is not complete.**
+It has the names found in the documentation of the products we read, about 70 of them.
+The header of a product we did not read is forwarded as the client sent it, so do not rely on the list: the
+application must take who the person is from `Nauth-Jwt-Assertion` and from no other header.
+A name that ends in `*` stands for every header whose name starts with the text before it.
+
+<!-- known headers -->
+
+```text
+remote-user remote-groups remote-name remote-email remote-role remote-sub x-remote-user x-remote-group x-user
+x-userinfo x-id-token x-jwt-assertion x-auth-user x-auth-userid x-auth-username x-auth-email x-auth-name
+x-auth-given-name x-auth-family-name x-auth-groups x-auth-roles x-auth-subject x-auth-expiresin
+x-authenticated-user x-authenticated-userid x-authenticated-scope x-credential-identifier x-anonymous-consumer
+x-endpoint-api-userinfo x-apigateway-api-userinfo teleport-jwt-assertion x-goog-iap-jwt-assertion client-cert
+client-cert-chain x-arr-clientcert
+cf-connecting-ipv6 cf-visitor cf-worker fly-client-ip fly-forwarded-port cloudfront-viewer-address
+cloudfront-forwarded-proto
+x-script-name x-scheme x-url-scheme x-waws-unencoded-url x-sendfile-type x-accel-mapping x-matched-path
+x-now-route-matches x-middleware-subrequest x-middleware-subrequest-id x-middleware-invoke
+x-middleware-rewrite x-middleware-redirect x-middleware-next x-middleware-override-headers
+x-middleware-set-cookie x-middleware-skip x-react-router-prerender-data x-react-router-spa-mode
+x-auth-request-* x-authentik-* x-pomerium-* x-vouch-* x-webauth-* cf-access-* cf-client-cert-*
+x-goog-authenticated-user-* x-amzn-oidc-* x-amzn-ava-* x-amzn-mtls-* x-ms-client-principal* x-ms-token-*
+ms-aspnetcore-* tailscale-* x-consumer-* x-remote-extra-* x-appengine-* x-azure-* x-vercel-* x-nf-*
+ssl-client-* x-ssl-client-* x-client-cert* x-envoy-* l5d-* x-astro-* x-invoke-*
+```
+
+Two settings under `[upstream]` change what is removed:
+
+- `block_known_headers = false` forwards the headers in the list above.
+  Set it when the application verifies one of them itself, such as the signed `Cf-Access-Jwt-Assertion` of a
+  Cloudflare Access in front of nauth.
+  The headers named in the paragraphs before the list are removed whatever this setting is.
+- `block_headers = ["x-tenant-id"]` removes more headers, each named whole and in any letter case.
+  Use it for a header that your application trusts and the list does not have.
+
 It then sets `X-Forwarded-Proto` and `X-Forwarded-Host` from `site.url`, `X-Forwarded-For` to the connection's
 address, and `traceparent`.
 The upstream cannot set a cookie named `__Host-nauth*`, nor one with no name whose value starts with that.
@@ -428,6 +472,8 @@ access = ["open:/public/*", "open:/healthz"] # what needs no sign-in; see below
 command = ["uv", "run", "server.py"]   # or: url = "http://127.0.0.1:9000"
 processes = 2
 websockets = true                      # pass WebSocket upgrades to the application; off by default
+# block_known_headers = false          # forward other proxies' headers, which nauth removes by default; see above
+# block_headers = ["x-tenant-id"]      # more request headers to remove before forwarding
 
 [store]
 url = "s3://my-bucket/nauth"           # gs://..., az://..., file:///var/lib/nauth

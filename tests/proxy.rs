@@ -19,6 +19,33 @@ async fn echo(n: &Nauth, path: &str, headers: &[(&str, &str)]) -> Value {
     r.json().await.unwrap()
 }
 
+/// The headers of other proxies and frameworks are removed unless `block_known_headers` is false, and
+/// `block_headers` removes the names it lists with either setting.
+#[tokio::test]
+async fn blocked_headers() {
+    let up = upstream().await;
+    let known = ["remote-user", "x-auth-request-email", "cf-access-jwt-assertion", "x-astro-path", "x-script-name"];
+    let sent: Vec<(&str, &str)> =
+        known.into_iter().chain(["x-tenant", "x-kept", "x-real-ip"]).map(|n| (n, "1")).collect();
+    for (settings, known_forwarded, tenant_forwarded) in [
+        ("", false, true),
+        ("block_known_headers = true", false, true),
+        ("block_known_headers = false", true, true),
+        ("block_headers = [\"X-Tenant\"]", false, false),
+        ("block_known_headers = false\nblock_headers = [\"x-tenant\"]", true, false),
+    ] {
+        let n = nauth(&format!("url = \"http://{up}\"\n{settings}"), "").await;
+        let v = echo(&n, "/public/x", &sent).await;
+        let has = |name: &str| v["headers"].get(name).is_some();
+        for name in known {
+            assert_eq!(has(name), known_forwarded, "{name} with {settings:?}");
+        }
+        assert_eq!(has("x-tenant"), tenant_forwarded, "{settings:?}");
+        assert!(has("x-kept") && !has("x-real-ip"), "{settings:?}");
+        n.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn forwards_and_rewrites_headers() {
     let up = upstream().await;

@@ -2,6 +2,8 @@
 //!
 //! [`to_upstream`] removes hop-by-hop headers, `Authorization`, nauth's cookies and every forwarding or override
 //! header a client could have set, then adds `X-Forwarded-*`, the identity JWT and `traceparent`.
+//! [`Blocked`] holds what the configuration adds to that: the headers of other proxies and frameworks in [`KNOWN`],
+//! which is a best-effort list, and the names in `upstream.block_headers`.
 //! [`to_client`] removes hop-by-hop headers and any `Set-Cookie` for one of nauth's cookies from the response.
 //! [`split_auth_param`] takes the `auth` parameter out of the query.
 
@@ -42,6 +44,174 @@ const OVERRIDES: [&str; 22] = [
     "x-original-host",
     "x-http-host-override",
 ];
+
+/// Request headers that an application may trust because another proxy, a platform or its own framework sets them.
+/// nauth sets none of them, and `upstream.block_known_headers` removes them. With [`KNOWN_PREFIXES`] this is a best
+/// effort and not a complete list: it has the names found in the documentation of the products read for it, and a
+/// product nobody read is not in it. `README.md` has the same names, which a test checks.
+///
+/// In order: who the person is, an assertion about them or a client certificate, from an authenticating proxy, a
+/// gateway or a platform; the client's address or scheme from a platform; and the headers a framework reads in
+/// place of the request's own path, or to skip its own middleware.
+const KNOWN: [&str; 61] = [
+    "remote-user",
+    "remote-groups",
+    "remote-name",
+    "remote-email",
+    "remote-role",
+    "remote-sub",
+    "x-remote-user",
+    "x-remote-group",
+    "x-user",
+    "x-userinfo",
+    "x-id-token",
+    "x-jwt-assertion",
+    "x-auth-user",
+    "x-auth-userid",
+    "x-auth-username",
+    "x-auth-email",
+    "x-auth-name",
+    "x-auth-given-name",
+    "x-auth-family-name",
+    "x-auth-groups",
+    "x-auth-roles",
+    "x-auth-subject",
+    "x-auth-expiresin",
+    "x-authenticated-user",
+    "x-authenticated-userid",
+    "x-authenticated-scope",
+    "x-credential-identifier",
+    "x-anonymous-consumer",
+    "x-endpoint-api-userinfo",
+    "x-apigateway-api-userinfo",
+    "teleport-jwt-assertion",
+    "x-goog-iap-jwt-assertion",
+    "client-cert",
+    "client-cert-chain",
+    "x-arr-clientcert",
+    "cf-connecting-ipv6",
+    "cf-visitor",
+    "cf-worker",
+    "fly-client-ip",
+    "fly-forwarded-port",
+    "cloudfront-viewer-address",
+    "cloudfront-forwarded-proto",
+    "x-script-name",
+    "x-scheme",
+    "x-url-scheme",
+    "x-waws-unencoded-url",
+    "x-sendfile-type",
+    "x-accel-mapping",
+    "x-matched-path",
+    "x-now-route-matches",
+    "x-middleware-subrequest",
+    "x-middleware-subrequest-id",
+    "x-middleware-invoke",
+    "x-middleware-rewrite",
+    "x-middleware-redirect",
+    "x-middleware-next",
+    "x-middleware-override-headers",
+    "x-middleware-set-cookie",
+    "x-middleware-skip",
+    "x-react-router-prerender-data",
+    "x-react-router-spa-mode",
+];
+
+/// The start of the names of the header families that [`KNOWN`] describes: every header whose name starts with one
+/// is removed. `x-auth-`, `x-goog-` and `x-middleware-` are not here, because clients send `X-Auth-Token`,
+/// `X-Goog-Api-Key` and `X-Middleware-Prefetch` themselves.
+const KNOWN_PREFIXES: [&str; 28] = [
+    "x-auth-request-",
+    "x-authentik-",
+    "x-pomerium-",
+    "x-vouch-",
+    "x-webauth-",
+    "cf-access-",
+    "cf-client-cert-",
+    "x-goog-authenticated-user-",
+    "x-amzn-oidc-",
+    "x-amzn-ava-",
+    "x-amzn-mtls-",
+    "x-ms-client-principal",
+    "x-ms-token-",
+    "ms-aspnetcore-",
+    "tailscale-",
+    "x-consumer-",
+    "x-remote-extra-",
+    "x-appengine-",
+    "x-azure-",
+    "x-vercel-",
+    "x-nf-",
+    "ssl-client-",
+    "x-ssl-client-",
+    "x-client-cert",
+    "x-envoy-",
+    "l5d-",
+    "x-astro-",
+    "x-invoke-",
+];
+
+/// Which request headers nauth removes beyond those it always removes: `upstream.block_known_headers` and
+/// `upstream.block_headers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blocked {
+    /// whether the headers in [`KNOWN`] and [`KNOWN_PREFIXES`] are removed
+    known: bool,
+    /// `upstream.block_headers`
+    more: Vec<HeaderName>,
+}
+
+impl Blocked {
+    /// What nauth removes with neither setting: the known headers, and no others.
+    pub const fn known() -> Self {
+        Self { known: true, more: Vec::new() }
+    }
+
+    /// Reads the two settings. The error says which entry of `upstream.block_headers` is not a header name.
+    pub fn parse(known: bool, more: &[String]) -> Result<Self, String> {
+        let more = more
+            .iter()
+            .map(|name| {
+                // a header name may have a `*`, so `x-app-*` would block the one header of exactly that name
+                if name.contains('*') {
+                    Err(format!("upstream.block_headers entry {name:?} has a *: each entry is one whole header name"))
+                } else {
+                    HeaderName::from_bytes(name.as_bytes())
+                        .map_err(|_| format!("upstream.block_headers entry {name:?} is not a header name"))
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { known, more })
+    }
+
+    /// `upstream.block_known_headers`.
+    pub fn known_blocked(&self) -> bool {
+        self.known
+    }
+
+    /// `upstream.block_headers`, in lower case.
+    pub fn more(&self) -> Vec<String> {
+        self.more.iter().map(ToString::to_string).collect()
+    }
+
+    /// Removes the blocked headers from a request.
+    fn remove(&self, headers: &mut HeaderMap) {
+        if self.known {
+            let known: Vec<HeaderName> = headers.keys().filter(|k| is_known(k.as_str())).cloned().collect();
+            for k in known {
+                headers.remove(k);
+            }
+        }
+        for name in &self.more {
+            headers.remove(name);
+        }
+    }
+}
+
+/// Whether a header name, in lower case, is in [`KNOWN`] or starts with one of [`KNOWN_PREFIXES`].
+fn is_known(name: &str) -> bool {
+    KNOWN.contains(&name) || KNOWN_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
 
 /// Hop-by-hop headers (RFC 9110 section 7.6.1), plus the proxy ones that have no business at an origin.
 const HOP_BY_HOP: [&str; 9] = [
@@ -176,13 +346,15 @@ pub struct Forwarding<'a> {
     pub traceparent: Option<&'a str>,
     /// keep `Connection: upgrade` and `Upgrade: websocket` for a WebSocket handshake
     pub websocket: bool,
+    /// the headers that the configuration removes
+    pub blocked: &'a Blocked,
 }
 
 /// Rewrites a client's request headers for the upstream.
 ///
 /// Removes hop-by-hop headers, `Authorization`, nauth's cookies, and the headers only nauth or a proxy sets:
 /// `Forwarded`, `X-Forwarded-*`, the identity header, `traceparent`, `tracestate`, those in `OVERRIDES` and any
-/// name with an underscore. Then sets `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For`, and the
+/// name with an underscore. Removes what `f.blocked` names, see [`Blocked`]. Then sets `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For`, and the
 /// identity JWT and `traceparent` when `f` has them.
 pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     remove_hop_by_hop(headers);
@@ -208,6 +380,7 @@ pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     for k in underscored {
         headers.remove(k);
     }
+    f.blocked.remove(headers);
     strip_session_cookie(headers);
 
     if let Ok(v) = HeaderValue::from_str(f.proto) {
@@ -318,6 +491,100 @@ mod tests {
             jwt: Some("jwt.value.here"),
             traceparent: Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
             websocket: false,
+            blocked: &KNOWN_ONLY,
+        }
+    }
+
+    static KNOWN_ONLY: Blocked = Blocked::known();
+
+    /// The headers of other proxies, platforms and frameworks are removed unless `upstream.block_known_headers` is
+    /// off, and a name that only looks like one of them stays.
+    #[test]
+    fn known_headers_removed() {
+        let family: Vec<String> = KNOWN_PREFIXES.iter().flat_map(|p| [format!("{p}x"), (*p).to_string()]).collect();
+        let names: Vec<&str> = KNOWN.into_iter().chain(family.iter().map(String::as_str)).collect();
+        let kept = [
+            "x-auth-token",
+            "x-auth-request",
+            "x-access-token",
+            "x-goog-api-key",
+            "x-goog-authenticated-user",
+            "x-amzn-trace-id",
+            "x-ms-request-id",
+            "x-middleware-prefetch",
+            "x-nextjs-data",
+            "x-user-agent",
+            "remote-user-agent",
+            "cf-ray",
+            "tailscale",
+            "x-client-version",
+            "user-agent",
+        ];
+        let sent = || {
+            let mut m = HeaderMap::new();
+            for n in names.iter().chain(&kept) {
+                m.insert(HeaderName::from_bytes(n.as_bytes()).unwrap(), HeaderValue::from_static("the client's"));
+            }
+            m
+        };
+        let mut m = sent();
+        to_upstream(&mut m, &fwd());
+        for n in &names {
+            assert!(m.get(*n).is_none(), "{n}");
+        }
+        for n in kept {
+            assert_eq!(m.get(n).unwrap(), "the client's", "{n}");
+        }
+
+        let off = Blocked::parse(false, &[]).unwrap();
+        let mut m = sent();
+        to_upstream(&mut m, &Forwarding { blocked: &off, ..fwd() });
+        for n in names.iter().chain(&kept) {
+            assert_eq!(m.get(*n).unwrap(), "the client's", "{n}");
+        }
+        // what nauth always removes does not depend on the setting
+        let mut m = h(&[("x-real-ip", "6.6.6.6"), ("x-forwarded-user", "admin"), ("remote_user", "admin")]);
+        to_upstream(&mut m, &Forwarding { blocked: &off, ..fwd() });
+        assert!(m.get("x-real-ip").is_none() && m.get("x-forwarded-user").is_none() && m.get("remote_user").is_none());
+    }
+
+    /// `upstream.block_headers` names whole headers, in any letter case, and works with the known headers off.
+    #[test]
+    fn more_headers_removed() {
+        let more = ["X-Tenant".to_string(), "x-debug-user".to_string()];
+        for known in [true, false] {
+            let blocked = Blocked::parse(known, &more).unwrap();
+            let mut m = h(&[("x-tenant", "1"), ("X-Debug-User", "a"), ("x-tenant-id", "2"), ("remote-user", "admin")]);
+            to_upstream(&mut m, &Forwarding { blocked: &blocked, ..fwd() });
+            assert!(m.get("x-tenant").is_none() && m.get("x-debug-user").is_none(), "{known}");
+            assert_eq!(m.get("x-tenant-id").unwrap(), "2");
+            assert_eq!(m.contains_key("remote-user"), !known);
+        }
+        assert_eq!(Blocked::parse(true, &[]).unwrap(), Blocked::known());
+        for (bad, why) in [("x tenant", "is not a header name"), ("", "is not a header name"), ("x-app-*", "has a *")] {
+            let e = Blocked::parse(true, &[bad.to_string()]).unwrap_err();
+            assert!(e.contains(&format!("{bad:?}")) && e.contains(why), "{e}");
+        }
+    }
+
+    /// The README lists every known header, a family as its prefix and a `*`.
+    #[test]
+    fn readme_lists_the_known_headers() {
+        let readme = include_str!("../README.md");
+        let listed: Vec<&str> = readme
+            .split("<!-- known headers -->")
+            .nth(1)
+            .and_then(|rest| rest.split("```").nth(1))
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        let known: Vec<String> =
+            KNOWN.iter().map(ToString::to_string).chain(KNOWN_PREFIXES.iter().map(|p| format!("{p}*"))).collect();
+        for name in &known {
+            assert!(listed.contains(&name.as_str()), "README.md does not list {name}");
+        }
+        for name in &listed[1..] {
+            assert!(known.iter().any(|k| k == name), "README.md lists {name}, which nauth does not remove");
         }
     }
 
