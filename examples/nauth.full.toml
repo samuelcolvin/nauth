@@ -40,7 +40,7 @@ url = "http://127.0.0.1:9000"
 # remove the request headers of other proxies, platforms and frameworks that nauth knows of, which is a best-effort
 # list and not a complete one; default value `true`
 block_known_headers = true
-# more request headers to remove before forwarding: a whole name, or the start of one and a `*`; default value `[]`
+# more request headers to remove before forwarding: a whole name or `'<prefix>*'`; default value `[]`
 block_headers = ["x-tenant-id", "x-acme-*"]
 
 [store]

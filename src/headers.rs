@@ -48,72 +48,134 @@ const OVERRIDES: [&str; 22] = [
 /// Request headers that an application may trust because another proxy, a platform or its own framework sets them.
 /// nauth sets none of them, and `upstream.block_known_headers` removes them. With [`KNOWN_PREFIXES`] this is a best
 /// effort and not a complete list: it has the names found in the documentation of the products read for it, and a
-/// product nobody read is not in it. `README.md` has the same names, which a test checks.
+/// product nobody read is not in it. `README.md` has the same names, which a test checks. The comment on each says
+/// which product sets or reads it, and what it holds.
 ///
 /// In order: who the person is, an assertion about them or a client certificate, from an authenticating proxy, a
 /// gateway or a platform; the client's address or scheme from a platform; and the headers a framework reads in
 /// place of the request's own path, or to skip its own middleware.
 const KNOWN: [&str; 61] = [
+    // Authelia, tinyauth and Pangolin: the username
     "remote-user",
+    // Authelia and tinyauth: the user's groups
     "remote-groups",
+    // Authelia, tinyauth and Pangolin: the display name
     "remote-name",
+    // Authelia, tinyauth and Pangolin: the email address
     "remote-email",
+    // Pangolin: the user's role
     "remote-role",
+    // tinyauth: the user's subject id
     "remote-sub",
+    // Kubernetes API server: the username, from an authenticating proxy
     "x-remote-user",
+    // Kubernetes API server: a group, from an authenticating proxy
     "x-remote-group",
+    // Ory Oathkeeper: the subject id, in the documented example of its header mutator
     "x-user",
+    // Apache APISIX and the kong-oidc plugin: the claims from the userinfo endpoint
     "x-userinfo",
+    // Apache APISIX and the kong-oidc plugin: the ID token
     "x-id-token",
+    // WSO2 API Manager: a signed JWT about the caller
     "x-jwt-assertion",
+    // the username, in examples for Traefik's BasicAuth and Django's RemoteUserMiddleware
     "x-auth-user",
+    // louketo-proxy: the user id, from the user's token
     "x-auth-userid",
+    // louketo-proxy: the username, from the user's token
     "x-auth-username",
+    // louketo-proxy: the email address, from the user's token
     "x-auth-email",
+    // louketo-proxy: the full name, from the user's token
     "x-auth-name",
+    // louketo-proxy: the given name, from the user's token
     "x-auth-given-name",
+    // louketo-proxy: the family name, from the user's token
     "x-auth-family-name",
+    // louketo-proxy: the groups, from the user's token
     "x-auth-groups",
+    // louketo-proxy: the roles, from the user's token
     "x-auth-roles",
+    // louketo-proxy: the subject id, from the user's token
     "x-auth-subject",
+    // louketo-proxy: when the user's token expires
     "x-auth-expiresin",
+    // Traefik ForwardAuth: the username, in the example of GHSA-rf44-j88r-hh8c
     "x-authenticated-user",
+    // Kong's OAuth 2.0 plugin: the id of the user who granted permission
     "x-authenticated-userid",
+    // Kong's OAuth 2.0 plugin: the scopes the user granted
     "x-authenticated-scope",
+    // Kong and Apache APISIX: the id of the credential the request used
     "x-credential-identifier",
+    // Kong: true when authentication failed and the anonymous consumer was used
     "x-anonymous-consumer",
+    // Google Cloud Endpoints: the result of authentication, as base64url JSON
     "x-endpoint-api-userinfo",
+    // Google API Gateway: the payload of the caller's JWT, as base64url
     "x-apigateway-api-userinfo",
+    // Teleport: a signed JWT with the user, roles and traits
     "teleport-jwt-assertion",
+    // Google IAP: a signed JWT about the user
     "x-goog-iap-jwt-assertion",
+    // RFC 9440, which Cloudflare can send: the client certificate, from the proxy that ended TLS
     "client-cert",
+    // RFC 9440: the chain of the client certificate
     "client-cert-chain",
+    // Azure App Service: the client certificate
     "x-arr-clientcert",
+    // Cloudflare: the client's IPv6 address when Pseudo IPv4 is on
     "cf-connecting-ipv6",
+    // Cloudflare: JSON with the scheme the visitor used
     "cf-visitor",
+    // Cloudflare: the host of the Worker that sent the request
     "cf-worker",
+    // Fly.io: the client's address
     "fly-client-ip",
+    // Fly.io: the port the client connected to
     "fly-forwarded-port",
+    // AWS CloudFront: the client's address and port
     "cloudfront-viewer-address",
+    // AWS CloudFront: the scheme the client used
     "cloudfront-forwarded-proto",
+    // pgAdmin's container: the path prefix the application is served under
     "x-script-name",
+    // pgAdmin's container: the scheme of the URLs it generates
     "x-scheme",
+    // Echo: the scheme, which its HTTPS redirect trusted (GHSA-2ffq-g2xg-c22p)
     "x-url-scheme",
+    // Azure App Service: the raw URL, which applications route on
     "x-waws-unencoded-url",
+    // Rack::Sendfile: how the proxy sends files, which a client could set (GHSA-r657-rxjc-j557)
     "x-sendfile-type",
+    // Rack::Sendfile: maps a file path to an internal nginx location (GHSA-r657-rxjc-j557)
     "x-accel-mapping",
+    // Next.js: in its INTERNAL_HEADERS, which it does not accept from outside
     "x-matched-path",
+    // Next.js: in its INTERNAL_HEADERS, which it does not accept from outside
     "x-now-route-matches",
+    // Next.js: made it skip the application's middleware (GHSA-f82v-jwr5-mffw)
     "x-middleware-subrequest",
+    // Next.js: an internal id added with the fix for x-middleware-subrequest
     "x-middleware-subrequest-id",
+    // Next.js 13.5: marks the request as a call of the middleware
     "x-middleware-invoke",
+    // Next.js: in its INTERNAL_HEADERS, which it does not accept from outside
     "x-middleware-rewrite",
+    // Next.js: in its INTERNAL_HEADERS, which it does not accept from outside
     "x-middleware-redirect",
+    // Next.js: in its INTERNAL_HEADERS, which it does not accept from outside
     "x-middleware-next",
+    // Next.js: in its INTERNAL_HEADERS, which it does not accept from outside
     "x-middleware-override-headers",
+    // Next.js: in its INTERNAL_HEADERS, which it does not accept from outside
     "x-middleware-set-cookie",
+    // Next.js: in its INTERNAL_HEADERS, which it does not accept from outside
     "x-middleware-skip",
+    // React Router: the pre-rendered data put in the page (GHSA-cpj6-fhp6-mr6j)
     "x-react-router-prerender-data",
+    // React Router: forces SPA mode, and an error a cache could store (GHSA-f46r-rw29-r322)
     "x-react-router-spa-mode",
 ];
 
@@ -121,33 +183,61 @@ const KNOWN: [&str; 61] = [
 /// is removed. `x-auth-`, `x-goog-` and `x-middleware-` are not here, because clients send `X-Auth-Token`,
 /// `X-Goog-Api-Key` and `X-Middleware-Prefetch` themselves.
 const KNOWN_PREFIXES: [&str; 28] = [
+    // oauth2-proxy: the user, email address and groups, for nginx auth_request
     "x-auth-request-",
+    // authentik's proxy provider: the username, groups, email address and others
     "x-authentik-",
+    // Pomerium: a signed JWT about the user, and the host before a rewrite
     "x-pomerium-",
+    // vouch-proxy: the user, and the identity provider's claims and tokens
     "x-vouch-",
+    // Grafana's auth proxy and Tailscale's nginx-auth: the user
     "x-webauth-",
+    // Cloudflare Access: a signed JWT about the user, and the email address
     "cf-access-",
+    // Cloudflare mTLS: the client certificate and its fingerprint
     "cf-client-cert-",
+    // Google IAP: the email address and id, unsigned
     "x-goog-authenticated-user-",
+    // AWS ALB: the user's claims as a signed JWT, the subject and the access token
     "x-amzn-oidc-",
+    // AWS Verified Access: the user's claims as a signed JWT
     "x-amzn-ava-",
+    // AWS ALB: the client certificate and its fields
     "x-amzn-mtls-",
+    // Azure App Service: the user's claims, and with a suffix the id, name and provider
     "x-ms-client-principal",
+    // Azure App Service: the identity provider's tokens
     "x-ms-token-",
+    // ASP.NET Core behind IIS: the pairing token, Windows user token and client certificate
     "ms-aspnetcore-",
+    // Tailscale Serve: the login, display name, picture and app capabilities
     "tailscale-",
+    // Kong: the id, custom id and username of the consumer
     "x-consumer-",
+    // Kubernetes API server: further attributes of the user, from an authenticating proxy
     "x-remote-extra-",
+    // Google App Engine: the user, whether they are an admin, cron requests and the client's address
     "x-appengine-",
+    // Azure Front Door: the client's address and the id of the Front Door
     "x-azure-",
+    // Vercel: the client's address and location, the deployment and a signature
     "x-vercel-",
+    // Netlify: the client's address and location, the account and the site
     "x-nf-",
+    // ingress-nginx: the client certificate, its subject and whether it was verified
     "ssl-client-",
+    // HAProxy's documented mTLS configuration and the OpenShift router: the client certificate's fields
     "x-ssl-client-",
+    // Kong's mTLS plugin: the certificate's name and SAN (`-dn`, `-san`)
     "x-client-cert",
+    // Envoy: the client's address, whether a request is internal, retries and the original path
     "x-envoy-",
+    // Linkerd: where its proxy sends the request in ingress mode (`l5d-dst-override`)
     "l5d-",
+    // Astro's Vercel adapter: the path to render, the locals and the middleware secret
     "x-astro-",
+    // Next.js 13.5: the path, query, status and error to render
     "x-invoke-",
 ];
 
@@ -364,8 +454,8 @@ pub struct Forwarding<'a> {
 ///
 /// Removes hop-by-hop headers, `Authorization`, nauth's cookies, and the headers only nauth or a proxy sets:
 /// `Forwarded`, `X-Forwarded-*`, the identity header, `traceparent`, `tracestate`, those in `OVERRIDES` and any
-/// name with an underscore. Removes what `f.blocked` names, see [`Blocked`]. Then sets `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For`, and the
-/// identity JWT and `traceparent` when `f` has them.
+/// name with an underscore. Removes what `f.blocked` names, see [`Blocked`]. Then sets `X-Forwarded-Proto`,
+/// `X-Forwarded-Host` and `X-Forwarded-For`, and the identity JWT and `traceparent` when `f` has them.
 pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     remove_hop_by_hop(headers);
     // may hold a nauth key the upstream must never see
