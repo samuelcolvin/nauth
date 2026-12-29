@@ -2,8 +2,8 @@
 //!
 //! [`to_upstream`] removes hop-by-hop headers, `Authorization`, nauth's cookies and every forwarding or override
 //! header a client could have set, then adds `X-Forwarded-*`, the identity JWT and `traceparent`.
-//! [`Blocked`] holds what the configuration adds to that: the headers of other proxies and frameworks in `KNOWN`,
-//! which is a best-effort list, and the names in `upstream.block_headers`.
+//! [`Blocked`] holds what the configuration adds to that: the headers of other proxies and frameworks in
+//! `known_names!`, which is a best-effort list, and the names in `upstream.block_headers`.
 //! [`to_client`] removes hop-by-hop headers and any `Set-Cookie` for one of nauth's cookies from the response.
 //! [`split_auth_param`] takes the `auth` parameter out of the query.
 
@@ -45,16 +45,30 @@ const OVERRIDES: [&str; 22] = [
     "x-http-host-override",
 ];
 
-/// Request headers that an application may trust because another proxy, a platform or its own framework sets them.
-/// nauth sets none of them, and `upstream.block_known_headers` removes them. With [`KNOWN_PREFIXES`] this is a best
-/// effort and not a complete list: it has the names found in the documentation of the products read for it, and a
-/// product nobody read is not in it. `README.md` has the same names, which a test checks. The comment on each says
-/// which product sets or reads it, and what it holds.
-///
-/// In order: who the person is, an assertion about them or a client certificate, from an authenticating proxy, a
-/// gateway or a platform; the client's address or scheme from a platform; and the headers a framework reads in
-/// place of the request's own path, or to skip its own middleware.
-const KNOWN: [&str; 61] = [
+/// Defines `is_known_name`, a `match` on the names, and for the tests `KNOWN`, an array of the same names.
+macro_rules! known_names {
+    ($(#[$doc:meta])* $($name:literal,)*) => {
+        $(#[$doc])*
+        fn is_known_name(name: &str) -> bool {
+            matches!(name, $($name)|*)
+        }
+
+        /// The names that `is_known_name` matches.
+        #[cfg(test)]
+        const KNOWN: &[&str] = &[$($name),*];
+    };
+}
+
+known_names! {
+    /// Whether a header name, in lower case, is one that an application may trust because another proxy, a platform
+    /// or its own framework sets it. nauth sets none of them, and `upstream.block_known_headers` removes them. With
+    /// [`KNOWN_PREFIXES`] this is a best effort and not a complete list: it has the names found in the documentation
+    /// of the products read for it, and a product nobody read is not in it. `README.md` has the same names, which a
+    /// test checks. The comment on each says which product sets or reads it, and what it holds.
+    ///
+    /// In order: who the person is, an assertion about them or a client certificate, from an authenticating proxy, a
+    /// gateway or a platform; the client's address or scheme from a platform; and the headers a framework reads in
+    /// place of the request's own path, or to skip its own middleware.
     // Authelia, tinyauth and Pangolin: the username
     "remote-user",
     // Authelia and tinyauth: the user's groups
@@ -177,10 +191,10 @@ const KNOWN: [&str; 61] = [
     "x-react-router-prerender-data",
     // React Router: forces SPA mode, and an error a cache could store (GHSA-f46r-rw29-r322)
     "x-react-router-spa-mode",
-];
+}
 
-/// The start of the names of the header families that [`KNOWN`] describes: every header whose name starts with one
-/// is removed. `x-auth-`, `x-goog-` and `x-middleware-` are not here, because clients send `X-Auth-Token`,
+/// The start of the names of the header families that [`is_known_name`] describes: every header whose name starts
+/// with one is removed. `x-auth-`, `x-goog-` and `x-middleware-` are not here, because clients send `X-Auth-Token`,
 /// `X-Goog-Api-Key` and `X-Middleware-Prefetch` themselves.
 const KNOWN_PREFIXES: [&str; 28] = [
     // oauth2-proxy: the user, email address and groups, for nginx auth_request
@@ -245,7 +259,7 @@ const KNOWN_PREFIXES: [&str; 28] = [
 /// `upstream.block_headers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Blocked {
-    /// whether the headers in [`KNOWN`] and [`KNOWN_PREFIXES`] are removed
+    /// whether the headers of [`is_known_name`] and [`KNOWN_PREFIXES`] are removed
     known: bool,
     /// the entries of `upstream.block_headers` that are whole names
     more: Vec<HeaderName>,
@@ -308,9 +322,9 @@ impl Blocked {
     }
 }
 
-/// Whether a header name, in lower case, is in [`KNOWN`] or starts with one of [`KNOWN_PREFIXES`].
+/// Whether a header name, in lower case, is one of the known names or starts with one of [`KNOWN_PREFIXES`].
 fn is_known(name: &str) -> bool {
-    KNOWN.contains(&name) || KNOWN_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    is_known_name(name) || KNOWN_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Hop-by-hop headers (RFC 9110 section 7.6.1), plus the proxy ones that have no business at an origin.
@@ -602,7 +616,7 @@ mod tests {
     #[test]
     fn known_headers_removed() {
         let family: Vec<String> = KNOWN_PREFIXES.iter().flat_map(|p| [format!("{p}x"), (*p).to_string()]).collect();
-        let names: Vec<&str> = KNOWN.into_iter().chain(family.iter().map(String::as_str)).collect();
+        let names: Vec<&str> = KNOWN.iter().copied().chain(family.iter().map(String::as_str)).collect();
         let kept = [
             "x-auth-token",
             "x-auth-request",
