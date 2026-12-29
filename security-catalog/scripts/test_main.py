@@ -130,6 +130,26 @@ def test_find_leaves_out_known_ids_and_repeats(tmp_path: Path, monkeypatch: pyte
     assert ids('bypass', cwes={'CWE-287'}) == []
 
 
+def test_find_marks_a_link_to_a_known_advisory(monkeypatch: pytest.MonkeyPatch):
+    record = {'published': '2026-01-01', 'cwes': [], 'cvss': None, 'products': [], 'text': 'x'}
+    ghsa = 'GHSA-aaaa-bbbb-cccc'
+    urls = {
+        'CVE-2026-1': f'https://github.com/o/r/security/advisories/{ghsa}',
+        'CVE-2026-2': 'https://example.com/2',
+        'CVE-2026-3': f'https://osv.dev/vulnerability/{ghsa}',
+    }
+    source = [{**record, 'ids': [i], 'references': [url]} for i, url in urls.items()]
+    monkeypatch.setitem(advisories.SOURCES, 'nvd', lambda: iter(source))
+    known = {ghsa.lower(), 'cve-2026-1'}
+
+    def links(every: bool) -> dict[str, list[str] | None]:
+        found = advisories.find('x', '', set(), ['nvd'], known, every)
+        return {r['ids'][0]: r.get('links_to_known') for r in found}
+
+    assert links(every=False) == {'CVE-2026-2': None, 'CVE-2026-3': [ghsa.lower()]}
+    assert links(every=True) == {'CVE-2026-1': [ghsa.lower()], 'CVE-2026-2': None, 'CVE-2026-3': [ghsa.lower()]}
+
+
 def test_the_skills_have_a_name_and_a_description():
     for path in SKILLS.glob('*/SKILL.md'):
         assert re.match(rf'---\nname: {path.parent.name}\ndescription: \S', path.read_text()), path

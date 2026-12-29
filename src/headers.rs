@@ -540,12 +540,18 @@ pub struct Forwarding<'a> {
     pub blocked: &'a Blocked,
 }
 
+/// Whether a header name has only letters, digits and hyphens, so that no upstream reads it as another name.
+fn is_plain(name: &str) -> bool {
+    name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Rewrites a client's request headers for the upstream.
 ///
 /// Removes hop-by-hop headers, `Authorization`, nauth's cookies, and the headers only nauth or a proxy sets:
 /// `Forwarded`, `X-Forwarded-*`, the identity header, `traceparent`, `tracestate`, those in `OVERRIDES` and any
-/// name with an underscore. Removes what `f.blocked` names, see [`Blocked`]. Then sets `X-Forwarded-Proto`,
-/// `X-Forwarded-Host` and `X-Forwarded-For`, and the identity JWT and `traceparent` when `f` has them.
+/// name with a character other than a letter, a digit or `-`. Removes what `f.blocked` names, see [`Blocked`].
+/// Then sets `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For`, and the identity JWT and `traceparent`
+/// when `f` has them.
 pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     remove_hop_by_hop(headers);
     // may hold a nauth key the upstream must never see
@@ -564,10 +570,10 @@ pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     for h in OVERRIDES {
         headers.remove(h);
     }
-    // CGI, WSGI, PHP and others turn `-` into `_`, so `X_Forwarded_For` or `Nauth_Jwt_Assertion` would reach the
-    // application as the header nauth removed. nginx drops these names by default too.
-    let underscored: Vec<HeaderName> = headers.keys().filter(|k| k.as_str().contains('_')).cloned().collect();
-    for k in underscored {
+    // CGI, WSGI, PHP and others turn `-` into `_`, and PHP turns `.` into `_` too, so `X_Forwarded_For` or
+    // `Remote.User` would reach the application as the header nauth removed. nginx drops these names by default too.
+    let aliases: Vec<HeaderName> = headers.keys().filter(|k| !is_plain(k.as_str())).cloned().collect();
+    for k in aliases {
         headers.remove(k);
     }
     f.blocked.remove(headers);
@@ -879,13 +885,26 @@ mod tests {
             ("accept", "text/html"),
             ("x_forwarded_for", "6.6.6.6"),
             ("nauth_jwt_assertion", "forged"),
+            ("x.forwarded.for", "6.6.6.6"),
+            ("nauth.jwt-assertion", "forged"),
+            ("remote.user", "admin"),
+            ("remote~user", "admin"),
             ("x-original-url", "/admin"),
             ("x-http-method-override", "DELETE"),
             ("x-real-ip", "6.6.6.6"),
         ]);
         to_upstream(&mut m, &fwd());
-        for gone in ["x_forwarded_for", "nauth_jwt_assertion", "x-original-url", "x-http-method-override", "x-real-ip"]
-        {
+        for gone in [
+            "x_forwarded_for",
+            "nauth_jwt_assertion",
+            "x.forwarded.for",
+            "nauth.jwt-assertion",
+            "remote.user",
+            "remote~user",
+            "x-original-url",
+            "x-http-method-override",
+            "x-real-ip",
+        ] {
             assert!(m.get(gone).is_none(), "{gone}");
         }
         assert!(m.get("authorization").is_none());

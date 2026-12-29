@@ -241,8 +241,8 @@ Listing only what is open has no such gap, because a path that no entry matches 
 
 ## Headers that only a proxy should set are removed from lists
 
-nauth removes `Forwarded`, every `X-Forwarded-*` header, every header with an underscore in its name, and a list of
-client address, host and method override headers.
+nauth removes `Forwarded`, every `X-Forwarded-*` header, every header whose name has a character other than a
+letter, a digit or `-`, and a list of client address, host and method override headers.
 Unless `upstream.block_known_headers` is false, it also removes a list of headers that other authenticating proxies,
 platforms and frameworks set: who the person is, a client certificate, the client's address, and the path a
 framework serves in place of the request's own.

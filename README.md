@@ -119,9 +119,9 @@ A response that clears a stale session cookie gets `Cache-Control: no-store`.
 
 Before forwarding, nauth removes `Authorization`, any client-sent `Nauth-Jwt-Assertion`, the `auth` query
 parameter, its own cookies, hop-by-hop headers and every `X-Forwarded-*` and `Forwarded` header.
-It also removes every header whose name has an `_` (CGI-style servers read `X_Forwarded_For` as
-`X-Forwarded-For`), and the headers some frameworks take in place of the request's own client address, host, path
-or method.
+It also removes every header whose name has a character other than a letter, a digit or `-` (CGI-style servers read
+`X_Forwarded_For` as `X-Forwarded-For`, and PHP reads `X.Forwarded.For` as that too), and the headers some
+frameworks take in place of the request's own client address, host, path or method.
 The client address headers are `X-Real-IP`, `X-Client-IP`, `Client-IP`, `X-Cluster-Client-IP`, `Fastly-Client-IP`,
 `X-Originating-IP`, `X-Remote-IP`, `X-Remote-Addr`, `X-Forwarded` and `Forwarded-For`.
 The host headers are `X-Host`, `X-Original-Host` and `X-HTTP-Host-Override`.
@@ -164,8 +164,8 @@ x-nf-* ssl-client-* x-ssl-client-* x-client-cert* x-envoy-* l5d-* x-astro-* x-in
 ```
 
 Three settings under `[upstream]` change what is removed.
-nauth removes `X-Forwarded-*`, `Forwarded`, the names with an `_`, and the client address, host, path and method
-headers whatever the three settings are.
+nauth removes `X-Forwarded-*`, `Forwarded`, the names with a character other than a letter, a digit or `-`, and the
+client address, host, path and method headers whatever the three settings are.
 In `allow_headers` and `block_headers` an entry is a whole name, or the start of one and a `*` for every header whose
 name starts with that text, in any letter case.
 A `*` is allowed only at the end, and not alone.

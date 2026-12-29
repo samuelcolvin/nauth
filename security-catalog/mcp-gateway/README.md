@@ -42,7 +42,7 @@ Docker MCP Gateway, ContextForge, MetaMCP, mcp-remote, Supergateway, LiteLLM, Ko
   OAuthProxy's callback did not verify consent, enabling the confused deputy attack with a static upstream client id.
 - **[GHSA-97m6-p7v2-w9h7](fastmcp-ghsa-97m6-p7v2-w9h7.md)**: FastMCP (high severity, 2026-12-12, token passthrough).
   Authenticated FastMCP proxies forwarded the client's bearer token to the backend server by default.
-- **[GHSA-4jx5-gxj3-xx54](higress-ghsa-4jx5-gxj3-xx54.md)**: Higress (high severity, 2026-11-30, identity header spoofing).
+- **[GHSA-4jx5-gxj3-xx54, CVE-2026-151060](higress-ghsa-4jx5-gxj3-xx54.md)**: Higress (high severity, 2026-11-30, identity header spoofing).
   Shipped basic-auth, hmac-auth and oauth plugins could keep a caller-supplied consumer identity header alongside the real one.
 - **[GHSA-m4wc-gcm6-7m94](higress-ghsa-m4wc-gcm6-7m94.md)**: Higress (high severity, 2026-11-06, identity header spoofing).
   A consumer could impersonate another when a downstream policy trusted the first X-Mse-Consumer value.

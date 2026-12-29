@@ -31,6 +31,9 @@ $S find 'oauth2.proxy|pomerium|authentik' --since 2026-12-20    # one JSON objec
 $S find 'normali[sz]|%2e|encoded slash|case.insensitive' --cwe 647 --cwe 178 --cwe 41
 ```
 
+NVD often has a CVE for an advisory that the catalog knows by its GHSA id only. `find` still prints it, with
+`links_to_known`: if it is the same fault, add the CVE to the `id` of the existing file and do not add a record.
+
 Search three ways, because each misses what the others find: by product, by weakness (CWE), and by the words that
 describe the mechanism. Many unreviewed records have no product or CWE.
 Then use web search for what has no CVE: vendor release notes, conference talks, PortSwigger, Hacker News.
