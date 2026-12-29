@@ -1,5 +1,5 @@
 ---
-id: GHSA-mwrr-6hp4-pxr6
+id: GHSA-mwrr-6hp4-pxr6, CVE-2026-114640
 project: traefik
 category: proxy-webserver
 published: 2026-10-07

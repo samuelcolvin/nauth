@@ -126,7 +126,7 @@ nginx, Caddy, Traefik, Envoy, HAProxy, Apache httpd, lighttpd, Pingora and other
   Traefik Kubernetes Ingress NGINX provider fails open when auth-secret resolution fails
 - **[CVE-2026-54764, GHSA-3q9r-p662-5j8m](traefik-cve-2026-54764.md)**: traefik (medium severity, 2026-07-01, header spoofing (X-Forwarded-Port)).
   ForwardAuth middleware leaks X-Forwarded-Port spoofing via untrusted X-Forwarded-Proto when trustForwardHeader=false
-- **[CVE-2026-88011, GHSA-rf44-j88r-hh8c](traefik-cve-2026-88011.md)**: traefik (medium severity, 2026-08-27, header injection (identity spoofing)).
+- **[CVE-2026-88011, GHSA-rf44-j88r-hh8c, CVE-2026-88879](traefik-cve-2026-88011.md)**: traefik (medium severity, 2026-08-27, header injection (identity spoofing)).
   ForwardAuth identity spoofing via dot-form header alias
 - **[CVE-2026-34475, VSV00018](varnish-cve-2026-34475.md)**: Varnish Cache (medium severity, 2026-03-16, absolute-form URI parsing / cache poisoning, auth bypass).
   Varnish mishandled absolute-form request targets with path /, so an unchecked req.url could reach backends as an absolute URI
@@ -245,7 +245,7 @@ nginx, Caddy, Traefik, Envoy, HAProxy, Apache httpd, lighttpd, Pingora and other
   Cross-user response poisoning via proxied CONNECT on Traefik's shared backend keep-alive pool
 - **[GHSA-53qr-784g-cj35](traefik-ghsa-53qr-784g-cj35.md)**: traefik (high severity, 2026-10-07, auth bypass (connection-bound credential reuse)).
   FastProxy backend pool ignores NTLM/Negotiate connection isolation, handing a victim-authenticated backend connection to other clients
-- **[GHSA-ccgh-9g52-6vwg](traefik-ghsa-ccgh-9g52-6vwg.md)**: traefik (high severity, 2026-11-12, identity header spoofing / mTLS bypass).
+- **[GHSA-ccgh-9g52-6vwg, CVE-2026-137480](traefik-ghsa-ccgh-9g52-6vwg.md)**: traefik (high severity, 2026-11-12, identity header spoofing / mTLS bypass).
   Ingress NGINX provider builds Ssl-Client-\* headers per Ingress while mTLS applies per host, letting clients forge a verified client identity
 - **[GHSA-hrpp-p4fc-wwf8](traefik-ghsa-hrpp-p4fc-wwf8.md)**: traefik (high severity, 2026-10-21, auth bypass (connection-bound credential reuse)).
   ForwardAuth subrequests share one auth-server connection pool, leaking NTLM/Negotiate-bound identity across clients
@@ -253,7 +253,7 @@ nginx, Caddy, Traefik, Envoy, HAProxy, Apache httpd, lighttpd, Pingora and other
   Compress middleware allocates and sorts one entry per Accept-Encoding token, letting HPACK-indexed HTTP/2 headers exhaust memory
 - **[GHSA-m3gr-xf9r-m4pm](traefik-ghsa-m3gr-xf9r-m4pm.md)**: traefik (high severity, 2026-12-11, auth fail-open on config error).
   Unreadable clientAuth.caFiles entry is dropped, so the TLS option is built with no client CA and mTLS stops being enforced
-- **[GHSA-mwrr-6hp4-pxr6](traefik-ghsa-mwrr-6hp4-pxr6.md)**: traefik (high severity, 2026-10-07, identity header spoofing).
+- **[GHSA-mwrr-6hp4-pxr6, CVE-2026-114640](traefik-ghsa-mwrr-6hp4-pxr6.md)**: traefik (high severity, 2026-10-07, identity header spoofing).
   Ingress NGINX provider forwards client-supplied Ssl-Client-\* identity headers on the plaintext HTTP router
 - **[GHSA-p956-6gvv-mxqp](traefik-ghsa-p956-6gvv-mxqp.md)**: traefik (high severity, 2026-11-12, auth bypass (connection-bound credential reuse)).
   Incomplete fix for GHSA-hrpp-p4fc-wwf8: NTLM/Negotiate credentials in Proxy-Authorization still use the shared ForwardAuth pool

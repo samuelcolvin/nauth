@@ -1,5 +1,5 @@
 ---
-id: GHSA-ccgh-9g52-6vwg
+id: GHSA-ccgh-9g52-6vwg, CVE-2026-137480
 project: traefik
 category: proxy-webserver
 published: 2026-11-12
