@@ -81,6 +81,19 @@ Signing out does not end the grant.
 **Potential impact: a cross-site scripting bug in the application gives the attacker an access token and a refresh
 chain as the person, which last after the person signs out and until an admin revokes them.**
 
+## A cross-origin request is refused only when the browser labels it
+
+A request signed in by the session cookie is refused when it could change something (any method but `GET`, `HEAD`
+and `OPTIONS`, or a WebSocket) and `Sec-Fetch-Site` or `Origin` says it came from another origin.
+A request with neither header is passed, because a client that is not a browser sends neither.
+Current browsers send `Origin` with every cross-origin `POST` and WebSocket handshake; an old browser, or an
+intermediary that removes both headers, does not.
+A `GET` is not checked: `SameSite=Lax` sends the cookie with a link or a redirect from any site, so an application
+that changes something on `GET` can be driven by a page on another site.
+
+**Potential impact: a page on a sibling subdomain acts on the application as the signed-in person from a browser that
+sends neither header, and a page on any site makes the application's `GET` requests as that person.**
+
 ## A person is identified by email address alone
 
 nauth finds a user by the verified email address a provider reports, and does not record which provider or which

@@ -328,7 +328,9 @@ fn shared_cacheable(h: &HeaderMap) -> bool {
 
 pub const CLEAR_COOKIE: &str = "__Host-nauth=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax";
 
-/// A browser loading a page: `GET` with `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`.
+/// A browser loading a page in a tab or window: `GET` with `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`.
+/// A `fetch`, an XHR, a stylesheet, an image or a script sends another mode or destination, and so does an
+/// `<iframe>`, which could not show the login page: that page refuses to be framed.
 pub fn is_navigation<B>(req: &Request<B>) -> bool {
     let h = req.headers();
     req.method() == Method::GET
@@ -354,10 +356,11 @@ pub fn redirect_to_login(app: &App, next: &str) -> Response<Body> {
     r
 }
 
-/// 401 with the pointer to the protected resource metadata (RFC 9728 section 5.1) that starts an OAuth flow.
+/// A plain text 401 with the pointer to the protected resource metadata (RFC 9728 section 5.1) that starts an OAuth
+/// flow. The body is `pages.unauthorized_message`, the same text whatever the reason.
 /// `error` is added to the challenge as its `error` parameter, such as `invalid_token`.
 pub fn unauthorized(app: &App, error: Option<&str>) -> Response<Body> {
-    let mut r = plain(StatusCode::UNAUTHORIZED, "unauthorized");
+    let mut r = plain(StatusCode::UNAUTHORIZED, &app.config.pages.unauthorized_message);
     let metadata = app.config.site.url("/.well-known/oauth-protected-resource");
     let challenge = match error {
         Some(e) => format!("Bearer resource_metadata=\"{metadata}\", error=\"{e}\""),

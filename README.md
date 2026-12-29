@@ -222,8 +222,11 @@ Each place accepts only its own kinds: a link does not work as a bearer token, a
 A credential that is present but invalid gets 401, on open paths too.
 The one exception is a stale session cookie, which is cleared and treated as absent.
 With no credential, a private path gets a 302 to the sign-in page for a browser page load
-(`Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`).
-Anything else gets a 401 with `WWW-Authenticate: Bearer resource_metadata=...`, which starts an MCP client's OAuth flow.
+(a `GET` with `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`).
+Anything else, such as a `fetch`, an XHR, a stylesheet, an image, a script, an `<iframe>` or a client that is not a
+browser, gets a plain text 401 whose body is `pages.unauthorized_message`.
+nauth's plain text responses have `X-Content-Type-Options: nosniff`, so a browser does not read the text as HTML.
+The 401 has `WWW-Authenticate: Bearer resource_metadata=...`, which starts an MCP client's OAuth flow.
 
 nauth has no rate limits: put them in the load balancer or CDN, which sees the client's address.
 Let it limit connections per client too: nauth closes an idle HTTP/1 connection after `limits.header_timeout`
@@ -521,6 +524,7 @@ theme = "auto"                          # "light", "dark", or "auto" to follow t
 # logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, no logo is shown
 # favicon = "https://example.com/favicon.png" # a URL nauth fetches once at start, or an open path; see below
 # secured_by = false                    # removes the "Secured by nauth" link at the foot of nauth's pages
+# unauthorized_message = "Sign in at https://app.example.com/" # the body of the 401; by default "unauthorized"
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 
 [paths]                                 # the defaults

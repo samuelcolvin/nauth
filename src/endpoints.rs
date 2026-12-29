@@ -75,6 +75,13 @@ async fn login_callback(
     }
 }
 
+/// Adds `X-Content-Type-Options: nosniff` to a response. As a layer on the router it also covers the plain text errors
+/// axum makes itself, such as the 400 for a query string an extractor refuses.
+async fn nosniff(mut r: Response) -> Response {
+    r.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    r
+}
+
 /// The largest request body nauth's own endpoints read. The largest legitimate one is a client registration with
 /// ten redirect URIs of 2000 bytes.
 pub const BODY_LIMIT: usize = 64 * 1024;
@@ -118,5 +125,6 @@ pub fn router(shared: Shared) -> Router {
         .merge(admin_api)
         .fallback(not_found)
         .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(axum::middleware::map_response(nosniff))
         .with_state(shared)
 }

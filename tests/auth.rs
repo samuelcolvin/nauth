@@ -226,9 +226,39 @@ async fn only_document_navigations_redirect() {
     let nav = |mode: &'static str, dest: &'static str| {
         client().get(n.url("/private")).header("sec-fetch-mode", mode).header("sec-fetch-dest", dest).send()
     };
-    assert_eq!(nav("navigate", "document").await.unwrap().status(), 302);
-    assert_eq!(nav("navigate", "iframe").await.unwrap().status(), 401);
-    assert_eq!(nav("no-cors", "document").await.unwrap().status(), 401);
+    let r = nav("navigate", "document").await.unwrap();
+    assert_eq!(r.status(), 302);
+    assert_eq!(r.headers()["location"], "/auth/login?next=%2Fprivate");
+    // what a fetch or XHR, a stylesheet, an image, a script and a frame send, and a mode without a navigation
+    let subresources = [
+        ("cors", "empty"),
+        ("same-origin", "empty"),
+        ("no-cors", "style"),
+        ("no-cors", "image"),
+        ("no-cors", "script"),
+        ("cors", "script"),
+        ("navigate", "iframe"),
+        ("navigate", "frame"),
+        ("navigate", "empty"),
+        ("no-cors", "document"),
+        ("no-cors", "iframe"),
+    ];
+    for (mode, dest) in subresources {
+        let r = nav(mode, dest).await.unwrap();
+        assert_eq!(r.status(), 401, "{mode} {dest}");
+        assert!(!r.headers().contains_key("location"), "{mode} {dest}");
+        assert_eq!(r.headers()["content-type"], "text/plain; charset=utf-8", "{mode} {dest}");
+        assert_eq!(r.text().await.unwrap(), "unauthorized\n", "{mode} {dest}");
+    }
+    // only one of the two headers
+    assert_eq!(
+        client().get(n.url("/private")).header("sec-fetch-mode", "navigate").send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        client().get(n.url("/private")).header("sec-fetch-dest", "document").send().await.unwrap().status(),
+        401
+    );
     let r = client()
         .post(n.url("/private"))
         .header("sec-fetch-mode", "navigate")
@@ -237,6 +267,36 @@ async fn only_document_navigations_redirect() {
         .await
         .unwrap();
     assert_eq!(r.status(), 401, "a form post is not sent to sign in");
+    n.shutdown().await;
+}
+
+/// `pages.unauthorized_message` is the body of every 401 from the proxy, whether the credential is absent or refused.
+#[tokio::test]
+async fn unauthorized_text_from_config() {
+    let up = upstream().await;
+    let n = nauth_private(up, "[pages]\nunauthorized_message = \"<b>Sign in</b> at /, then retry\"\n").await;
+    let cookie = format!("__Host-nauth={}", "a".repeat(90));
+    for r in [
+        client().get(n.url("/private")).send().await.unwrap(),
+        client()
+            .get(n.url("/private"))
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-dest", "empty")
+            .send()
+            .await
+            .unwrap(),
+        client().get(n.url("/private")).header("cookie", cookie).send().await.unwrap(),
+        get(&n, "/private", Some("nauth_token_nope")).await,
+        get(&n, "/public/x", Some("nauth_token_nope")).await,
+    ] {
+        assert_eq!(r.status(), 401);
+        assert!(r.headers()["www-authenticate"].to_str().unwrap().starts_with("Bearer resource_metadata="));
+        assert_eq!(r.headers()["content-type"], "text/plain; charset=utf-8");
+        // the text is the operator's and may look like markup, which a browser must not read as HTML
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        assert_eq!(r.text().await.unwrap(), "<b>Sign in</b> at /, then retry\n");
+    }
     n.shutdown().await;
 }
 
