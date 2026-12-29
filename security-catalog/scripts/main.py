@@ -12,7 +12,7 @@ Usage: main.py search WORDS... [--category C] [--relevance high] [--limit N]
 
 `search` ranks by BM25, so describe the fault in the words an advisory would use, and try a second wording.
 `check` exits with 1 if a finding is malformed, a project has an id twice or a README is out of date.
-`stale` lists the notes that name a file, function or setting that nauth does not have.
+`stale` lists the files, functions and settings that notes name and nauth does not have, each with an example note.
 `add` writes one file for each JSON object, skipping ids the catalog has. NOTES.json maps each `class` to
 `{"relevance": "high", "note": "..."}`; a finding may have its own `relevance` and `note` instead.
 
@@ -241,7 +241,7 @@ def search(findings: list[Finding], query: str) -> list[Finding]:
 
 
 def stale(findings: list[Finding], root: Path) -> list[str]:
-    """The names of code and settings that the notes use and nauth does not have, with the files that use each."""
+    """The names of code and settings that the notes use and nauth does not have, each with a count and an example."""
     code = '\n'.join(p.read_text() for d in ('src', 'tests') for p in sorted((root / d).rglob('*.rs')))
     code += (root / 'README.md').read_text()
     known = set(re.findall(r'\w+', code))

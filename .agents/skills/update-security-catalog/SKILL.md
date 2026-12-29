@@ -86,7 +86,7 @@ If nauth is affected, tell the user first. Fix it only if asked, and add what st
 ```bash
 security-catalog/scripts/main.py add findings.jsonl --category path-matching --notes notes.json   # skips known ids
 make catalog                    # writes the lists, and checks every file
-security-catalog/scripts/main.py stale        # notes that name code nauth no longer has
+security-catalog/scripts/main.py stale        # names in the notes that nauth no longer has, with an example note
 ```
 
 A new group needs `security-catalog/<name>/README.md` first: a title, what it covers, and the marker line that the

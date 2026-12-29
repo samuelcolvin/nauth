@@ -21,7 +21,7 @@ Search ranks by the words of the finding, so describe the fault as an advisory w
 - To review a change against the catalog, use the `review-security` skill.
 - To add findings, use the `update-security-catalog` skill.
 - `make catalog` writes the lists again and checks every file. `security-catalog/scripts/main.py stale`
-  lists the notes that name code nauth no longer has.
+  lists the names in the notes that nauth no longer has, each with a count and one of the notes that use it.
 
 ## How far to trust it
 
