@@ -79,7 +79,7 @@ Each file says whether the locked version was affected. `cargo deny` is the chec
   tokio 1.54.0 had a race in Interval that could corrupt memory; locked 1.54.2 is fixed
 - **[RUSTSEC-2026-0097, GHSA-cq8v-f236-94qc](rand-rustsec-2026-0097.md)**: rand (low severity, 2026-04-09, unsoundness).
   rand was unsound when a custom logger called rand::rng() during reseeding; fixed in 0.8.6/0.9.3/0.10.1, locked 0.9.5 and 0.10.5 are fixed
-- **[RUSTSEC-2026-0190](anyhow-rustsec-2026-0190.md)**: anyhow (unknown severity, 2026-06-25, unsoundness (undefined behaviour)).
+- **[RUSTSEC-2026-0190](anyhow-rustsec-2026-0190.md)**: anyhow (unknown severity, 2026-06-25, unsoundness (undefined behavior)).
   anyhow before 1.0.103 created an aliasing-violating mutable reference in downcast\_mut after context(); locked 1.0.105 is fixed
 - **[RUSTSEC-2026-0204](crossbeam-epoch-rustsec-2026-0204.md)**: crossbeam-epoch (unknown severity, 2026-07-06, unsoundness (invalid pointer dereference)).
   crossbeam-epoch 0.9.0 to 0.9.19 dereferenced the pointer when formatting Atomic/Shared; locked 0.9.21 is fixed

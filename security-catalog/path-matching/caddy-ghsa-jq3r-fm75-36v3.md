@@ -9,7 +9,7 @@ affected: github.com/caddyserver/caddy/v2 <= 2.11.4
 fixed: "2.11.5"
 class: NTFS 8.3 short name path rule bypass
 relevance: medium
-summary: "On Windows, Caddy's 8.3 short-name check only covered the last path component, so a short directory name bypassed path-based authorisation."
+summary: "On Windows, Caddy's 8.3 short-name check only covered the last path component, so a short directory name bypassed path-based authorization."
 ---
 
 # GHSA-jq3r-fm75-36v3: NTFS 8.3 short name path rule bypass in Caddy (Windows)

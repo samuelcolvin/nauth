@@ -33,7 +33,7 @@ Most of these matter to nauth as faults of the application behind it.
   Litestar: AllowedHostsMiddleware bypasses host validation via client-controlled X-Forwarded-Host header
 - **[CVE-2026-85078, GHSA-wmj6-g64g-j7q5](sanic-cve-2026-85078.md)**: sanic (medium severity, 2026-09-17, request smuggling (chunked trailers)).
   sanic chunked trailer request smuggling allows hidden second request execution
-- **[CVE-2026-155940, GHSA-r9ph-x68w-rx5r](starlette-cve-2026-155940.md)**: starlette (medium severity, 2026-12-18, path normalisation differential).
+- **[CVE-2026-155940, GHSA-r9ph-x68w-rx5r](starlette-cve-2026-155940.md)**: starlette (medium severity, 2026-12-18, path normalization differential).
   Route matcher accepts trailing newline in request paths
 - **[CVE-2026-48710, GHSA-86qp-5c8j-p5mr](starlette-cve-2026-48710.md)**: starlette (medium severity, 2026-06-04, host header injection / path confusion).
   Starlette has missing Host header validation that poisons request.url.path, bypassing path-based security checks
@@ -150,7 +150,7 @@ Most of these matter to nauth as faults of the application behind it.
   Confidential clients can authenticate with their client\_id only on endpoints that accept the none method
 - **[CVE-2026-44545, GHSA-rrc9-mx66-ffcm](daphne-cve-2026-44545.md)**: daphne (medium severity, 2026-06-03, DoS (unbounded WebSocket message size)).
   daphne: Unauthenticated attackers can cause excessive memory consumption by sending arbitrarily large WebSocket messages/frames
-- **[CVE-2026-125673, GHSA-6v66-qxmf-99r3](django-cve-2026-125673.md)**: django (medium severity, 2026-12-02, cache poisoning (dot-segment normalisation)).
+- **[CVE-2026-125673, GHSA-6v66-qxmf-99r3](django-cve-2026-125673.md)**: django (medium severity, 2026-12-02, cache poisoning (dot-segment normalization)).
   Django cache poisoning via incorrect normalization of dot-segment request paths
 - **[CVE-2026-15337, GHSA-2f9m-qhxg-w5v5](django-cve-2026-15337.md)**: django (medium severity, 2026-08-04, DoS).
   Django: Potential denial of service in check\_for\_language()
@@ -227,7 +227,7 @@ Most of these matter to nauth as faults of the application behind it.
   Django has an SQL Injection issue
 - **[CVE-2026-15307, GHSA-wvqv-fj8w-qmhm](django-cve-2026-15307.md)**: django (high severity, 2026-08-04, file write / SSRF).
   Django GeoDjango spatial lookups allow file writes and outbound requests through GDAL raster parsing
-- **[CVE-2026-25673, GHSA-8p8v-wh79-9r56](django-cve-2026-25673.md)**: django (high severity, 2026-03-03, DoS (slow Unicode normalisation)).
+- **[CVE-2026-25673, GHSA-8p8v-wh79-9r56](django-cve-2026-25673.md)**: django (high severity, 2026-03-03, DoS (slow Unicode normalization)).
   Django vulnerable to Uncontrolled Resource Consumption
 - **[CVE-2026-25478, GHSA-2p2x-hpg8-cqp2](litestar-cve-2026-25478.md)**: litestar (high severity, 2026-02-09, CORS bypass (unescaped regex)).
   Litestar's CORS origin allowlist has a bypass due to unescaped regex metacharacters in allowed origins
@@ -269,7 +269,7 @@ Most of these matter to nauth as faults of the application behind it.
   AIOHTTP: Unbounded cookie storage in client CookieJar
 - **[CVE-2026-34515, GHSA-p998-jp59-783m](aiohttp-cve-2026-34515.md)**: aiohttp (medium severity, 2026-04-01, SSRF / NTLM leak / file read (Windows static)).
   AIOHTTP affected by UNC SSRF/NTLMv2 Credential Theft/Local File Read in static resource handler on Windows
-- **[CVE-2026-34993, GHSA-jg22-mg44-37j8](aiohttp-cve-2026-34993.md)**: aiohttp (medium severity, 2026-06-03, unsafe deserialisation).
+- **[CVE-2026-34993, GHSA-jg22-mg44-37j8](aiohttp-cve-2026-34993.md)**: aiohttp (medium severity, 2026-06-03, unsafe deserialization).
   AIOHTTP is Vulnerable to Deserialization of Untrusted Data
 - **[CVE-2026-47265, GHSA-hg6j-4rv6-33pg](aiohttp-cve-2026-47265.md)**: aiohttp (medium severity, 2026-06-03, credential leak on redirect (client)).
   AIOHTTP is vulnerable to cross-origin redirect with per-request cookies

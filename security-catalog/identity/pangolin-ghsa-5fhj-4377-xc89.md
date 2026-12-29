@@ -9,7 +9,7 @@ affected: "< 1.27.2"
 fixed: "1.27.2"
 class: privilege escalation
 relevance: low
-summary: "Prototype pollution via Newt Docker labels lets a site agent become admin of other organisations"
+summary: "Prototype pollution via Newt Docker labels lets a site agent become admin of other organizations"
 ---
 
 # GHSA-5fhj-4377-xc89: Prototype pollution through Newt Docker labels lets any site agent act as an admin of other organizations
@@ -20,7 +20,7 @@ Pangolin parsed Docker labels from site agents into plain JS objects, allowing _
 
 ## Relevance to nauth
 
-nauth is Rust with typed serde deserialisation and has no agent-supplied label parsing. Not applicable.
+nauth is Rust with typed serde deserialization and has no agent-supplied label parsing. Not applicable.
 
 ## References
 

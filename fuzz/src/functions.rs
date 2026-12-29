@@ -208,8 +208,8 @@ fn decode(s: &str) {
         assert!(!k.issued(&SECRETS), "{s:?} passes as an id nauth issued");
     }
     assert!(SECRETS.decrypt(Purpose::SignInState, "ctx", s).is_err(), "{s:?} decrypted");
-    if let Ok(e) = nauth::ops::normalise_email(s) {
-        assert_eq!(nauth::ops::normalise_email(&e).ok().as_deref(), Some(e.as_str()), "{s:?}");
+    if let Ok(e) = nauth::ops::normalize_email(s) {
+        assert_eq!(nauth::ops::normalize_email(&e).ok().as_deref(), Some(e.as_str()), "{s:?}");
         assert_eq!(e, e.to_ascii_lowercase());
     }
     // no input verifies as a JWT: the key is not one anything was signed with

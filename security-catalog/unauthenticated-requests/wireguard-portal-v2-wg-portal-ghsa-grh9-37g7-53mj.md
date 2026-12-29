@@ -15,7 +15,7 @@ summary: "The endpoint that starts OAuth login accepts a return parameter with i
 # GHSA-grh9-37g7-53mj: wg-portal: return parameter of the OAuth login start not validated
 
 ## What happened
-The OAuth login initialisation endpoint takes a return parameter naming where to go after authentication. Its validation was insufficient, so the user could be redirected to an external site once login completed.
+The OAuth login initialization endpoint takes a return parameter naming where to go after authentication. Its validation was insufficient, so the user could be redirected to an external site once login completed.
 
 Mechanism: return=<external URL> on the OAuth login start; form not given.
 

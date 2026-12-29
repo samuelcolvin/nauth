@@ -7,7 +7,7 @@ severity: medium
 cvss: 5.3
 affected: fastmcp >= 3.0.0, < 3.4.13; fastmcp >= 4.0.0, < 4.2.7; fastmcp-slim >= 3.3.0, < 3.4.13; fastmcp-slim >= 4.0.0, < 4.2.7
 fixed: fastmcp 3.4.13; fastmcp 4.2.7; fastmcp-slim 3.4.13; fastmcp-slim 4.2.7
-class: authorization bypass (URI canonicalisation)
+class: authorization bypass (URI canonicalization)
 relevance: low
 summary: "A percent-encoded or fragment-suffixed URI could read a resource that the gateway's authorization denied."
 ---
@@ -18,7 +18,7 @@ summary: "A percent-encoded or fragment-suffixed URI could read a resource that 
 Resource authorization compared the raw URI string, while the mounted or proxied backend decoded it, so an encoded variant of a denied URI passed the check and was served.
 
 ## Relevance to nauth
-nauth does not authorize MCP resources. The canonicalisation lesson applies to public-path matching (src/path.rs).
+nauth does not authorize MCP resources. The canonicalization lesson applies to public-path matching (src/path.rs).
 
 ## References
 - https://github.com/PrefectHQ/fastmcp/security/advisories/GHSA-53cj-f5h2-r9x2

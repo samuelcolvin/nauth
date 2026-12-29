@@ -541,9 +541,9 @@ proptest! {
     }
 
     #[test]
-    fn email_normalisation_is_stable(e in "[ a-zA-Z0-9.@İß<\"-]{1,20}") {
-        if let Ok(n) = nauth::ops::normalise_email(&e) {
-            prop_assert_eq!(nauth::ops::normalise_email(&n).unwrap(), n);
+    fn email_normalization_is_stable(e in "[ a-zA-Z0-9.@İß<\"-]{1,20}") {
+        if let Ok(n) = nauth::ops::normalize_email(&e) {
+            prop_assert_eq!(nauth::ops::normalize_email(&n).unwrap(), n);
         }
     }
 }

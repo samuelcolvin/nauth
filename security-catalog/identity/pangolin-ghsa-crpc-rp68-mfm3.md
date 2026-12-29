@@ -9,7 +9,7 @@ affected: "< 1.27.2"
 fixed: "1.27.2"
 class: auth bypass
 relevance: medium
-summary: "Private AI gateway skips per-resource authorisation and trusts a client-supplied identity"
+summary: "Private AI gateway skips per-resource authorization and trusts a client-supplied identity"
 ---
 
 # GHSA-crpc-rp68-mfm3: Private AI Gateway skips per-resource authorization and trusts client-supplied identity

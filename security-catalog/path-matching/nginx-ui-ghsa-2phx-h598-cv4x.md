@@ -9,13 +9,13 @@ affected: github.com/0xJacky/Nginx-UI >= 2.9.0, < 3.0.2
 fixed: ">= 3.0.2"
 class: non-canonical path forwarded to child node
 relevance: medium
-summary: "Nginx UI's cluster proxy authorised by the matched route but forwarded non-canonical paths that a child node could read as another route."
+summary: "Nginx UI's cluster proxy authorized by the matched route but forwarded non-canonical paths that a child node could read as another route."
 ---
 
 # GHSA-2phx-h598-cv4x: Non-canonical path forwarded to child node in Nginx UI (cluster proxy)
 
 ## What happened
-The cluster proxy authorises a forwarded request by the route it matched on the controller. It did not check that the child node would read the forwarded path as the same route. Behind a normalising reverse proxy, a legacy-authenticated child node resolves the dot segments to a different endpoint, bypassing controller-side checks.
+The cluster proxy authorizes a forwarded request by the route it matched on the controller. It did not check that the child node would read the forwarded path as the same route. Behind a normalizing reverse proxy, a legacy-authenticated child node resolves the dot segments to a different endpoint, bypassing controller-side checks.
 
 Path form: Dot segments and their percent-encoded forms in the remainder of wildcard routes such as /api/plugins/:id/http/*path are forwarded to the child node as they are.
 

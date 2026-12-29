@@ -1,4 +1,4 @@
-//! Checks on request paths: [`check`] refuses any path that is not already normalised, and [`is_reserved`]
+//! Checks on request paths: [`check`] refuses any path that is not already normalized, and [`is_reserved`]
 //! matches the fixed paths nauth answers itself.
 //!
 //! nauth never rewrites a path: a path is either already normal, and then exactly that string is matched and

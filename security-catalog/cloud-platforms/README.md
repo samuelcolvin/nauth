@@ -21,7 +21,7 @@ Coverage of Fastly is thin.
 
 ### Medium relevance (9)
 
-- **[google-devsite-oauth-secret-reuse-2026](google-devsite-oauth-secret-reuse.md)**: Google DevSite (developers.google.com and related documentation sites) (critical severity, 2026-10-12, Key reuse + signed-not-encrypted session + unsafe deserialisation).
+- **[google-devsite-oauth-secret-reuse-2026](google-devsite-oauth-secret-reuse.md)**: Google DevSite (developers.google.com and related documentation sites) (critical severity, 2026-10-12, Key reuse + signed-not-encrypted session + unsafe deserialization).
   An OAuth client secret leaked in a signed-but-readable Flask session cookie was also the session signing key, letting attackers forge sessions carrying pickle payloads for RCE
 - **[CVE-2026-24300](microsoft-azure-front-door-cve-2026-24300.md)**: Microsoft Azure Front Door (critical severity, 2026-02-05, improper access control).
   Another improper access control issue in Azure Front Door let an unauthenticated attacker elevate privileges.

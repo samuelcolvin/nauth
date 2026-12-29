@@ -9,13 +9,13 @@ affected: "< 2026.11.0"
 fixed: "2026.11.0"
 class: auth bypass
 relevance: high
-summary: "cloudflared path normalisation for ingress rules ignored semicolon matrix parameters, so /public/.;x/../admin matched a public rule instead of the Access-protected one."
+summary: "cloudflared path normalization for ingress rules ignored semicolon matrix parameters, so /public/.;x/../admin matched a public rule instead of the Access-protected one."
 ---
 
 # VULN-170057: Access ingress rules bypassed with matrix (semicolon) path parameters
 
 ## What happened
-cloudflared picks an ingress rule, and so whether Cloudflare Access applies, by matching the request path. Its normalisation did not understand semicolon-delimited matrix parameters, so a path like /public/.;x/../admin was cleaned to /public/admin and matched a non-Access /public rule while a backend that strips matrix parameters served /admin. The fix strips parameters from the escaped path before cleaning (so an encoded slash inside a parameter value cannot be turned into a separator) and adds tests for backslashes, trailing dots, repeated slashes and semicolons. Released in 2026.11.0.
+cloudflared picks an ingress rule, and so whether Cloudflare Access applies, by matching the request path. Its normalization did not understand semicolon-delimited matrix parameters, so a path like /public/.;x/../admin was cleaned to /public/admin and matched a non-Access /public rule while a backend that strips matrix parameters served /admin. The fix strips parameters from the escaped path before cleaning (so an encoded slash inside a parameter value cannot be turned into a separator) and adds tests for backslashes, trailing dots, repeated slashes and semicolons. Released in 2026.11.0.
 
 ## Relevance to nauth
 High: I checked src/path.rs check() and src/config.rs public_match(). nauth refuses literal and encoded dot segments, and a segment like ..; or .;x too, because after the dots a segment may go on only with a letter, a digit or one of `._-~`. So /public/..;/admin gets a 400 and never reaches a Java (Tomcat, Jetty, Spring) upstream that would resolve it to /admin. The cloudflared cases are in the tests of src/path.rs, and the same check runs before src/auth.rs link_matches() compares a temporary link.

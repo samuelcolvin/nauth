@@ -15,7 +15,7 @@ summary: "Coraza's t:normalizePathWin dropped a leading blank and slash, so rule
 # GHSA-r8gj-8pmq-7c8v: NormalizePathWin transformation error in OWASP Coraza WAF
 
 ## What happened
-The transformation is documented as normalizePath after backslashes become slashes. For a path that begins with a blank, the output loses the blank and the first slash. A rule that normalises with it and matches on a slash-delimited part does not match.
+The transformation is documented as normalizePath after backslashes become slashes. For a path that begins with a blank, the output loses the blank and the first slash. A rule that normalizes with it and matches on a slash-delimited part does not match.
 
 Path form: A value that starts with a blank before the first slash loses both the blank and the leading slash in t:normalizePathWin.
 

@@ -5,7 +5,7 @@ Keep it up to date when its guidance becomes stale.
 
 nauth is a reverse proxy that signs people in before they reach one web application.
 [`README.md`](README.md) is the user documentation: the configuration, the credentials, the HTTP endpoints and the CLI.
-Read it before changing behaviour, and update it in the same change.
+Read it before changing behavior, and update it in the same change.
 
 ## Security comes first
 
@@ -134,7 +134,7 @@ The file is optional: every setting has a default, and `--site-url` and `--store
 
 ## Tests
 
-Include a regression test with every behaviour change.
+Include a regression test with every behavior change.
 
 - A test that needs only public functions goes in `tests/`, in the file for its module, such as `tests/access.rs` or
   the `keys` module in `tests/auth.rs`.
@@ -158,7 +158,7 @@ Include a regression test with every behaviour change.
 
 [`cargo-mutants`](https://mutants.rs) changes the source one expression at a time and runs the tests against each
 change.
-A mutant that no test fails on is behaviour nothing checks.
+A mutant that no test fails on is behavior nothing checks.
 
 ```bash
 make mutants-diff                              # the lines of src this branch changes against origin/main
@@ -180,7 +180,7 @@ The `mutants` job in CI runs `make mutants-diff` on a pull request that changes 
 Each lists its own survivors in its summary.
 `check` needs it, so a survivor that no comment accounts for blocks the merge. Treat it as a missing test:
 
-1. If the survivor changes behaviour a caller could see, write a test that fails with the mutant, then rerun that
+1. If the survivor changes behavior a caller could see, write a test that fails with the mutant, then rerun that
    mutant with `-F` to confirm the test catches it.
 2. If it changes nothing a caller could see, say so in a `mutants-equivalent` comment on the line.
    Do not write a test that pins an internal detail to kill a mutant.

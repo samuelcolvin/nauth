@@ -15,7 +15,7 @@ summary: "authlib.jose: JWS JSON deserialization verifies an unbounded number of
 # GHSA-7j7q-pr24-2r3f: authlib.jose: JWS JSON deserialization verifies an unbounded number of `signatures`, each re-hashing the full payload (CPU DoS)
 
 ## What happened
-JWS JSON deserialisation verified any number of signatures, re-hashing the full payload each time, so one token could burn a lot of CPU.
+JWS JSON deserialization verified any number of signatures, re-hashing the full payload each time, so one token could burn a lot of CPU.
 
 ## Relevance to nauth
 nauth implements its own OAuth 2.1 server and OIDC client in Rust (src/oauth.rs, src/login.rs) rather than Authlib, so this is a same-bug-class check rather than an exposure.

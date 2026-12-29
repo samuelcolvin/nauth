@@ -15,7 +15,7 @@ summary: "Skipper's opaAuthorizeRequest gave OPA the raw request target, so one 
 # GHSA-q9xq-w3q4-p9jc: Raw request target passed to OPA policy in Skipper
 
 ## What happened
-The filter passes the unnormalised request target to the Rego policy. A policy that denies a path by comparing it does not match the variant with an added slash. The reporter demonstrated the decision changing from deny to allow with a single extra character.
+The filter passes the unnormalized request target to the Rego policy. A policy that denies a path by comparing it does not match the variant with an added slash. The reporter demonstrated the decision changing from deny to allow with a single extra character.
 
 Path form: One extra slash in the path: opaAuthorizeRequest gives the Rego policy the raw request target, so a deny rule on the path does not match.
 

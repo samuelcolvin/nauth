@@ -114,7 +114,7 @@ Docker MCP Gateway, ContextForge, MetaMCP, mcp-remote, Supergateway, LiteLLM, Ko
 - **[GHSA-6g5v-v6mm-qqfv](litellm-ghsa-6g5v-v6mm-qqfv.md)**: LiteLLM (critical severity, 2026-12-18, request validation bypass).
   A mixed-case form Content-Type let any virtual key bypass request body checks and read the proxy's credentials.
 - **[CVE-2026-145359](mcpjungle-cve-2026-145359.md)**: MCPJungle (critical severity, 2026-12-04, missing authentication on init).
-  Unauthenticated POST /init could initialise enterprise-mode servers, yielding the admin token or switching auth off.
+  Unauthenticated POST /init could initialize enterprise-mode servers, yielding the admin token or switching auth off.
 - **[CVE-2026-79537](metamcp-cve-2026-79537.md)**: MetaMCP (critical severity, 2026-09-29, session hijack (IDOR on mcp-session-id)).
   MetaMCP dispatched requests to any session named in mcp-session-id without checking owner, namespace or endpoint.
 - **[GHSA-cp2w-pc8v-r54p](obot-ghsa-cp2w-pc8v-r54p.md)**: Obot MCP Gateway (critical severity, 2026-11-20, authorization bypass (magic username)).
@@ -410,7 +410,7 @@ Docker MCP Gateway, ContextForge, MetaMCP, mcp-remote, Supergateway, LiteLLM, Ko
   An upstream-controlled SSE index caused unbounded slice allocation.
 - **[GHSA-39xr-fv37-m88f](fastmcp-ghsa-39xr-fv37-m88f.md)**: FastMCP (medium severity, 2026-12-15, parameter injection).
   OpenAPI object parameters let an MCP client override query parameters and cookies the operator pinned on the HTTP client, such as a tenant id.
-- **[GHSA-53cj-f5h2-r9x2](fastmcp-ghsa-53cj-f5h2-r9x2.md)**: FastMCP (medium severity, 2026-12-04, authorization bypass (URI canonicalisation)).
+- **[GHSA-53cj-f5h2-r9x2](fastmcp-ghsa-53cj-f5h2-r9x2.md)**: FastMCP (medium severity, 2026-12-04, authorization bypass (URI canonicalization)).
   A percent-encoded or fragment-suffixed URI could read a resource that the gateway's authorization denied.
 - **[GHSA-63pr-7fpf-v477](fastmcp-ghsa-63pr-7fpf-v477.md)**: FastMCP (medium severity, 2026-10-16, missing authentication).
   Component manager enable and disable routes skipped the auth provider when required\_scopes was unset.

@@ -116,17 +116,17 @@ confirmation.
 A user who has never signed in, or who last signed in before nauth kept provider tokens, is never asked about.
 A person who has signed in with both providers is kept by either one.
 What Google and GitHub do with a suspended account's tokens is not in their documentation: nauth treats a refused
-token as a refusal of the person, and an account whose tokens a provider still honours is not noticed.
+token as a refusal of the person, and an account whose tokens a provider still honors is not noticed.
 
-**Potential impact: a person whose account is disabled, or who leaves the organisation or the Workspace domain, acts
+**Potential impact: a person whose account is disabled, or who leaves the organization or the Workspace domain, acts
 as the user for up to `lifetimes.recheck`, or `lifetimes.recheck_limit` while the provider is unreachable, and
 without limit if nauth holds no provider tokens for them.**
 
 ## A provider's refusal can be wrong
 
 nauth deletes everything a person holds when no provider confirms them.
-GitHub does not list an organisation for a token that lacks a current SAML single sign-on authorisation for it, or
-when the organisation restricts OAuth apps and has not approved nauth's.
+GitHub does not list an organization for a token that lacks a current SAML single sign-on authorization for it, or
+when the organization restricts OAuth apps and has not approved nauth's.
 A person who withdraws nauth's access at Google or GitHub, or whose primary GitHub address changes, is refused in
 the same way.
 GitHub accepts a refresh token once.
@@ -142,7 +142,7 @@ create the tokens again.**
 Each user's record holds the provider's tokens from their sign-in, encrypted with AES-256-GCM-SIV under a key derived
 from `NAUTH_SECRET`.
 Google's refresh token gets ID tokens for nauth's client and nothing else.
-GitHub's access token reads the person's profile and email addresses, and their organisation memberships with
+GitHub's access token reads the person's profile and email addresses, and their organization memberships with
 `read_orgs = "all"`.
 
 **Potential impact: someone with the store's contents and `NAUTH_SECRET`, who can already forge any credential for
@@ -215,7 +215,7 @@ asks for the same URL.**
 
 nauth refuses a path with a dot segment or an encoded separator, encoded once or twice, and a path that is not UTF-8
 once decoded.
-It does not model an upstream that decodes three times, that normalises Unicode before routing (a fullwidth `．` or
+It does not model an upstream that decodes three times, that normalizes Unicode before routing (a fullwidth `．` or
 `／`), or that trims trailing dots and spaces from a segment as Windows does.
 With such an upstream, a path under an `open:` prefix or a link's prefix could be routed outside it.
 
@@ -229,7 +229,7 @@ With `auth:/account/*` followed by `open:/*`, these are open:
   (`/_next/data/<build>/account.json`), or a route that the application takes from the query or from a request
   header
 - a path that is percent-encoded three times (`/%252561ccount`)
-- letters that only Unicode normalisation makes equal: a fullwidth `ａ`, or a letter and a combining accent
+- letters that only Unicode normalization makes equal: a fullwidth `ａ`, or a letter and a combining accent
 - white space other than a space at the end of a segment, such as a no-break space (`/account%C2%A0/x`), and a space
   at the start of one (`/%20account/x`)
 - the other names Windows has for a file: an 8.3 short name and a data stream (`/account::$DATA`)

@@ -13,7 +13,7 @@ files or logs; no timeout on the challenge responder or the TLS handshake (Traef
 RUSTSEC-2024-0341); a retry loop with no backoff (mod_md CVE-2025-55753, Let's Encrypt's "zombie clients"); trusting
 what the authority sends (RFC 8555 section 11.4); and a redirect built from the `Host` header.
 Checking the `tls-acme` branch against them led to these changes there: the certificate an authority sends is
-checked before it is stored, responses from the authority are limited to 1 MiB, the renewal question honours
+checked before it is stored, responses from the authority are limited to 1 MiB, the renewal question honors
 `Retry-After`, the challenge answer has `nosniff`, and the account URL is recorded for a CAA `accounturi` record.
 A refused write of a new certificate is now tried again, and a test checks the log for the TLS keys.
 Open after the check: no jitter in the backoff, no account key rollover, and the items under HTTPS in
@@ -135,9 +135,9 @@ written after checking that branch for the class.
   RFC 8555 sections 10.2 and 11.2 name DNS as the common point of failure: forged A/AAAA records send the HTTP-01 request to the attacker's server.
 - **[acme-rfc8555-http-01-shared-webroot-and-redirects](acme-protocol-acme-rfc8555-http-01-shared-webroot-and-redirects.md)**: ACME protocol (RFC 8555) (unknown severity, 2019-03, HTTP-01 answered by an unintended party).
   RFC 8555 section 10.2 warns that anyone who can write under .well-known, the hosting provider, or the target of a catch-all redirect can complete HTTP-01 for the hostname.
-- **[acme-caa-accounturi-validationmethods-rfc8657](acme-protocol-acme-caa-accounturi-validationmethods-rfc8657.md)**: ACME protocol (RFC 8657) (unknown severity, 2019-11, issuance restriction, defence in depth).
+- **[acme-caa-accounturi-validationmethods-rfc8657](acme-protocol-acme-caa-accounturi-validationmethods-rfc8657.md)**: ACME protocol (RFC 8657) (unknown severity, 2019-11, issuance restriction, defense in depth).
   RFC 8657 adds accounturi and validationmethods parameters to CAA so that only one ACME account, using only listed challenge types, can obtain certificates from a CA that supports them.
-- **[acme-ari-rfc9773](acme-protocol-acme-ari-rfc9773.md)**: ACME protocol (RFC 9773) (unknown severity, 2023-03-23, renewal signalling for mass revocation).
+- **[acme-ari-rfc9773](acme-protocol-acme-ari-rfc9773.md)**: ACME protocol (RFC 9773) (unknown severity, 2023-03-23, renewal signaling for mass revocation).
   ACME Renewal Information lets the CA tell each client when to renew a certificate, so certificates can be replaced before a revocation takes effect.
 - **[acme-tiny-issue-262](acme-tiny-issue-262.md)**: acme-tiny (unknown severity, 2021-07-04, path traversal via challenge token (disputed)).
   A reporter suggested the challenge token could reach os.path.join, open and os.remove unsanitized.
@@ -191,7 +191,7 @@ written after checking that branch for the class.
   dns-persist-01 replaces a per-order DNS challenge with a standing TXT record that names the CA and an ACME account URI, which makes the account key the central thing to protect.
 - **[letsencrypt-google-tg-2017](let-s-encrypt-letsencrypt-google-tg-2017.md)**: Let's Encrypt / Boulder (unknown severity, 2017-11-02, registry compromise, DNS control equals domain control).
   An attacker who compromised the .tg registry changed NS records and obtained a Let's Encrypt certificate for google.tg that was used in the wild.
-- **[letsencrypt-http-01-validation-rules](let-s-encrypt-letsencrypt-http-01-validation-rules.md)**: Let's Encrypt / Boulder (unknown severity, unknown, validation behaviour, redirects).
+- **[letsencrypt-http-01-validation-rules](let-s-encrypt-letsencrypt-http-01-validation-rules.md)**: Let's Encrypt / Boulder (unknown severity, unknown, validation behavior, redirects).
   Let's Encrypt starts HTTP-01 on port 80, follows up to 10 redirects, accepts only http: and https: targets on ports 80 and 443, and does not validate the certificate of an HTTPS redirect target.
 - **[letsencrypt-key-reuse-revocation-dos-2021](let-s-encrypt-letsencrypt-key-reuse-revocation-dos-2021.md)**: Let's Encrypt / Boulder (unknown severity, 2021-11-23, revocation abuse, key reuse).
   An account that proved control only of a certificate's hostnames could revoke it as keyCompromise, and Boulder then revoked every certificate using the same key.

@@ -16,7 +16,7 @@ summary: "supertokens-python: validate_access_token_structure never checked the 
 
 ## What happened
 
-In supertokens-python, the structural check that v4 and v5 access tokens carry a string tenant id (tId) was placed inside a branch reached only for v3 tokens, so it never ran. Tokens without a string tId passed and produced sessions with a missing or non-string tenant id. Since tokens must still be signed by the core, which always sets tId, the advisory treats this as defence in depth.
+In supertokens-python, the structural check that v4 and v5 access tokens carry a string tenant id (tId) was placed inside a branch reached only for v3 tokens, so it never ran. Tokens without a string tId passed and produced sessions with a missing or non-string tenant id. Since tokens must still be signed by the core, which always sets tId, the advisory treats this as defense in depth.
 
 ## Relevance to nauth
 

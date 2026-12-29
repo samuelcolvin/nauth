@@ -15,7 +15,7 @@ summary: "FrankenPHP split the raw path at the first .php while Caddy matchers r
 # GHSA-2x4j-r638-wxff: Dot segments after script name in FrankenPHP
 
 ## What happened
-Caddy's matchers resolve . and .. segments before matching. FrankenPHP split the unresolved request path at the first .php segment. A request that normalises to an unprotected path still runs the protected script, with the method, query string and body chosen by the client.
+Caddy's matchers resolve . and .. segments before matching. FrankenPHP split the unresolved request path at the first .php segment. A request that normalizes to an unprotected path still runs the protected script, with the method, query string and body chosen by the client.
 
 Path form: /admin/tool.php/../../missing.php is /missing.php for a Caddy path /admin/ rule, but FrankenPHP splits the raw path at the first .php segment and runs admin/tool.php.
 

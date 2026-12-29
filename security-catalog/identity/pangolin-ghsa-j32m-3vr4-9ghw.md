@@ -20,7 +20,7 @@ Three Pangolin endpoints lacked checks their siblings had: one read domains by i
 
 ## Relevance to nauth
 
-nauth has no organisations; admin operations in src/admin.rs are gated by a single admin role. Not applicable.
+nauth has no organizations; admin operations in src/admin.rs are gated by a single admin role. Not applicable.
 
 ## References
 

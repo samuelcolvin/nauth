@@ -59,13 +59,13 @@ secret_access_key = "replace-with-the-secret-access-key"
 
 [signup]
 # who gets a user at first sign-in: "invite" (nobody), "organizations" (the Google Workspace domains and GitHub
-# organisations below) or "open" (anyone); default value `invite`
+# organizations below) or "open" (anyone); default value `invite`
 mode = "organizations"
 # only with mode = "organizations": the Google Workspace domains that may join; default value `[]`
 domains = ["example.com"]
-# only with mode = "organizations": the GitHub organisations whose members may join; default value `[]`
+# only with mode = "organizations": the GitHub organizations whose members may join; default value `[]`
 github_orgs = ["example"]
-# name those GitHub organisations on the page that refuses a person who is in none of them; default value `false`
+# name those GitHub organizations on the page that refuses a person who is in none of them; default value `false`
 show_organizations = true
 
 # leave the table out to turn Google sign-in off
@@ -82,7 +82,7 @@ client_secret = "replace-with-the-google-client-secret"
 [login.github]
 # the OAuth client's ID, which this table needs; unset by default
 client_id = "Iv1.0123456789abcdef"
-# which of the person's organisations to read at every sign-in: "all" (with the read:org scope),
+# which of the person's organizations to read at every sign-in: "all" (with the read:org scope),
 # "public" (those shown on their profile, with no further scope) or "off"; default value `off`
 read_orgs = "all"
 # the OAuth client's secret, which this table needs; unset by default

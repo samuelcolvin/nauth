@@ -7,7 +7,7 @@ severity: high
 cvss: 7.8 CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:H/SI:H/SA:N
 affected: github.com/dadrus/heimdall <= 0.17.18
 fixed: "0.17.19"
-class: percent-encoded unreserved characters not canonicalised
+class: percent-encoded unreserved characters not canonicalized
 relevance: high
 summary: "heimdall matched routes on paths with percent-encoded unreserved characters as sent, so /%61dmin-style paths hit a broader rule."
 ---

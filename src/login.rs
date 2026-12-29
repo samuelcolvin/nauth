@@ -82,7 +82,7 @@ pub struct Verified {
     pub given_name: Option<String>,
     pub family_name: Option<String>,
     pub picture: Option<String>,
-    /// the GitHub organisations the person is an active member of, lowercased and sorted; `None` when the
+    /// the GitHub organizations the person is an active member of, lowercased and sorted; `None` when the
     /// sign-in did not read them
     pub github_orgs: Option<Vec<String>>,
 }
@@ -167,7 +167,7 @@ pub enum Refused {
 /// sign-in created at every sign-in and every later check.
 ///
 /// # Arguments
-/// * `email` - the person's address, normalised
+/// * `email` - the person's address, normalized
 pub fn passes(config: &Config, method: Method, email: &str, v: &Verified) -> bool {
     let domain_ok = method == Method::Google
         && v.hd.as_deref().is_some_and(|hd| {
@@ -207,7 +207,7 @@ fn new_session(ops: &Ops, config: &Config, user_id: &str) -> Result<(Key, Held),
 ///
 /// Refuses an email the provider has not verified, an inactive user, and a new person that `signup.mode` does not
 /// admit: `invite` admits none, `organizations` a Google Workspace account in `signup.domains` or a GitHub member of
-/// an organisation in `signup.github_orgs`, and `open` anyone. An existing user goes through `readmit`.
+/// an organization in `signup.github_orgs`, and `open` anyone. An existing user goes through `readmit`.
 pub async fn admit(
     ops: &Ops,
     config: &Config,
@@ -218,7 +218,7 @@ pub async fn admit(
     if !v.email_verified {
         return Err(Refused::Unverified(method.name()));
     }
-    let email = crate::ops::normalise_email(&v.email)?;
+    let email = crate::ops::normalize_email(&v.email)?;
     let passes = passes(config, method, &email, v);
     if let Some(read) = ops.user_by_email_versioned(&email).await? {
         return readmit(ops, config, method, v, passes, tokens, read).await;
@@ -262,9 +262,9 @@ pub async fn admit(
 
 /// [`admit`] for a user who has a record, `read` from the store or the cache.
 ///
-/// A user that an earlier sign-in created must pass the rule again (`passes`), so that leaving the organisation or
+/// A user that an earlier sign-in created must pass the rule again (`passes`), so that leaving the organization or
 /// the domain ends their access; one an admin added is not asked. A missing name and picture are filled in from the
-/// provider, and the GitHub organisations are replaced by the ones this sign-in read, also when it is then refused.
+/// provider, and the GitHub organizations are replaced by the ones this sign-in read, also when it is then refused.
 async fn readmit(
     ops: &Ops,
     config: &Config,
@@ -571,7 +571,7 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>, consent: bool) -> R
             &[
                 ("client_id", &p.client_id),
                 ("redirect_uri", &redirect_uri),
-                // read:org is what lets `github` list every organisation; the public ones need no scope
+                // read:org is what lets `github` list every organization; the public ones need no scope
                 (
                     "scope",
                     if p.read_orgs == ReadOrgs::All { "read:user user:email read:org" } else { "read:user user:email" },
@@ -634,7 +634,7 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
     }
     if let Some(e) = q.error {
         tracing::info!(provider = method.slug(), error = %e, "the provider refused the sign-in");
-        return login_page(s, &st.next, Some("Sign-in was cancelled."), false, StatusCode::OK);
+        return login_page(s, &st.next, Some("Sign-in was canceled."), false, StatusCode::OK);
     }
     let Some(code) = q.code else { return bad("The provider sent no code.") };
     let redirect_uri = callback_url(&s.config, method);
@@ -854,7 +854,7 @@ struct GithubMembership {
     organization: GithubOrg,
 }
 
-/// An organisation: an item of `/users/{login}/orgs`, and part of a [`GithubMembership`].
+/// An organization: an item of `/users/{login}/orgs`, and part of a [`GithubMembership`].
 #[derive(Deserialize)]
 struct GithubOrg {
     login: String,
@@ -881,10 +881,10 @@ fn github_says_nothing(status: StatusCode, headers: &HeaderMap) -> bool {
 }
 
 /// Reads what GitHub says about the account that `token` is for: the primary email from `/user/emails`, and with
-/// `profile` the name and avatar from `/user`. With `login.github.read_orgs`, also the person's organisations: `all`
+/// `profile` the name and avatar from `/user`. With `login.github.read_orgs`, also the person's organizations: `all`
 /// reads the active memberships from `/user/memberships/orgs`, and `public` the public ones from
 /// `/users/{login}/orgs`, which needs `/user` for the login. Requests that do not need each other's answer are sent
-/// together. A failure to read the email or the organisations is an error.
+/// together. A failure to read the email or the organizations is an error.
 async fn github_verified(login: &Login, p: &Provider, token: &str, profile: bool) -> Result<Verified, Failure> {
     let api = p.api_url.trim_end_matches('/');
     let get = async |path: &str| {
@@ -933,7 +933,7 @@ async fn github_verified(login: &Login, p: &Provider, token: &str, profile: bool
                 break;
             }
             if page == ORGS_PAGES {
-                return Err(Failure::Refused("more organisations than nauth reads".into()));
+                return Err(Failure::Refused("more organizations than nauth reads".into()));
             }
         }
         orgs.sort();
@@ -977,7 +977,7 @@ async fn github_verified(login: &Login, p: &Provider, token: &str, profile: bool
 }
 
 /// The page for a person refused because GitHub listed none of `signup.github_orgs` for them. It names those
-/// organisations only with `signup.show_organizations`, and links to where the person can change what GitHub lists:
+/// organizations only with `signup.show_organizations`, and links to where the person can change what GitHub lists:
 /// the application's page in their GitHub settings, since GitHub offers "Grant" only at the first sign-in.
 fn not_a_member(s: &Shared, p: &Provider) -> Response<Body> {
     let which = if s.config.signup_show_organizations {
@@ -987,19 +987,19 @@ fn not_a_member(s: &Shared, p: &Provider) -> Response<Body> {
     };
     let (advice, text, url) = if p.read_orgs == ReadOrgs::Public {
         (
-            "make your membership public on the required organisation's People page, then try again.",
-            "Your organisations on GitHub",
+            "make your membership public on the required organization's People page, then try again.",
+            "Your organizations on GitHub",
             "https://github.com/settings/organizations".to_string(),
         )
     } else {
         (
-            "try again and click Grant next to the required organisation.",
+            "try again and click Grant next to the required organization.",
             "Grant access on GitHub",
             format!("https://github.com/settings/connections/applications/{}", p.client_id),
         )
     };
     let message = format!(
-        "GitHub didn't show that you belong to an organisation that can sign in here{which}. \
+        "GitHub didn't show that you belong to an organization that can sign in here{which}. \
          If you're a member, {advice}"
     );
     // nothing here needs escaping: the names are letters, digits and hyphens, which the configuration checks
@@ -1104,7 +1104,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_a_choice_of_organisations() {
+    fn names_a_choice_of_organizations() {
         let html = |names: &[&str]| any_of(&names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>());
         assert_eq!(html(&["a"]), "<code>a</code>");
         assert_eq!(html(&["a", "b"]), "<code>a</code> or <code>b</code>");

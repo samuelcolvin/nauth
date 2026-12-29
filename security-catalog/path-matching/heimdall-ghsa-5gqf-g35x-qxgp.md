@@ -15,7 +15,7 @@ summary: "heimdall parsed an X-Forwarded-Uri starting with // as host plus path,
 # GHSA-5gqf-g35x-qxgp: Leading double slash read as authority in heimdall
 
 ## What happened
-In decision mode heimdall parses X-Forwarded-Uri with Go's url.Parse. A URI that starts with // is read as a network-path reference. The first path segment becomes the host, so rules are matched against a different path. Only integrations where a trusted proxy forwards an unnormalised URI in this header are affected.
+In decision mode heimdall parses X-Forwarded-Uri with Go's url.Parse. A URI that starts with // is read as a network-path reference. The first path segment becomes the host, so rules are matched against a different path. Only integrations where a trusted proxy forwards an unnormalized URI in this header are affected.
 
 Path form: X-Forwarded-Uri: //admin/settings is parsed with url.Parse as a network-path reference, so admin becomes the host and the path loses its first segment.
 

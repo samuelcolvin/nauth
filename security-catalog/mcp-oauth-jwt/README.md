@@ -121,7 +121,7 @@ The official MCP SDKs, FastMCP, oauthlib, Authlib, PyJWT, joserfc, fast-jwt, go-
   fast-jwt clockTolerance: Infinity silently bypasses both exp and nbf validation (and persists in the verifier cache)
 - **[CVE-2026-35040, GHSA-3j8v-cgw4-2g6q](fast-jwt-cve-2026-35040.md)**: fast-jwt (medium severity, 2026-04-09, JWT claim validation bypass).
   fast-jwt: Stateful RegExp (/g or /y) causes non-deterministic allowed-claim validation (logical DoS)
-- **[GHSA-5jqq-p5jq-4ph6](fastmcp-ghsa-5jqq-p5jq-4ph6.md)**: FastMCP (medium severity, 2026-12-15, path normalisation / encoded path confusion).
+- **[GHSA-5jqq-p5jq-4ph6](fastmcp-ghsa-5jqq-p5jq-4ph6.md)**: FastMCP (medium severity, 2026-12-15, path normalization / encoded path confusion).
   fastmcp-ts: OpenAPI path parameters can reach endpoints the spec does not declare
 - **[GHSA-69q6-8rx2-mw2c](fastmcp-ghsa-69q6-8rx2-mw2c.md)**: FastMCP (medium severity, 2026-12-12, resource exhaustion / DoS).
   Webhook verification and delivery read a receiver's whole response into memory

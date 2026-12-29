@@ -825,7 +825,7 @@ Most of these matter to nauth as faults of the application behind it.
   Next.js has a Denial of Service with Server Components
 - **[CVE-2025-55130](nodejs-cve-2025-55130.md)**: Node.js (high severity, 2026-01-13, permission model bypass).
   Bypass File System Permissions using crafted symlinks
-- **[CVE-2025-55131](nodejs-cve-2025-55131.md)**: Node.js (high severity, 2026-01-13, information disclosure (uninitialised memory)).
+- **[CVE-2025-55131](nodejs-cve-2025-55131.md)**: Node.js (high severity, 2026-01-13, information disclosure (uninitialized memory)).
   Timeout-based race conditions make Uint8Array/Buffer.alloc non-zerofilled
 - **[CVE-2026-105482](nodejs-cve-2026-105482.md)**: Node.js (high severity, 2026-10-21, DoS).
   dns.resolve truncates names containing NUL char

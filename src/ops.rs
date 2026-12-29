@@ -177,7 +177,7 @@ impl CredInfo {
 
 /// Trims and ASCII-lowercases an email address and checks its form: at most 254 characters, one `@`, a non-empty
 /// local part, a domain with a dot, and no whitespace, control character, `<`, `>` or `"`.
-pub fn normalise_email(email: &str) -> Result<String, OpError> {
+pub fn normalize_email(email: &str) -> Result<String, OpError> {
     // ASCII only: Unicode lowercasing maps distinct addresses together (the Kelvin sign K to k, for one)
     let e = email.trim().to_ascii_lowercase();
     let valid = e.len() <= 254
@@ -220,7 +220,7 @@ impl Ops {
 
     /// [`Ops::user_by_email`], with the version of the record, for [`Ops::update_user_from`].
     pub async fn user_by_email_versioned(&self, email: &str) -> Result<Option<(User, Version)>, OpError> {
-        let Ok(email) = normalise_email(email) else { return Ok(None) };
+        let Ok(email) = normalize_email(email) else { return Ok(None) };
         let Some(ix) = self.store.get::<EmailIndex>(&EmailIndex::path(&crate::crypto::email_index(&email))).await?
         else {
             return Ok(None);
@@ -253,7 +253,7 @@ impl Ops {
     where
         F: FnOnce(&mut User) -> Result<(), OpError>,
     {
-        let email = normalise_email(&new.email)?;
+        let email = normalize_email(&new.email)?;
         let ix_path = EmailIndex::path(&crate::crypto::email_index(&email));
         let t = now();
         let id = uuid::Uuid::now_v7().to_string();
@@ -436,7 +436,7 @@ impl Ops {
         let before = user.clone();
         change(&mut user)?;
         user.id = before.id.clone();
-        user.email = normalise_email(&user.email)?;
+        user.email = normalize_email(&user.email)?;
         user.updated = now();
         let ended = before.active && !user.active;
         if ended {
@@ -1018,7 +1018,7 @@ mod tests {
     #[test]
     fn email_characters() {
         for bad in ["a<b@c.com", "a>b@c.com", "a\"b@c.com", "a\u{1}b@c.com", "a b@c.com"] {
-            assert!(normalise_email(bad).is_err(), "{bad:?}");
+            assert!(normalize_email(bad).is_err(), "{bad:?}");
         }
     }
 }

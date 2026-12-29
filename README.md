@@ -70,7 +70,7 @@ A part that fails does not stop the ones after it, except that nothing is tried 
   code that it never issued: a provider that accepts the client answers that the code is wrong.
   A provider that gives no answer, or another one, is a failure too.
   The callback URL is printed and not tested, and neither is anything that a provider decides at a sign-in, such as
-  the consent screen or an organisation's approval of the app;
+  the consent screen or an organization's approval of the app;
 - `pages.favicon`, when it is a URL, by fetching it;
 - the upstream, given the same way as to `serve`: a URL must answer a request, with any status, and a command's
   program must exist and be executable. No upstream at all is a warning.
@@ -100,7 +100,7 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
   For a client-credentials token `sub` is the client id and there are no person claims.
 - `nauth_via` is `session`, `token`, `oauth` or `link`. `nauth_link` holds a temporary link's JSON.
 - `github_orgs` is there only with `read_orgs` set to `"all"` or `"public"` in `[login.github]`, for a user who has
-  signed in with GitHub since: the names, in lower case, of the organisations nauth read at their last GitHub
+  signed in with GitHub since: the names, in lower case, of the organizations nauth read at their last GitHub
   sign-in.
 - The JWT lasts 60 seconds. On an open path (`site.access`) with no credential the header is absent.
 
@@ -214,7 +214,7 @@ user's email, a token's owner or a client's scopes.
 Give write access to the store only to what you would let administer nauth.
 The id ends in a tag, an HMAC of the kind, the user or grant, and the id's random part, also keyed from
 `NAUTH_SECRET`.
-The tag of a refresh token covers its secret too, so a used one is recognised though its hash is no longer stored.
+The tag of a refresh token covers its secret too, so a used one is recognized though its hash is no longer stored.
 nauth checks the tag before reading the store, so an id it did not issue costs no store request.
 OAuth client ids carry the same tag.
 Each place accepts only its own kinds: a link does not work as a bearer token, and a token does not work in a URL.
@@ -264,14 +264,14 @@ nauth rechecks the credential once a minute on connections that stay open, and c
 `[signup] mode` sets who may sign in:
 
 - `invite`: only users that already exist (`nauth users add`).
-- `organizations`: as `invite`, and a person from one of your organisations gets a user at their first sign-in.
+- `organizations`: as `invite`, and a person from one of your organizations gets a user at their first sign-in.
   That is a Google sign-in whose Workspace domain (`hd`) is in `signup.domains`, or a GitHub sign-in by a member of
-  an organisation in `signup.github_orgs`.
+  an organization in `signup.github_orgs`.
   At least one of the two lists must be set.
 - `open`: any verified email creates a user.
 
 A user that a sign-in created must pass the rule again at every sign-in, with the `signup` settings then in force.
-So a person who leaves the organisation or the Workspace domain is refused the next time they sign in, as is every
+So a person who leaves the organization or the Workspace domain is refused the next time they sign in, as is every
 such user once `mode` is `invite`.
 A user added with `nauth users add` or the admin API is never asked.
 Users made before nauth recorded how a user was created count as added by an admin.
@@ -286,8 +286,8 @@ keys makes nauth ask the provider again.
 That covers the session cookie, static tokens, OAuth access and refresh tokens, and links.
 
 - Google: nauth uses the refresh token and reads the ID token that comes back.
-- GitHub: nauth reads the account's primary email and organisations again, as at sign-in, and the identity JWT then
-  lists the organisations it read.
+- GitHub: nauth reads the account's primary email and organizations again, as at sign-in, and the identity JWT then
+  lists the organizations it read.
   GitHub accepts a refresh token once, so an instance first marks the user's record with a conditional write, and
   the others leave the token alone for five minutes.
 
@@ -328,30 +328,30 @@ With `select_account = false` in `[login.google]`, Google asks nothing of a pers
 the browser and has signed in to the site before.
 The chooser is how a person who was refused picks another account, and how sign-out on a shared computer stops the
 next click from signing the same person in.
-`read_orgs` in `[login.github]` says which of the person's organisations nauth reads at every GitHub sign-in:
+`read_orgs` in `[login.github]` says which of the person's organizations nauth reads at every GitHub sign-in:
 
 - `"off"`, the default: none.
-- `"all"`: every organisation the person is an active member of.
-  nauth asks for the `read:org` scope, and GitHub's consent page then says the application can read organisation and
+- `"all"`: every organization the person is an active member of.
+  nauth asks for the `read:org` scope, and GitHub's consent page then says the application can read organization and
   team membership and private project boards. GitHub has no narrower scope.
-- `"public"`: only the organisations where the person has made their membership public.
+- `"public"`: only the organizations where the person has made their membership public.
   nauth asks for no further scope.
-  A membership is private until the member changes it on the organisation's People page, so each member has to do
+  A membership is private until the member changes it on the organization's People page, so each member has to do
   that before `signup.github_orgs` admits them.
 
 nauth keeps the names in lower case on the user, and the identity JWT lists them as `github_orgs`.
 `signup.github_orgs` needs `"all"` or `"public"`.
 The list is as old as nauth's last answer from GitHub about the person, which is at most `lifetimes.recheck` while
 they use the site (see "Asking the provider again").
-A sign-in fails when GitHub does not return the organisations, or returns 1000 or more.
-With `"all"`, GitHub lists an organisation that restricts OAuth apps only once an owner has approved the app, so
+A sign-in fails when GitHub does not return the organizations, or returns 1000 or more.
+With `"all"`, GitHub lists an organization that restricts OAuth apps only once an owner has approved the app, so
 its members are refused until then.
 
 A person whom GitHub shows in none of `signup.github_orgs` gets a page that says so, with a link to change it.
 With `"all"` the link opens the application's page in their GitHub settings, where they can click "Grant" next to the
-organisation: GitHub offers that during sign-in only until the person has authorised the application.
-With `"public"` it opens the list of their organisations.
-The page does not name the organisations that may sign in unless `show_organizations = true` in `[signup]`, which shows
+organization: GitHub offers that during sign-in only until the person has authorized the application.
+With `"public"` it opens the list of their organizations.
+The page does not name the organizations that may sign in unless `show_organizations = true` in `[signup]`, which shows
 them to anyone with a GitHub account.
 
 Sessions last 30 days by default and end at `POST /auth/logout`, sent from one of the site's own pages.
@@ -367,18 +367,18 @@ For Google:
 
 1. Open <https://console.cloud.google.com/auth/clients> in the project that will own the client, and configure the
    consent screen if the console asks.
-   The "Internal" audience admits only accounts of your Workspace organisation.
+   The "Internal" audience admits only accounts of your Workspace organization.
 2. Create a client of type "Web application".
-3. Add the authorised redirect URI `https://<site>/auth/login/google/callback`.
+3. Add the authorized redirect URI `https://<site>/auth/login/google/callback`.
 4. Copy the client ID and the client secret.
 
 nauth requests the scopes `openid email profile`, which need no verification by Google.
 
 For GitHub:
 
-1. Open <https://github.com/settings/developers>, or "Developer settings" then "OAuth Apps" in an organisation's
+1. Open <https://github.com/settings/developers>, or "Developer settings" then "OAuth Apps" in an organization's
    settings, and choose "New OAuth App".
-2. Set the homepage URL to the site and the authorisation callback URL to
+2. Set the homepage URL to the site and the authorization callback URL to
    `https://<site>/auth/login/github/callback`.
 3. Register the app, then choose "Generate a new client secret". GitHub shows the secret once.
 
@@ -495,7 +495,7 @@ url = "s3://my-bucket/nauth"           # gs://..., az://..., file:///var/lib/nau
 
 [signup]
 mode = "organizations"
-domains = ["example.com"]         # Google Workspace domains; github_orgs lists GitHub organisations
+domains = ["example.com"]         # Google Workspace domains; github_orgs lists GitHub organizations
 
 [login.google]
 client_id = "..."
@@ -519,7 +519,7 @@ name = "Example"                        # the site's name on nauth's pages; the 
 # heading = "Sign in to Example"        # the first line of the sign-in page; by default "Sign in to" and the name,
                                         # or "Sign in" when no name is set
 # subheading = "Use your work account." # the line under the heading; without one, there is none
-accent = "#4f46e5"                      # the focus ring and notices; the pages are otherwise grey
+accent = "#4f46e5"                      # the focus ring and notices; the pages are otherwise gray
 theme = "auto"                          # "light", "dark", or "auto" to follow the browser's setting
 # logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, no logo is shown
 # favicon = "https://example.com/favicon.png" # a URL nauth fetches once at start, or an open path; see below
@@ -733,12 +733,12 @@ span attributes `http.request.body.text` and `http.response.body.text`.
 The default is `false`.
 Bodies sent to and from the application are never recorded.
 
-**Recorded bodies contain personal data: the names, email addresses and GitHub organisations of the people who sign
+**Recorded bodies contain personal data: the names, email addresses and GitHub organizations of the people who sign
 in, and nauth's own records of them. Enable this only if everyone with access to the traces may read that data.**
 
 - In JSON and form bodies, nauth replaces the value of a field with `***` when its name matches a list of secret names,
   including `client_secret`, `access_token`, `refresh_token` and `code`.
-  JSON is parsed and serialised again to do this, so whitespace and field order can differ from the original.
+  JSON is parsed and serialized again to do this, so whitespace and field order can differ from the original.
 - A body is not recorded when it is neither a JSON object or array nor a form, is compressed, is longer than 256 KiB, or
   was not read to the end, because nauth cannot mask it.
 - `http.request.body.note` and `http.response.body.note` give the reason when a body is not recorded.
@@ -834,6 +834,6 @@ cookies set by the upstream, no link response a shared cache would keep, no 500,
 `fuzz/corpus/nauth` for the next run.
 `tests/properties.rs` checks the same rules with proptest on every test run.
 
-## Licence
+## License
 
 MIT

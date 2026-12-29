@@ -43,7 +43,7 @@ pub struct Outgoing<'a> {
     pub peer: SocketAddr,
     pub proto: &'a str,
     pub host: &'a str,
-    /// the path and query to send: normalised, `auth` removed
+    /// the path and query to send: normalized, `auth` removed
     pub path_and_query: &'a str,
     pub jwt: Option<String>,
     pub traceparent: Option<String>,
@@ -206,16 +206,16 @@ fn splice(
 /// any cache in between see a response that was cut short, not a complete one.
 struct Rechecked {
     inner: Body,
-    cancelled: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+    canceled: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
     _guard: tokio_util::sync::DropGuard,
 }
 
 impl Rechecked {
     /// Wraps `inner` and starts a task that calls `recheck` every [`RECHECK_EVERY`]. Dropping the body stops the task.
     fn new(inner: Body, recheck: Recheck) -> Self {
-        let cancelled = CancellationToken::new();
+        let canceled = CancellationToken::new();
         let done = CancellationToken::new();
-        let c = cancelled.clone();
+        let c = canceled.clone();
         let d = done.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + RECHECK_EVERY, RECHECK_EVERY);
@@ -232,7 +232,7 @@ impl Rechecked {
                 }
             }
         });
-        Self { inner, cancelled: Box::pin(cancelled.cancelled_owned()), _guard: done.drop_guard() }
+        Self { inner, canceled: Box::pin(canceled.cancelled_owned()), _guard: done.drop_guard() }
     }
 }
 
@@ -242,7 +242,7 @@ impl http_body::Body for Rechecked {
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         // polled first, so a cancellation wakes this body as well as data arriving does
-        if self.cancelled.as_mut().poll(cx).is_ready() {
+        if self.canceled.as_mut().poll(cx).is_ready() {
             Poll::Ready(Some(Err(axum::Error::new("the credential is no longer valid"))))
         } else {
             Pin::new(&mut self.inner).poll_frame(cx)

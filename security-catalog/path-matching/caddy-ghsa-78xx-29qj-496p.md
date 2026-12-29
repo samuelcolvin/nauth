@@ -15,7 +15,7 @@ summary: "Caddy's handle_path and uri strip_prefix could produce a non-canonical
 # GHSA-78xx-29qj-496p: Rewrite-then-match non-canonical path in Caddy
 
 ## What happened
-After the prefix is stripped, the rewritten path is not guaranteed to be absolute and canonical. Path matchers evaluated afterwards may no longer match it. file_server can still resolve the same path to a file under the root, so a path-scoped authorisation directive is silently bypassed.
+After the prefix is stripped, the rewritten path is not guaranteed to be absolute and canonical. Path matchers evaluated afterwards may no longer match it. file_server can still resolve the same path to a file under the root, so a path-scoped authorization directive is silently bypassed.
 
 Path form: handle_path and uri strip_prefix can leave a non-canonical path (trimPathPrefix returns the escaped remainder, installed as URL.Path without making it absolute and canonical); later path matchers miss it while file_server resolves it.
 

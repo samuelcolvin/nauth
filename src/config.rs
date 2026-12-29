@@ -242,7 +242,7 @@ pub enum SignupMode {
     /// nobody: only users that an admin added sign in
     #[default]
     Invite,
-    /// a Google account of a Workspace domain in `signup.domains`, and a GitHub member of an organisation in
+    /// a Google account of a Workspace domain in `signup.domains`, and a GitHub member of an organization in
     /// `signup.github_orgs`
     Organizations,
     /// anyone with a verified email
@@ -370,7 +370,7 @@ impl Default for LifetimesFile {
     }
 }
 
-/// `login.github.read_orgs`: which of a person's GitHub organisations nauth reads at each sign-in.
+/// `login.github.read_orgs`: which of a person's GitHub organizations nauth reads at each sign-in.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ReadOrgs {
     /// none, and the identity JWT lists none
@@ -378,7 +378,7 @@ pub enum ReadOrgs {
     Off,
     /// those the person shows on their profile, which needs no scope
     Public,
-    /// every organisation they are an active member of, which needs the `read:org` scope
+    /// every organization they are an active member of, which needs the `read:org` scope
     All,
 }
 
@@ -429,7 +429,7 @@ struct OtelFile {
     environment: Option<String>,
 }
 
-/// The colours of nauth's pages: `auto` follows the browser's `prefers-color-scheme`.
+/// The colors of nauth's pages: `auto` follows the browser's `prefers-color-scheme`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Theme {
     Light,
@@ -1069,7 +1069,7 @@ pub fn setup_unchecked(text: &str, env: &Env, over: &Overrides) -> Vec<Setting> 
     out
 }
 
-/// Whether `name` has the form of a GitHub organisation's name: 1 to 39 letters, digits and hyphens, with no
+/// Whether `name` has the form of a GitHub organization's name: 1 to 39 letters, digits and hyphens, with no
 /// hyphen at either end.
 fn is_github_login(name: &str) -> bool {
     (1..=39).contains(&name.len())
@@ -1125,7 +1125,7 @@ pub struct Provider {
     pub issuer: String,
     /// Google: whether every sign-in shows Google's account chooser (`prompt=select_account`). GitHub: unused.
     pub select_account: bool,
-    /// GitHub: which of the person's organisations every sign-in reads. Google: unused.
+    /// GitHub: which of the person's organizations every sign-in reads. Google: unused.
     pub read_orgs: ReadOrgs,
 }
 
@@ -1465,7 +1465,7 @@ impl Config {
         let signup_domains: Vec<String> = file.signup.domains.iter().map(|d| d.to_ascii_lowercase()).collect();
         let signup_github_orgs: Vec<String> = file.signup.github_orgs.iter().map(|o| o.to_ascii_lowercase()).collect();
         if let Some(bad) = signup_github_orgs.iter().find(|o| !is_github_login(o)) {
-            return Err(invalid(format!("signup.github_orgs: {bad:?} is not the name of a GitHub organisation")));
+            return Err(invalid(format!("signup.github_orgs: {bad:?} is not the name of a GitHub organization")));
         }
         if file.signup.mode == SignupMode::Organizations && signup_domains.is_empty() && signup_github_orgs.is_empty() {
             return Err(invalid("signup.mode = \"organizations\" needs signup.domains or signup.github_orgs"));
@@ -1571,8 +1571,8 @@ impl Config {
         }
 
         let accent = file.pages.accent.unwrap_or_else(|| "#4f46e5".into());
-        if !is_css_colour(&accent) {
-            return Err(invalid(format!("pages.accent {accent:?} must be a hex colour like #4f46e5")));
+        if !is_css_color(&accent) {
+            return Err(invalid(format!("pages.accent {accent:?} must be a hex color like #4f46e5")));
         }
         if let Some(logo) = &file.pages.logo
             && !(logo.starts_with("https://") || logo.starts_with('/'))
@@ -1583,7 +1583,7 @@ impl Config {
             if favicon.starts_with('/') {
                 // the sign-in page is shown to people with no credential, so only an open path loads there
                 if crate::path::check(favicon).is_err() || favicon.contains(['?', '#']) {
-                    return Err(invalid(format!("pages.favicon {favicon:?} is not a normalised path")));
+                    return Err(invalid(format!("pages.favicon {favicon:?} is not a normalized path")));
                 }
                 if !access.is_open(favicon) {
                     return Err(invalid(format!("pages.favicon {favicon:?} must be a path that site.access opens")));
@@ -1842,7 +1842,7 @@ impl Config {
     }
 
     /// `NAUTH_SECRET`, required for anything that reads or writes the store.
-    /// It must be [`SECRET_PREFIX`] and at least 32 more characters, so that [`redact`] recognises it.
+    /// It must be [`SECRET_PREFIX`] and at least 32 more characters, so that [`redact`] recognizes it.
     pub fn secret(&self) -> Result<&str, ConfigError> {
         let s = self.secret.as_ref().ok_or_else(|| invalid("NAUTH_SECRET is not set"))?;
         if s.strip_prefix(SECRET_PREFIX).is_some_and(|rest| rest.len() >= 32) {
@@ -1920,7 +1920,7 @@ fn is_fetchable(url: &str) -> bool {
 
 /// Whether `s` is `#` followed by 3, 4, 6 or 8 hex digits. `pages::Pages::load` checks the accent with it again,
 /// because the accent is written into a stylesheet.
-pub fn is_css_colour(s: &str) -> bool {
+pub fn is_css_color(s: &str) -> bool {
     s.strip_prefix('#')
         .is_some_and(|hex| matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
@@ -2083,7 +2083,7 @@ url = "memory://"
 
     #[test]
     fn unknown_key_is_an_error() {
-        let text = format!("{MIN}\n[pages]\ncolour = \"red\"\n");
+        let text = format!("{MIN}\n[pages]\ncolor = \"red\"\n");
         assert!(parse(&text).is_err());
     }
 
@@ -2466,9 +2466,9 @@ url = "memory://"
         let got = unchecked(&wide, &[], &none);
         assert!(got.contains(&pair("site.port", "70000")) && got.contains(&pair("site.access", "(none)")));
         // a key nauth does not read is listed too, after the ones it does
-        let unknown = MIN.replace("[upstream]", "colour = true\n[upstream]");
+        let unknown = MIN.replace("[upstream]", "color = true\n[upstream]");
         let got = unchecked(&unknown, &[], &none);
-        assert_eq!(got[got.len() - 2], pair("site.colour", "true"));
+        assert_eq!(got[got.len() - 2], pair("site.color", "true"));
         // text that is not TOML has no settings to list
         assert_eq!(setup_unchecked("[site", &Env::default(), &none), Vec::new());
     }
@@ -3071,7 +3071,7 @@ url = "memory://"
             let c = parse(&text).unwrap();
             assert_eq!(c.github.as_ref().unwrap().read_orgs, want);
             assert_eq!(shown(&c, "login.github.read_orgs").as_deref(), Some(value));
-            // either way of reading the organisations is enough for signup.github_orgs
+            // either way of reading the organizations is enough for signup.github_orgs
             assert_eq!(parse(&format!("{orgs}{text}")).is_ok(), want != ReadOrgs::Off, "{value}");
         }
         // the setting is one of the three words: not a boolean, another case, or the name it had before
@@ -3087,7 +3087,7 @@ url = "memory://"
             parse(&format!("[signup]\nmode = \"organizations\"\ngithub_orgs = [\"Pydantic\", \"a-b\"]\n{on}")).unwrap();
         assert_eq!(c.signup_github_orgs, ["pydantic", "a-b"]);
         assert_eq!(shown(&c, "signup.github_orgs").as_deref(), Some("pydantic, a-b"));
-        // the organisations are named to a person who is refused only when the file says so
+        // the organizations are named to a person who is refused only when the file says so
         assert_eq!(shown(&c, "signup.show_organizations").as_deref(), Some("false"));
         let c = parse(&format!("{orgs}show_organizations = true\n{on}")).unwrap();
         assert!(c.signup_show_organizations);

@@ -34,7 +34,7 @@ pub struct User {
     pub family_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<String>,
-    /// the GitHub organisations the person belonged to at their last GitHub sign-in, lowercased and sorted;
+    /// the GitHub organizations the person belonged to at their last GitHub sign-in, lowercased and sorted;
     /// `None` until a sign-in with `login.github.read_orgs` on has read them
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_orgs: Option<Vec<String>>,
@@ -157,7 +157,7 @@ pub struct Grant {
     pub access: BTreeMap<String, Held>,
 }
 
-/// A grant's authorization code. It stays in the record once used, to recognise a second use.
+/// A grant's authorization code. It stays in the record once used, to recognize a second use.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Code {
     pub id: String,

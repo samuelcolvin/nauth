@@ -15,7 +15,7 @@ summary: "Bodies decoded differently by the backend (charset, Content-Encoding) 
 # GHSA-fc24-4fqm-5xwx: Authorization bypass when a backend decodes an MCP request body differently from ToolHive
 
 ## What happened
-ToolHive read every POST body as UTF-8 JSON, ignoring charset and Content-Encoding, while backends honoured them, so a request could be authorized as one method and executed as another.
+ToolHive read every POST body as UTF-8 JSON, ignoring charset and Content-Encoding, while backends honored them, so a request could be authorized as one method and executed as another.
 
 ## Relevance to nauth
 nauth does not authorize based on bodies. Not applicable.

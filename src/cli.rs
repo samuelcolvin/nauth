@@ -281,23 +281,23 @@ pub fn main() -> std::process::ExitCode {
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
-            err(&error_text(&format!("cannot start the runtime: {e}"), colour()));
+            err(&error_text(&format!("cannot start the runtime: {e}"), color()));
             return std::process::ExitCode::FAILURE;
         }
     };
     match rt.block_on(run(cli)) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            err(&error_text(&e.to_string(), colour()));
+            err(&error_text(&e.to_string(), color()));
             std::process::ExitCode::FAILURE
         }
     }
 }
 
 /// An error as the CLI prints it: `ERROR: <message>` with a blank line before it and after it, so that it stands
-/// apart from the setup above it. With `colour` it is red, and `ERROR:` is bold.
-pub fn error_text(message: &str, colour: bool) -> String {
-    if colour { format!("\n\x1b[1;31mERROR:\x1b[0;31m {message}\x1b[0m\n") } else { format!("\nERROR: {message}\n") }
+/// apart from the setup above it. With `color` it is red, and `ERROR:` is bold.
+pub fn error_text(message: &str, color: bool) -> String {
+    if color { format!("\n\x1b[1;31mERROR:\x1b[0;31m {message}\x1b[0m\n") } else { format!("\nERROR: {message}\n") }
 }
 
 /// Runs one parsed command. `secret` needs no configuration; every other command first loads the env file and
@@ -414,13 +414,13 @@ pub const NO_FILE: &str = "no configuration file";
 /// # Arguments
 /// * `source` - the configuration file's path, or [`NO_FILE`], for the title
 /// * `setup` - the settings, from [`Config::setup`]
-/// * `colour` - whether to use ANSI colours
+/// * `color` - whether to use ANSI colors
 /// * `show_all` - whether to list the settings that are not set, which are dimmed, after their defaults.
 ///   `site.url` and `store.url` are listed either way: their defaults decide which requests nauth answers and
 ///   where the credentials are kept.
-pub fn setup_text(source: &str, setup: &[Setting], colour: bool, show_all: bool) -> String {
+pub fn setup_text(source: &str, setup: &[Setting], color: bool, show_all: bool) -> String {
     use std::fmt::Write as _;
-    let paint = |code: &str, text: &str| if colour { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() };
+    let paint = |code: &str, text: &str| if color { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() };
     let split = |key: &str| key.split_once('.').map_or((key.to_string(), String::new()), |(s, k)| (s.into(), k.into()));
     let always = |s: &Setting| s.name == "site.url" || s.name == "store.url";
     let shown: Vec<&Setting> = setup.iter().filter(|s| show_all || s.set || always(s)).collect();
@@ -439,10 +439,10 @@ pub fn setup_text(source: &str, setup: &[Setting], colour: bool, show_all: bool)
             let _ = writeln!(out, "{}", paint("1", &section));
             current = section;
         }
-        // pad before painting: the colour codes would count towards the width
+        // pad before painting: the color codes would count towards the width
         let padded = format!("{name:width$}");
         if s.set {
-            // names in cyan and values in the terminal's own colour, so the two columns read apart
+            // names in cyan and values in the terminal's own color, so the two columns read apart
             let value = if s.value == crate::config::MASK { paint("33", &s.value) } else { s.value.clone() };
             let _ = writeln!(out, "  {}  {value}", paint("36", &padded));
         } else {
@@ -452,13 +452,13 @@ pub fn setup_text(source: &str, setup: &[Setting], colour: bool, show_all: bool)
     out
 }
 
-/// Whether to colour what goes to stderr.
-fn colour() -> bool {
-    colour_on(&std::io::stderr())
+/// Whether to color what goes to stderr.
+fn color() -> bool {
+    color_on(&std::io::stderr())
 }
 
-/// Whether to colour what goes to `stream`: when it is a terminal and `NO_COLOR` is not set.
-fn colour_on(stream: &impl std::io::IsTerminal) -> bool {
+/// Whether to color what goes to `stream`: when it is a terminal and `NO_COLOR` is not set.
+fn color_on(stream: &impl std::io::IsTerminal) -> bool {
     stream.is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
@@ -474,17 +474,17 @@ pub enum Mark {
 const CHECK_NAME: usize = 13;
 
 /// One part of `nauth check` as text: a mark and the part's name, then what was found, with the lines after the
-/// first indented to the same column. With `colour` the mark is green, yellow or red, a warning's or a failure's
-/// text has the same colour, and the lines after the first of a part that passed are dimmed.
-pub fn check_text(mark: Mark, name: &str, found: &str, colour: bool) -> String {
+/// first indented to the same column. With `color` the mark is green, yellow or red, a warning's or a failure's
+/// text has the same color, and the lines after the first of a part that passed are dimmed.
+pub fn check_text(mark: Mark, name: &str, found: &str, color: bool) -> String {
     use std::fmt::Write as _;
-    let paint = |code: &str, text: &str| if colour { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() };
+    let paint = |code: &str, text: &str| if color { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() };
     let (symbol, code) = match mark {
         Mark::Passed => ("✓", "32"),
         Mark::Warned => ("!", "33"),
         Mark::Failed => ("✗", "31"),
     };
-    // padded before painting: the colour codes would count towards the width
+    // padded before painting: the color codes would count towards the width
     let mut out = format!("  {} {}", paint(code, symbol), paint("36", &format!("{name:CHECK_NAME$}")));
     for (i, line) in found.lines().enumerate() {
         let line = match (mark, i) {
@@ -503,7 +503,7 @@ pub fn check_text(mark: Mark, name: &str, found: &str, colour: bool) -> String {
 
 /// Prints the setup to stderr: the settings that are set, or every setting when `show_all` is true.
 fn show_setup(source: &str, config: &Config, show_all: bool) {
-    err(setup_text(source, &config.setup(), colour(), show_all).trim_end());
+    err(setup_text(source, &config.setup(), color(), show_all).trim_end());
 }
 
 /// Prints what a configuration that was refused sets, so that the error which follows can be read against it.
@@ -511,7 +511,7 @@ fn show_setup(source: &str, config: &Config, show_all: bool) {
 fn show_refused_setup(source: &str, text: &str, env: &Env, over: &Overrides) {
     let setup = crate::config::setup_unchecked(text, env, over);
     if !setup.is_empty() {
-        err(setup_text(source, &setup, colour(), false).trim_end());
+        err(setup_text(source, &setup, color(), false).trim_end());
     }
 }
 
@@ -547,29 +547,29 @@ fn generate_secret(config: &mut Config) -> Result<(), CliError> {
         return Ok(());
     }
     let secret = new_secret()?;
-    err_unmasked(&secret_warning(&secret, colour()));
+    err_unmasked(&secret_warning(&secret, color()));
     config.secret = Some(secret);
     Ok(())
 }
 
 /// What `serve` prints when it has generated `NAUTH_SECRET`: the warning, then a shell `export` of the variable
-/// on a line of its own, indented, so that it can be copied, with a blank line before and after. With `colour`
+/// on a line of its own, indented, so that it can be copied, with a blank line before and after. With `color`
 /// both are yellow.
-fn secret_warning(secret: &str, colour: bool) -> zeroize::Zeroizing<String> {
+fn secret_warning(secret: &str, color: bool) -> zeroize::Zeroizing<String> {
     let warning = "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the \
                    following environment variable:";
-    zeroize::Zeroizing::new(if colour {
+    zeroize::Zeroizing::new(if color {
         format!("\n\x1b[1;33m{warning}\n    export NAUTH_SECRET={secret}\x1b[0m\n")
     } else {
         format!("\n{warning}\n    export NAUTH_SECRET={secret}\n")
     })
 }
 
-/// A warning about the configuration: a line on stderr, yellow when it is coloured, and a `tracing` warning.
+/// A warning about the configuration: a line on stderr, yellow when it is colored, and a `tracing` warning.
 fn warning(message: &str) {
     tracing::warn!("{message}");
     let line = format!("warning: {message}");
-    err(&if colour() { format!("\x1b[1;33m{line}\x1b[0m") } else { line });
+    err(&if color() { format!("\x1b[1;33m{line}\x1b[0m") } else { line });
 }
 
 /// What `serve` and `check` say when the configuration file supplied secrets, or `None` when it supplied none.
@@ -714,7 +714,7 @@ async fn check(config: &Config) -> Result<(), CliError> {
     use crate::login::{Login, Method};
     // without the secret there is nothing to try
     config.secret()?;
-    let colour = colour_on(&std::io::stdout());
+    let color = color_on(&std::io::stdout());
     let mut failed = Vec::new();
     let mut report = |name: &str, found: Found| {
         let (mark, text) = found.unwrap_or_else(|e| (Mark::Failed, e.to_string()));
@@ -726,9 +726,9 @@ async fn check(config: &Config) -> Result<(), CliError> {
                 failed.push(name.to_string());
             }
         }
-        out(&check_text(mark, name, &text, colour));
+        out(&check_text(mark, name, &text, color));
     };
-    out(if colour { "\n\x1b[1mchecks\x1b[0m" } else { "\nchecks" });
+    out(if color { "\n\x1b[1mchecks\x1b[0m" } else { "\nchecks" });
     report("configuration", Ok((Mark::Passed, config.site.origin.clone())));
     let certificates = crate::tls::check_system_store();
     let no_certificates = certificates.is_err();
@@ -1254,7 +1254,7 @@ mod tests {
 
     #[test]
     fn checks_as_text() {
-        let text = |mark, colour| check_text(mark, "store", "file:///s\nconditional writes enforced", colour);
+        let text = |mark, color| check_text(mark, "store", "file:///s\nconditional writes enforced", color);
         let indent = " ".repeat(19);
         assert_eq!(
             text(Mark::Passed, false),
@@ -1269,10 +1269,10 @@ mod tests {
         );
         for (mark, symbol, code) in [(Mark::Warned, "!", 33), (Mark::Failed, "✗", 31)] {
             assert!(text(mark, false).starts_with(&format!("  {symbol} store          file:///s\n")));
-            let coloured = text(mark, true);
-            assert!(coloured.starts_with(&format!("  \x1b[{code}m{symbol}\x1b[0m ")), "{coloured:?}");
-            assert!(coloured.contains(&format!("\x1b[{code}mfile:///s\x1b[0m\n")), "{coloured:?}");
-            assert!(coloured.ends_with(&format!("\x1b[{code}mconditional writes enforced\x1b[0m")), "{coloured:?}");
+            let colored = text(mark, true);
+            assert!(colored.starts_with(&format!("  \x1b[{code}m{symbol}\x1b[0m ")), "{colored:?}");
+            assert!(colored.contains(&format!("\x1b[{code}mfile:///s\x1b[0m\n")), "{colored:?}");
+            assert!(colored.ends_with(&format!("\x1b[{code}mconditional writes enforced\x1b[0m")), "{colored:?}");
         }
     }
 
@@ -1295,11 +1295,11 @@ mod tests {
         let plain = setup_text(path, &setup, false, false);
         let want = "site\n  url           https://a.example\npaths\n  login         /in\nenv\n  NAUTH_SECRET  ***\n";
         assert_eq!(plain, format!("{title}{want}"));
-        let coloured = setup_text(path, &setup, true, false);
-        assert!(coloured.contains("\n  \x1b[36murl         \x1b[0m  https://a.example\n"), "{coloured:?}");
-        assert!(coloured.contains("\n\x1b[1msite\x1b[0m\n"), "{coloured:?}");
-        assert!(coloured.contains("\n  \x1b[36mNAUTH_SECRET\x1b[0m  \x1b[33m***\x1b[0m\n"), "{coloured:?}");
-        assert_eq!(coloured.matches("\x1b[2m").count(), 1, "only the path in the title is dimmed: {coloured:?}");
+        let colored = setup_text(path, &setup, true, false);
+        assert!(colored.contains("\n  \x1b[36murl         \x1b[0m  https://a.example\n"), "{colored:?}");
+        assert!(colored.contains("\n\x1b[1msite\x1b[0m\n"), "{colored:?}");
+        assert!(colored.contains("\n  \x1b[36mNAUTH_SECRET\x1b[0m  \x1b[33m***\x1b[0m\n"), "{colored:?}");
+        assert_eq!(colored.matches("\x1b[2m").count(), 1, "only the path in the title is dimmed: {colored:?}");
 
         // everything, with what is not set dimmed
         let plain = setup_text(path, &setup, false, true);
@@ -1310,13 +1310,13 @@ mod tests {
                     env\n  NAUTH_SECRET        ***\n";
         assert_eq!(plain, format!("{title}{want}"));
         assert!(!plain.contains('\x1b'));
-        let coloured = setup_text(path, &setup, true, true);
-        assert!(coloured.contains("\n  \x1b[36murl               \x1b[0m  https://a.example\n"), "{coloured:?}");
-        assert!(coloured.contains("\n  \x1b[2mlisten              0.0.0.0:8080\x1b[0m\n"), "{coloured:?}");
-        assert!(coloured.contains("\x1b[1motel\x1b[0m \x1b[2m(not set)\x1b[0m\n"), "{coloured:?}");
-        assert!(coloured.contains("\n  \x1b[2mregistered_clients  10000\x1b[0m\n"), "{coloured:?}");
-        // the same text once the colour codes are taken out
-        let mut stripped = coloured.clone();
+        let colored = setup_text(path, &setup, true, true);
+        assert!(colored.contains("\n  \x1b[36murl               \x1b[0m  https://a.example\n"), "{colored:?}");
+        assert!(colored.contains("\n  \x1b[2mlisten              0.0.0.0:8080\x1b[0m\n"), "{colored:?}");
+        assert!(colored.contains("\x1b[1motel\x1b[0m \x1b[2m(not set)\x1b[0m\n"), "{colored:?}");
+        assert!(colored.contains("\n  \x1b[2mregistered_clients  10000\x1b[0m\n"), "{colored:?}");
+        // the same text once the color codes are taken out
+        let mut stripped = colored.clone();
         for code in ["\x1b[0m", "\x1b[36m", "\x1b[33m", "\x1b[1m", "\x1b[2m"] {
             stripped = stripped.replace(code, "");
         }
@@ -1376,7 +1376,7 @@ mod tests {
         let title = format!("nauth {}  {NO_FILE}\n", env!("CARGO_PKG_VERSION"));
         let want = "site\n  url  http://localhost:8080\nstore\n  url  file:///srv/nauth-store\n";
         assert_eq!(setup_text(NO_FILE, &setup, false, false), format!("{title}{want}"));
-        let coloured = setup_text(NO_FILE, &setup, true, false);
-        assert!(coloured.contains("\n  \x1b[2murl  http://localhost:8080\x1b[0m\n"), "{coloured:?}");
+        let colored = setup_text(NO_FILE, &setup, true, false);
+        assert!(colored.contains("\n  \x1b[2murl  http://localhost:8080\x1b[0m\n"), "{colored:?}");
     }
 }

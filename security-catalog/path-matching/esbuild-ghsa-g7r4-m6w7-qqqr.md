@@ -15,7 +15,7 @@ summary: "esbuild dev server on Windows reads files outside servedir through bac
 # GHSA-g7r4-m6w7-qqqr: Static file traversal (Windows backslash) in esbuild (development server)
 
 ## What happened
-The development server sanitises the request path with the POSIX-style path.Clean. On Windows a backslash is also a separator. Requests using backslashes pass the containment logic and read arbitrary files.
+The development server sanitizes the request path with the POSIX-style path.Clean. On Windows a backslash is also a separator. Requests using backslashes pass the containment logic and read arbitrary files.
 
 Path form: The serve path is cleaned with path.Clean, which only understands forward slashes, so backslash sequences escape servedir on Windows.
 

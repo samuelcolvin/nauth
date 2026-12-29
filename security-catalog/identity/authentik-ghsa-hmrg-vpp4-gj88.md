@@ -18,7 +18,7 @@ summary: "authentik Shared Signals Framework checked permission only when creati
 In enterprise deployments using SSF, creating a stream required a provider permission, but operations on existing streams did no equivalent check. A low-privileged user with an access token for the linked application could read, modify, disable or delete its event streams.
 
 ## Relevance to nauth
-nauth has no Shared Signals or event streams. The general point (check authorisation on every operation, not just create) applies to src/admin.rs routes, which each call the admin guard.
+nauth has no Shared Signals or event streams. The general point (check authorization on every operation, not just create) applies to src/admin.rs routes, which each call the admin guard.
 
 ## References
 - https://github.com/goauthentik/authentik/security/advisories/GHSA-hmrg-vpp4-gj88

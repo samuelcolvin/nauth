@@ -18,7 +18,7 @@ summary: "Global and route-scoped middleware is skipped for routes matched by a 
 Non-GET requests to a route that a cache or swr route rule matches skip global middleware (middleware/) and route-scoped middleware (handlers with middleware: true). If that middleware does authentication, mutating handlers can be reached without it. Nitro v2 (nitropack) is not affected.
 
 ## Relevance to nauth
-The trigger is an ordinary-looking request that nauth's path checks (src/path.rs) accept and forward unchanged. nauth only authenticates: it gates the whole site (except the `open:` paths of `site.access`) on a valid credential, but any per-route authorisation the app enforces in this framework layer is still exposed to every signed-in user.
+The trigger is an ordinary-looking request that nauth's path checks (src/path.rs) accept and forward unchanged. nauth only authenticates: it gates the whole site (except the `open:` paths of `site.access`) on a valid credential, but any per-route authorization the app enforces in this framework layer is still exposed to every signed-in user.
 
 ## References
 - https://github.com/nitrojs/nitro/security/advisories/GHSA-g68v-xwhh-ccp5

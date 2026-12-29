@@ -7,7 +7,7 @@ severity: unknown
 cvss: unknown
 affected: ACME clients that renew on a fixed schedule
 fixed: ARI announced live at Let's Encrypt 2023-03-23; RFC 9773 published June 2025
-class: renewal signalling for mass revocation
+class: renewal signaling for mass revocation
 relevance: medium
 summary: "ACME Renewal Information lets the CA tell each client when to renew a certificate, so certificates can be replaced before a revocation takes effect."
 ---

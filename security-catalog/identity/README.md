@@ -30,7 +30,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-96252](microsoft-ad-fs-cve-2026-96252.md)**: Microsoft Active Directory Federation Services (AD FS) (critical severity, 2026-10-13, improper signature verification).
   AD FS did not properly verify a cryptographic signature, letting an unauthenticated attacker spoof identities.
 - **[CVE-2026-109469](microsoft-entra-device-registration-cve-2026-109469.md)**: Microsoft Entra Device Registration (critical severity, 2026-11-06, authorization bypass via user-controlled key).
-  Entra Device Registration trusted a user-controlled key, letting an unauthorised attacker elevate privileges.
+  Entra Device Registration trusted a user-controlled key, letting an unauthorized attacker elevate privileges.
 - **[CVE-2026-42901](microsoft-entra-id-cve-2026-42901.md)**: Microsoft Entra ID (critical severity, 2026-05-22, origin validation error).
   Entra ID failed to validate the origin of some requests, letting an unauthenticated attacker elevate privileges.
 - **[CVE-2026-62916](microsoft-entra-id-cve-2026-62916.md)**: Microsoft Entra ID (critical severity, 2026-09-03, authentication bypass (alternate path)).
@@ -44,11 +44,11 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[GHSA-wr5q-7wxw-x568](oauth2-proxy-ghsa-wr5q-7wxw-x568.md)**: oauth2-proxy (critical severity, 2026-10-01, auth bypass).
   Trusted-IP exemption bypassed by spoofing the real-client-IP header or abusing leftmost X-Forwarded-For selection
 - **[CVE-2026-33494, GHSA-p224-6x5r-fjpm](ory-oathkeeper-cve-2026-33494.md)**: Ory Oathkeeper (critical severity, 2026-03-20, auth bypass).
-  Rules matched against the raw un-normalised path, so /public/../admin reaches protected paths through a permissive rule
+  Rules matched against the raw un-normalized path, so /public/../admin reaches protected paths through a permissive rule
 - **[CVE-2026-136132, GHSA-5h3v-3645-78xj](pangolin-cve-2026-136132.md)**: Pangolin (critical severity, 2026-11-19, auth bypass).
   Path-based bypass rules ignored encoded slashes, so %2F paths passed the access rules and backends decoded them to blocked paths
 - **[GHSA-5ph5-x9xv-86fv](pangolin-ghsa-5ph5-x9xv-86fv.md)**: Pangolin (critical severity, 2026-11-19, auth bypass).
-  Share-link access tokens were not bound to their resource, authenticating to any resource across organisations
+  Share-link access tokens were not bound to their resource, authenticating to any resource across organizations
 - **[CVE-2026-21391](ping-identity-pingam-cve-2026-21391.md)**: Ping Identity PingAM (critical severity, 2026-09-14, ID token claim injection).
   A crafted request to PingAM could set or override arbitrary or protected claims in the issued ID token, enabling impersonation.
 - **[CVE-2026-133146](ping-identity-pingam-cve-2026-133146.md)**: Ping Identity PingAM (self-hosted) (critical severity, 2026-12-17, reserved identity collision in self-registration).
@@ -64,19 +64,19 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[GHSA-5wcc-hf24-rf5h](authentik-ghsa-5wcc-hf24-rf5h.md)**: authentik (high severity, 2026-05-12, auth bypass).
   authentik nginx forward-auth trusted a client-supplied X-Original-URI header, so attackers could point it at an outpost path and get a 200 for any request.
 - **[GHSA-j3px-vjgh-6p6f](authentik-ghsa-j3px-vjgh-6p6f.md)**: authentik (high severity, 2026-11-25, auth bypass).
-  authentik proxy providers matched Unauthenticated Paths without normalising the path as the protected app does, so crafted paths reached protected resources.
+  authentik proxy providers matched Unauthenticated Paths without normalizing the path as the protected app does, so crafted paths reached protected resources.
 - **[CVE-2026-42349, GHSA-w24r-5266-9c3c](clerk-javascript-sdk-cve-2026-42349.md)**: Clerk JavaScript SDKs (@clerk/shared, @clerk/nextjs, @clerk/backend) (high severity, 2026-05-11, authorization predicate logic error).
   Clerk's has() and auth.protect() could return true for some combined authorization checks that should fail.
 - **[CVE-2026-155626](gotrue-cve-2026-155626.md)**: GoTrue (netlify/gotrue) (high severity, 2026-12-18, account takeover).
   GoTrue confirmed pre-registered accounts on external login without clearing the attacker-set password
 - **[CVE-2026-15573, GHSA-2888-g6qc-w4mj](keycloak-cve-2026-15573.md)**: Keycloak (high severity, 2026-08-06, auth bypass).
-  PathMatcher compared unnormalised URIs, so trailing slashes or matrix parameters selected a weaker policy
+  PathMatcher compared unnormalized URIs, so trailing slashes or matrix parameters selected a weaker policy
 - **[CVE-2026-3872, GHSA-cjm2-j6cm-6p6m](keycloak-cve-2026-3872.md)**: Keycloak (high severity, 2026-04-02, open redirect).
   Wildcard redirect URI matching could be escaped with a ..;/ segment, letting an attacker on the same host steal tokens.
 - **[CVE-2026-4282, GHSA-hj93-h7pg-fh6v](keycloak-cve-2026-4282.md)**: Keycloak (high severity, 2026-04-02, privilege escalation).
   SingleUseObjectProvider lacked type and namespace separation, letting unauthenticated attackers forge authorization codes.
 - **[CVE-2026-74909](keycloak-cve-2026-74909.md)**: Keycloak (high severity, 2026-09-16, auth bypass).
-  Policy enforcer did not normalise percent-encoded semicolons and dot segments, matching a weaker path policy.
+  Policy enforcer did not normalize percent-encoded semicolons and dot segments, matching a weaker path policy.
 - **[CVE-2026-7504, GHSA-rp95-xpg9-c2cq](keycloak-cve-2026-7504.md)**: Keycloak (high severity, 2026-05-19, open redirect).
   Redirect URI with several @ signs in userinfo defeated host parsing and fell back to a wildcard match.
 - **[CVE-2026-7507, GHSA-hf67-5vvq-fm3r](keycloak-cve-2026-7507.md)**: Keycloak (high severity, 2026-05-19, session fixation).
@@ -84,7 +84,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-97175](keycloak-cve-2026-97175.md)**: Keycloak (high severity, 2026-11-05, account takeover).
   Keycloak idp-auto-link authenticator linked brokered identities to local accounts by unverified email, enabling account takeover.
 - **[CVE-2026-9800, GHSA-f5p5-6xmx-p252](keycloak-cve-2026-9800.md)**: Keycloak (high severity, 2026-06-26, auth bypass).
-  Keycloak Policy Enforcer skipped all authorisation when the access-denied page path appeared anywhere in the request URL or query.
+  Keycloak Policy Enforcer skipped all authorization when the access-denied page path appeared anywhere in the request URL or query.
 - **[CVE-2026-55216, GHSA-gc94-xqg8-v8r7](logto-cve-2026-55216.md)**: Logto (high severity, 2026-11-05, account takeover).
   Logto linked a social identity to an existing account by email without checking that the provider asserted the email as verified, enabling account takeover.
 - **[CVE-2026-109489](microsoft-entra-id-cve-2026-109489.md)**: Microsoft Entra ID (high severity, 2026-12-17, reliance on untrusted input in security decision).
@@ -160,7 +160,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[GHSA-x8cg-3c8h-gw55](kanidm-ghsa-x8cg-3c8h-gw55.md)**: Kanidm (low severity, 2026-05-27, account takeover).
   kanidm's OAuth2 trust login did not check the upstream subject matched the account the login was started for
 - **[CVE-2026-0976, GHSA-v897-pv23-r8cw](keycloak-cve-2026-0976.md)**: Keycloak (low severity, 2026-01-15, auth bypass).
-  Keycloak honours ;matrix parameters in path segments, letting requests slip past proxy path filters.
+  Keycloak honors ;matrix parameters in path segments, letting requests slip past proxy path filters.
 - **[CVE-2026-1035, GHSA-m2w5-7xhv-w6fh](keycloak-cve-2026-1035.md)**: Keycloak (low severity, 2026-01-21, race condition).
   Keycloak checked and updated refresh token use non-atomically, so concurrent refreshes beat single-use rotation.
 - **[cloudflare-access-temporary-auth-approval-bypass](cloudflare-access-temporary-auth-approval-bypass.md)**: Cloudflare Access (Temporary Auth approvals) (unknown severity, 2026-04-06, self-XSS + cookie tossing + CSRF chain).
@@ -168,7 +168,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[VULN-141859](cloudflared-vuln-141859.md)**: cloudflared (unknown severity, 2026-10-05, auth bypass).
   cloudflared selected ingress and Access rules on the raw path, so dot segments could reach a protected path through a rule for an unprotected one.
 - **[VULN-170057](cloudflared-vuln-170057.md)**: cloudflared (unknown severity, 2026-11-12, auth bypass).
-  cloudflared path normalisation for ingress rules ignored semicolon matrix parameters, so /public/.;x/../admin matched a public rule instead of the Access-protected one.
+  cloudflared path normalization for ingress rules ignored semicolon matrix parameters, so /public/.;x/../admin matched a public rule instead of the Access-protected one.
 - **[fusionauth-1-69-0-authorization-code-reuse](fusionauth-1-69-0-authorization-code-reuse.md)**: fusionauth (unknown severity, 2026-08-18, auth bypass).
   FusionAuth 1.69.0 fixed an issue where an OAuth authorization code could be redeemed more than once in limited circumstances.
 - **[fusionauth-1-72-0-idp-token-validation](fusionauth-1-72-0-idp-token-validation.md)**: fusionauth (unknown severity, 2026-12-08, auth bypass).
@@ -183,7 +183,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 ### Medium relevance (180)
 
 - **[CVE-2026-42849, GHSA-pgff-5mx8-fqj3](authentik-cve-2026-42849.md)**: authentik (critical severity, 2026-05-12, XSS).
-  The authentik Simple Flow Executor used jQuery without sanitising, so redirect\_uri or state values could inject script via the autosubmit stage.
+  The authentik Simple Flow Executor used jQuery without sanitizing, so redirect\_uri or state values could inject script via the autosubmit stage.
 - **[GHSA-jw8g-8f5p-9pwm](authentik-ghsa-jw8g-8f5p-9pwm.md)**: authentik (critical severity, 2026-11-25, auth bypass).
   When a policy errored (e.g. database disk full), authentik skipped the policy-gated flow stage, letting anyone sign in with just a username.
 - **[CVE-2026-9097, GHSA-339w-3hqm-9pjc](casdoor-cve-2026-9097.md)**: Casdoor (critical severity, 2026-05-28, token revocation bypass).
@@ -195,7 +195,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-127227, GHSA-rhfc-r2wr-85hh](keycloak-cve-2026-127227.md)**: Keycloak (critical severity, 2026-12-15, auth bypass).
   Keycloak recorded broker login completion without the user, letting a brokered account log in as anyone.
 - **[CVE-2026-15617](logto-cve-2026-15617.md)**: Logto (critical severity, 2026-07-23, account takeover).
-  Logto looked up users by email and identifier without case or Unicode normalisation, so differently cased or Unicode-variant identities could collide and reach another account.
+  Logto looked up users by email and identifier without case or Unicode normalization, so differently cased or Unicode-variant identities could collide and reach another account.
 - **[CVE-2026-69851](microsoft-azure-active-directory-cve-2026-69851.md)**: Microsoft Azure Active Directory (critical severity, 2026-08-20, SSRF).
   An authenticated attacker could use server-side request forgery in Azure AD to elevate privileges.
 - **[CVE-2026-69836](microsoft-entra-id-cve-2026-69836.md)**: Microsoft Entra ID (critical severity, 2026-08-20, deserialization RCE).
@@ -203,7 +203,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-35431](microsoft-entra-entitlement-management-cve-2026-35431.md)**: Microsoft Entra ID Entitlement Management (critical severity, 2026-04-23, SSRF).
   A server-side request forgery in Entra Entitlement Management allowed an unauthenticated attacker to perform spoofing.
 - **[CVE-2026-78623](okta-access-gateway-cve-2026-78623.md)**: Okta Access Gateway (critical severity, 2026-09-08, SQL injection from SAML assertion values).
-  Okta Access Gateway put SAML assertion values unsanitised into SQL in its advanced datastore mode.
+  Okta Access Gateway put SAML assertion values unsanitized into SQL in its advanced datastore mode.
 - **[GHSA-fhv5-xx8r-wxfg](pangolin-ghsa-fhv5-xx8r-wxfg.md)**: Pangolin (critical severity, 2026-11-16, auth bypass).
   Resource-session cache key omitted the resource id, so a session for one resource was accepted on all for 5 seconds
 - **[CVE-2026-105207, GHSA-g8gj-gq47-xgf4](zitadel-cve-2026-105207.md)**: Zitadel (critical severity, 2026-09-04, account takeover).
@@ -227,7 +227,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-7776, GHSA-7x9r-wcgg-w86f](boundary-cve-2026-7776.md)**: HashiCorp Boundary (high severity, 2026-05-05, DoS).
   Boundary workers blocked while an unauthenticated client stalled sending its certificate during the node-enrollment TLS handshake.
 - **[GHSA-ghcc-479c-r5fh](janssen-ghsa-ghcc-479c-r5fh.md)**: Janssen Project (high severity, 2026-09-07, broken access control).
-  Janssen Config API kept honouring access tokens after the user's admin role was revoked
+  Janssen Config API kept honoring access tokens after the user's admin role was revoked
 - **[CVE-2026-46689, GHSA-r5fr-9gmv-jggh](kanidm-cve-2026-46689.md)**: Kanidm (high severity, 2026-04-30, DoS).
   Deeply nested SCIM filter parentheses overflowed kanidm's stack and aborted the process before any auth check
 - **[GHSA-2pm5-6m23-h692](kanidm-ghsa-2pm5-6m23-h692.md)**: Kanidm (high severity, 2026-08-02, DoS).
@@ -267,7 +267,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[GHSA-c475-vw46-2r98](logto-ghsa-c475-vw46-2r98.md)**: Logto (high severity, 2026-11-09, auth bypass).
   Logto SAML SSO connector did not check the assertion audience, so an assertion signed for another service provider signed users in.
 - **[GHSA-p88q-p28c-j9jf](logto-ghsa-p88q-p28c-j9jf.md)**: Logto (high severity, 2026-09-01, account takeover).
-  Logto social/SSO landing flow honoured an attacker-controlled native\_callback parameter, leaking provider authorization codes for cross-session takeover.
+  Logto social/SSO landing flow honored an attacker-controlled native\_callback parameter, leaking provider authorization codes for cross-session takeover.
 - **[GHSA-vrv3-3j98-vfpp](logto-ghsa-vrv3-3j98-vfpp.md)**: Logto (high severity, 2026-09-01, privilege escalation).
   Logto token exchange accepted an ID token as an access-token subject and ignored its client, widening consented credentials.
 - **[CVE-2026-108131](microsoft-ad-fs-cve-2026-108131.md)**: Microsoft Active Directory Federation Services (AD FS) (high severity, 2026-10-13, spoofing (no CWE given)).
@@ -295,7 +295,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-33506, GHSA-3wjr-6gw8-9j22](ory-polis-cve-2026-33506.md)**: Ory Polis (high severity, 2026-03-20, XSS).
   Login page passes the callbackUrl query parameter to router.push unchecked, allowing javascript: URLs and DOM XSS
 - **[GHSA-crpc-rp68-mfm3](pangolin-ghsa-crpc-rp68-mfm3.md)**: Pangolin (high severity, 2026-11-30, auth bypass).
-  Private AI gateway skips per-resource authorisation and trusts a client-supplied identity
+  Private AI gateway skips per-resource authorization and trusts a client-supplied identity
 - **[CVE-2026-80326](ping-identity-pingidm-cve-2026-80326.md)**: Ping Identity PingIDM (high severity, 2026-12-02, field-level access control bypass).
   A lower-privileged PingIDM user could bypass field-level access controls by copying managed objects.
 - **[CVE-2026-50285, GHSA-ggw3-5987-rx77](pomerium-cve-2026-50285.md)**: Pomerium (high severity, 2026-06-04, DoS).
@@ -425,7 +425,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-82968](keycloak-cve-2026-82968.md)**: Keycloak (medium severity, 2026-09-02, account takeover).
   First-broker-login verification proof was not bound to the upstream identity, letting another social account link to the victim.
 - **[CVE-2026-8922, GHSA-83c4-ffjp-mxp9](keycloak-cve-2026-8922.md)**: Keycloak (medium severity, 2026-05-19, revocation bypass).
-  Introspection honoured the client-level notBefore but ignored the realm-level one when both were set, keeping revoked tokens alive.
+  Introspection honored the client-level notBefore but ignored the realm-level one when both were set, keeping revoked tokens alive.
 - **[CVE-2026-9087, GHSA-m6qj-3mpp-57v8](keycloak-cve-2026-9087.md)**: Keycloak (medium severity, 2026-05-20, account takeover).
   Cross-session verification proof keyed only by user and IdP could be consumed by a different upstream account.
 - **[CVE-2026-92358](keycloak-cve-2026-92358.md)**: Keycloak (medium severity, 2026-09-16, account takeover).
@@ -449,7 +449,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-97367](keycloak-cve-2026-97367.md)**: Keycloak (medium severity, 2026-11-06, account takeover).
   Keycloak Account REST API trusted azp and sid claims from client-shaped tokens, letting a client owner hijack another user's session.
 - **[CVE-2026-97848](keycloak-cve-2026-97848.md)**: Keycloak (medium severity, 2026-11-06, privilege escalation).
-  Keycloak token sanitisation missed JSON-typed protocol mapper claims, allowing forged client roles in tokens.
+  Keycloak token sanitization missed JSON-typed protocol mapper claims, allowing forged client roles in tokens.
 - **[CVE-2026-9802, GHSA-v5g5-wwmp-jppw](keycloak-cve-2026-9802.md)**: Keycloak (medium severity, 2026-05-28, insufficient session expiration).
   Keycloak with revokeRefreshToken and persistent sessions let revoked refresh tokens be replayed after a server restart.
 - **[GHSA-c5hj-jm58-pxh9](logto-ghsa-c5hj-jm58-pxh9.md)**: Logto (medium severity, 2026-11-09, token leak).
@@ -465,13 +465,13 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-83646](microsoft-ad-fs-cve-2026-83646.md)**: Microsoft Active Directory Federation Services (AD FS) (medium severity, 2026-10-13, open redirect).
   An authenticated attacker could use an AD FS open redirect for spoofing.
 - **[CVE-2026-130233](okta-dotnet-sdk-cve-2026-130233.md)**: Okta .NET SDK Abstractions (medium severity, 2026-11-19, race condition / credential mix-up).
-  Improper synchronisation in the Okta .NET SDK let one principal's credential be sent on a concurrent request for another.
+  Improper synchronization in the Okta .NET SDK let one principal's credential be sent on a concurrent request for another.
 - **[CVE-2026-78579](okta-access-gateway-cve-2026-78579.md)**: Okta Access Gateway (medium severity, 2026-09-08, LDAP injection from SAML assertion values).
-  Okta Access Gateway placed SAML attribute values unsanitised into LDAP search filters.
+  Okta Access Gateway placed SAML attribute values unsanitized into LDAP search filters.
 - **[CVE-2026-130153](okta-client-sdk-python-cve-2026-130153.md)**: Okta Client SDK for Python (okta-client-python) (medium severity, 2026-11-19, client secret leaked in front-channel URL).
   Without PAR, the Okta Python SDK put client\_secret or JWT assertions in the browser-visible authorization URL.
 - **[CVE-2026-33495, GHSA-vhr5-ggp3-qq85](ory-oathkeeper-cve-2026-33495.md)**: Ory Oathkeeper (medium severity, 2026-03-20, auth bypass).
-  X-Forwarded-Proto was always honoured for rule matching even when trust\_forwarded\_headers was disabled
+  X-Forwarded-Proto was always honored for rule matching even when trust\_forwarded\_headers was disabled
 - **[CVE-2026-149952, GHSA-644r-xxfr-r2cx](pangolin-cve-2026-149952.md)**: Pangolin (medium severity, 2026-11-30, auth bypass).
   Dashboard pages pick a browser-gateway target from a client-supplied p-host header and return its decrypted auth token
 - **[GHSA-9jf6-h455-mjxr](pangolin-ghsa-9jf6-h455-mjxr.md)**: Pangolin (medium severity, 2026-11-30, auth bypass).
@@ -578,11 +578,11 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-34457, GHSA-5hvv-m4w4-gf6v](oauth2-proxy-cve-2026-34457.md)**: oauth2-proxy (critical severity, 2026-04-14, auth bypass).
   oauth2-proxy treated any request with the health-check User-Agent as a successful check in auth\_request mode, bypassing authentication.
 - **[CVE-2026-149967, GHSA-9xxh-cx3p-fx3m](pangolin-cve-2026-149967.md)**: Pangolin (critical severity, 2026-11-19, IDOR).
-  Target creation binds a resource to a site without checking both belong to the same organisation
+  Target creation binds a resource to a site without checking both belong to the same organization
 - **[GHSA-3cfx-v2f2-3mqq](pangolin-ghsa-3cfx-v2f2-3mqq.md)**: Pangolin (critical severity, 2026-11-19, IDOR).
   Access middlewares resolve objects from query parameters while handlers use the path id, allowing cross-org takeover
 - **[GHSA-5fhj-4377-xc89](pangolin-ghsa-5fhj-4377-xc89.md)**: Pangolin (critical severity, 2026-11-30, privilege escalation).
-  Prototype pollution via Newt Docker labels lets a site agent become admin of other organisations
+  Prototype pollution via Newt Docker labels lets a site agent become admin of other organizations
 - **[GHSA-hpcv-689w-jrg3](pangolin-ghsa-hpcv-689w-jrg3.md)**: Pangolin (critical severity, 2026-11-16, injection).
   Unescaped target path interpolated into Traefik router rules lets org users inject Host() clauses for other orgs
 - **[GHSA-v6q2-c45v-8vx8](pangolin-ghsa-v6q2-c45v-8vx8.md)**: Pangolin (critical severity, 2026-11-16, IDOR).
@@ -672,7 +672,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[GHSA-r4cv-3m8p-43j8](janssen-ghsa-r4cv-3m8p-43j8.md)**: Janssen Project (high severity, 2026-07-30, SSRF).
   Janssen's private-address filter missed IPv6 NAT64, 6to4 and Teredo forms that embed private IPv4 addresses
 - **[GHSA-x5hm-3p7q-j79x](janssen-ghsa-x5hm-3p7q-j79x.md)**: Janssen Project (high severity, 2026-07-30, path traversal).
-  Janssen Config API wrote uploaded assets to a path built from an unsanitised file name
+  Janssen Config API wrote uploaded assets to a path built from an unsanitized file name
 - **[GHSA-qcrp-p3rq-pffr](kanidm-ghsa-qcrp-p3rq-pffr.md)**: Kanidm (high severity, 2026-06-23, DoS).
   A deeply nested LDAP filter overflowed kanidm's BER decoder stack and aborted the process before bind
 - **[CVE-2026-107123](keycloak-cve-2026-107123.md)**: Keycloak (high severity, 2026-11-05, DoS).
@@ -802,7 +802,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-152628, GHSA-jrw8-9wwj-v598](pangolin-cve-2026-152628.md)**: Pangolin (high severity, 2026-11-30, SSRF).
   Org admins could create local-site targets pointing at Pangolin's internal API, exposing every org's Traefik config and AI gateway
 - **[CVE-2026-155668, GHSA-8545-x36p-gq22](pangolin-cve-2026-155668.md)**: Pangolin (high severity, 2026-11-30, auth bypass).
-  Domain-attached redirects could answer on another organisation's hostname and on the dashboard host
+  Domain-attached redirects could answer on another organization's hostname and on the dashboard host
 - **[GHSA-3cxv-w5ph-7p6h](pangolin-ghsa-3cxv-w5ph-7p6h.md)**: Pangolin (high severity, 2026-11-19, auth bypass).
   Hard-coded installer key lets anyone register a remote exit node and reach hybrid routes that skip org checks
 - **[GHSA-3v9x-p98q-v9xm](pangolin-ghsa-3v9x-p98q-v9xm.md)**: Pangolin (high severity, 2026-11-30, SSRF).
@@ -904,7 +904,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-40155](auth0-nextjs-sdk-cve-2026-40155.md)**: Auth0 Next.js SDK (medium severity, 2026-04-17, cache mix-up under concurrency (DPoP)).
   Simultaneous requests triggering a DPoP nonce retry could make the Auth0 Next.js proxy cache look up the wrong token result.
 - **[CVE-2026-47203, GHSA-hjj4-hfjm-fmrj](authelia-cve-2026-47203.md)**: Authelia (medium severity, 2026-05-26, brute-force protection bypass).
-  Authelia passed the Basic auth username to its regulation (ban) system without canonicalising case, so with LDAP each case variant of a username got its own ban bucket.
+  Authelia passed the Basic auth username to its regulation (ban) system without canonicalizing case, so with LDAP each case variant of a username got its own ban bucket.
 - **[CVE-2026-41577, GHSA-4v4x-x5pr-8gp2](authentik-cve-2026-41577.md)**: authentik (medium severity, 2026-05-12, replay).
   authentik SAML sources ignored NotBefore, NotOnOrAfter and AudienceRestriction, so expired assertions or ones meant for other services were accepted.
 - **[CVE-2026-55106, GHSA-h8ff-c3h7-2gf8](authentik-cve-2026-55106.md)**: authentik (medium severity, 2026-07-15, missing authorization).
@@ -964,7 +964,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-116468](keycloak-cve-2026-116468.md)**: Keycloak (medium severity, 2026-11-11, privilege escalation).
   A Keycloak delegated admin could move a group under an admin group, granting its members realm-admin.
 - **[CVE-2026-116470](keycloak-cve-2026-116470.md)**: Keycloak (medium severity, 2026-12-10, info disclosure).
-  Keycloak's SCIM user listing returned full PII without per-user view authorisation checks.
+  Keycloak's SCIM user listing returned full PII without per-user view authorization checks.
 - **[CVE-2026-117627](keycloak-cve-2026-117627.md)**: Keycloak (medium severity, 2026-10-29, auth bypass).
   Keycloak's JWT authorization grant skipped identity provider login restrictions applied to browser logins.
 - **[CVE-2026-117688](keycloak-cve-2026-117688.md)**: Keycloak (medium severity, 2026-10-29, info disclosure).
@@ -994,13 +994,13 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-133430](keycloak-cve-2026-133430.md)**: Keycloak (medium severity, 2026-11-19, signature bypass).
   SAML LogoutRequest without a root signature was accepted if any nested assertion was signed, allowing forced logout
 - **[CVE-2026-133536](keycloak-cve-2026-133536.md)**: Keycloak (medium severity, 2026-11-20, open redirect).
-  OIDC logout honoured post-logout redirect URIs configured on disabled clients, giving an open redirect
+  OIDC logout honored post-logout redirect URIs configured on disabled clients, giving an open redirect
 - **[CVE-2026-135768](keycloak-cve-2026-135768.md)**: Keycloak (medium severity, 2026-11-25, MFA bypass).
   Client policy requiring an OTP flow accepted an existing password-only SSO session when no ACR was requested
 - **[CVE-2026-136451](keycloak-cve-2026-136451.md)**: Keycloak (medium severity, 2026-11-25, info disclosure).
   Keycloak Operator published deterministic hashes of Secret values in StatefulSet metadata and KeycloakOIDCClient status
 - **[CVE-2026-136703](keycloak-cve-2026-136703.md)**: Keycloak (medium severity, 2026-11-25, info disclosure).
-  Admin API v2 client PUT validated the payload before authorisation, revealing which client IDs exist
+  Admin API v2 client PUT validated the payload before authorization, revealing which client IDs exist
 - **[CVE-2026-137602](keycloak-cve-2026-137602.md)**: Keycloak (medium severity, 2026-11-26, info disclosure).
   Parameterized-scope user property mapper skipped access checks, exposing other users' profile attributes
 - **[CVE-2026-137944](keycloak-cve-2026-137944.md)**: Keycloak (medium severity, 2026-12-01, info disclosure).
@@ -1226,7 +1226,7 @@ Coverage of Entra Application Proxy, Duo, Stytch and Google IAP is thin.
 - **[CVE-2026-33525, GHSA-gmfg-3v4q-9qr4](authelia-cve-2026-33525.md)**: Authelia (low severity, 2026-03-21, XSS).
   Authelia 4.39.15 rendered the language cookie value into its login page HTML without escaping, allowing script injection when CSP is weakened and a sibling app can plant cookies.
 - **[CVE-2026-48794, GHSA-j748-h363-wqj8](authelia-cve-2026-48794.md)**: Authelia (low severity, 2026-05-26, access control bypass).
-  Authelia did not canonicalise host name case in an edge case, so a request with capital letters in one domain label could skip a stricter wildcard access rule and hit a more permissive one.
+  Authelia did not canonicalize host name case in an edge case, so a request with capital letters in one domain label could skip a stricter wildcard access rule and hit a more permissive one.
 - **[CVE-2026-5468, GHSA-w799-7525-rpr6](casdoor-cve-2026-5468.md)**: Casdoor (low severity, 2026-04-03, XSS).
   Casdoor rendered application formCss, formCssMobile and formSideHtml through dangerouslySetInnerHTML, a stored XSS.
 - **[GHSA-j4gj-f54h-56j5](kanidm-ghsa-j4gj-f54h-56j5.md)**: Kanidm (low severity, 2026-05-27, secret leak in logs).

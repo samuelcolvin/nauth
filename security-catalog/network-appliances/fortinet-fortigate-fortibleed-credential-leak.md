@@ -16,7 +16,7 @@ summary: "A researcher found an attacker server with FortiGate SSL VPN usernames
 # fortibleed-2026: FortiBleed: exposed server held credentials for about 74,000 FortiGate VPNs
 
 ## What happened
-Researcher Bob Diachenko found an exposed server holding what appeared to be valid FortiGate SSL VPN credentials, with plaintext passwords, for organisations worldwide. He reported that the operators ran over a billion login attempts against FortiGate targets, cracked captured VPN authentication hashes on a GPU cluster and used the results to move into internal networks. This is a credential campaign, not a single software bug.
+Researcher Bob Diachenko found an exposed server holding what appeared to be valid FortiGate SSL VPN credentials, with plaintext passwords, for organizations worldwide. He reported that the operators ran over a billion login attempts against FortiGate targets, cracked captured VPN authentication hashes on a GPU cluster and used the results to move into internal networks. This is a credential campaign, not a single software bug.
 
 ## Relevance to nauth
 Check nauth's sign-in and token endpoints give the same response and timing for unknown and known users, and that rate limiting covers credential-guessing endpoints.
