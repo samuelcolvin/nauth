@@ -2,7 +2,7 @@
 """Search, index, check and extend `security-catalog/`, the published findings in projects related to nauth.
 
 Each finding is `security-catalog/<category>/<slug>.md`: frontmatter, then "What happened", "Relevance to nauth"
-and "References". The tables in the README files are generated from the frontmatter by `index`.
+and "References". The lists in the README files are generated from the frontmatter by `index`.
 
 Usage: catalog.py search WORDS... [--category C] [--relevance high] [--limit N]
        catalog.py index
@@ -11,7 +11,7 @@ Usage: catalog.py search WORDS... [--category C] [--relevance high] [--limit N]
        catalog.py add FINDINGS.jsonl --category C --notes NOTES.json
 
 `search` ranks by BM25, so describe the fault in the words an advisory would use, and try a second wording.
-`check` exits with 1 if a finding is malformed, a project has an id twice or a table is out of date.
+`check` exits with 1 if a finding is malformed, a project has an id twice or a README is out of date.
 `stale` lists the notes that name a file, function or setting that nauth does not have.
 `add` writes one file for each JSON object, skipping ids the catalog has. NOTES.json maps each `class` to
 `{"relevance": "high", "note": "..."}`; a finding may have its own `relevance` and `note` instead.
@@ -103,9 +103,20 @@ def load(root: Path) -> list[Finding]:
     return [read(p) for p in sorted(root.glob('*/*.md')) if p.name != 'README.md']
 
 
-def cell(text: str) -> str:
-    """Text for a table cell."""
-    return ' '.join(text.split()).replace('|', '\\|').replace('<', '&lt;')
+def escape(text: str) -> str:
+    """Text on one line of markdown that shows as it is written, except that a code span stays one."""
+    parts = re.split(r'(`[^`]+`)', ' '.join(text.split()))
+    parts[::2] = [re.sub(r'([\\`*_\[\]<~])', r'\\\1', p) for p in parts[::2]]
+    # at the start of a line these make a list, a heading or a quote
+    return re.sub(r'^(\d*)([-+#>.)])', r'\1\\\2', ''.join(parts))
+
+
+def table(rows: list[list[str]]) -> str:
+    """A markdown table with its columns aligned as mdformat aligns them. The first row is the header."""
+    widths = [max(3, *(len(row[i]) for row in rows)) for i in range(len(rows[0]))]
+    lines = ['| ' + ' | '.join(c.ljust(w) for c, w in zip(row, widths, strict=True)) + ' |' for row in rows]
+    lines.insert(1, '| ' + ' | '.join('-' * w for w in widths) + ' |')
+    return '\n'.join(lines)
 
 
 def generated(readme: Path, body: str) -> str:
@@ -122,39 +133,43 @@ def order(f: Finding) -> tuple[int, int, str, str]:
     return *rank, f.meta['project'].lower(), f.path.name
 
 
+def listing(group: list[Finding]) -> str:
+    """The findings of one group as lists, under a heading for each relevance."""
+    out = []
+    for relevance in RELEVANCE:
+        chosen = [f for f in sorted(group, key=order) if f.meta['relevance'] == relevance]
+        if chosen:
+            out.append(f'### {relevance.capitalize()} relevance ({len(chosen)})\n')
+            for f in chosen:
+                m = f.meta
+                about = f'{escape(m["project"])} ({m["severity"]} severity, {m["published"]}, {escape(m["class"])})'
+                out.append(f'- **[{escape(m["id"])}]({f.path.name})**: {about}.\n  {escape(m["summary"])}')
+            out[-1] += '\n'
+    return '\n'.join(out).rstrip()
+
+
 def tables(root: Path, findings: list[Finding]) -> dict[Path, str]:
     """The text each README should have, by path."""
     groups: dict[str, list[Finding]] = defaultdict(list)
     for f in findings:
         groups[f.path.parent.name].append(f)
     out = {}
-    rows = ['| Group | Findings | High | Medium | Low |', '| --- | --- | --- | --- | --- |']
+    rows = [['Group', 'All', 'High', 'Medium', 'Low']]
     for name, group in sorted(groups.items()):
-        count = Counter(f.meta['relevance'] for f in group)
         readme = root / name / 'README.md'
         title = readme.read_text().splitlines()[0].removeprefix('# ')
-        rows.append(
-            f'| [{title}]({name}/README.md) | {len(group)} | ' + ' | '.join(str(count[r]) for r in RELEVANCE) + ' |'
-        )
-        lines = [
-            f'{len(group)} findings, the most relevant to nauth first.',
-            '',
-            '| Finding | Project | Published | Severity | Relevance | Class | Summary |',
-            '| --- | --- | --- | --- | --- | --- | --- |',
-        ]
-        for f in sorted(group, key=order):
-            m = f.meta
-            columns = [m['project'], m['published'], m['severity'], m['relevance'], m['class'], m['summary']]
-            lines.append(f'| [{cell(m["id"])}]({f.path.name}) | ' + ' | '.join(cell(c) for c in columns) + ' |')
-        out[readme] = generated(readme, '\n'.join(lines))
+        count = Counter(f.meta['relevance'] for f in group)
+        rows.append([f'[{title}]({name}/)', str(len(group)), *(str(count[r]) for r in RELEVANCE)])
+        out[readme] = generated(readme, listing(group))
     total = Counter(f.meta['relevance'] for f in findings)
-    rows.append(f'| **Total** | {len(findings)} | ' + ' | '.join(str(total[r]) for r in RELEVANCE) + ' |')
-    out[root / 'README.md'] = generated(root / 'README.md', '\n'.join(rows))
+    rows.append(['**Total**', str(len(findings)), *(str(total[r]) for r in RELEVANCE)])
+    head = 'The number of findings in each group, and how many are of high, medium and low relevance to nauth.'
+    out[root / 'README.md'] = generated(root / 'README.md', f'{head}\n\n{table(rows)}')
     return out
 
 
 def problems(root: Path) -> list[str]:
-    """What `check` reports: malformed findings, repeated ids and README tables that are out of date."""
+    """What `check` reports: malformed findings, repeated ids and README files that are out of date."""
     out, findings = [], []
     for path in sorted(root.glob('*/*.md')):
         if path.name != 'README.md':

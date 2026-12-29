@@ -24,7 +24,7 @@ lint: ## Check formatting, lint with clippy, and check the dependencies with car
 	cargo clippy --all-targets -- -D warnings
 	cargo deny --workspace check
 
-# the tracked markdown files, without the catalog, whose tables are generated, and the skills, whose frontmatter
+# the tracked markdown files, without the catalog, whose lists are generated, and the skills, whose frontmatter
 # mdformat turns into a heading
 MD_FILES := $(shell git ls-files '*.md' ':!security-catalog' ':!.agents')
 
@@ -67,7 +67,7 @@ mutants-commits: ## Mutate only the lines that commits change, as COMMITS=HEAD~3
 	scripts/mutants.py --diff $(ARGS)
 
 .PHONY: catalog
-catalog: ## Write the tables of security-catalog again, and check its files
+catalog: ## Write the lists of security-catalog again, and check its files
 	security-catalog/scripts/catalog.py index
 	security-catalog/scripts/catalog.py check
 

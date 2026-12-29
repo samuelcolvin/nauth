@@ -85,7 +85,7 @@ If nauth is affected, tell the user first. Fix it only if asked, and add what st
 
 ```bash
 security-catalog/scripts/catalog.py add findings.jsonl --category path-matching --notes notes.json   # skips known ids
-make catalog                    # writes the tables, and checks every file
+make catalog                    # writes the lists, and checks every file
 security-catalog/scripts/catalog.py stale        # notes that name code nauth no longer has
 ```
 

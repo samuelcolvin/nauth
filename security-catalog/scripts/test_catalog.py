@@ -61,8 +61,16 @@ def test_add_index_and_check(root: Path):
     assert [p for p in catalog.problems(root) if 'out of date' in p]
     index(root)
     assert catalog.problems(root) == []
-    assert 'A "private" page \\| was cached.' in (root / 'group/README.md').read_text()
-    assert '| [A group](group/README.md) | 1 | 1 | 0 | 0 |' in (root / 'README.md').read_text()
+    listed = (root / 'group/README.md').read_text()
+    assert '### High relevance (1)\n\n- **[CVE-2026-1, GHSA-aaaa-bbbb-cccc](some-proxy-cve-2026-1.md)**: ' in listed
+    assert '\n  A "private" page | was cached.\n' in listed
+    assert '| [A group](group/) | 1   | 1    | 0      | 0   |' in (root / 'README.md').read_text()
+
+
+def test_escape():
+    assert catalog.escape('a <b> __proto__ *') == r'a \<b> \_\_proto\_\_ \*'
+    assert catalog.escape('`<b> *` is\nkept, one ` is not') == r'`<b> *` is kept, one \` is not'
+    assert [catalog.escape(s) for s in ('- a', '# a', '1. a')] == [r'\- a', r'\# a', r'1\. a']
 
 
 def test_add_skips_what_is_known_by_any_id(root: Path):
