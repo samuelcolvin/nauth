@@ -83,13 +83,14 @@ fn byte_pieces(set: &'static [&'static [u8]], max: usize) -> impl Strategy<Value
 }
 const COOKIE: &[&str] = &["__Host-nauth", "__Host-nauth-signin", "=", ";", ",", " ", "\"", "a", "b=1", "\t", "x"];
 const QUERY: &[&str] = &["auth", "=", "&", ";", "a", "b=1", "%61uth", "+", "%26", "%3d", "nauth_link_k", "%20", "AUTH"];
-const ACCESS: [&str; 7] = [
+const ACCESS: [&str; 8] = [
     "open:/public/*",
     "open:/healthz",
     "open:/free*",
     "open:/shop/account/public/*",
     "auth:/shop/account/*",
     "auth:/shop/bill*",
+    "auth:/shop/orders/private/*",
     "open:/shop/*",
 ];
 
@@ -100,7 +101,8 @@ fn nauth_open(p: &str) -> bool {
 }
 
 /// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own
-/// matcher, and with `/shop/account` and `/shop/bill*` private in any case, as for an upstream that ignores it.
+/// matcher, and with `/shop/account`, `/shop/bill*` and `/shop/orders/private` private in any case, as for an upstream
+/// that ignores it.
 fn meant_open(seen: &str) -> bool {
     let lower = seen.to_lowercase();
     let under =
@@ -109,7 +111,10 @@ fn meant_open(seen: &str) -> bool {
         || seen.starts_with("/free")
         || under(seen, "/public")
         || under(seen, "/shop/account/public")
-        || (under(seen, "/shop") && !under(&lower, "/shop/account") && !lower.starts_with("/shop/bill"))
+        || (under(seen, "/shop")
+            && !under(&lower, "/shop/account")
+            && !lower.starts_with("/shop/bill")
+            && !under(&lower, "/shop/orders/private"))
 }
 
 /// The path an upstream routes on.
@@ -158,6 +163,23 @@ fn paths_that_left_the_open_prefix() {
                 assert!(meant_open(&seen), "{raw:?} is open to nauth, but {how} routes it to {seen:?}");
             }
         }
+    }
+}
+
+/// Paths with an encoded `?` or `#` in `;params`. An upstream that drops `;params` before it decodes reads each as
+/// under `auth:/shop/orders/private/*`, and one that decodes first ends the path before `private`.
+#[test]
+fn an_encoded_query_in_params_hides_no_private_path() {
+    for raw in [
+        "/shop/orders;%3F/private/x",
+        "/shop/orders;%23/private/x",
+        "/shop/orders;%253F/private",
+        "/shop/orders;a%3Fb/private/x",
+        "/shop/orders;%3F/Private/x",
+    ] {
+        assert_eq!(nauth::path::check(raw), Ok(()), "{raw}");
+        assert!(upstream_views(raw).iter().any(|(_, seen)| !meant_open(seen)), "{raw:?} is private to no upstream");
+        assert!(!nauth_open(raw), "{raw:?} is open");
     }
 }
 
@@ -218,7 +240,7 @@ proptest! {
     /// No spelling of a path under `auth:` that some upstream routes there is open, although `open:/shop/*` is later.
     #[test]
     fn no_spelling_of_a_private_path_is_open(
-        before in prop::sample::select(&["", "/;x", "/%20", "/..."][..]),
+        before in prop::sample::select(&["", "/;x", "/%20", "/...", "/;%3F", "/;%2523x"][..]),
         name in prop::sample::select(&["account", "bill", "bills"][..]),
         how in prop::collection::vec(0..4_u8, 7),
         after in prop::sample::select(

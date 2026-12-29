@@ -12,13 +12,14 @@ use nauth::headers::COOKIE_NAME;
 use percent_encoding::percent_decode_str;
 
 /// `site.access` of the nauth that the target runs.
-pub const ACCESS: [&str; 7] = [
+pub const ACCESS: [&str; 8] = [
     "open:/public/*",
     "open:/healthz",
     "open:/free*",
     "open:/shop/account/public/*",
     "auth:/shop/account/*",
     "auth:/shop/bill*",
+    "auth:/shop/orders/private/*",
     "open:/shop/*",
 ];
 
@@ -59,7 +60,8 @@ pub fn nauth_open(p: &str) -> bool {
 }
 
 /// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own
-/// matcher, and with `/shop/account` and `/shop/bill*` private in any case, as for an upstream that ignores it.
+/// matcher, and with `/shop/account`, `/shop/bill*` and `/shop/orders/private` private in any case, as for an upstream
+/// that ignores it.
 pub fn meant_open(seen: &str) -> bool {
     let lower = seen.to_lowercase();
     let under =
@@ -68,7 +70,10 @@ pub fn meant_open(seen: &str) -> bool {
         || seen.starts_with("/free")
         || under(seen, "/public")
         || under(seen, "/shop/account/public")
-        || (under(seen, "/shop") && !under(&lower, "/shop/account") && !lower.starts_with("/shop/bill"))
+        || (under(seen, "/shop")
+            && !under(&lower, "/shop/account")
+            && !lower.starts_with("/shop/bill")
+            && !under(&lower, "/shop/orders/private"))
 }
 
 /// The path each kind of upstream routes on.

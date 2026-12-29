@@ -7,7 +7,8 @@
 //! The two kinds match differently, so that a path nauth and the upstream read differently needs a credential. An
 //! `open:` entry matches only the path as it is written. An `auth:` entry also matches the other spellings that an
 //! upstream may route to the same place: other letter case, percent-encodings, `;params`, and spaces and dots at the
-//! end of a segment.
+//! end of a segment. Upstreams differ on an encoded `?` or `#`: one ends the path there, and one that drops `;params`
+//! first never decodes it. An `auth:` entry matches a path that either reading puts under it.
 
 use percent_encoding::{percent_decode, percent_decode_str};
 
@@ -30,17 +31,42 @@ struct Entry {
 #[derive(Debug, Clone, Default)]
 pub struct Access(Vec<Entry>);
 
-/// The segments of a path in one spelling for the ways that upstreams read it: percent-decoded twice, in lower case,
-/// ended at an encoded `?` or `#`, and each segment without its `;params`.
-fn segments(path: &str) -> Vec<String> {
+/// One segment of a request path, percent-decoded twice and in lower case.
+struct Segment {
+    /// the segment without its `;params`
+    name: String,
+    /// for a segment with an encoded `?` or `#`, the text before its first `;`, `?` or `#`: an upstream that ends
+    /// the path at the `?` or `#` reads this text as the last segment
+    last: Option<String>,
+}
+
+/// How much of an entry the segments of a request have matched so far, see [`Entry::step`].
+#[derive(Clone, Copy)]
+enum Progress {
+    /// this many of `whole` are matched
+    Whole(usize),
+    /// all of `whole` are matched, and the segments after them decide
+    Rest,
+    Matched,
+    Failed,
+}
+
+/// The segments of a path in one spelling for the ways that upstreams read it, see [`Segment`].
+fn segments(path: &str) -> Vec<Segment> {
     let once: Vec<u8> = percent_decode_str(path).collect();
     let twice = percent_decode(&once).decode_utf8_lossy();
-    let path = twice.split(['?', '#']).next().unwrap_or_default();
-    path.split('/')
-        .map(|s| s.split(';').next().unwrap_or_default())
-        // by way of upper case, which makes one letter of the two forms of a lower-case sigma
-        .map(|s| s.chars().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect())
+    twice
+        .split('/')
+        .map(|s| Segment {
+            name: fold(s.split(';').next().unwrap_or_default()),
+            last: s.contains(['?', '#']).then(|| fold(s.split([';', '?', '#']).next().unwrap_or_default())),
+        })
         .collect()
+}
+
+/// A segment in lower case, by way of upper case, which makes one letter of the two forms of a lower-case sigma.
+fn fold(segment: &str) -> String {
+    segment.chars().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect()
 }
 
 /// A segment without the spaces and dots at its end, which some upstreams drop. They skip one that is then empty.
@@ -74,7 +100,7 @@ impl Entry {
             return Err("it may not have a ; or an encoded ? or #, or be percent-encoded twice".into());
         }
 
-        let mut whole = segments(path);
+        let mut whole: Vec<String> = segments(path).into_iter().map(|segment| segment.name).collect();
         let start = if wildcard { whole.pop().unwrap_or_default() } else { String::new() };
         // the text after such a % decides what it decodes to, so there is no one spelling to compare
         if start.contains('%') {
@@ -99,18 +125,49 @@ impl Entry {
     }
 
     /// Whether some upstream may read `path` as one that the entry is written for, see [`segments`] and [`trim`].
+    /// The path is tried whole, and ended at each segment that has an encoded `?` or `#`.
     fn matches_respelled(&self, path: &str) -> bool {
-        let segments = segments(path);
-        let mut rest = segments.iter().map(String::as_str);
-        let skipped = |s: &str| trim(s).is_empty();
-        self.whole.iter().all(|w| rest.by_ref().find(|s| !skipped(s)).is_some_and(|s| trim(s) == w))
-            && if !self.wildcard {
-                rest.all(skipped)
-            } else if self.start.is_empty() {
-                true
-            } else {
-                rest.find(|s| s.starts_with(&self.start) || !skipped(s)).is_some_and(|s| s.starts_with(&self.start))
-            }
+        let mut progress = self.after(0);
+        segments(path).iter().any(|segment| {
+            let ends_here = segment.last.as_deref().is_some_and(|last| self.ends(self.step(progress, last)));
+            progress = self.step(progress, &segment.name);
+            ends_here
+        }) || self.ends(progress)
+    }
+
+    /// The progress once `matched` of `whole` are matched.
+    fn after(&self, matched: usize) -> Progress {
+        if matched < self.whole.len() {
+            Progress::Whole(matched)
+        } else if self.wildcard && self.start.is_empty() {
+            Progress::Matched
+        } else {
+            Progress::Rest
+        }
+    }
+
+    /// The progress after one more segment. A segment of only spaces and dots changes nothing, unless `start` is
+    /// due and the segment starts with it.
+    fn step(&self, progress: Progress, segment: &str) -> Progress {
+        let skipped = trim(segment).is_empty();
+        match progress {
+            Progress::Whole(_) if skipped => progress,
+            Progress::Whole(matched) if trim(segment) == self.whole[matched] => self.after(matched + 1),
+            Progress::Rest if self.wildcard && segment.starts_with(&self.start) => Progress::Matched,
+            Progress::Rest if skipped => progress,
+            Progress::Matched => progress,
+            _ => Progress::Failed,
+        }
+    }
+
+    /// Whether a path that ends with this progress matches. After `whole`, an exact entry needs no more segments,
+    /// and an entry with text before its `*` needs one that starts with that text.
+    fn ends(&self, progress: Progress) -> bool {
+        match progress {
+            Progress::Matched => true,
+            Progress::Rest => !self.wildcard,
+            Progress::Whole(_) | Progress::Failed => false,
+        }
     }
 
     /// Whether this entry matches every path that `later` is written for, so that `later` can never apply.
@@ -320,6 +377,40 @@ mod tests {
             assert_eq!(crate::path::check(path), Ok(()), "{path}");
             assert!(!access.is_open(path), "{path}");
         }
+    }
+
+    /// Tomcat, Jetty and Spring drop `;params` before they decode, so an encoded `?` or `#` in them ends nothing.
+    /// An upstream that decodes first ends the path there. Each entry covers both.
+    #[test]
+    fn an_encoded_query_in_params() {
+        for entries in [&["auth:/a/b/*", "open:/*"][..], &["auth:/a/b", "open:/*"], &["auth:/a/b*", "open:/*"]] {
+            let access = parse(entries).unwrap();
+            for path in [
+                "/a;%3F/b",
+                "/a;%23/b",
+                "/a;%253F/b",
+                "/a;x%3Fy/b",
+                "/;%3F/a/b",
+                "/a/;%23x/b",
+                "/a;%3F/b;%23",
+                "/a/b%3Fx/y",
+                "/a/b;%23x/y",
+            ] {
+                assert_eq!(crate::path::check(path), Ok(()), "{path}");
+                assert!(!access.is_open(path), "{path} with {entries:?}");
+            }
+            for path in ["/a;%3F/c", "/a%3F/b", "/c;%3F/a/b", "/a/c%3F/b", "/a/%3F/b"] {
+                assert_eq!(crate::path::check(path), Ok(()), "{path}");
+                assert!(access.is_open(path), "{path} with {entries:?}");
+            }
+        }
+        // what follows the entry's path decides, in either reading
+        check(
+            &["auth:/a/b", "open:/*"],
+            &[("/a/b/c%3Fx", true), ("/a/b/%3Fx", false), ("/a/b/;%3F/c", false), ("/a/b/x;%3F", true)],
+        );
+        check(&["auth:/a/b*", "open:/*"], &[("/a/%3F/bx", true), ("/a/;%3F/bx", false), ("/a/...%3F/bx", true)]);
+        check(&["auth:/a/b/*", "open:/*"], &[("/a/b/c%3Fx", false), ("/a/b%3F", false), ("/a%3F", true)]);
     }
 
     #[test]
