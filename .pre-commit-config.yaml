@@ -40,9 +40,9 @@ repos:
     rev: v0.17.8
     hooks:
       - id: ruff-check
-        files: ^scripts/
+        files: ^(scripts|security-catalog/scripts|\.agents)/
       - id: ruff-format
-        files: ^scripts/
+        files: ^(scripts|security-catalog/scripts|\.agents)/
 
   - repo: local
     hooks:

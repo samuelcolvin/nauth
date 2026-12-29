@@ -24,8 +24,9 @@ lint: ## Check formatting, lint with clippy, and check the dependencies with car
 	cargo clippy --all-targets -- -D warnings
 	cargo deny --workspace check
 
-# the tracked markdown files
-MD_FILES := $(shell git ls-files '*.md')
+# the tracked markdown files, without the catalog, whose lists are generated, and the skills, whose frontmatter
+# mdformat turns into a heading
+MD_FILES := $(shell git ls-files '*.md' ':!security-catalog' ':!.agents')
 
 .PHONY: format-md
 format-md: .uv ## Format markdown with mdformat
@@ -65,9 +66,14 @@ mutants-commits: export MUTANTS_COMMITS = $(or $(COMMITS),HEAD)
 mutants-commits: ## Mutate only the lines that commits change, as COMMITS=HEAD~3..HEAD, the last commit by default
 	scripts/mutants.py --diff $(ARGS)
 
+.PHONY: catalog
+catalog: ## Write the lists of security-catalog again, and check its files
+	security-catalog/scripts/main.py index
+	security-catalog/scripts/main.py check
+
 .PHONY: test-scripts
-test-scripts: .uv ## Test the scripts in ./scripts
-	uv run --locked pytest scripts
+test-scripts: .uv ## Test the scripts in ./scripts and ./security-catalog/scripts
+	uv run --locked pytest scripts security-catalog/scripts
 
 TIME ?= 60
 .PHONY: fuzz
