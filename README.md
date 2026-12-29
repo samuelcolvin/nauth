@@ -715,12 +715,16 @@ kills any still running after 10 seconds.
 make install    # fetch the dependencies and install the prek git hooks
 make all        # fmt, pedantic clippy, nextest, cargo deny
 make cov        # coverage with cargo llvm-cov
-make miri       # the unit tests that miri can run; needs nightly with the miri component
+make miri       # the unit tests that miri can run; needs the nightly below with the miri component
 make mutants    # cargo-mutants over the crate
-make fuzz TIME=60   # cargo-fuzz; needs nightly and `cargo install cargo-fuzz`
+make fuzz TIME=60   # cargo-fuzz; needs the nightly below and `cargo install cargo-fuzz`
 make build-py   # the PyPI wheel, built with maturin into ./dist
 make help       # every recipe; also what `make` alone prints
 ```
+
+`make miri` and `make fuzz` use the dated nightly toolchain that `NIGHTLY` in the `Makefile` names.
+Install it with `rustup toolchain install nightly-2026-12-28 --component miri`, or run them with another, as
+`make miri NIGHTLY=nightly`.
 
 `fuzz/` holds one cargo-fuzz target.
 It calls the parsing functions with every input, and sends an input that starts with `>` as raw bytes to a running

@@ -59,11 +59,16 @@ cargo nextest run -E 'test(mcp_client_flow)'        # tests whose name contains 
 cargo nextest run --test oauth                      # one integration test file
 cargo nextest run --lib path::                      # the unit tests of one module
 
-make miri            # the unit tests under miri; needs nightly with the miri component
-make fuzz TIME=60    # the one fuzz target; needs nightly and cargo-fuzz. FUZZ_ARGS=-fork=8 uses eight processes
+make miri            # the unit tests under miri; needs the dated nightly below with the miri component
+make fuzz TIME=60    # the one fuzz target; needs that nightly and cargo-fuzz. FUZZ_ARGS=-fork=8 uses eight processes
 make build-py        # the PyPI wheel, built with maturin into ./dist
 uvx prek run --all-files            # every hook, as the lint job in CI runs them
 ```
+
+`make miri` and `make fuzz` use one dated nightly toolchain, `NIGHTLY` in the `Makefile`, which the `miri` and `fuzz`
+jobs in `ci.yml` name too: install it with `rustup toolchain install <NIGHTLY> --component miri`.
+A date, so that a regression in last night's compiler does not fail CI.
+To move it, change the date in the `Makefile` and in both jobs.
 
 The Python tools the recipes use (maturin, mdformat, pytest) are the `dev` group of `pyproject.toml`, pinned in
 `uv.lock`.
