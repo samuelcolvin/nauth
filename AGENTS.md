@@ -128,7 +128,8 @@ Code that accepts a user's key by another route must call `Auth::confirmed_user`
 The admin API calls it, so a new operation goes there and not in a handler.
 The CLI calls it only for `admins` and `reset-secret`, which the API must not offer: they take `NAUTH_SECRET`.
 Every other management command is a client of the API (`client`), with the key that `nauth admins add` wrote.
-An admin API handler that changes something calls `admin::log_change`, with ids and never an email address.
+An admin API handler that changes something calls `admin::log_change`, or `admin::change_error` when it fails, with ids
+and never an email address.
 
 Configuration is `nauth.toml` for settings and `NAUTH_*` environment variables for secrets (`config`).
 The file can hold the secrets too, which nauth warns about; a variable replaces the file's value.

@@ -448,6 +448,7 @@ nauth keys list|rotate
 ```
 
 Deactivating or deleting a user revokes everything they hold.
+A token or a link cannot be created for a user who is not active.
 Revoking a user's sessions ends their sessions and OAuth grants, with every access token, refresh token and code; their
 bearer tokens and links stay.
 In the list of a user's sessions an entry's `kind` is `session` or `grant`, and a grant stands for one client's access
@@ -530,6 +531,7 @@ Its requests count towards `limits.concurrency` as all others do.
 nauth records each change that an admin makes as an event in its [traces](#traces): the admin's client id, what was
 done, and the id of the user, credential, client or signing key.
 The event has no email address and no secret.
+A change that failed because of the store has an event too, which says that it may be partly made.
 A link that a `nauth:links` client makes is not recorded.
 Without a place to export traces to, there is no record of the changes.
 

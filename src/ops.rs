@@ -493,13 +493,17 @@ impl Ops {
         Ok(part.with(users.into_iter().flatten().collect()))
     }
 
-    /// Activates or deactivates a user, given by id or email. Deactivating revokes everything they hold.
+    /// Activates or deactivates a user, given by id or email. Deactivating revokes everything they hold. When that
+    /// stopped part way, tokens and links are left which would work again, so activating a user who is not active
+    /// deletes them first.
     pub async fn set_active(&self, who: &str, active: bool) -> Result<User, OpError> {
-        let id = self.current_user(who).await?.id;
+        let User { id, active: was_active, .. } = self.current_user(who).await?;
+        if active && !was_active {
+            self.delete_keys(&id).await?;
+        }
         let user = self.update_user_retrying(&id, |u| u.active = active).await?;
         if !active {
-            // `update_user` did this if the user was active. When an earlier try stopped before it, the user is
-            // already inactive, and their tokens would work again once they are activated.
+            // `update_user` did this if the user was active, but not if an earlier try had made them inactive
             self.delete_keys(&id).await?;
         }
         Ok(user)
@@ -873,18 +877,18 @@ impl Ops {
     // ---- tokens and links ----
 
     /// Creates a bearer token or a link for a user, given by id or email. The returned `key` is the only copy of the
-    /// secret. A link is refused for a user who is not active.
+    /// secret. Both are refused for a user who is not active: [`Ops::set_active`] deletes what such a user holds.
     pub async fn create_cred(&self, user: &str, new: NewCred<'_>) -> Result<Created<CredInfo>, OpError> {
         let user = self.find_user(user).await?;
+        if !user.active {
+            return Err(OpError::Invalid(format!("{} is not active", user.email)));
+        }
         let (kind, cred, ttl) = match new {
             NewCred::Token { name, .. } if name.trim().is_empty() => {
                 return Err(OpError::Invalid("a token needs a name".into()));
             }
             NewCred::Token { name, ttl } => {
                 (Kind::Token, Cred { name: Some(name.trim().to_string()), ..Cred::default() }, ttl)
-            }
-            NewCred::Link(_) if !user.active => {
-                return Err(OpError::Invalid(format!("{} is not active", user.email)));
             }
             NewCred::Link(link) => {
                 let (cred, ttl) = link.checked()?;

@@ -752,20 +752,29 @@ mod ops {
         assert!(o.page_of_clients(&Listing::default()).await.is_err());
     }
 
-    /// Deactivating again deletes what an earlier try, or a token made since, left.
+    /// A deactivation that stopped after it wrote the user's record leaves their tokens, which must not work again:
+    /// deactivating again deletes them, and so does activating.
     #[tokio::test]
-    async fn deactivating_again_deletes_the_tokens() {
+    async fn tokens_left_by_a_deactivation_are_deleted() {
         let o = ops();
         let u = o.create_user(new("a@b.com")).await.unwrap();
         let count = async || o.list_creds(Kind::Token, None, &Listing::default()).await.unwrap().items.len();
+        // a token as such a deactivation leaves it, which `create_cred` refuses to make for an inactive user
+        let leave_token = async || {
+            let cred = Cred { user_id: Some(u.id.clone()), name: Some("ci".into()), ..Cred::default() };
+            o.issue(Kind::Token, cred, None).await.unwrap();
+            assert_eq!(count().await, 1);
+        };
         assert!(!o.set_active("a@b.com", false).await.unwrap().active);
-        o.create_cred("a@b.com", NewCred::Token { name: "ci", ttl: None }).await.unwrap();
-        assert_eq!(count().await, 1);
+        leave_token().await;
         o.set_active(&u.id, false).await.unwrap();
         assert_eq!(count().await, 0);
-        o.create_cred("a@b.com", NewCred::Token { name: "ci", ttl: None }).await.unwrap();
+        leave_token().await;
         assert!(o.set_active(&u.id, true).await.unwrap().active);
-        assert_eq!(count().await, 1, "activating deletes nothing");
+        assert_eq!(count().await, 0);
+        leave_token().await;
+        assert!(o.set_active(&u.id, true).await.unwrap().active);
+        assert_eq!(count().await, 1, "a user who is active already keeps their tokens");
         assert!(matches!(o.set_active("b@b.com", true).await, Err(OpError::NotFound(_))));
     }
 
@@ -832,6 +841,8 @@ mod ops {
         .await
         .unwrap();
         assert!(matches!(o.create_cred("a@b.com", link()).await, Err(OpError::Invalid(_))), "the user is not active");
+        let token = o.create_cred("a@b.com", NewCred::Token { name: "ci", ttl: None }).await;
+        assert!(matches!(token, Err(OpError::Invalid(_))), "the user is not active");
     }
 
     /// A request path never holds `?` or `#`, so such a link would match nothing.

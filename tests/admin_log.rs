@@ -5,13 +5,15 @@ mod common;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
 use nauth::keys::Kind;
 use nauth::model::{ClientKind, Cred};
-use nauth::ops::Created;
+use nauth::ops::{Created, Listing, NewCred};
 use reqwest::Method;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
 
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -125,6 +127,55 @@ async fn each_change_is_logged_once() {
     expect(vec![format!("{by} change=\"deactivate user\" id=\"{ada}\"")]);
     call(t, Method::PATCH, &user, json!({"active": true})).await;
     expect(vec![format!("{by} change=\"activate user\" id=\"{ada}\"")]);
+
+    // a client that goes away while the change waits for the store: the change is made, and logged
+    let held = ops.create_cred(&ada, NewCred::Token { name: "ci", ttl: None }).await.unwrap();
+    secrets.push(held.key.clone());
+    let store = n.dir.path().join("store");
+    let lock = std::fs::OpenOptions::new().append(true).open(store.join(".lock")).unwrap();
+    lock.lock().unwrap();
+    let mut connection = tokio::net::TcpStream::connect(n.addr).await.unwrap();
+    let request = format!(
+        "PATCH /auth/admin{user} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {t}\r\n\
+         Content-Type: application/json\r\nContent-Length: 16\r\n\r\n{{\"active\":false}}",
+        n.addr
+    );
+    connection.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(connection);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(ops.find_user(&ada).await.unwrap().active, "the change waits for the lock");
+    drop(lock);
+    for _ in 0..100 {
+        if String::from_utf8_lossy(&cap.0.lock().unwrap()).contains("an admin made a change") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    expect(vec![format!("{by} change=\"deactivate user\" id=\"{ada}\"")]);
+    assert!(ops.list_creds(Kind::Token, Some(&ada), &Listing::default()).await.unwrap().items.is_empty());
+    call(t, Method::PATCH, &user, json!({"active": true})).await;
+    expect(vec![format!("{by} change=\"activate user\" id=\"{ada}\"")]);
+
+    // a change that the store stops part way: a directory in place of the token's record cannot be deleted as a file
+    let made = ops.create_cred(&ada, NewCred::Token { name: "ci", ttl: None }).await.unwrap();
+    secrets.push(made.key.clone());
+    let record = store.join(nauth::keys::record_path(Kind::Token, &made.record.id));
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir_all(record.join("x")).unwrap();
+    let by_email = "/users?user=ada@example.com";
+    assert_eq!(call(t, Method::PATCH, by_email, json!({"active": false})).await.0, 500);
+    assert!(!ops.find_user(&ada).await.unwrap().active);
+    let (changes, text) = logged();
+    assert!(changes.is_empty(), "{text}");
+    let failed = format!("may be partly made {by} change=\"deactivate user\" id=\"{ada}\"");
+    assert!(text.contains(&failed) && !text.contains("ada@"), "{text}");
+    // the user is not activated while their token cannot be deleted
+    assert_eq!(call(t, Method::PATCH, by_email, json!({"active": true})).await.0, 500);
+    assert!(!ops.find_user(&ada).await.unwrap().active);
+    std::fs::remove_dir_all(&record).unwrap();
+    logged();
+
     call(t, Method::DELETE, &user, Value::Null).await;
     expect(vec![format!("{by} change=\"delete user\" id=\"{ada}\"")]);
     n.shutdown().await;

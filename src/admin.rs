@@ -5,7 +5,8 @@
 //! Requests and responses are JSON. Every endpoint requires an access token from the client credentials grant
 //! with the `nauth:admin` scope, except creating a link, which `nauth:links` also allows.
 //! Each handler calls [`crate::ops::Ops`]. The `nauth` command line is a client of this API ([`crate::client`]).
-//! [`log_change`] records each change that an admin makes.
+//! Each change that an admin makes is recorded in the traces. It runs as a task of its own ([`authenticate`]), so a
+//! client that disconnects does not stop it half way.
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -13,6 +14,7 @@ use axum::response::IntoResponse;
 use http::{HeaderMap, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tracing::Instrument as _;
 
 use crate::auth::Source;
 use crate::endpoints::Shared;
@@ -80,9 +82,22 @@ pub async fn caller(s: &Shared, headers: &HeaderMap, scopes: &[&str]) -> Result<
 
 /// Middleware for every admin route: answers 401 or 403 to a request without a valid token holding `nauth:admin`
 /// or `nauth:links`, before the request body is read. Each handler then checks the scope it needs.
+///
+/// Any request but a `GET` runs as a task of its own. The server drops the future of a request whose client has gone,
+/// which would leave a change half made and not logged, such as a user who is inactive and whose tokens still exist.
 pub async fn authenticate(State(s): State<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> R {
     match caller(&s, req.headers(), &[SCOPE_ADMIN, SCOPE_LINKS]).await {
-        Ok(_) => next.run(req).await,
+        Ok(_) if req.method() == http::Method::GET => next.run(req).await,
+        Ok(_) => match tokio::spawn(next.run(req).instrument(tracing::Span::current())).await {
+            Ok(r) => r,
+            Err(e) => match e.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(e) => {
+                    tracing::error!(error = %e, "an admin request was stopped");
+                    error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+                }
+            },
+        },
         Err(r) => r,
     }
 }
@@ -106,6 +121,21 @@ macro_rules! admin {
 /// * `user` - the id of the user who holds it, where the caller knows it
 fn log_change(by: &Identity, change: &'static str, id: &str, user: Option<&str>) {
     tracing::info!(admin = %by.client_id, change, id, user, "an admin made a change");
+}
+
+/// Records that a change failed after it may have been partly made. Like [`log_change`] it holds ids only, so `id` is
+/// `None` when the request named the user by email.
+fn log_failure(by: &Identity, change: &'static str, id: Option<&str>) {
+    tracing::warn!(admin = %by.client_id, change, id, "an admin's change failed and may be partly made");
+}
+
+/// [`op_error`] for a change, which is also recorded when the store failed. The other errors are given before anything
+/// is changed.
+fn change_error(by: &Identity, change: &'static str, id: Option<&str>, e: &OpError) -> R {
+    if matches!(e, OpError::Store(_) | OpError::Crypto(_)) {
+        log_failure(by, change, id);
+    }
+    op_error(e)
 }
 
 /// The most records that a listing returns at once.
@@ -196,7 +226,7 @@ pub async fn create_user(State(s): State<Shared>, h: HeaderMap, axum::Json(b): a
             log_change(&by, "create user", &u.id, None);
             created(user_json(&u))
         }
-        Err(e) => op_error(&e),
+        Err(e) => change_error(&by, "create user", None, &e),
     }
 }
 
@@ -214,12 +244,17 @@ pub async fn change_user(
     axum::Json(b): axum::Json<UserChange>,
 ) -> R {
     let by = admin!(s, h);
-    match s.auth.ops.set_active(&q.user, b.active).await {
+    let change = if b.active { "activate user" } else { "deactivate user" };
+    let id = match s.auth.ops.current_user(&q.user).await {
+        Ok(u) => u.id,
+        Err(e) => return op_error(&e),
+    };
+    match s.auth.ops.set_active(&id, b.active).await {
         Ok(u) => {
-            log_change(&by, if b.active { "activate user" } else { "deactivate user" }, &u.id, None);
+            log_change(&by, change, &id, None);
             ok(user_json(&u))
         }
-        Err(e) => op_error(&e),
+        Err(e) => change_error(&by, change, Some(&id), &e),
     }
 }
 
@@ -235,7 +270,7 @@ pub async fn delete_user(State(s): State<Shared>, h: HeaderMap, Query(q): Query<
             log_change(&by, "delete user", &id, None);
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => op_error(&e),
+        Err(e) => change_error(&by, "delete user", Some(&id), &e),
     }
 }
 
@@ -271,7 +306,7 @@ pub async fn create_token(State(s): State<Shared>, h: HeaderMap, axum::Json(b): 
             log_change(&by, "create token", &c.record.id, c.record.user_id.as_deref());
             created(c)
         }
-        Err(e) => op_error(&e),
+        Err(e) => change_error(&by, "create token", None, &e),
     }
 }
 
@@ -292,7 +327,7 @@ fn revoked(by: &Identity, change: &'static str, id: &str, result: Result<bool, O
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => error(StatusCode::NOT_FOUND, "no such key"),
-        Err(e) => op_error(&e),
+        Err(e) => change_error(by, change, Some(id), &e),
     }
 }
 
@@ -357,7 +392,7 @@ pub async fn create_client(State(s): State<Shared>, h: HeaderMap, axum::Json(b):
                     "scopes": c.record.scopes,
                 }))
             }
-            Err(e) => op_error(&e),
+            Err(e) => change_error(&by, "create client", None, &e),
         }
     }
 }
@@ -374,7 +409,7 @@ pub async fn delete_client(State(s): State<Shared>, h: HeaderMap, Path(id): Path
                 log_change(&by, "delete client", &id, None);
                 StatusCode::NO_CONTENT.into_response()
             }
-            Err(e) => op_error(&e),
+            Err(e) => change_error(&by, "delete client", Some(&id), &e),
         },
         Ok(None) => error(StatusCode::NOT_FOUND, "no such client"),
         Err(e) => op_error(&e),
@@ -406,7 +441,7 @@ pub async fn revoke_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Qu
             log_change(&by, "revoke sessions", &user, None);
             ok(json!({"revoked": n}))
         }
-        Err(e) => op_error(&e),
+        Err(e) => change_error(&by, "revoke sessions", Some(&user), &e),
     }
 }
 
@@ -456,14 +491,16 @@ pub async fn create_link(State(s): State<Shared>, h: HeaderMap, axum::Json(b): a
         max: s.config.lifetimes.link_max,
         paths: &s.config.paths,
     });
+    let by_admin = by.scopes.iter().any(|scope| scope == SCOPE_ADMIN);
     match s.auth.ops.create_cred(&b.user, new).await {
         Ok(c) => {
-            if by.scopes.iter().any(|scope| scope == SCOPE_ADMIN) {
+            if by_admin {
                 log_change(&by, "create link", &c.record.id, c.record.user_id.as_deref());
             }
             let url = format!("{}?auth={}", s.config.site.url(&b.path), c.key);
             created(json!({"url": url, "key": c.key, "link": c.record}))
         }
+        Err(e) if by_admin => change_error(&by, "create link", None, &e),
         Err(e) => op_error(&e),
     }
 }
@@ -507,6 +544,7 @@ pub async fn rotate_keys(State(s): State<Shared>, h: HeaderMap) -> R {
         }
         Err(e) => {
             tracing::error!(error = %e, "rotating signing keys failed");
+            log_failure(&by, "rotate keys", None);
             error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
     }
