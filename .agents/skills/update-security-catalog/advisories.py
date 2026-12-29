@@ -35,7 +35,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-ADVISORY_PAGE = re.compile(r'/advisories/(GHSA(?:-[0-9a-z]{4}){3})', re.IGNORECASE)
+ADVISORY_PAGE = re.compile(r'/(?:advisories|vulnerability)/(GHSA(?:-[0-9a-z]{4}){3})', re.IGNORECASE)
 CACHE = Path(os.environ.get('ADVISORIES_CACHE') or Path.home() / '.cache/nauth-advisories')
 ECOSYSTEMS = ['crates.io', 'Go', 'npm', 'PyPI']
 MAX_AGE = 12 * 3600
@@ -182,8 +182,10 @@ def from_kev() -> Iterator[dict]:
 SOURCES = {'ghsa': from_ghsa, 'osv': from_osv, 'nvd': from_nvd, 'kev': from_kev}
 
 
-def find(regex: str, since: str, cwes: set[str], sources: list[str], known: set[str]) -> Iterator[dict]:
-    """The stored findings that match, each once, without those whose ids are in `known`.
+def find(
+    regex: str, since: str, cwes: set[str], sources: list[str], known: set[str], every: bool = False
+) -> Iterator[dict]:
+    """The stored findings that match, each once, without those whose ids are in `known` unless `every` is true.
 
     # Arguments
     regex: searched for in the ids, products and text, ignoring case
@@ -195,7 +197,7 @@ def find(regex: str, since: str, cwes: set[str], sources: list[str], known: set[
     given to the advisory later, or another fault.
     """
     pattern = re.compile(regex, re.IGNORECASE)
-    seen = set(known)
+    seen = set() if every else set(known)
     for source in sources:
         for r in SOURCES[source]():
             ids = {i.lower() for i in r['ids']}
@@ -235,9 +237,11 @@ def main() -> int:
     sys.path.insert(0, str(ROOT / 'security-catalog/scripts'))
     import main as catalog
 
-    known = set() if args.all else catalog.known_ids(catalog.load(catalog.CATALOG))
+    known = catalog.known_ids(catalog.load(catalog.CATALOG))
     counts = dict.fromkeys(args.source or SOURCES, 0)
-    for r in find(args.regex, args.since, {f'CWE-{c}' for c in args.cwe}, args.source or list(SOURCES), known):
+    for r in find(
+        args.regex, args.since, {f'CWE-{c}' for c in args.cwe}, args.source or list(SOURCES), known, args.all
+    ):
         counts[r['source']] += 1
         if not args.count:
             print(json.dumps(r, ensure_ascii=False))

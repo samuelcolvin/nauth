@@ -1,5 +1,5 @@
 ---
-id: GHSA-m4wc-gcm6-7m94, CVE-2026-151060
+id: GHSA-m4wc-gcm6-7m94
 project: Higress
 category: mcp-gateway
 published: 2026-11-06

@@ -164,8 +164,8 @@ x-nf-* ssl-client-* x-ssl-client-* x-client-cert* x-envoy-* l5d-* x-astro-* x-in
 ```
 
 Three settings under `[upstream]` change what is removed.
-nauth removes `X-Forwarded-*`, `Forwarded`, the names with an `_`, and the client address, host, path and method
-headers whatever the three settings are.
+nauth removes `X-Forwarded-*`, `Forwarded`, the names with a character other than a letter, a digit or `-`, and the
+client address, host, path and method headers whatever the three settings are.
 In `allow_headers` and `block_headers` an entry is a whole name, or the start of one and a `*` for every header whose
 name starts with that text, in any letter case.
 A `*` is allowed only at the end, and not alone.

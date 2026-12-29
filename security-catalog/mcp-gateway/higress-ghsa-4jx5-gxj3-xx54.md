@@ -1,5 +1,5 @@
 ---
-id: GHSA-4jx5-gxj3-xx54
+id: GHSA-4jx5-gxj3-xx54, CVE-2026-151060
 project: Higress
 category: mcp-gateway
 published: 2026-11-30
