@@ -50,7 +50,7 @@ exclude-newer = "7 days"
 bindings = "bin"
 strip = true
 include = [{ path = "LICENSE", format = "sdist" }]
-exclude = ["fuzz/**", "tests/**", "security-catalogue/**", ".agents/**", ".claude/**"]
+exclude = ["fuzz/**", "tests/**", "security-catalog/**", ".agents/**", ".claude/**"]
 
 [tool.ruff]
 # for the scripts in ./scripts and ./.agents
@@ -63,4 +63,4 @@ quote-style = "single"
 [tool.codespell]
 # "te" is the HTTP TE header, "abd" is in a test vector
 ignore-words-list = "te,abd"
-skip = ["Cargo.lock", "fuzz/Cargo.lock", "uv.lock", "fuzz/corpus", "fuzz/artifacts", "tests/fixtures", "security-catalogue/*"]
+skip = ["Cargo.lock", "fuzz/Cargo.lock", "uv.lock", "fuzz/corpus", "fuzz/artifacts", "tests/fixtures", "security-catalog/*"]
