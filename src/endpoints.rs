@@ -91,7 +91,9 @@ pub const BODY_LIMIT: usize = 64 * 1024;
 pub fn router(shared: Shared) -> Router {
     let oauth = shared.config.paths.oauth();
     let crate::config::Paths { login, admin, logout, static_files } = shared.config.paths.clone();
+    let users = get(admin::list_users).post(admin::create_user).patch(admin::change_user).delete(admin::delete_user);
     let admin_api = Router::new()
+        .route(&format!("{admin}/users"), users)
         .route(&format!("{admin}/tokens"), get(admin::list_tokens).post(admin::create_token))
         .route(&format!("{admin}/tokens/{{id}}"), delete(admin::revoke_token))
         .route(&format!("{admin}/clients"), get(admin::list_clients).post(admin::create_client))

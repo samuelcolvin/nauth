@@ -420,40 +420,118 @@ A client with scopes always gets a token limited to them.
 
 ## Administration
 
-The CLI writes the store directly, with the same `NAUTH_*` variables as the server.
-The HTTP API under `/auth/admin/` makes some of the same changes through the same code.
+An admin manages nauth over HTTP, with the `nauth` command line or with their own requests to the admin API.
+An admin is an OAuth client with the `nauth:admin` scope, and not a user: nobody becomes one by signing in.
+
+Create the first one where nauth's configuration, `NAUTH_SECRET` and store are:
+
+```bash
+nauth admins add Samuel             # writes nauth_key.json
+nauth admins list
+nauth admins remove Samuel
+```
+
+`admins` and `reset-secret` use the store directly, so they also work while nauth is not running.
+The admin API has no endpoint for admins: creating one takes `NAUTH_SECRET` and write access to the store, and an
+admin's token is not enough.
+
+The other commands need only the key and a running nauth.
+They read neither `nauth.toml` nor `NAUTH_SECRET`:
 
 ```bash
 nauth users add|list|show|deactivate|activate|remove
 nauth tokens create|list|revoke
-nauth admins add|list|remove        # OAuth clients with the nauth:admin scope
 nauth clients add|list|remove       # service clients, optionally with nauth:links
 nauth sessions list|revoke
 nauth links create|list|revoke
 nauth keys list|rotate
-nauth sweep
-nauth reset-secret [--confirm]      # after losing NAUTH_SECRET
 ```
 
-Over HTTP, an admin exchanges its client id and secret at `/auth/login/oauth/token` (`grant_type=client_credentials`)
-for a one-hour token, then calls:
-
-| Endpoint                     | Methods                                            |
-| ---------------------------- | -------------------------------------------------- |
-| `/auth/admin/tokens`         | `GET`, `POST`; `DELETE /{id}`                      |
-| `/auth/admin/clients`        | `GET`, `POST`; `DELETE /{client_id}`               |
-| `/auth/admin/sessions?user=` | `GET`, `DELETE`; `DELETE /{kind}/{id}`             |
-| `/auth/admin/links`          | `GET`, `POST` (also `nauth:links`); `DELETE /{id}` |
-| `/auth/admin/keys`           | `GET`; `POST /rotate`                              |
-
-Users and admins are managed with `nauth users` and `nauth admins` only: the admin API has no endpoints for them.
-Creating an admin therefore takes `NAUTH_SECRET` and write access to the store, and an admin's token is not enough.
 Deactivating or deleting a user revokes everything they hold.
 Revoking a user's sessions ends their sessions and OAuth grants, with every access token, refresh token and code; their
 bearer tokens and links stay.
 In the list of a user's sessions an entry's `kind` is `session` or `grant`, and a grant stands for one client's access
 with all its tokens.
 No endpoint or command accepts a secret chosen by the caller: nauth generates every secret and shows it once.
+
+### The admin key
+
+`nauth admins add` writes the key to `nauth_key.json` in the working directory, or to the path in `--key-file`.
+It never overwrites a file, and only the file's owner can read it.
+The other commands read the path in `--key-file`, or else `nauth_key.json` in the working directory.
+
+The key works until `nauth admins remove`, and its holder can delete every user and act as any of them.
+Keep it out of version control and container images: add `nauth_key.json` to `.gitignore` and `.dockerignore`.
+
+The file has the site's URL and the paths of the admin API and the OAuth endpoints.
+After changing `site.url`, `paths.login` or `paths.admin`, edit the file or create a new admin.
+The URL must be `https`, except on `localhost` and loopback addresses, because the secret is sent to it.
+It cannot be an internal address, because nauth answers only requests for the site's own host.
+
+With `--key-file -` the key is printed and not written, which is how to get it out of a container:
+
+```bash
+(umask 077 && docker exec my-app nauth admins add Samuel --key-file - > nauth_key.json)
+```
+
+If a key leaks, run `nauth admins remove`.
+That does not revoke what was made with the key: look through `nauth users list`, `tokens list`, `links list` and
+`clients list` for what should not be there.
+
+### Listings
+
+`users list`, `tokens list`, `links list` and `clients list` print the first 50 records as a table.
+`--page 2` prints the second 50, `--all` prints every record, and `--json` prints JSON:
+
+```bash
+nauth users list --all --json > users.json
+```
+
+If a request fails during `--all`, the command prints no records and exits 1.
+Records are in the order of their ids.
+For users that is the order in which they were added, and for the others it has no meaning.
+`sessions list`, `keys list` and `admins list` take `--json` too, and have no pages.
+
+### The admin API
+
+An admin exchanges its client id and secret at `/auth/login/oauth/token` (`grant_type=client_credentials`) for a
+one-hour token, then calls:
+
+| Endpoint                     | Methods                                            |
+| ---------------------------- | -------------------------------------------------- |
+| `/auth/admin/users`          | `GET`, `POST`; `GET`, `PATCH`, `DELETE ?user=`     |
+| `/auth/admin/tokens`         | `GET`, `POST`; `DELETE /{id}`                      |
+| `/auth/admin/clients`        | `GET`, `POST`; `DELETE /{client_id}`               |
+| `/auth/admin/sessions?user=` | `GET`, `DELETE`; `DELETE /{kind}/{id}`             |
+| `/auth/admin/links`          | `GET`, `POST` (also `nauth:links`); `DELETE /{id}` |
+| `/auth/admin/keys`           | `GET`; `POST /rotate`                              |
+
+`user` is a user's id or email.
+`POST /auth/admin/users` takes `{"email", "name", "active"}`, of which only the email is required, and `PATCH` takes
+`{"active": false}` or `{"active": true}`.
+
+`GET` on `users`, `tokens`, `clients` and `links` returns part of the listing:
+
+```json
+{"items": [], "page": 1, "pages": 7, "next": "<id>"}
+```
+
+- `limit` is how many records to return: 50 by default and at most 500.
+- `page` is the page to return, from 1.
+- `after` returns the records after the one with this id, instead of a page. Give it the `next` of the last answer to
+  get every record once, although others are deleted meanwhile. The answer has no `next` when there are no more.
+- `user` returns only that user's tokens or links.
+
+Admins are left out of `clients`, so a page of them can be short.
+
+`site.access` does not apply to the admin API, as to none of nauth's own paths.
+Its requests count towards `limits.concurrency` as all others do.
+
+nauth records each change that an admin makes as an event in its [traces](#traces): the admin's client id, what was
+done, and the id of the user, credential, client or signing key.
+The event has no email address and no secret.
+A link that a `nauth:links` client makes is not recorded.
+Without a place to export traces to, there is no record of the changes.
 
 ### Temporary links
 
@@ -602,16 +680,23 @@ If there is none, every setting has its default, and `serve` takes the upstream 
 
 ```bash
 export NAUTH_SECRET=$(nauth secret)
+nauth serve -- uv run server.py              # on 0.0.0.0:8080
+```
+
+Then in another terminal, with the same `NAUTH_SECRET` and in the same directory:
+
+```bash
+nauth admins add Samuel
 nauth users add ada@example.com
 nauth tokens create ada@example.com --name laptop
-nauth serve -- uv run server.py              # on 0.0.0.0:8080
 ```
 
 A file named with `-c` or `NAUTH_CONFIG` must exist.
 
 `serve` also starts without `NAUTH_SECRET`: it generates one and prints it once on stderr, on the line after a
 warning.
-Set that value as `NAUTH_SECRET` for the next run and for the other commands, which do not generate one.
+Set that value as `NAUTH_SECRET` for the next run and for `check`, `admins` and `reset-secret`, which do not generate
+one.
 The value starts with `NAUTH_SECRET_`, as one from `nauth secret` does, and nauth refuses a `NAUTH_SECRET` that does
 not start with it or has fewer than 32 characters after it.
 In every line nauth prints, it replaces what follows `NAUTH_SECRET_`, up to the next space, with `***`.
@@ -622,7 +707,7 @@ If you lose `NAUTH_SECRET`, set a new one and run `nauth reset-secret --confirm`
 It deletes every session, token, link, OAuth grant, client and signing key, because only the lost secret could use
 them, and keeps the users: who is added, who is deactivated and who signed up.
 It also deletes the provider tokens kept in each user's record, so nobody is asked about again until they sign in.
-Everyone signs in again, tokens and clients have to be created again, and `serve` makes a new signing key.
+Everyone signs in again, admins, tokens and clients have to be created again, and `serve` makes a new signing key.
 Without `--confirm` the command prints how many of each it would delete and changes nothing.
 It refuses to run when the secret it is given made anything in the store, so it cannot empty a store whose secret
 is not lost.
@@ -787,7 +872,6 @@ Once a day one of the instances sweeps the store: it deletes expired static toke
 which every key is used or expired, clients that registered themselves and are no longer used, and signing keys that
 were rotated out.
 An expired credential is refused whether or not it has been swept.
-`nauth sweep` does the same at once.
 
 nauth verifies outbound TLS with the operating system's certificates.
 In a minimal container image, install `ca-certificates`, as

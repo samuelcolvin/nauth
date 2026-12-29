@@ -675,7 +675,7 @@ async fn admin_api() {
         .json()
         .await
         .unwrap();
-    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
     assert!(!list.to_string().contains("hash"), "never the hash");
     let r = api(reqwest::Method::DELETE, &format!("/auth/admin/tokens/{}", created["id"].as_str().unwrap()))
         .send()
@@ -742,7 +742,7 @@ async fn admin_api() {
     let link = r.json::<Value>().await.unwrap()["link"].clone();
     assert_eq!(link["expires"].as_i64().unwrap() - link["created"].as_i64().unwrap(), 3600);
     let list: Value = api(reqwest::Method::GET, "/auth/admin/links").send().await.unwrap().json().await.unwrap();
-    let kinds: Vec<&Value> = list.as_array().unwrap().iter().map(|l| &l["kind"]).collect();
+    let kinds: Vec<&Value> = list["items"].as_array().unwrap().iter().map(|l| &l["kind"]).collect();
     assert_eq!(kinds, ["link", "link"]);
     for bad in [
         json!({"user": "ada@example.com", "path": "/x", "expires": "soon"}),
@@ -1313,7 +1313,7 @@ async fn admin_api_reads_no_body_without_a_token() {
     let up = upstream().await;
     let n = nauth_private(up, "").await;
     let post = |path: &str| client().post(n.url(path)).header("content-type", "application/json").body("{not json");
-    for path in ["/auth/admin/tokens", "/auth/admin/clients", "/auth/admin/links"] {
+    for path in ["/auth/admin/users", "/auth/admin/tokens", "/auth/admin/clients", "/auth/admin/links"] {
         assert_eq!(post(path).send().await.unwrap().status(), 401, "{path}");
     }
     n.ops().create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();

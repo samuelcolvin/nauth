@@ -1547,7 +1547,15 @@ async fn google_refusal_ends_every_key() {
     idp.state.lock().unwrap().refresh.clear();
     tokio::time::sleep(AFTER_RECHECK).await;
     assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (401, 401));
-    assert_eq!(n.ops().list_creds(nauth::keys::Kind::Token, Some(&ada.id)).await.unwrap().len(), 0);
+    assert_eq!(
+        n.ops()
+            .list_creds(nauth::keys::Kind::Token, Some(&ada.id), &nauth::ops::Listing::default())
+            .await
+            .unwrap()
+            .items
+            .len(),
+        0
+    );
     assert_eq!(n.ops().sessions(&ada.id).await.unwrap().len(), 0);
     assert!(n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].refused);
     // the user is still active, and a new token does not get past the refusal
@@ -1620,7 +1628,15 @@ async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (401, 401));
     let user = n.ops().user(&ada.id).await.unwrap().unwrap();
     assert!(!user.providers["google"].refused);
-    assert_eq!(n.ops().list_creds(nauth::keys::Kind::Token, Some(&ada.id)).await.unwrap().len(), 1);
+    assert_eq!(
+        n.ops()
+            .list_creds(nauth::keys::Kind::Token, Some(&ada.id), &nauth::ops::Listing::default())
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
     assert_eq!(n.ops().sessions(&ada.id).await.unwrap().len(), 1);
     // a person who signs out now has no session left that would work again after the outage
     let sign_out = client().post(n.url("/auth/logout")).header("cookie", format!("__Host-nauth={bobs}"));
