@@ -2535,13 +2535,14 @@ url = "memory://"
         assert_eq!(parse("block_known_headers = true", &none).unwrap(), Blocked::known());
         let off = parse("block_known_headers = false", &none).unwrap();
         assert_eq!(off, Blocked::parse(false, &[]).unwrap());
-        let more = parse("block_headers = [\"X-Tenant\"]", &none).unwrap();
-        assert_eq!(more, Blocked::parse(true, &["x-tenant".to_string()]).unwrap());
+        let more = parse("block_headers = [\"X-Tenant\", \"X-Acme-*\"]", &none).unwrap();
+        assert_eq!(more, Blocked::parse(true, &["x-tenant".to_string(), "x-acme-*".to_string()]).unwrap());
         let over = Overrides { upstream: Some(vec!["http://127.0.0.1:7000".into()]), ..Overrides::default() };
         assert_eq!(parse("block_known_headers = false", &over).unwrap(), off);
         for (bad, why) in [
             ("block_headers = [\"x tenant\"]", "upstream.block_headers entry \"x tenant\" is not a header name"),
-            ("block_headers = [\"x-app-*\"]", "has a *"),
+            ("block_headers = [\"x-*-app\"]", "may have a * only at its end"),
+            ("block_headers = [\"*\"]", "would remove every header"),
             ("block_headers = \"x-tenant\"", "expected a sequence"),
             ("block_known_headers = \"no\"", "expected a boolean"),
         ] {

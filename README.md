@@ -169,7 +169,9 @@ Two settings under `[upstream]` change what is removed:
   Set it when the application verifies one of them itself, such as the signed `Cf-Access-Jwt-Assertion` of a
   Cloudflare Access in front of nauth.
   The headers named in the paragraphs before the list are removed whatever this setting is.
-- `block_headers = ["x-tenant-id"]` removes more headers, each named whole and in any letter case.
+- `block_headers = ["x-tenant-id", "x-acme-*"]` removes more headers, in any letter case.
+  An entry is a whole name, or the start of one and a `*` for every header whose name starts with that text.
+  A `*` is allowed only at the end, and not alone.
   Use it for a header that your application trusts and the list does not have.
 
 It then sets `X-Forwarded-Proto` and `X-Forwarded-Host` from `site.url`, `X-Forwarded-For` to the connection's
@@ -473,7 +475,7 @@ command = ["uv", "run", "server.py"]   # or: url = "http://127.0.0.1:9000"
 processes = 2
 websockets = true                      # pass WebSocket upgrades to the application; off by default
 # block_known_headers = false          # forward other proxies' headers, which nauth removes by default; see above
-# block_headers = ["x-tenant-id"]      # more request headers to remove before forwarding
+# block_headers = ["x-tenant-id", "x-acme-*"] # more request headers to remove; a * at the end is a prefix
 
 [store]
 url = "s3://my-bucket/nauth"           # gs://..., az://..., file:///var/lib/nauth

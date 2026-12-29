@@ -32,6 +32,7 @@ async fn blocked_headers() {
         ("block_known_headers = true", false, true),
         ("block_known_headers = false", true, true),
         ("block_headers = [\"X-Tenant\"]", false, false),
+        ("block_headers = [\"x-ten*\"]", false, false),
         ("block_known_headers = false\nblock_headers = [\"x-tenant\"]", true, false),
     ] {
         let n = nauth(&format!("url = \"http://{up}\"\n{settings}"), "").await;

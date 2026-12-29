@@ -157,31 +157,40 @@ const KNOWN_PREFIXES: [&str; 28] = [
 pub struct Blocked {
     /// whether the headers in [`KNOWN`] and [`KNOWN_PREFIXES`] are removed
     known: bool,
-    /// `upstream.block_headers`
+    /// the entries of `upstream.block_headers` that are whole names
     more: Vec<HeaderName>,
+    /// the entries that end in `*`, without it and in lower case: the start of the names of a family
+    prefixes: Vec<String>,
 }
 
 impl Blocked {
     /// What nauth removes with neither setting: the known headers, and no others.
     pub const fn known() -> Self {
-        Self { known: true, more: Vec::new() }
+        Self { known: true, more: Vec::new(), prefixes: Vec::new() }
     }
 
-    /// Reads the two settings. The error says which entry of `upstream.block_headers` is not a header name.
+    /// Reads the two settings. An entry of `upstream.block_headers` is a header name, or the start of one and a
+    /// `*` for every header whose name starts with it. The error says which entry is neither.
     pub fn parse(known: bool, more: &[String]) -> Result<Self, String> {
-        let more = more
-            .iter()
-            .map(|name| {
-                // a header name may have a `*`, so `x-app-*` would block the one header of exactly that name
-                if name.contains('*') {
-                    Err(format!("upstream.block_headers entry {name:?} has a *: each entry is one whole header name"))
-                } else {
-                    HeaderName::from_bytes(name.as_bytes())
-                        .map_err(|_| format!("upstream.block_headers entry {name:?} is not a header name"))
-                }
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Self { known, more })
+        let mut blocked = Self { known, more: Vec::new(), prefixes: Vec::new() };
+        for entry in more {
+            let (text, family) = entry.strip_suffix('*').map_or((entry.as_str(), false), |start| (start, true));
+            // a header name may have a `*`, so one elsewhere would be read as part of the name
+            let name = if text.contains('*') {
+                Err("may have a * only at its end, as in x-acme-*")
+            } else if family && text.is_empty() {
+                Err("would remove every header")
+            } else {
+                HeaderName::from_bytes(text.as_bytes()).map_err(|_| "is not a header name")
+            }
+            .map_err(|why| format!("upstream.block_headers entry {entry:?} {why}"))?;
+            if family {
+                blocked.prefixes.push(name.as_str().to_string());
+            } else {
+                blocked.more.push(name);
+            }
+        }
+        Ok(blocked)
     }
 
     /// `upstream.block_known_headers`.
@@ -189,18 +198,19 @@ impl Blocked {
         self.known
     }
 
-    /// `upstream.block_headers`, in lower case.
+    /// `upstream.block_headers` in lower case: the whole names, then the families with their `*`.
     pub fn more(&self) -> Vec<String> {
-        self.more.iter().map(ToString::to_string).collect()
+        let families = self.prefixes.iter().map(|prefix| format!("{prefix}*"));
+        self.more.iter().map(ToString::to_string).chain(families).collect()
     }
 
     /// Removes the blocked headers from a request.
     fn remove(&self, headers: &mut HeaderMap) {
-        if self.known {
-            let known: Vec<HeaderName> = headers.keys().filter(|k| is_known(k.as_str())).cloned().collect();
-            for k in known {
-                headers.remove(k);
-            }
+        let in_family = |name: &str| self.prefixes.iter().any(|prefix| name.starts_with(prefix.as_str()));
+        let found: Vec<HeaderName> =
+            headers.keys().filter(|k| (self.known && is_known(k.as_str())) || in_family(k.as_str())).cloned().collect();
+        for k in found {
+            headers.remove(k);
         }
         for name in &self.more {
             headers.remove(name);
@@ -548,20 +558,40 @@ mod tests {
         assert!(m.get("x-real-ip").is_none() && m.get("x-forwarded-user").is_none() && m.get("remote_user").is_none());
     }
 
-    /// `upstream.block_headers` names whole headers, in any letter case, and works with the known headers off.
+    /// `upstream.block_headers` names whole headers, or a family with a `*` at the end, in any letter case, and
+    /// works with the known headers off.
     #[test]
     fn more_headers_removed() {
-        let more = ["X-Tenant".to_string(), "x-debug-user".to_string()];
+        let more = ["X-Tenant", "x-debug-user", "X-Acme-*", "x-gw*"].map(String::from);
         for known in [true, false] {
             let blocked = Blocked::parse(known, &more).unwrap();
-            let mut m = h(&[("x-tenant", "1"), ("X-Debug-User", "a"), ("x-tenant-id", "2"), ("remote-user", "admin")]);
+            assert_eq!(blocked.more(), ["x-tenant", "x-debug-user", "x-acme-*", "x-gw*"]);
+            assert_eq!(blocked.known_blocked(), known);
+            let gone = ["x-tenant", "X-Debug-User", "x-acme-user", "X-Acme-", "x-gw", "x-gwy-id"];
+            let kept = ["x-tenant-id", "x-acme", "x-g", "ax-acme-user"];
+            let mut m = HeaderMap::new();
+            for n in gone.iter().chain(&kept).chain(&["remote-user"]) {
+                m.insert(HeaderName::from_bytes(n.as_bytes()).unwrap(), HeaderValue::from_static("1"));
+            }
             to_upstream(&mut m, &Forwarding { blocked: &blocked, ..fwd() });
-            assert!(m.get("x-tenant").is_none() && m.get("x-debug-user").is_none(), "{known}");
-            assert_eq!(m.get("x-tenant-id").unwrap(), "2");
+            for n in gone {
+                assert!(m.get(n).is_none(), "{n} with {known}");
+            }
+            for n in kept {
+                assert!(m.get(n).is_some(), "{n} with {known}");
+            }
             assert_eq!(m.contains_key("remote-user"), !known);
         }
         assert_eq!(Blocked::parse(true, &[]).unwrap(), Blocked::known());
-        for (bad, why) in [("x tenant", "is not a header name"), ("", "is not a header name"), ("x-app-*", "has a *")] {
+        assert_eq!(Blocked::known().more(), Vec::<String>::new());
+        for (bad, why) in [
+            ("x tenant", "is not a header name"),
+            ("", "is not a header name"),
+            ("x tenant*", "is not a header name"),
+            ("x-*-id", "only at its end"),
+            ("x-app-**", "only at its end"),
+            ("*", "would remove every header"),
+        ] {
             let e = Blocked::parse(true, &[bad.to_string()]).unwrap_err();
             assert!(e.contains(&format!("{bad:?}")) && e.contains(why), "{e}");
         }
