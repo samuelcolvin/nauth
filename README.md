@@ -101,7 +101,7 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 - `github_orgs` is there only with `read_orgs` set to `"all"` or `"public"` in `[login.github]`, for a user who has
   signed in with GitHub since: the names, in lower case, of the organisations nauth read at their last GitHub
   sign-in.
-- The JWT lasts 60 seconds. On a public path with no credential the header is absent.
+- The JWT lasts 60 seconds. On an open path (`site.access`) with no credential the header is absent.
 
 The application must verify the JWT: RS256 only, the key from `https://<site>/.well-known/jwks.json` matching the
 header's `kid`, `iss` and `aud` equal to the site URL, and `exp` in the future.
@@ -164,7 +164,7 @@ nauth checks the tag before reading the store, so an id it did not issue costs n
 OAuth client ids carry the same tag.
 Each place accepts only its own kinds: a link does not work as a bearer token, and a token does not work in a URL.
 
-A credential that is present but invalid gets 401, on public paths too.
+A credential that is present but invalid gets 401, on open paths too.
 The one exception is a stale session cookie, which is cleared and treated as absent.
 With no credential, a private path gets a 302 to the sign-in page for a browser page load
 (`Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`).
@@ -422,7 +422,7 @@ The main ones:
 [site]
 url = "https://app.example.com"        # scheme and host come only from here
 listen = "0.0.0.0:8080"                # or: port = 8080
-public_paths = ["/public/", "/healthz"] # "/x/" matches under it; "/x" matches /x and /x/...
+access = ["open:/public/*", "open:/healthz"] # what needs no sign-in; see below
 
 [upstream]
 command = ["uv", "run", "server.py"]   # or: url = "http://127.0.0.1:9000"
@@ -461,7 +461,7 @@ name = "Example"                        # the site's name on nauth's pages; the 
 accent = "#4f46e5"                      # the focus ring and notices; the pages are otherwise grey
 theme = "auto"                          # "light", "dark", or "auto" to follow the browser's setting
 # logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, no logo is shown
-# favicon = "https://example.com/favicon.png" # a URL nauth fetches once at start, or a public path; see below
+# favicon = "https://example.com/favicon.png" # a URL nauth fetches once at start, or an open path; see below
 # secured_by = false                    # removes the "Secured by nauth" link at the foot of nauth's pages
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 
@@ -483,7 +483,7 @@ The URL must be `https`, or `http` on loopback, and must answer 200 with an ICO,
 nauth follows no redirect.
 If the fetch fails, `serve` logs a warning and starts with no favicon, and `check` exits 1.
 A path, such as `/favicon.svg`, is an image the application serves: nauth's pages link it and nauth fetches nothing.
-It must be under one of `site.public_paths`, because the sign-in page is shown to people who are not signed in.
+`site.access` must open it, because the sign-in page is shown to people who are not signed in.
 Use a path for an icon from the application itself, which is not running yet when nauth fetches a URL.
 The application's own pages are not changed: `/favicon.ico` still goes to the application.
 A template in `pages.dir` gets the favicon's address as `{{ favicon }}`, `paths.static` as `{{ static_path }}`,
@@ -492,6 +492,45 @@ A template in `pages.dir` gets the favicon's address as `{{ favicon }}`, `paths.
 `error.html` also gets `{{ link }}`, which is none or has a `text` and a `url` for a button to another site.
 The only other endpoints are under `/.well-known/`, and those are fixed: `jwks.json` and the two OAuth discovery
 documents.
+
+### Open and private paths
+
+`site.access` says which paths of the application need a credential:
+
+```toml
+[site]
+access = [
+  "open:/account/public/*",
+  "auth:/account/*",
+  "open:/*",
+]
+```
+
+`open:` forwards a request with no credential, and `auth:` requires one.
+`auth:` admits every signed-in user: what each may do is up to the application.
+The first entry that matches decides, so put the narrower ones first.
+A path that no entry matches needs a credential, so with no `access` the whole application does.
+
+- A path that ends in `*` stands for every path that starts with the text before it: `/account*` covers `/account`,
+  `/accounts`, `/account.json` and `/account/x`. A `*` is allowed nowhere else.
+- `/account/*` covers every path that starts with `/account/`.
+  It also covers `/account`, so that the page at the top of a private section is not left open by mistake.
+  To treat that page alone differently, put an entry for `/account` before it.
+- A path with no `*` is exact: `open:/favicon.ico` does not open `/favicon.ico/x`.
+- An `open:` path matches only as it is written.
+  Another spelling of it, such as `/Public/x` for `open:/public/*`, goes on to the next entry, and needs a credential if
+  none matches.
+- An `auth:` path also matches the other spellings that some servers route to the same page: other letter case,
+  percent-encoding (once or twice), `;params`, and a `/`, spaces or dots at the end.
+  So `auth:/account/*` covers `/Account/x`, `/%61ccount/x` and `/account;a=1/x`, which a later `open:/*` would open.
+
+nauth refuses to start if an entry can never apply because an earlier one matches the same paths, as with `open:/*`
+before `auth:/account/*`.
+It also refuses an entry for one of its own paths, which are not affected by `access`.
+
+Where you can, list what is open and leave the rest to the default.
+With `open:/*` last, a private page is open under any other address that the application gives it.
+`auth:/account/*` does not cover `/account.json`, for example, and `auth:/account*` does.
 
 ### Running without a file
 
@@ -726,7 +765,7 @@ make help       # every recipe; also what `make` alone prints
 It calls the parsing functions with every input, and sends an input that starts with `>` as raw bytes to a running
 nauth, in front of an upstream that records what it receives and answers as the input says.
 It then checks what the upstream received and what the client got back: no request without a credential off a
-public path, no credential or proxy header forwarded, an identity only for the key that was sent, none of nauth's
+open path, no credential or proxy header forwarded, an identity only for the key that was sent, none of nauth's
 cookies set by the upstream, no link response a shared cache would keep, no 500, and the request's place in
 `limits.concurrency` free afterwards.
 `make fuzz TIME=36000 FUZZ_ARGS=-fork=8` runs it for ten hours in eight processes; what it finds is kept in

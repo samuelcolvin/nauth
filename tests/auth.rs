@@ -70,18 +70,40 @@ async fn token_reaches_upstream_as_user() {
     n.shutdown().await;
 }
 
+/// `auth:` before `open:/*` makes part of an open site private, however the path is spelled, and a token opens it.
+#[tokio::test]
+async fn a_private_part_of_an_open_site() {
+    let up = upstream().await;
+    let access = ["open:/account/public/*", "auth:/account/*", "auth:/bill*", "open:/*"];
+    let n = nauth_with(&format!("url = \"http://{up}\""), &access, "", std::collections::BTreeMap::new()).await;
+    for path in ["/", "/x", "/accounts", "/account/public", "/account/public/x"] {
+        let r = get(&n, path, None).await;
+        assert_eq!(r.status(), 200, "{path}");
+        assert!(jwt_of(&r.json().await.unwrap()).is_none(), "{path}");
+    }
+    user(&n, "ada@example.com").await;
+    let t = token(&n, "ada@example.com").await;
+    for path in ["/account", "/account/x", "/%61ccount/x", "/Account/x", "/account;a=1/x", "/bill", "/Bills/x"] {
+        assert_eq!(get(&n, path, None).await.status(), 401, "{path}");
+        assert_eq!(get(&n, path, Some(&t)).await.status(), 200, "{path}");
+    }
+    n.shutdown().await;
+}
+
 #[tokio::test]
 async fn anonymous() {
     let up = upstream().await;
     let n = nauth_private(up, "").await;
-    // public: proxied with no identity
+    // open: proxied with no identity
     let echo: Value = get(&n, "/public/x", None).await.json().await.unwrap();
     assert!(jwt_of(&echo).is_none());
     let echo: Value = get(&n, "/healthz", None).await.json().await.unwrap();
     assert_eq!(echo["uri"], "/healthz");
-    // `/healthz` is exact or a directory, never a prefix of another name
+    // `open:/healthz` is for that path only, and `open:/public/*` for what is under it
+    assert_eq!(get(&n, "/healthz/deep", None).await.status(), 401);
     assert_eq!(get(&n, "/healthzz", None).await.status(), 401);
-    assert_eq!(get(&n, "/public", None).await.status(), 401);
+    assert_eq!(get(&n, "/public", None).await.status(), 200);
+    assert_eq!(get(&n, "/publicity", None).await.status(), 401);
 
     // private, an API client: 401 pointing at the protected resource metadata
     let r = get(&n, "/private?x=1", None).await;

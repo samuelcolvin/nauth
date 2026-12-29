@@ -135,12 +135,12 @@ The file is optional: every setting has a default, and `--site-url` and `--store
 
 Include a regression test with every behaviour change.
 
-- Unit tests are in a `mod tests` at the end of the module they test.
-  Only tests that miri can run go there: no call into aws-lc, which is C, and no tokio runtime.
-  `make miri` runs them, and nothing in `tests/`.
-- A test that needs only public functions and calls aws-lc or the store goes in the appropriate file in `tests/`,
-  such as the `keys` module in `tests/auth.rs`.
-  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are eleven.
+- A test that needs only public functions goes in `tests/`, in the file for its module, such as `tests/access.rs` or
+  the `keys` module in `tests/auth.rs`.
+- A test that needs a private item stays in a `mod tests` at the end of the module it tests.
+  `make miri` runs these tests, and nothing in `tests/`.
+  One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
+  eleven.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.

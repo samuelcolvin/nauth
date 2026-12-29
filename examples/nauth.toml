@@ -2,7 +2,7 @@
 [site]
 url = "http://localhost:8080"
 listen = "127.0.0.1:8080"
-public_paths = ["/public/", "/favicon.svg"]
+access = ["open:/public/*", "open:/favicon.svg"]
 
 [upstream]
 command = ["uv", "run", "examples/server.py"]

@@ -7,7 +7,7 @@ const issuer = process.env.NAUTH_ISSUER!
 // caches the keys, and fetches them again when a JWT names a key it has not seen (a rotation)
 const jwks = createRemoteJWKSet(new URL(process.env.NAUTH_JWKS_URL!))
 
-/** The person (or client) nauth says sent the request; null on a public path. */
+/** The person (or client) nauth says sent the request; null on an open path. */
 async function identity(assertion: string | undefined): Promise<JWTPayload | null> {
   if (!assertion) return null
   const { payload } = await jwtVerify(assertion, jwks, { issuer, audience: issuer, algorithms: ['RS256'] })

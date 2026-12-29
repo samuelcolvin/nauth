@@ -321,7 +321,7 @@ async fn site_full(idp: &Idp, signup: &str, google: &str, github: &str) -> Nauth
         ("NAUTH_GOOGLE_CLIENT_SECRET".to_string(), "the-secret".to_string()),
         ("NAUTH_GITHUB_CLIENT_SECRET".to_string(), "the-secret".to_string()),
     ]);
-    nauth_with(&format!("url = \"http://{up}\""), &["/public/"], &extra, env).await
+    nauth_with(&format!("url = \"http://{up}\""), &["open:/public/*"], &extra, env).await
 }
 
 fn set_cookie(r: &reqwest::Response, name: &str) -> Option<String> {

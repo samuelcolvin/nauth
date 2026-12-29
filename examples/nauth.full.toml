@@ -18,8 +18,16 @@ url = "https://app.example.com"
 listen = "0.0.0.0:8080"
 # in place of `listen`, if set the listen address is `0.0.0.0:<port>`; unset by default
 port = 8080
-# forwarded with no sign-in; default value `[]`
-public_paths = ["/public/", "/healthz"]
+# paths that need a sign-in (`auth:`) or not (`open:`): the first match wins, `*` at the end matches any text,
+# and a path that nothing matches needs one; default value `[]`
+access = [
+  "open:/healthz",
+  "open:/favicon.ico",
+  "open:/robots.txt",
+  "auth:/public/drafts*",
+  "open:/public/*",
+  "open:/docs/*",
+]
 
 # leave the table out to give the upstream on the command line: nauth serve -- uv run server.py
 [upstream]
@@ -125,7 +133,7 @@ accent = "#4f46e5"
 theme = "auto"
 # shown above the heading; unset by default
 logo = "https://example.com/logo.svg"
-# fetched at start and served under paths.static, or a public path; unset by default
+# fetched at start and served under paths.static, or an open path; unset by default
 favicon = "https://example.com/favicon.png"
 # the "Secured by nauth" link at the foot of nauth's pages; false removes it; default value `true`
 secured_by = true

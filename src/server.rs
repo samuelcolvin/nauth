@@ -188,7 +188,7 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
 /// # Arguments
 /// * `peer` - the client's address, sent as `X-Forwarded-For`
 /// * `path_and_query` - the target to send, with any `auth` parameter already removed
-/// * `jwt` - the identity JWT, or `None` for an anonymous request to a public path
+/// * `jwt` - the identity JWT, or `None` for an anonymous request to an open path
 /// * `recheck` - called every minute while the response is open; the response ends when it returns false
 pub async fn forward(
     app: &App,

@@ -6,7 +6,9 @@ use http::{HeaderMap, HeaderName, HeaderValue, header};
 use nauth::crypto::{Purpose, Secrets};
 use nauth::headers::{COOKIE_NAME, Forwarding, JWT_HEADER, session_cookie, split_auth_param, to_client, to_upstream};
 
-use crate::{NEVER_FORWARDED, has_auth_param, has_nauth_cookie, nauth_public, sets_nauth_cookie, upstream_views};
+use crate::{
+    NEVER_FORWARDED, has_auth_param, has_nauth_cookie, meant_open, nauth_open, sets_nauth_cookie, upstream_views,
+};
 
 const SITE: &str = "https://app.example.com";
 
@@ -112,7 +114,7 @@ pub fn path(s: &str) {
     // the request target's path ends at '?'
     let s = s.split(['?', '#']).next().unwrap_or("");
     path_as_sent(&format!("/{s}"));
-    for prefix in ["/public/", "/public/x/", "/healthz/", "/doc/"] {
+    for prefix in ["/public/", "/public/x/", "/free", "/shop/", "/shop/account/public/", "/doc/"] {
         for dots in ["..", "."] {
             path_as_sent(&format!("{prefix}{dots}{s}"));
             path_as_sent(&format!("{prefix}{s}{dots}"));
@@ -120,16 +122,16 @@ pub fn path(s: &str) {
     }
 }
 
-/// A path nauth accepts as public is public however the upstream reads it, and decodes to UTF-8.
+/// A path nauth accepts as open is meant to be open however the upstream reads it, and decodes to UTF-8.
 fn path_as_sent(raw: &str) {
     // only what a request can carry: hyper parses the target with the http crate
     if http::uri::PathAndQuery::try_from(raw).is_err() || nauth::path::check(raw).is_err() {
         return;
     }
     assert!(percent_encoding::percent_decode_str(raw).decode_utf8().is_ok(), "{raw:?} is not UTF-8 once decoded");
-    if nauth_public(raw) {
+    if nauth_open(raw) {
         for (how, seen) in upstream_views(raw) {
-            assert!(nauth_public(&seen), "{raw:?} is public to nauth, but {how} routes it to {seen:?}");
+            assert!(meant_open(&seen), "{raw:?} is open to nauth, but {how} routes it to {seen:?}");
         }
     }
     // a link for /doc covers only what every upstream reads as /doc, or as under it with a prefix
