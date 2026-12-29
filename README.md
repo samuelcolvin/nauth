@@ -421,7 +421,7 @@ A client with scopes always gets a token limited to them.
 ## Administration
 
 The CLI writes the store directly, with the same `NAUTH_*` variables as the server.
-The HTTP API under `/auth/admin/` makes the same changes through the same code.
+The HTTP API under `/auth/admin/` makes some of the same changes through the same code.
 
 ```bash
 nauth users add|list|show|deactivate|activate|remove
@@ -441,13 +441,13 @@ for a one-hour token, then calls:
 | Endpoint                     | Methods                                            |
 | ---------------------------- | -------------------------------------------------- |
 | `/auth/admin/tokens`         | `GET`, `POST`; `DELETE /{id}`                      |
-| `/auth/admin/admins`         | `GET`, `POST`; `DELETE /{name}`                    |
 | `/auth/admin/clients`        | `GET`, `POST`; `DELETE /{client_id}`               |
 | `/auth/admin/sessions?user=` | `GET`, `DELETE`; `DELETE /{kind}/{id}`             |
 | `/auth/admin/links`          | `GET`, `POST` (also `nauth:links`); `DELETE /{id}` |
 | `/auth/admin/keys`           | `GET`; `POST /rotate`                              |
 
-Users are managed with `nauth users` only: the admin API has no endpoint for them.
+Users and admins are managed with `nauth users` and `nauth admins` only: the admin API has no endpoints for them.
+Creating an admin therefore takes `NAUTH_SECRET` and write access to the store, and an admin's token is not enough.
 Deactivating or deleting a user revokes everything they hold.
 Revoking a user's sessions ends their sessions and OAuth grants, with every access token, refresh token and code; their
 bearer tokens and links stay.

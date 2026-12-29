@@ -698,7 +698,7 @@ async fn admin_api() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 400, "nauth:admin only through admins");
+    assert_eq!(r.status(), 400, "nauth:admin only through `nauth admins`");
     let c: Value = api(reqwest::Method::POST, "/auth/admin/clients")
         .json(&json!({"name": "app", "scopes": ["nauth:links"]}))
         .send()
@@ -771,47 +771,40 @@ async fn admin_api() {
         401
     );
 
-    // admins: a second admin, removed, loses its tokens
-    let a: Value = api(reqwest::Method::POST, "/auth/admin/admins")
-        .json(&json!({"name": "second"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // admins: no endpoint lists, creates or removes one, and one removed with the CLI's code loses its tokens
+    let ops = n.ops();
+    let create_admin =
+        |name: &'static str| ops.create_client(nauth::model::ClientKind::Admin, name, vec!["nauth:admin".into()]);
+    let second = create_admin("second").await.unwrap();
+    for (method, path) in [
+        (reqwest::Method::GET, "/auth/admin/admins"),
+        (reqwest::Method::POST, "/auth/admin/admins"),
+        (reqwest::Method::DELETE, "/auth/admin/admins/second"),
+    ] {
+        let r = api(method.clone(), path).json(&json!({"name": "third"})).send().await.unwrap();
+        assert_eq!(r.status(), 404, "{method} {path}");
+    }
+    assert!(n.ops().find_admin("second").await.is_ok());
+    assert!(n.ops().find_admin("third").await.is_err());
     let (_, t2) = token(
         &n,
         &[
             ("grant_type", "client_credentials"),
-            ("client_id", a["client_id"].as_str().unwrap()),
-            ("client_secret", a["client_secret"].as_str().unwrap()),
+            ("client_id", &second.record.client_id),
+            ("client_secret", &second.key),
         ],
     )
     .await;
     let t2 = t2["access_token"].as_str().unwrap().to_string();
-    assert_eq!(status_with(&n, "/auth/admin/admins", &t2).await, 200);
-    assert_eq!(api(reqwest::Method::DELETE, "/auth/admin/admins/second").send().await.unwrap().status(), 204);
-    assert_eq!(status_with(&n, "/auth/admin/admins", &t2).await, 401);
-    assert_eq!(
-        api(reqwest::Method::DELETE, "/auth/admin/admins/ops").send().await.unwrap().status(),
-        409,
-        "not itself"
-    );
+    assert_eq!(status_with(&n, "/auth/admin/tokens", &t2).await, 200);
+    n.ops().delete_client(&second.record.client_id).await.unwrap();
+    assert_eq!(status_with(&n, "/auth/admin/tokens", &t2).await, 401);
 
     // clients: an admin is not deleted through clients, and a deleted service client loses its tokens
-    let third: Value = api(reqwest::Method::POST, "/auth/admin/admins")
-        .json(&json!({"name": "third"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let third = create_admin("third").await.unwrap();
     let delete_client = |id: &str| api(reqwest::Method::DELETE, &format!("/auth/admin/clients/{id}")).send();
-    assert_eq!(delete_client(third["client_id"].as_str().unwrap()).await.unwrap().status(), 400);
-    let admins: Value = api(reqwest::Method::GET, "/auth/admin/admins").send().await.unwrap().json().await.unwrap();
-    assert!(admins.as_array().unwrap().iter().any(|a| a["name"] == "third"), "{admins}");
+    assert_eq!(delete_client(&third.record.client_id).await.unwrap().status(), 400);
+    assert!(n.ops().find_admin("third").await.is_ok());
     assert_eq!(status_with(&n, "/auth/admin/tokens", &links_token).await, 403);
     assert_eq!(delete_client(c["client_id"].as_str().unwrap()).await.unwrap().status(), 204);
     assert_eq!(status_with(&n, "/auth/admin/tokens", &links_token).await, 401);
@@ -1320,7 +1313,7 @@ async fn admin_api_reads_no_body_without_a_token() {
     let up = upstream().await;
     let n = nauth_private(up, "").await;
     let post = |path: &str| client().post(n.url(path)).header("content-type", "application/json").body("{not json");
-    for path in ["/auth/admin/tokens", "/auth/admin/admins", "/auth/admin/clients", "/auth/admin/links"] {
+    for path in ["/auth/admin/tokens", "/auth/admin/clients", "/auth/admin/links"] {
         assert_eq!(post(path).send().await.unwrap().status(), 401, "{path}");
     }
     n.ops().create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();

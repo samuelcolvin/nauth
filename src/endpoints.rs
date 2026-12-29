@@ -94,8 +94,6 @@ pub fn router(shared: Shared) -> Router {
     let admin_api = Router::new()
         .route(&format!("{admin}/tokens"), get(admin::list_tokens).post(admin::create_token))
         .route(&format!("{admin}/tokens/{{id}}"), delete(admin::revoke_token))
-        .route(&format!("{admin}/admins"), get(admin::list_admins).post(admin::create_admin))
-        .route(&format!("{admin}/admins/{{name}}"), delete(admin::remove_admin))
         .route(&format!("{admin}/clients"), get(admin::list_clients).post(admin::create_client))
         .route(&format!("{admin}/clients/{{id}}"), delete(admin::delete_client))
         .route(&format!("{admin}/sessions"), get(admin::list_sessions).delete(admin::revoke_sessions))

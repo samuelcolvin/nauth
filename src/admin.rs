@@ -1,5 +1,5 @@
-//! The admin API under `paths.admin`, `/auth/admin/` by default: bearer tokens, admins, service clients,
-//! sessions, links and signing keys.
+//! The admin API under `paths.admin`, `/auth/admin/` by default: bearer tokens, service clients, sessions,
+//! links and signing keys. Admins are managed only with `nauth admins`, so an admin's token cannot create an admin.
 //!
 //! Requests and responses are JSON. Every endpoint requires an access token from the client credentials grant
 //! with the `nauth:admin` scope, except creating a link, which `nauth:links` also allows.
@@ -87,9 +87,8 @@ pub async fn authenticate(State(s): State<Shared>, req: axum::extract::Request, 
 
 macro_rules! admin {
     ($s:expr, $h:expr) => {
-        match caller(&$s, &$h, &[SCOPE_ADMIN]).await {
-            Ok(id) => id,
-            Err(r) => return r,
+        if let Err(r) = caller(&$s, &$h, &[SCOPE_ADMIN]).await {
+            return r;
         }
     };
 }
@@ -156,7 +155,7 @@ pub async fn revoke_token(State(s): State<Shared>, h: HeaderMap, Path(id): Path<
     revoke_kind(&s, Kind::Token, &id).await
 }
 
-// ---- admins and clients ----
+// ---- clients ----
 
 /// A client as the API returns it, without the hash of its secret.
 fn client_json(c: &crate::model::Client) -> Value {
@@ -166,50 +165,7 @@ fn client_json(c: &crate::model::Client) -> Value {
     })
 }
 
-/// Deletes a client and revokes its keys: 204, or the response for the error.
-async fn remove_client(s: &Shared, client_id: &str) -> R {
-    match s.auth.ops.delete_client(client_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => op_error(&e),
-    }
-}
-
-/// `GET {admin}/admins`: the admin clients.
-pub async fn list_admins(State(s): State<Shared>, h: HeaderMap) -> R {
-    admin!(s, h);
-    match s.auth.ops.list_clients().await {
-        Ok(c) => ok(c.iter().filter(|c| c.kind == ClientKind::Admin).map(client_json).collect::<Vec<_>>()),
-        Err(e) => op_error(&e),
-    }
-}
-
-#[derive(Deserialize)]
-pub struct NewAdmin {
-    name: String,
-}
-
-/// `POST {admin}/admins`: creates an admin client with `nauth:admin`. The response holds its secret, which is
-/// not stored.
-pub async fn create_admin(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewAdmin>) -> R {
-    admin!(s, h);
-    match s.auth.ops.create_client(ClientKind::Admin, &b.name, vec![SCOPE_ADMIN.into()]).await {
-        Ok(c) => created(json!({"name": c.record.name, "client_id": c.record.client_id, "client_secret": c.key})),
-        Err(e) => op_error(&e),
-    }
-}
-
-/// `DELETE {admin}/admins/{name}`: deletes an admin, given by name or client id. 409 if it is the caller.
-pub async fn remove_admin(State(s): State<Shared>, h: HeaderMap, Path(name): Path<String>) -> R {
-    let me = admin!(s, h);
-    match s.auth.ops.find_admin(&name).await {
-        // the CLI can still do it; over HTTP it would lock the caller out mid-request
-        Ok(a) if a.client_id == me.client_id => error(StatusCode::CONFLICT, "an admin cannot remove itself over HTTP"),
-        Ok(a) => remove_client(&s, &a.client_id).await,
-        Err(e) => op_error(&e),
-    }
-}
-
-/// `GET {admin}/clients`: the dynamic and service clients. Admins are listed by `list_admins`.
+/// `GET {admin}/clients`: the dynamic and service clients. Admins are listed by `nauth admins list`.
 pub async fn list_clients(State(s): State<Shared>, h: HeaderMap) -> R {
     admin!(s, h);
     match s.auth.ops.list_clients().await {
@@ -230,8 +186,11 @@ pub struct NewClient {
 pub async fn create_client(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewClient>) -> R {
     admin!(s, h);
     if b.scopes.iter().any(|x| x != SCOPE_LINKS) {
-        // nauth:admin is given only through `admins`
-        error(StatusCode::BAD_REQUEST, "a service client may hold only nauth:links; create an admin for nauth:admin")
+        // nauth:admin is given only by `nauth admins add`
+        error(
+            StatusCode::BAD_REQUEST,
+            "a service client may hold only nauth:links; create an admin with `nauth admins add`",
+        )
     } else {
         match s.auth.ops.create_client(ClientKind::Service, &b.name, b.scopes).await {
             Ok(c) => created(json!({
@@ -248,9 +207,12 @@ pub async fn delete_client(State(s): State<Shared>, h: HeaderMap, Path(id): Path
     admin!(s, h);
     match s.auth.ops.client(&id).await {
         Ok(Some(c)) if c.kind == ClientKind::Admin => {
-            error(StatusCode::BAD_REQUEST, &format!("remove admins through {}/admins", s.config.paths.admin))
+            error(StatusCode::BAD_REQUEST, "remove an admin with `nauth admins remove`")
         }
-        Ok(Some(_)) => remove_client(&s, &id).await,
+        Ok(Some(_)) => match s.auth.ops.delete_client(&id).await {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(e) => op_error(&e),
+        },
         Ok(None) => error(StatusCode::NOT_FOUND, "no such client"),
         Err(e) => op_error(&e),
     }
