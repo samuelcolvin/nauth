@@ -146,7 +146,7 @@ favicon = "https://example.com/favicon.png"
 # the "Secured by nauth" link at the foot of nauth's pages; false removes it; default value `true`
 secured_by = true
 # the body of the plain text 401 for a request with no valid credential; default value `unauthorized`
-unauthorized = "unauthorized"
+unauthorized_message = "unauthorized"
 # templates here replace the built-in ones of the same name; unset by default
 dir = "./pages"
 

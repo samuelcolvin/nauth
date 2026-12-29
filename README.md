@@ -224,7 +224,7 @@ The one exception is a stale session cookie, which is cleared and treated as abs
 With no credential, a private path gets a 302 to the sign-in page for a browser page load
 (a `GET` with `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`).
 Anything else, such as a `fetch`, an XHR, a stylesheet, an image, a script, an `<iframe>` or a client that is not a
-browser, gets a plain text 401 whose body is `pages.unauthorized`.
+browser, gets a plain text 401 whose body is `pages.unauthorized_message`.
 The 401 has `WWW-Authenticate: Bearer resource_metadata=...`, which starts an MCP client's OAuth flow.
 
 nauth has no rate limits: put them in the load balancer or CDN, which sees the client's address.
@@ -523,7 +523,7 @@ theme = "auto"                          # "light", "dark", or "auto" to follow t
 # logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, no logo is shown
 # favicon = "https://example.com/favicon.png" # a URL nauth fetches once at start, or an open path; see below
 # secured_by = false                    # removes the "Secured by nauth" link at the foot of nauth's pages
-# unauthorized = "Sign in at https://app.example.com/" # the body of the 401; by default "unauthorized"
+# unauthorized_message = "Sign in at https://app.example.com/" # the body of the 401; by default "unauthorized"
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 
 [paths]                                 # the defaults

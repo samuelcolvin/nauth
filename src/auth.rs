@@ -357,10 +357,10 @@ pub fn redirect_to_login(app: &App, next: &str) -> Response<Body> {
 }
 
 /// A plain text 401 with the pointer to the protected resource metadata (RFC 9728 section 5.1) that starts an OAuth
-/// flow. The body is `pages.unauthorized`, the same text whatever the reason.
+/// flow. The body is `pages.unauthorized_message`, the same text whatever the reason.
 /// `error` is added to the challenge as its `error` parameter, such as `invalid_token`.
 pub fn unauthorized(app: &App, error: Option<&str>) -> Response<Body> {
-    let mut r = plain(StatusCode::UNAUTHORIZED, &app.config.pages.unauthorized);
+    let mut r = plain(StatusCode::UNAUTHORIZED, &app.config.pages.unauthorized_message);
     let metadata = app.config.site.url("/.well-known/oauth-protected-resource");
     let challenge = match error {
         Some(e) => format!("Bearer resource_metadata=\"{metadata}\", error=\"{e}\""),

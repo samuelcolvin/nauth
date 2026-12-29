@@ -456,7 +456,7 @@ struct PagesFile {
     logo: Option<String>,
     favicon: Option<String>,
     secured_by: Option<bool>,
-    unauthorized: Option<String>,
+    unauthorized_message: Option<String>,
     dir: Option<PathBuf>,
 }
 
@@ -948,7 +948,7 @@ const ORDER: [&str; 55] = [
     "pages.logo",
     "pages.favicon",
     "pages.secured_by",
-    "pages.unauthorized",
+    "pages.unauthorized_message",
     "pages.dir",
     "limits.header_bytes",
     "limits.header_timeout",
@@ -1165,7 +1165,7 @@ pub struct Pages {
     pub secured_by: bool,
     /// the body of the plain text 401 that a proxied request without a valid credential gets; "unauthorized" unless
     /// the file sets another text
-    pub unauthorized: String,
+    pub unauthorized_message: String,
     pub dir: Option<PathBuf>,
 }
 
@@ -1609,7 +1609,7 @@ impl Config {
             logo: file.pages.logo,
             favicon: file.pages.favicon,
             secured_by: file.pages.secured_by.unwrap_or(true),
-            unauthorized: file.pages.unauthorized.unwrap_or_else(|| "unauthorized".to_string()),
+            unauthorized_message: file.pages.unauthorized_message.unwrap_or_else(|| "unauthorized".to_string()),
             dir: file.pages.dir.map(|d| base.join(d)),
         };
 
@@ -1804,7 +1804,7 @@ impl Config {
         add("pages.logo", self.pages.logo.clone().unwrap_or_else(|| NOT_SET.to_string()));
         add("pages.favicon", self.pages.favicon.clone().unwrap_or_else(|| NOT_SET.to_string()));
         add("pages.secured_by", self.pages.secured_by.to_string());
-        add("pages.unauthorized", self.pages.unauthorized.clone());
+        add("pages.unauthorized_message", self.pages.unauthorized_message.clone());
         add("pages.dir", self.pages.dir.as_ref().map_or_else(|| NOT_SET.to_string(), |d| d.display().to_string()));
         let m = &self.limits;
         add("limits.header_bytes", m.header_bytes.to_string());
@@ -1992,16 +1992,18 @@ url = "memory://"
         assert!(parse(&format!("{MIN}[pages]\nsecured_by = \"no\"\n")).is_err());
     }
 
-    /// `pages.unauthorized` is "unauthorized" unless the file sets another text, and only a string is accepted.
+    /// `pages.unauthorized_message` is "unauthorized" unless the file sets another text, and only a string is accepted.
     #[test]
-    fn pages_unauthorized() {
+    fn pages_unauthorized_message() {
         let c = parse(MIN).unwrap();
-        assert_eq!(c.pages.unauthorized, "unauthorized");
-        assert!(c.setup().iter().any(|s| s.name == "pages.unauthorized" && s.value == "unauthorized" && !s.set));
-        let c = parse(&format!("{MIN}[pages]\nunauthorized = \"Sign in at /\"\n")).unwrap();
-        assert_eq!(c.pages.unauthorized, "Sign in at /");
-        assert!(c.setup().iter().any(|s| s.name == "pages.unauthorized" && s.value == "Sign in at /" && s.set));
-        assert!(parse(&format!("{MIN}[pages]\nunauthorized = 401\n")).is_err());
+        assert_eq!(c.pages.unauthorized_message, "unauthorized");
+        assert!(
+            c.setup().iter().any(|s| s.name == "pages.unauthorized_message" && s.value == "unauthorized" && !s.set)
+        );
+        let c = parse(&format!("{MIN}[pages]\nunauthorized_message = \"Sign in at /\"\n")).unwrap();
+        assert_eq!(c.pages.unauthorized_message, "Sign in at /");
+        assert!(c.setup().iter().any(|s| s.name == "pages.unauthorized_message" && s.value == "Sign in at /" && s.set));
+        assert!(parse(&format!("{MIN}[pages]\nunauthorized_message = 401\n")).is_err());
     }
 
     /// `pages.theme` is `auto` unless the file says `light` or `dark`, and any other value is refused.
@@ -2292,7 +2294,7 @@ url = "memory://"
             ("pages.logo", NOT_SET),
             ("pages.favicon", NOT_SET),
             ("pages.secured_by", "true"),
-            ("pages.unauthorized", "unauthorized"),
+            ("pages.unauthorized_message", "unauthorized"),
             ("limits.header_bytes", "32768"),
             ("limits.header_timeout", "10s"),
             ("paths.static", "/auth/static"),

@@ -270,11 +270,11 @@ async fn only_document_navigations_redirect() {
     n.shutdown().await;
 }
 
-/// `pages.unauthorized` is the body of every 401 from the proxy, whether the credential is absent or refused.
+/// `pages.unauthorized_message` is the body of every 401 from the proxy, whether the credential is absent or refused.
 #[tokio::test]
 async fn unauthorized_text_from_config() {
     let up = upstream().await;
-    let n = nauth_private(up, "[pages]\nunauthorized = \"Sign in at /, then retry\"\n").await;
+    let n = nauth_private(up, "[pages]\nunauthorized_message = \"Sign in at /, then retry\"\n").await;
     let cookie = format!("__Host-nauth={}", "a".repeat(90));
     for r in [
         client().get(n.url("/private")).send().await.unwrap(),
