@@ -97,7 +97,7 @@ pub fn headers(request: &[u8], reply: &[u8]) {
     for name in h.keys() {
         let n = name.as_str();
         assert!(!NEVER_FORWARDED.contains(&n), "{n} reached the upstream");
-        assert!(!n.contains('_'), "{n} reached the upstream");
+        assert!(!n.contains(|c: char| c != '-' && !c.is_ascii_alphanumeric()), "{n} reached the upstream");
         assert!(!known_blocked(n), "{n} reached the upstream");
         let ours = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"].contains(&n);
         assert!(ours || !n.starts_with("x-forwarded-"), "{n} reached the upstream");

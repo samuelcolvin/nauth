@@ -48,6 +48,24 @@ async fn blocked_headers() {
     }
 }
 
+/// PHP reads `Remote.User` and `Remote_User` as `Remote-User`, so a name with either is removed with any settings,
+/// and `allow_headers` for the header itself does not let them through.
+#[tokio::test]
+async fn aliases_of_header_names() {
+    let up = upstream().await;
+    let aliases = ["remote.user", "remote_user", "x.forwarded.for", "nauth.jwt.assertion", "x.tenant"];
+    let sent: Vec<(&str, &str)> = aliases.into_iter().chain(["x-tenant"]).map(|n| (n, "1")).collect();
+    for settings in ["", "block_known_headers = false", "allow_headers = [\"remote-user\"]"] {
+        let n = nauth(&format!("url = \"http://{up}\"\n{settings}"), "").await;
+        let v = echo(&n, "/public/x", &sent).await;
+        for name in aliases {
+            assert!(v["headers"].get(name).is_none(), "{name} with {settings:?}");
+        }
+        assert!(v["headers"].get("x-tenant").is_some(), "{settings:?}");
+        n.shutdown().await;
+    }
+}
+
 /// `allow_headers` forwards the known headers it names, and the others are still removed.
 #[tokio::test]
 async fn allowed_headers() {

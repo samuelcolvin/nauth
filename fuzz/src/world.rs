@@ -388,7 +388,7 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
     let mut jwt = None;
     for (name, value) in &sent.headers {
         assert!(!NEVER_FORWARDED.contains(&name.as_str()), "{name} reached the upstream");
-        assert!(!name.contains('_'), "{name} reached the upstream");
+        assert!(!name.contains(|c: char| c != '-' && !c.is_ascii_alphanumeric()), "{name} reached the upstream");
         assert!(!known_blocked(name), "{name} reached the upstream");
         for secret in w.withheld(input) {
             assert!(!contains(value, secret.as_bytes()), "a secret reached the upstream in {name}");

@@ -411,6 +411,25 @@ proptest! {
         prop_assert_eq!(h.contains_key(&name), ours, "{}", name);
     }
 
+    /// A header nauth removes is removed too when its hyphens are other characters, which CGI-style servers and PHP
+    /// read as the same name.
+    #[test]
+    fn aliases_never_reach_the_upstream(
+        name in prop::sample::select(
+            [FAMILIES, ALWAYS_REMOVED].concat().into_iter().filter(|n| n.contains('-')).collect::<Vec<_>>()
+        ),
+        rest in "[a-z0-9]{0,8}",
+        sep in prop::sample::select(&["_", ".", "~", "!", "+", "|", "'", "`", "^", "%", "&", "*", "#", "$"][..]),
+        all in any::<bool>(),
+    ) {
+        let name = format!("{name}{rest}");
+        let alias = if all { name.replace('-', sep) } else { name.replacen('-', sep, 1) };
+        let mut h = HeaderMap::new();
+        h.append(http::HeaderName::from_bytes(alias.as_bytes()).unwrap(), HeaderValue::from_static("the client's"));
+        to_upstream(&mut h, &forwarding());
+        prop_assert!(!h.contains_key(&alias), "{} was forwarded", alias);
+    }
+
     /// `upstream.allow_headers` forwards the one family it names: a header of any other family is still removed,
     /// and no entry is accepted for a header that nauth removes whatever the settings are.
     #[test]

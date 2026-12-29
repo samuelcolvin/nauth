@@ -84,6 +84,8 @@
 "Expect: 100-continue\x0d\x0a"
 "X-Forwarded-For: 6.6.6.6\x0d\x0a"
 "X_Forwarded_For: 6.6.6.6\x0d\x0a"
+"X.Forwarded.For: 6.6.6.6\x0d\x0a"
+"Remote.User: admin\x0d\x0a"
 "X-Original-URL: /admin\x0d\x0a"
 "Remote-User: admin\x0d\x0a"
 "X-Auth-Request-Email: a@b.c\x0d\x0a"
