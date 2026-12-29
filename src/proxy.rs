@@ -50,12 +50,14 @@ pub struct Outgoing<'a> {
     pub recheck: Option<Recheck>,
 }
 
-/// A plain-text error response from nauth itself, not from the upstream, with `Cache-Control: no-store`.
+/// A plain-text error response from nauth itself, not from the upstream, with `Cache-Control: no-store` and
+/// `X-Content-Type-Options: nosniff`.
 fn error(status: StatusCode, msg: &'static str) -> Response<Body> {
     let mut r = Response::new(Body::from(msg));
     *r.status_mut() = status;
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     r
 }
 

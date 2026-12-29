@@ -907,6 +907,29 @@ async fn icons() -> std::net::SocketAddr {
     addr
 }
 
+/// Every response from nauth's own endpoints has `nosniff`, including the errors axum makes itself.
+#[tokio::test]
+async fn endpoints_send_nosniff() {
+    let idp = idp().await;
+    let n = site(&idp, "").await;
+    let get = |path: &str| client().get(n.url(path)).send();
+    // axum's `Query` extractor refuses the repeated parameter
+    let r = get("/auth/login/google?next=/a&next=/b").await.unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(r.headers()["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+    for (path, status) in [("/.well-known/jwks.json", 200), ("/auth/login", 200), ("/auth/login/other", 404)] {
+        let r = get(path).await.unwrap();
+        assert_eq!(r.status(), status, "{path}");
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff", "{path}");
+    }
+    // axum answers a method the route does not have
+    let r = client().post(n.url("/auth/login")).send().await.unwrap();
+    assert_eq!(r.status(), 405);
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+    n.shutdown().await;
+}
+
 /// nauth fetches `pages.favicon` at start, links it from its pages and serves it under `paths.static` with
 /// the type it was fetched with, to a request with no credential.
 #[tokio::test]

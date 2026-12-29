@@ -310,6 +310,7 @@ mod tests {
             logo: None,
             favicon: None,
             secured_by: true,
+            unauthorized_message: "unauthorized".into(),
             dir: None,
         }
     }

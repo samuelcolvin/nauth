@@ -418,6 +418,7 @@ async fn slow_upstream_times_out() {
     let n = nauth(&format!("url = \"http://{up}\""), "[limits]\nupstream_timeout = \"1s\"\n").await;
     let r = client().get(n.url("/slow")).send().await.unwrap();
     assert_eq!(r.status(), 504);
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
     n.shutdown().await;
 }
 
@@ -693,6 +694,8 @@ async fn nauths_error_responses_are_not_stored() {
     let r = client().get(n.url("/x")).send().await.unwrap();
     assert_eq!(r.status(), 502);
     assert_eq!(r.headers()["cache-control"], "no-store");
+    assert_eq!(r.headers()["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
     n.shutdown().await;
 }
 

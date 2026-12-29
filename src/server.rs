@@ -50,12 +50,14 @@ impl App {
     }
 }
 
-/// A plain-text response from nauth with `Cache-Control: no-store`. A newline is appended to `msg`.
+/// A plain-text response from nauth with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, so a
+/// browser does not read the text as HTML or a script. A newline is appended to `msg`.
 pub fn plain(status: StatusCode, msg: &str) -> Response<Body> {
     let mut r = Response::new(Body::from(format!("{msg}\n")));
     *r.status_mut() = status;
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     r
 }
 
