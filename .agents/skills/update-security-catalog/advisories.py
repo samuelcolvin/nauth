@@ -226,7 +226,7 @@ def main() -> int:
     if args.command == 'ghsa':
         ghsa(args.since, args.until, args.cwe)
         return 0
-    sys.path.insert(0, str(ROOT / 'scripts'))
+    sys.path.insert(0, str(ROOT / 'security-catalog/scripts'))
     import catalog
 
     known = set() if args.all else catalog.known_ids(catalog.load(catalog.CATALOG))

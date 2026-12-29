@@ -65,8 +65,8 @@ Each of these has found at least one real bug in nauth.
 Search it for what the change does, in the words of an advisory, with two or three wordings each:
 
 ```bash
-scripts/catalog.py search login redirect accepts another host
-scripts/catalog.py search reuse of refresh token race --relevance high
+security-catalog/scripts/catalog.py search login redirect accepts another host
+security-catalog/scripts/catalog.py search reuse of refresh token race --relevance high
 ```
 
 Read the findings that match, and try each one's input against nauth.
