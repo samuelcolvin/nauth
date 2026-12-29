@@ -295,6 +295,24 @@ Create git worktrees only under `./worktrees/`, for example `git worktree add wo
 Never create one anywhere else, inside or outside the repository.
 The directory is ignored by git.
 
+## Stacked pull requests
+
+"Stacked" MUST mean a [GitHub stack](https://docs.github.com/en/pull-requests/get-started/about-stacked-prs).
+A pull request that only has another's branch as its base is not stacked: GitHub does not rebase it when the one
+below is squash-merged.
+
+```bash
+gh extension install github/gh-stack   # once
+gh stack link 38 39                    # make open pull requests a stack, given from the bottom to the top
+gh stack init first second             # or track local branches as a stack, creating those that do not exist
+gh stack submit --auto --open          # then push them, open their pull requests and link them
+gh stack rebase && gh stack push       # after a change to a lower branch, in a stack that is tracked locally
+```
+
+GitHub merges a stack only if its history is linear, so rebase a branch on the one below it and never merge that one
+into it.
+A rebase needs a force push: use `--force-with-lease`, and ask first if someone else has pushed to the branch.
+
 ## Agent interaction
 
 When the user asks a question, answer it rather than treating it as an instruction to change code.
