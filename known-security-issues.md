@@ -219,7 +219,7 @@ With `auth:/account/*` followed by `open:/*`, these are open:
 - letters that only Unicode normalisation makes equal: a fullwidth `ａ`, or a letter and a combining accent
 - white space other than a space at the end of a segment, such as a no-break space (`/account%C2%A0/x`), and a space
   at the start of one (`/%20account/x`)
-- the other names Windows has for a file: an 8.3 short name (`/accoun~1`) and a data stream (`/account::$DATA`)
+- the other names Windows has for a file: an 8.3 short name and a data stream (`/account::$DATA`)
 
 Listing only what is open has no such gap, because a path that no entry matches needs a credential.
 
