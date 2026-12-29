@@ -138,6 +138,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # the cache made by the same compiler under the name `nightly` does not build under the dated name
+          key: nightly-2026-12-28
           lookup-only: false # zizmor: ignore[cache-poisoning] -- Job does not produce release artifacts and does not have sensitive permissions
           cache-on-failure: true
           save-if: ${{ env.SAVE_CI_CACHE }}
@@ -167,6 +169,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # the cache made by the same compiler under the name `nightly` does not build under the dated name
+          key: nightly-2026-12-28
           lookup-only: false # zizmor: ignore[cache-poisoning] -- Job does not produce release artifacts and does not have sensitive permissions
           cache-on-failure: true
           save-if: ${{ env.SAVE_CI_CACHE }}
