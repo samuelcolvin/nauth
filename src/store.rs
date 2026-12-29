@@ -755,7 +755,7 @@ impl Store {
     }
 
     /// The records at `paths`, in their order, each `None` if there is none. They are read through the cache,
-    /// [`READS_AT_ONCE`] at a time. The first error ends the reading.
+    /// several at a time. The first error ends the reading.
     pub async fn get_all<T: DeserializeOwned + Send>(&self, paths: &[String]) -> Result<Vec<Option<T>>, StoreError> {
         // collected, because the compiler cannot prove that a stream which holds the closure is `Send`
         let reads: Vec<_> = paths.iter().map(|path| self.get::<T>(path)).collect();

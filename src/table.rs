@@ -9,7 +9,7 @@ use serde_json::Value;
 pub enum Show {
     /// text as it is, a list with spaces between its items, and `yes` or `no`
     Plain,
-    /// Unix seconds, as [`utc`]
+    /// Unix seconds, as a date and time in UTC
     Time,
 }
 
