@@ -4,11 +4,11 @@
 Each finding is `security-catalog/<category>/<slug>.md`: frontmatter, then "What happened", "Relevance to nauth"
 and "References". The lists in the README files are generated from the frontmatter by `index`.
 
-Usage: catalog.py search WORDS... [--category C] [--relevance high] [--limit N]
-       catalog.py index
-       catalog.py check
-       catalog.py stale
-       catalog.py add FINDINGS.jsonl --category C --notes NOTES.json
+Usage: main.py search WORDS... [--category C] [--relevance high] [--limit N]
+       main.py index
+       main.py check
+       main.py stale
+       main.py add FINDINGS.jsonl --category C --notes NOTES.json
 
 `search` ranks by BM25, so describe the fault in the words an advisory would use, and try a second wording.
 `check` exits with 1 if a finding is malformed, a project has an id twice or a README is out of date.

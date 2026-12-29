@@ -227,7 +227,7 @@ def main() -> int:
         ghsa(args.since, args.until, args.cwe)
         return 0
     sys.path.insert(0, str(ROOT / 'security-catalog/scripts'))
-    import catalog
+    import main as catalog
 
     known = set() if args.all else catalog.known_ids(catalog.load(catalog.CATALOG))
     counts = dict.fromkeys(args.source or SOURCES, 0)

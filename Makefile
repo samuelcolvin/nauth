@@ -68,8 +68,8 @@ mutants-commits: ## Mutate only the lines that commits change, as COMMITS=HEAD~3
 
 .PHONY: catalog
 catalog: ## Write the lists of security-catalog again, and check its files
-	security-catalog/scripts/catalog.py index
-	security-catalog/scripts/catalog.py check
+	security-catalog/scripts/main.py index
+	security-catalog/scripts/main.py check
 
 .PHONY: test-scripts
 test-scripts: .uv ## Test the scripts in ./scripts and ./security-catalog/scripts

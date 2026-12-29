@@ -1,4 +1,4 @@
-"""Tests of `catalog.py` and of the skill's `advisories.py`, run with `make test-scripts`."""
+"""Tests of `main.py` and of the skill's `advisories.py`, run with `make test-scripts`."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import re
 from datetime import date
 from pathlib import Path
 
-import catalog
+import main as catalog
 import pytest
 
 SKILLS = catalog.ROOT / '.agents/skills'

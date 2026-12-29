@@ -11,8 +11,8 @@ Each group is a directory whose `README.md` lists its findings, the most relevan
 Each finding is a file that says what happened, how it relates to nauth, and where it was published.
 
 ```bash
-security-catalog/scripts/catalog.py search shared cache serves a private response    # the closest findings, best first
-security-catalog/scripts/catalog.py search refresh token race --relevance high --category identity-proxy
+security-catalog/scripts/main.py search shared cache serves a private response    # the closest findings, best first
+security-catalog/scripts/main.py search refresh token race --relevance high --category identity-proxy
 grep -rl '^class: .*smuggling' security-catalog                      # or filter the frontmatter
 ```
 
@@ -20,7 +20,7 @@ Search ranks by the words of the finding, so describe the fault as an advisory w
 
 - To review a change against the catalog, use the `review-security` skill.
 - To add findings, use the `update-security-catalog` skill.
-- `make catalog` writes the lists again and checks every file. `security-catalog/scripts/catalog.py stale`
+- `make catalog` writes the lists again and checks every file. `security-catalog/scripts/main.py stale`
   lists the notes that name code nauth no longer has.
 
 ## How far to trust it
