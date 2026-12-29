@@ -28,7 +28,7 @@ At most `limits.concurrency` requests are in flight, and a request counts until 
 is ready to send.
 nauth has no write timeout: a client that asks for a response larger than the socket buffers and then stops reading
 keeps its place until it closes the connection.
-The attacker needs a large response, so a credential or a large file on a public path.
+The attacker needs a large response, so a credential or a large file on an open path.
 nauth's own short answers are not affected.
 
 **Potential impact: about `limits.concurrency` slow connections make every other request get a 503.**
@@ -93,6 +93,47 @@ An address that is given to someone else later belongs to the old user's record.
 
 **Potential impact: a user an admin added who is removed from the Workspace, or someone who receives a recycled
 address, signs in as the existing user until an admin deactivates it.**
+
+## A person who leaves keeps access until the next check
+
+nauth asks Google or GitHub about a person again only once their last confirmation is older than `lifetimes.recheck`
+(5 minutes), and only when one of their keys is used.
+While a provider gives no answer, the keys work until `lifetimes.recheck_limit` (2 hours) after the last
+confirmation.
+A user who has never signed in, or who last signed in before nauth kept provider tokens, is never asked about.
+A person who has signed in with both providers is kept by either one.
+What Google and GitHub do with a suspended account's tokens is not in their documentation: nauth treats a refused
+token as a refusal of the person, and an account whose tokens a provider still honours is not noticed.
+
+**Potential impact: a person whose account is disabled, or who leaves the organisation or the Workspace domain, acts
+as the user for up to `lifetimes.recheck`, or `lifetimes.recheck_limit` while the provider is unreachable, and
+without limit if nauth holds no provider tokens for them.**
+
+## A provider's refusal can be wrong
+
+nauth deletes everything a person holds when no provider confirms them.
+GitHub does not list an organisation for a token that lacks a current SAML single sign-on authorisation for it, or
+when the organisation restricts OAuth apps and has not approved nauth's.
+A person who withdraws nauth's access at Google or GitHub, or whose primary GitHub address changes, is refused in
+the same way.
+GitHub accepts a refresh token once.
+nauth loses the new tokens when it gets no answer to a refresh that GitHub did carry out, or when an instance stops
+between using a refresh token and writing the new ones to the store.
+On a `file://` store two instances can use the same one.
+
+**Potential impact: a current member loses their sessions, static tokens and OAuth grants, and has to sign in and
+create the tokens again.**
+
+## The store holds provider tokens
+
+Each user's record holds the provider's tokens from their sign-in, encrypted with AES-256-GCM-SIV under a key derived
+from `NAUTH_SECRET`.
+Google's refresh token gets ID tokens for nauth's client and nothing else.
+GitHub's access token reads the person's profile and email addresses, and their organisation memberships with
+`read_orgs = "all"`.
+
+**Potential impact: someone with the store's contents and `NAUTH_SECRET`, who can already forge any credential for
+the site, can also read those details at GitHub until the person withdraws nauth's access.**
 
 ## A `nauth:links` client can act as any user
 
@@ -163,19 +204,43 @@ nauth refuses a path with a dot segment or an encoded separator, encoded once or
 once decoded.
 It does not model an upstream that decodes three times, that normalises Unicode before routing (a fullwidth `．` or
 `／`), or that trims trailing dots and spaces from a segment as Windows does.
-With such an upstream, a path under a public prefix or a link's prefix could be routed outside it.
+With such an upstream, a path under an `open:` prefix or a link's prefix could be routed outside it.
 
-**Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under a public
-prefix reaches a private path.**
+An `auth:` entry of `site.access` that comes before a wider `open:` one has more to cover.
+It also matches other letter case, percent-encoding once or twice, `;params`, an encoded `?` or `#`, and spaces and
+dots at the end of a segment.
+With `auth:/account/*` followed by `open:/*`, these are open:
 
-## Headers that only a proxy should set are removed from a list
+- a second address that the application gives the same page: a rewritten URL, an extension (`/account.json`, which
+  `auth:/account*` does match), a script name in front (`/index.php/account`), a framework's data route
+  (`/_next/data/<build>/account.json`), or a route that the application takes from the query or from a request
+  header
+- a path that is percent-encoded three times (`/%252561ccount`)
+- letters that only Unicode normalisation makes equal: a fullwidth `ａ`, or a letter and a combining accent
+- white space other than a space at the end of a segment, such as a no-break space (`/account%C2%A0/x`), and a space
+  at the start of one (`/%20account/x`)
+- the other names Windows has for a file: an 8.3 short name and a data stream (`/account::$DATA`)
+
+Listing only what is open has no such gap, because a path that no entry matches needs a credential.
+
+**Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under an
+`open:` prefix reaches a private path.**
+
+## Headers that only a proxy should set are removed from lists
 
 nauth removes `Forwarded`, every `X-Forwarded-*` header, every header with an underscore in its name, and a list of
 client address, host and method override headers.
-A header outside the list that the application or its framework trusts is forwarded as the client sent it.
+Unless `upstream.block_known_headers` is false, it also removes a list of headers that other authenticating proxies,
+platforms and frameworks set: who the person is, a client certificate, the client's address, and the path a
+framework serves in place of the request's own.
+That list was gathered from the documentation of about 70 products and is not complete.
+`upstream.block_headers` adds names to it, and `upstream.allow_headers` takes names out of it.
+A header in `upstream.allow_headers` is forwarded as the client sent it unless the proxy in front of nauth replaces it
+on every request.
+A header outside the lists that the application or its framework trusts is forwarded as the client sent it.
 
-**Potential impact: an application that reads such a header takes the client's word for its address, host or
-method.**
+**Potential impact: an application that reads such a header takes the client's word for its address, host, method
+or path, or for who the person is.**
 
 ## `NAUTH_SECRET` is checked for its prefix and length only
 
@@ -187,6 +252,17 @@ So a guess at a weak secret can be tested offline.
 
 **Potential impact: a guessable `NAUTH_SECRET` lets an attacker who also has the store's contents forge any
 credential.**
+
+## Recorded bodies can hold secrets
+
+`otel.record_http_bodies` records JSON and form bodies of nauth's requests to other services, and of their responses:
+Google, GitHub, the store, the service that gives nauth its store credentials, and the server of `pages.favicon`.
+It is off by default, and does not record the bodies of requests to the application.
+nauth masks a JSON or form field only when its name matches the list in `outbound::sensitive`, so a secret in a field
+with another name is recorded.
+
+**Potential impact: anyone with access to the traces can read the personal data of the people who sign in, and a secret
+that one of these services sends or receives in a field whose name is not in the list.**
 
 ## The application can read nauth's secrets
 

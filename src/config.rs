@@ -14,6 +14,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use url::Url;
 
+use crate::access::Access;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("reading {path}: {source}")]
@@ -191,7 +193,7 @@ struct SiteFile {
     listen: Option<String>,
     port: Option<u16>,
     #[serde(default)]
-    public_paths: Vec<String>,
+    access: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -202,6 +204,11 @@ struct UpstreamFile {
     processes: Option<usize>,
     #[serde(default)]
     websockets: bool,
+    block_known_headers: Option<bool>,
+    #[serde(default)]
+    allow_headers: Vec<String>,
+    #[serde(default)]
+    block_headers: Vec<String>,
 }
 
 /// `[store]`: `url`, and beside it the store's options, which [`store_option_known`] checks in place of
@@ -258,6 +265,8 @@ struct SignupFile {
     domains: Vec<String>,
     #[serde(default)]
     github_orgs: Vec<String>,
+    #[serde(default)]
+    show_organizations: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -300,6 +309,10 @@ struct LifetimesFile {
     cache: CacheSpan,
     #[serde(default = "d_link_max")]
     link_max: Span,
+    #[serde(default = "d_recheck")]
+    recheck: Span,
+    #[serde(default = "d_recheck_limit")]
+    recheck_limit: Span,
 }
 
 fn d_session() -> Span {
@@ -335,6 +348,12 @@ fn d_cache() -> CacheSpan {
 fn d_link_max() -> Span {
     span("7d")
 }
+fn d_recheck() -> Span {
+    span("5m")
+}
+fn d_recheck_limit() -> Span {
+    span("2h")
+}
 
 impl Default for LifetimesFile {
     fn default() -> Self {
@@ -345,6 +364,8 @@ impl Default for LifetimesFile {
             identity_jwt: d_jwt(),
             cache: d_cache(),
             link_max: d_link_max(),
+            recheck: d_recheck(),
+            recheck_limit: d_recheck_limit(),
         }
     }
 }
@@ -402,6 +423,10 @@ struct OtelFile {
     headers: Headers,
     #[serde(default)]
     incoming_traceparent: IncomingTraceparent,
+    #[serde(default)]
+    record_http_bodies: bool,
+    service_name: Option<String>,
+    environment: Option<String>,
 }
 
 /// The colours of nauth's pages: `auto` follows the browser's `prefers-color-scheme`.
@@ -573,7 +598,7 @@ pub struct OtelEnv {
     pub endpoint: Option<String>,
     /// `OTEL_EXPORTER_OTLP_HEADERS`: `name=value` pairs separated by commas, added to `otel.headers`
     pub headers: Option<String>,
-    /// `OTEL_SERVICE_NAME`, in place of `nauth`
+    /// `OTEL_SERVICE_NAME`, in place of `otel.service_name`
     pub service_name: Option<String>,
 }
 
@@ -599,7 +624,7 @@ impl std::fmt::Debug for OtelEnv {
     }
 }
 
-/// A variable's value with the space around it removed, or `None` when that leaves nothing.
+/// A setting's value with the space around it removed, or `None` when that leaves nothing.
 fn set_value(value: Option<&String>) -> Option<&str> {
     value.map(|v| v.trim()).filter(|v| !v.is_empty())
 }
@@ -871,28 +896,32 @@ fn mask_url(text: &str) -> String {
 }
 
 /// A command as one line, with quotes around an argument that is empty or has a space in it.
-fn command_text(argv: &[String]) -> String {
+pub(crate) fn command_text(argv: &[String]) -> String {
     let quote = |a: &String| if a.is_empty() || a.contains(' ') { format!("{a:?}") } else { a.clone() };
     argv.iter().map(quote).collect::<Vec<_>>().join(" ")
 }
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 45] = [
+const ORDER: [&str; 54] = [
     "env_file",
     "secret",
     "site.url",
     "site.listen",
     "site.port",
-    "site.public_paths",
+    "site.access",
     "upstream.url",
     "upstream.command",
     "upstream.processes",
+    "upstream.block_known_headers",
+    "upstream.allow_headers",
+    "upstream.block_headers",
     "store.url",
     "store",
     "signup.mode",
     "signup.domains",
     "signup.github_orgs",
+    "signup.show_organizations",
     "login.google",
     "login.github",
     "lifetimes.session",
@@ -901,10 +930,15 @@ const ORDER: [&str; 45] = [
     "lifetimes.identity_jwt",
     "lifetimes.cache",
     "lifetimes.link_max",
+    "lifetimes.recheck",
+    "lifetimes.recheck_limit",
+    "otel.service_name",
+    "otel.environment",
     "otel.logfire_token",
     "otel.endpoint",
     "otel.headers",
     "otel.incoming_traceparent",
+    "otel.record_http_bodies",
     "pages.name",
     "pages.heading",
     "pages.subheading",
@@ -980,6 +1014,9 @@ pub fn setup_unchecked(text: &str, env: &Env, over: &Overrides) -> Vec<Setting> 
     }
     if let Some(endpoint) = set_value(over.otel_env.endpoint.as_ref()) {
         values.insert("otel.endpoint".into(), endpoint.to_string());
+    }
+    if let Some(name) = set_value(over.otel_env.service_name.as_ref()) {
+        values.insert("otel.service_name".into(), name.to_string());
     }
     // otel.headers is listed as the names of the headers, and as a mask when it is not a table
     let headers = table.get("otel").and_then(|otel| otel.get("headers"));
@@ -1061,6 +1098,12 @@ fn secret_variable(name: &str) -> Option<String> {
     }
 }
 
+/// The variable to set in place of a secret that [`Config::file_secrets`] names.
+pub(crate) fn file_secret_variable(name: &str) -> String {
+    // the setup lists this one by its setting, so `secret_variable` does not have it
+    secret_variable(name).unwrap_or_else(|| "NAUTH_LOGFIRE_TOKEN".to_string())
+}
+
 /// What [`Config::setup`] shows in place of a secret.
 pub const MASK: &str = "***";
 /// What [`Config::setup`] shows for a setting with no value.
@@ -1092,6 +1135,10 @@ pub struct Lifetimes {
     pub identity_jwt: Duration,
     pub cache: Duration,
     pub link_max: Duration,
+    /// how long a provider's confirmation of a person lasts before nauth asks the provider again
+    pub recheck: Duration,
+    /// how long after the last confirmation a person's keys still work while the provider cannot be reached
+    pub recheck_limit: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -1110,7 +1157,7 @@ pub struct Pages {
     pub accent: String,
     pub theme: Theme,
     pub logo: Option<String>,
-    /// a URL, fetched once at start and served under `paths.static`, or a public path on the site, only linked
+    /// a URL, fetched once at start and served under `paths.static`, or an open path on the site, only linked
     pub favicon: Option<String>,
     /// whether the pages end with the "Secured by nauth" link; true unless the file says false
     pub secured_by: bool,
@@ -1220,28 +1267,39 @@ pub struct Limits {
 pub struct Config {
     pub site: Site,
     pub listen: SocketAddr,
-    pub public_paths: Vec<String>,
+    /// `site.access`: the ordered rules for which paths are open and which need a credential
+    pub access: Access,
     /// `None` when neither `[upstream]` nor `serve -- ...` names one, which only `serve` minds
     pub upstream: Option<Upstream>,
     /// `upstream.websockets`: whether a WebSocket upgrade is passed to the upstream. After the upgrade nauth
     /// copies bytes it does not read, so it is off unless the application needs it.
     pub websockets: bool,
+    /// `upstream.block_known_headers`, `upstream.allow_headers` and `upstream.block_headers`: the request headers
+    /// removed before forwarding, beyond those nauth always removes
+    pub blocked: crate::headers::Blocked,
     pub store_url: String,
     pub store_options: Vec<(String, String)>,
     pub signup_mode: SignupMode,
     pub signup_domains: Vec<String>,
     /// lowercased; a new person who signs in with GitHub as a member of one of these gets a user
     pub signup_github_orgs: Vec<String>,
+    /// `signup.show_organizations`: whether the page that refuses a GitHub sign-in names `signup_github_orgs`
+    pub signup_show_organizations: bool,
     pub google: Option<Provider>,
     pub github: Option<Provider>,
     /// `NAUTH_LOGFIRE_TOKEN` or `otel.logfire_token`: traces go to Logfire, or to `otel` with this as the bearer token
     pub logfire_token: Option<String>,
     /// the collector that `otel.endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT` names
     pub otel: Option<Otel>,
-    /// `OTEL_SERVICE_NAME`, or `nauth`
+    /// `OTEL_SERVICE_NAME` or `otel.service_name`, and otherwise `nauth`
     pub service_name: String,
+    /// `otel.environment`: the `deployment.environment.name` of the traces
+    pub environment: Option<String>,
     pub lifetimes: Lifetimes,
     pub incoming_traceparent: IncomingTraceparent,
+    /// `otel.record_http_bodies`: whether the spans of requests to other services have the bodies, see
+    /// [`crate::outbound`]
+    pub record_http_bodies: bool,
     pub pages: Pages,
     pub limits: Limits,
     pub paths: Paths,
@@ -1269,9 +1327,10 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("site", &self.site)
             .field("listen", &self.listen)
-            .field("public_paths", &self.public_paths)
+            .field("access", &self.access.entries())
             .field("upstream", &self.upstream)
             .field("websockets", &self.websockets)
+            .field("blocked", &self.blocked)
             .field("store_url", &self.store_url)
             .field("store_options", &self.store_options.iter().map(|(k, _)| k).collect::<Vec<_>>())
             .field("signup_mode", &self.signup_mode)
@@ -1331,25 +1390,6 @@ impl Env {
     }
 }
 
-/// Validates a path prefix from `site.public_paths`.
-fn check_public_path(p: &str, paths: &Paths) -> Result<(), ConfigError> {
-    if !p.starts_with('/') {
-        return Err(invalid(format!("public path {p:?} must start with /")));
-    }
-    if crate::path::check(p).is_err() {
-        return Err(invalid(format!("public path {p:?} is not a normalised path")));
-    }
-    // a request path never holds these, so such an entry would match nothing
-    if p.contains(['?', '#']) {
-        return Err(invalid(format!("public path {p:?} must be a path, with no query or fragment")));
-    }
-    // "/" is allowed: a site can be public with optional sign-in. nauth's own paths are answered first anyway.
-    if paths.is_reserved(p) {
-        return Err(invalid(format!("public path {p:?} overlaps nauth's own paths")));
-    }
-    Ok(())
-}
-
 impl Config {
     /// Reads the configuration file at `path` and parses it with [`Config::parse_with`].
     pub fn load(path: &Path, env: &Env, over: &Overrides) -> Result<Self, ConfigError> {
@@ -1385,12 +1425,14 @@ impl Config {
             None => Site::local(listen.port())?,
         };
         let paths = Paths::parse(file.paths)?;
-        for p in &file.site.public_paths {
-            check_public_path(p, &paths)?;
-        }
+        let access = Access::parse(&file.site.access, |p| paths.is_reserved(p)).map_err(invalid)?;
 
         // kept when the command line replaces the upstream: it says what the application needs, not where it is
         let websockets = file.upstream.websockets;
+        // on unless the file says false: the application may read another proxy's header without anyone knowing
+        let known = file.upstream.block_known_headers.unwrap_or(true);
+        let blocked = crate::headers::Blocked::parse(known, &file.upstream.allow_headers, &file.upstream.block_headers)
+            .map_err(invalid)?;
         let upstream = resolve_upstream(file.upstream, over)?;
 
         let store_url = match &over.store {
@@ -1428,6 +1470,9 @@ impl Config {
         }
         if file.signup.mode != SignupMode::Organizations && !signup_github_orgs.is_empty() {
             return Err(invalid("signup.github_orgs only applies to signup.mode = \"organizations\""));
+        }
+        if file.signup.show_organizations && signup_github_orgs.is_empty() {
+            return Err(invalid("signup.show_organizations needs signup.github_orgs"));
         }
         // a secret of a sign-in provider: the variable, or else the file's value, whose name is then recorded
         let mut client_secret = |variable: &str, name: &str, in_file: Option<Hidden>| match (env.get(variable), in_file)
@@ -1494,8 +1539,13 @@ impl Config {
             _ => None,
         };
         let incoming_traceparent = otel_file.incoming_traceparent;
+        let record_http_bodies = otel_file.record_http_bodies;
+        let environment = set_value(otel_file.environment.as_ref()).map(str::to_string);
+        let named_by_env = set_value(over.otel_env.service_name.as_ref());
+        let named = named_by_env.or(set_value(otel_file.service_name.as_ref()));
+        let service_name_given = named.is_some();
+        let service_name = named.unwrap_or("nauth").to_string();
         let otel = resolve_otel(otel_file, &over.otel_env, logfire_token.is_some())?;
-        let service_name = set_value(over.otel_env.service_name.as_ref()).unwrap_or("nauth").to_string();
 
         let l = file.lifetimes;
         let lifetimes = Lifetimes {
@@ -1505,9 +1555,14 @@ impl Config {
             identity_jwt: l.identity_jwt.0,
             cache: l.cache.0,
             link_max: l.link_max.0,
+            recheck: l.recheck.0,
+            recheck_limit: l.recheck_limit.0,
         };
         if lifetimes.identity_jwt > Duration::from_secs(3600) {
             return Err(invalid("lifetimes.identity_jwt must be at most 1h"));
+        }
+        if lifetimes.recheck_limit < lifetimes.recheck {
+            return Err(invalid("lifetimes.recheck_limit must be at least lifetimes.recheck"));
         }
 
         let accent = file.pages.accent.unwrap_or_else(|| "#4f46e5".into());
@@ -1521,16 +1576,16 @@ impl Config {
         }
         if let Some(favicon) = &file.pages.favicon {
             if favicon.starts_with('/') {
-                // the sign-in page is shown to people with no credential, so only a public path loads there
+                // the sign-in page is shown to people with no credential, so only an open path loads there
                 if crate::path::check(favicon).is_err() || favicon.contains(['?', '#']) {
                     return Err(invalid(format!("pages.favicon {favicon:?} is not a normalised path")));
                 }
-                if !file.site.public_paths.iter().any(|p| public_match(p, favicon)) {
-                    return Err(invalid(format!("pages.favicon {favicon:?} must be under one of site.public_paths")));
+                if !access.is_open(favicon) {
+                    return Err(invalid(format!("pages.favicon {favicon:?} must be a path that site.access opens")));
                 }
             } else if !is_fetchable(favicon) {
                 return Err(invalid(
-                    "pages.favicon must be an https:// URL, an http:// URL on loopback, or a public path on the site",
+                    "pages.favicon must be an https:// URL, an http:// URL on loopback, or an open path on the site",
                 ));
             }
         }
@@ -1597,6 +1652,12 @@ impl Config {
         if over.env_file.is_some() {
             given.insert("env_file".into());
         }
+        if service_name_given {
+            given.insert("otel.service_name".into());
+        } else {
+            // the file can have it as an empty string, which counts as unset
+            given.remove("otel.service_name");
+        }
         if logfire_token.is_some() {
             // from NAUTH_LOGFIRE_TOKEN when not from the file
             given.insert("otel.logfire_token".into());
@@ -1612,22 +1673,26 @@ impl Config {
         Ok(Self {
             site,
             listen,
-            public_paths: file.site.public_paths,
+            access,
             upstream,
             websockets,
+            blocked,
             store_url,
             store_options,
             signup_mode: file.signup.mode,
             signup_domains,
             signup_github_orgs,
+            signup_show_organizations: file.signup.show_organizations,
             google,
             github,
             logfire_token,
             otel,
             service_name,
+            environment,
             env_file: over.env_file.clone().or(file.env_file),
             lifetimes,
             incoming_traceparent,
+            record_http_bodies,
             pages,
             limits,
             paths,
@@ -1659,7 +1724,7 @@ impl Config {
         }
         add("site.url", self.site.origin.clone());
         add("site.listen", self.listen.to_string());
-        add("site.public_paths", list(&self.public_paths));
+        add("site.access", list(&self.access.entries()));
         match &self.upstream {
             Some(Upstream::Url(u)) => add("upstream.url", u.as_str().trim_end_matches('/').to_string()),
             Some(Upstream::Command { argv, processes }) => {
@@ -1668,6 +1733,9 @@ impl Config {
             }
             None => add("upstream", NOT_SET.to_string()),
         }
+        add("upstream.block_known_headers", self.blocked.known_blocked().to_string());
+        add("upstream.allow_headers", list(&self.blocked.allowed()));
+        add("upstream.block_headers", list(&self.blocked.more()));
         // a password in the store's URL is a credential like any other
         add("store.url", mask_url(&self.store_url));
         for name in self.file_secrets.iter().filter(|s| s.starts_with("store.")) {
@@ -1679,6 +1747,7 @@ impl Config {
         }
         if !self.signup_github_orgs.is_empty() {
             add("signup.github_orgs", list(&self.signup_github_orgs));
+            add("signup.show_organizations", self.signup_show_organizations.to_string());
         }
         for (name, p) in [("google", &self.google), ("github", &self.github)] {
             match p {
@@ -1704,6 +1773,10 @@ impl Config {
         add("lifetimes.identity_jwt", span_text(l.identity_jwt));
         add("lifetimes.cache", span_text(l.cache));
         add("lifetimes.link_max", span_text(l.link_max));
+        add("lifetimes.recheck", span_text(l.recheck));
+        add("lifetimes.recheck_limit", span_text(l.recheck_limit));
+        add("otel.service_name", self.service_name.clone());
+        add("otel.environment", self.environment.clone().unwrap_or_else(|| NOT_SET.to_string()));
         add("otel.logfire_token", masked(self.logfire_token.is_some()));
         match &self.otel {
             Some(o) => {
@@ -1716,6 +1789,7 @@ impl Config {
             None => add("otel.endpoint", NOT_SET.to_string()),
         }
         add("otel.incoming_traceparent", format!("{:?}", self.incoming_traceparent).to_lowercase());
+        add("otel.record_http_bodies", self.record_http_bodies.to_string());
         add("pages.name", self.pages.name.clone());
         add("pages.heading", self.pages.heading.clone());
         add("pages.subheading", self.pages.subheading.clone().unwrap_or_else(|| NOT_SET.to_string()));
@@ -1771,20 +1845,6 @@ impl Config {
                 "NAUTH_SECRET must be NAUTH_SECRET_ followed by at least 32 characters; generate one with `nauth secret`",
             ))
         }
-    }
-
-    /// Whether `path` matches one of `site.public_paths`, and so is forwarded without a credential.
-    pub fn is_public(&self, path: &str) -> bool {
-        self.public_paths.iter().any(|p| public_match(p, path))
-    }
-}
-
-/// `"/public/"` matches everything under it; `"/healthz"` matches itself and anything under `/healthz/`.
-pub fn public_match(prefix: &str, path: &str) -> bool {
-    if prefix.ends_with('/') {
-        path.starts_with(prefix)
-    } else {
-        path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
     }
 }
 
@@ -1880,6 +1940,27 @@ url = "memory://"
         c.setup().into_iter().map(|s| (s.name, s.value)).collect()
     }
 
+    /// `lifetimes.recheck_limit` may equal `lifetimes.recheck`, and may not be shorter.
+    #[test]
+    fn recheck_limit_not_below_recheck() {
+        let with = |recheck: &str, limit: &str| {
+            parse(&format!("{MIN}[lifetimes]\nrecheck = \"{recheck}\"\nrecheck_limit = \"{limit}\"\n"))
+        };
+        let c = with("10m", "10m").unwrap();
+        assert_eq!(
+            (c.lifetimes.recheck, c.lifetimes.recheck_limit),
+            (Duration::from_secs(600), Duration::from_secs(600))
+        );
+        assert!(with("10m", "3h").is_ok());
+        let e = with("10m", "9m").unwrap_err().to_string();
+        assert!(e.contains("lifetimes.recheck_limit must be at least lifetimes.recheck"), "{e}");
+        let c = parse(MIN).unwrap();
+        assert_eq!(
+            (c.lifetimes.recheck, c.lifetimes.recheck_limit),
+            (Duration::from_secs(300), Duration::from_secs(7200))
+        );
+    }
+
     #[test]
     fn minimal() {
         let c = parse(MIN).unwrap();
@@ -1941,7 +2022,7 @@ url = "memory://"
     }
 
     /// A `pages.favicon` URL is fetched by nauth, so it is `https`, or `http` on loopback for a local run. A path
-    /// is linked from pages shown to people who are not signed in, so it is one of `site.public_paths`.
+    /// is linked from pages shown to people who are not signed in, so `site.access` has to open it.
     #[test]
     fn pages_favicon() {
         assert_eq!(parse(MIN).unwrap().pages.favicon, None);
@@ -1952,7 +2033,7 @@ url = "memory://"
         for bad in ["http://example.com/favicon.ico", "/favicon.ico", "file:///etc/passwd", "data:image/png,x", ""] {
             assert!(parse(&format!("{MIN}\n[pages]\nfavicon = \"{bad}\"\n")).is_err(), "{bad}");
         }
-        let public = MIN.replace("[upstream]", "public_paths = [\"/public/\", \"/favicon.svg\"]\n[upstream]");
+        let public = MIN.replace("[upstream]", "access = [\"open:/public/*\", \"open:/favicon.svg\"]\n[upstream]");
         for ok in ["/favicon.svg", "/public/icon.png"] {
             let c = parse(&format!("{public}\n[pages]\nfavicon = \"{ok}\"\n")).unwrap();
             assert_eq!(c.pages.favicon.as_deref(), Some(ok));
@@ -2021,16 +2102,14 @@ url = "memory://"
     }
 
     #[test]
-    fn public_paths() {
-        assert!(public_match("/public/", "/public/x"));
-        assert!(!public_match("/public/", "/public"));
-        assert!(public_match("/healthz", "/healthz"));
-        assert!(public_match("/healthz", "/healthz/deep"));
-        assert!(!public_match("/healthz", "/healthzx"));
-        let bad = MIN.replace("[upstream]", "public_paths = [\"/auth/static/\"]\n[upstream]");
-        assert!(parse(&bad).is_err());
-        let root = MIN.replace("[upstream]", "public_paths = [\"/\"]\n[upstream]");
-        assert!(parse(&root).unwrap().is_public("/anything"));
+    fn access() {
+        assert!(!parse(MIN).unwrap().access.is_open("/anything"));
+        let bad = MIN.replace("[upstream]", "access = [\"open:/auth/static/*\"]\n[upstream]");
+        assert!(parse(&bad).unwrap_err().to_string().contains("overlaps nauth's own paths"));
+        let hidden = MIN.replace("[upstream]", "access = [\"open:/*\", \"auth:/account/*\"]\n[upstream]");
+        assert!(parse(&hidden).unwrap_err().to_string().contains("can never apply"));
+        let root = MIN.replace("[upstream]", "access = [\"open:/*\"]\n[upstream]");
+        assert!(parse(&root).unwrap().access.is_open("/anything"));
     }
 
     #[test]
@@ -2107,10 +2186,10 @@ url = "memory://"
         ] {
             assert!(set(bad).is_err(), "{bad}");
         }
-        let public = MIN.replace("[upstream]", "public_paths = [\"/auth/login\"]\n[upstream]");
+        let public = MIN.replace("[upstream]", "access = [\"open:/auth/login\"]\n[upstream]");
         assert!(parse(&public).is_err());
         let moved = format!("{public}[paths]\nlogin = \"/signin\"\n");
-        assert!(parse(&moved).unwrap().is_public("/auth/login"));
+        assert!(parse(&moved).unwrap().access.is_open("/auth/login"));
     }
 
     #[test]
@@ -2170,7 +2249,7 @@ url = "memory://"
         for (key, want) in [
             ("site.url", "https://app.example.com"),
             ("site.listen", "0.0.0.0:8080"),
-            ("site.public_paths", "(none)"),
+            ("site.access", "(none)"),
             ("upstream.url", "http://127.0.0.1:9000"),
             ("store.url", "s3://user:***@bucket/nauth"),
             ("signup.mode", "invite"),
@@ -2180,10 +2259,13 @@ url = "memory://"
             ("lifetimes.access_token", "1h"),
             ("lifetimes.refresh_token", "30d"),
             ("lifetimes.cache", "0s"),
+            ("otel.service_name", "nauth"),
+            ("otel.environment", NOT_SET),
             ("otel.logfire_token", NOT_SET),
             ("otel.endpoint", "http://otel:4318"),
             ("otel.headers", "Authorization"),
             ("otel.incoming_traceparent", "ignore"),
+            ("otel.record_http_bodies", "false"),
             ("pages.name", "app.example.com"),
             ("pages.heading", "Sign in"),
             ("pages.subheading", NOT_SET),
@@ -2227,19 +2309,14 @@ url = "memory://"
         assert_eq!(names_set(MIN, &[], &none), ["site.url", "upstream.url", "store.url"]);
         // a default is not set, and a section with nothing in it is not either
         let all = parse(MIN).unwrap().setup();
-        for name in [
-            "site.listen",
-            "site.public_paths",
-            "login.google",
-            "lifetimes.cache",
-            "otel.logfire_token",
-            "otel.endpoint",
-        ] {
+        for name in
+            ["site.listen", "site.access", "login.google", "lifetimes.cache", "otel.logfire_token", "otel.endpoint"]
+        {
             assert!(all.iter().any(|s| s.name == name && !s.set), "{name}");
         }
         assert!(all.contains(&Setting { name: "env.NAUTH_SECRET".into(), value: NOT_SET.into(), set: false }));
 
-        let text = MIN.replace("[upstream]", "port = 9000\npublic_paths = []\n[upstream]")
+        let text = MIN.replace("[upstream]", "port = 9000\naccess = []\n[upstream]")
             + "[otel]\nendpoint = \"http://otel:4318\"\nheaders = { Authorization = \"x\" }\n\
                [lifetimes]\ncache = \"30s\"\n[paths]\nstatic = \"/s\"\n[login.github]\nclient_id = \"gh\"\n";
         assert_eq!(
@@ -2247,7 +2324,7 @@ url = "memory://"
             [
                 "site.url",
                 "site.listen",
-                "site.public_paths",
+                "site.access",
                 "upstream.url",
                 "store.url",
                 "login.github.client_id",
@@ -2296,12 +2373,12 @@ url = "memory://"
                     [otel]\nendpoint = \"http://u:otel-pass@otel:4318\"\nheaders = { X-Key = \"otel-secret\" }\n\
                     logfire_token = \"logfire-secret\"\n[upstream]\ncommand = [\"uv\", \"run\", \"my app.py\"]\n\
                     processes = 2\n[store]\nurl = \"s3://user:hunter2@bucket/nauth\"\n\
-                    [site]\npublic_paths = [\"/a\", \"/b\"]\nport = 9000\nurl = \"https://app.example.com\"\n";
+                    [site]\naccess = [\"open:/a\", \"open:/b\"]\nport = 9000\nurl = \"https://app.example.com\"\n";
         let got = unchecked(text, &["NAUTH_SECRET", "NAUTH_STORE_REGION"], &none);
         let want = [
             ("site.url", "https://app.example.com"),
             ("site.listen", "0.0.0.0:9000"),
-            ("site.public_paths", "/a, /b"),
+            ("site.access", "open:/a, open:/b"),
             ("upstream.command", "uv run \"my app.py\""),
             ("upstream.processes", "2"),
             ("store.url", "s3://user:***@bucket/nauth"),
@@ -2363,9 +2440,9 @@ url = "memory://"
         let both = MIN.replace("[upstream]", "listen = \"127.0.0.1:1\"\nport = 2\n[upstream]");
         let got = unchecked(&both, &[], &none);
         assert!(got.contains(&pair("site.listen", "127.0.0.1:1")) && got.contains(&pair("site.port", "2")), "{got:?}");
-        let wide = MIN.replace("[upstream]", "port = 70000\npublic_paths = []\n[upstream]");
+        let wide = MIN.replace("[upstream]", "port = 70000\naccess = []\n[upstream]");
         let got = unchecked(&wide, &[], &none);
-        assert!(got.contains(&pair("site.port", "70000")) && got.contains(&pair("site.public_paths", "(none)")));
+        assert!(got.contains(&pair("site.port", "70000")) && got.contains(&pair("site.access", "(none)")));
         // a key nauth does not read is listed too, after the ones it does
         let unknown = MIN.replace("[upstream]", "colour = true\n[upstream]");
         let got = unchecked(&unknown, &[], &none);
@@ -2448,6 +2525,44 @@ url = "memory://"
         assert!(parse(&on, &over).unwrap());
         assert!(!parse(MIN, &over).unwrap());
         assert!(parse(&MIN.replace("[upstream]\n", "[upstream]\nwebsockets = \"yes\"\n"), &none).is_err());
+    }
+
+    /// The known headers are removed unless the file says otherwise, like `websockets` whatever names the upstream.
+    #[test]
+    fn blocked_headers() {
+        use crate::headers::Blocked;
+        let parse = |upstream: &str, over: &Overrides| {
+            let text = MIN.replace("[upstream]\n", &format!("[upstream]\n{upstream}\n"));
+            Config::parse_with(&text, Path::new("nauth.toml"), &Env::default(), over).map(|c| c.blocked)
+        };
+        let none = Overrides::default();
+        assert_eq!(parse("", &none).unwrap(), Blocked::known());
+        assert_eq!(parse("block_known_headers = true", &none).unwrap(), Blocked::known());
+        let off = parse("block_known_headers = false", &none).unwrap();
+        assert_eq!(off, Blocked::parse(false, &[], &[]).unwrap());
+        let more = parse("block_headers = [\"X-Tenant\", \"X-Acme-*\"]", &none).unwrap();
+        assert_eq!(more, Blocked::parse(true, &[], &["x-tenant".to_string(), "x-acme-*".to_string()]).unwrap());
+        let allow = parse("allow_headers = [\"CF-Visitor\", \"Cf-Access-*\"]", &none).unwrap();
+        assert_eq!(allow, Blocked::parse(true, &["cf-visitor".to_string(), "cf-access-*".to_string()], &[]).unwrap());
+        assert_eq!(allow.allowed(), ["cf-visitor", "cf-access-*"]);
+        let over = Overrides { upstream: Some(vec!["http://127.0.0.1:7000".into()]), ..Overrides::default() };
+        assert_eq!(parse("block_known_headers = false", &over).unwrap(), off);
+        for (bad, why) in [
+            ("block_headers = [\"x tenant\"]", "upstream.block_headers entry \"x tenant\" is not a header name"),
+            ("block_headers = [\"x-*-app\"]", "may have a * only at its end"),
+            ("block_headers = [\"*\"]", "stands for every header"),
+            (
+                "block_headers = [\"X-Forwarded-For\"]",
+                "upstream.block_headers entry \"X-Forwarded-For\" is a header nauth",
+            ),
+            ("allow_headers = [\"x-real-ip\"]", "upstream.allow_headers entry \"x-real-ip\" is not a header"),
+            ("allow_headers = \"cf-visitor\"", "expected a sequence"),
+            ("block_headers = \"x-tenant\"", "expected a sequence"),
+            ("block_known_headers = \"no\"", "expected a boolean"),
+        ] {
+            let e = parse(bad, &none).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
     }
 
     #[test]
@@ -2820,16 +2935,38 @@ url = "memory://"
         let c = at("incoming_traceparent = \"respect\"\n", &Env::default(), &none).unwrap();
         assert_eq!(c.incoming_traceparent, IncomingTraceparent::Respect);
         assert_eq!(shown(&c, "otel.incoming_traceparent"), Some(("respect".to_string(), true)));
+        // the bodies of outbound requests are recorded only when the file says so
+        assert!(!c.record_http_bodies);
+        let c = at("record_http_bodies = true\n", &Env::default(), &none).unwrap();
+        assert!(c.record_http_bodies);
+        assert_eq!(shown(&c, "otel.record_http_bodies"), Some(("true".to_string(), true)));
         let old = format!("{MIN}\n[tracing]\nincoming_traceparent = \"respect\"\n");
         assert!(Config::parse(&old, Path::new("nauth.toml"), &Env::default()).is_err());
 
-        // OTEL_SERVICE_NAME
+        // the service name from the file, which OTEL_SERVICE_NAME replaces, and the environment
         let service = |name: &str| Overrides {
             otel_env: OtelEnv { service_name: Some(name.to_string()), ..OtelEnv::default() },
             ..Overrides::default()
         };
         assert_eq!(at("", &Env::default(), &service(" gateway ")).unwrap().service_name, "gateway");
         assert_eq!(at("", &Env::default(), &service(" ")).unwrap().service_name, "nauth");
+        let c = at("", &Env::default(), &none).unwrap();
+        assert_eq!(c.environment, None);
+        assert_eq!(shown(&c, "otel.service_name"), Some(("nauth".to_string(), false)));
+        assert_eq!(shown(&c, "otel.environment"), Some((NOT_SET.to_string(), false)));
+        let names = "service_name = \"sign-in\"\nenvironment = \"staging\"\n";
+        for (over, name) in [(&none, "sign-in"), (&service(" "), "sign-in"), (&service("gateway"), "gateway")] {
+            let c = at(names, &Env::default(), over).unwrap();
+            assert_eq!((c.service_name.as_str(), c.environment.as_deref()), (name, Some("staging")));
+            assert_eq!(shown(&c, "otel.service_name"), Some((name.to_string(), true)));
+            assert_eq!(shown(&c, "otel.environment"), Some(("staging".to_string(), true)));
+            let unchecked = setup_unchecked(&format!("{MIN}\n[otel]\n{names}"), &Env::default(), over);
+            assert!(unchecked.iter().any(|s| s.name == "otel.service_name" && s.value == name), "{unchecked:?}");
+        }
+        assert!(shown(&at("", &Env::default(), &service("a")).unwrap(), "otel.service_name").unwrap().1);
+        let c = at("service_name = \"\"\nenvironment = \"\"\n", &Env::default(), &none).unwrap();
+        assert_eq!(shown(&c, "otel.service_name"), Some(("nauth".to_string(), false)));
+        assert_eq!((c.service_name.as_str(), c.environment), ("nauth", None));
 
         // the token, from the variable or the file, alone or with an endpoint
         let c = at("", &token, &none).unwrap();
@@ -2928,8 +3065,17 @@ url = "memory://"
             parse(&format!("[signup]\nmode = \"organizations\"\ngithub_orgs = [\"Pydantic\", \"a-b\"]\n{on}")).unwrap();
         assert_eq!(c.signup_github_orgs, ["pydantic", "a-b"]);
         assert_eq!(shown(&c, "signup.github_orgs").as_deref(), Some("pydantic, a-b"));
+        // the organisations are named to a person who is refused only when the file says so
+        assert_eq!(shown(&c, "signup.show_organizations").as_deref(), Some("false"));
+        let c = parse(&format!("{orgs}show_organizations = true\n{on}")).unwrap();
+        assert!(c.signup_show_organizations);
+        assert_eq!(shown(&c, "signup.show_organizations").as_deref(), Some("true"));
 
         let refused = |text: &str| parse(text).unwrap_err().to_string();
+        assert_eq!(
+            refused("[signup]\nshow_organizations = true\n"),
+            "signup.show_organizations needs signup.github_orgs"
+        );
         let needs = "signup.github_orgs needs [login.github] with read_orgs = \"all\" or \"public\"";
         assert_eq!(refused(orgs), needs);
         assert_eq!(refused(&format!("{orgs}{github}")), needs);
@@ -2965,10 +3111,9 @@ url = "memory://"
     }
 
     #[test]
-    fn public_path_with_a_query_or_fragment_refused() {
-        for p in ["/a?x=1", "/a#b"] {
-            let text =
-                format!("[site]\nurl = \"https://a.example\"\npublic_paths = [{p:?}]\n[store]\nurl = \"memory://\"\n");
+    fn access_with_a_query_or_fragment_refused() {
+        for p in ["open:/a?x=1", "open:/a#b"] {
+            let text = format!("[site]\nurl = \"https://a.example\"\naccess = [{p:?}]\n[store]\nurl = \"memory://\"\n");
             let e = Config::parse(&text, Path::new("nauth.toml"), &Env::from_map(BTreeMap::new())).unwrap_err();
             assert!(e.to_string().contains("no query or fragment"), "{e}");
         }

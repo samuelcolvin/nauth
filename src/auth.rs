@@ -2,7 +2,7 @@
 //!
 //! [`Auth::proxy`] takes the credential from `Authorization: Bearer`, the `auth` query parameter or the session
 //! cookie, and [`Auth::check`] validates it against its record in the store. A request with a valid credential
-//! is forwarded with an identity JWT. Without one, a public path is forwarded anonymously, a browser navigation
+//! is forwarded with an identity JWT. Without one, an open path is forwarded anonymously, a browser navigation
 //! is redirected to the login page, and anything else gets a 401.
 
 use std::borrow::Cow;
@@ -16,7 +16,8 @@ use crate::headers;
 use crate::identity::{Identity, Signer, Via};
 use crate::keys::{Key, Kind};
 use crate::model::{Cred, User, now};
-use crate::ops::Ops;
+use crate::ops::{Ops, Presented};
+use crate::recheck::Inactive;
 use crate::server::{App, plain};
 
 /// Where a key was presented. Each place accepts only some kinds, so a link cannot be used as a bearer token,
@@ -43,6 +44,8 @@ impl Source {
 pub struct Auth {
     pub ops: Ops,
     pub signer: Arc<Signer>,
+    /// asks a user's sign-in providers about them again; `None` where nothing signs in, as in the CLI
+    pub recheck: Option<Arc<crate::recheck::Rechecker>>,
 }
 
 /// The `Bearer` credential in `Authorization`, if that is the scheme used.
@@ -52,15 +55,18 @@ pub fn bearer(h: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
 }
 
-/// Whether a link covers this request. The path must equal the link's path, or be under it when `prefix` is set.
-/// The method must be one of the link's `methods`, or GET or HEAD when the link lists none.
-pub fn link_matches(cred: &Cred, path: &str, method: &Method) -> bool {
-    let path_ok = cred.path.as_deref().is_some_and(|p| {
+/// Whether a token's or a link's record allows this request.
+/// The path must equal the record's `path`, or be under it when `prefix` is set, and the method must be one of
+/// `methods`, or GET or HEAD when it lists none. Only a token may have no `path`, and then every path is allowed, and
+/// every method unless it lists some. A link with no `path` allows nothing.
+pub fn covers(cred: &Cred, path: &str, method: &Method) -> bool {
+    let anywhere = cred.path.is_none() && cred.kind == Kind::Token.as_str();
+    let path_ok = cred.path.as_deref().map_or(anywhere, |p| {
         path == p
             || (cred.prefix && path.strip_prefix(p.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/')))
     });
     let method_ok = if cred.methods.is_empty() {
-        *method == Method::GET || *method == Method::HEAD
+        anywhere || *method == Method::GET || *method == Method::HEAD
     } else {
         cred.methods.iter().any(|m| m.eq_ignore_ascii_case(method.as_str()))
     };
@@ -74,7 +80,7 @@ impl Auth {
     /// # Arguments
     /// * `presented` - the key as the client sent it
     /// * `source` - where the client sent it, which limits the kinds accepted
-    /// * `path`, `method` - the request's path and method, compared only with a link's path and methods
+    /// * `path`, `method` - the request's path and method, compared with the limits of a token or a link ([`covers`])
     pub async fn check(&self, presented: &str, source: Source, path: &str, method: &Method) -> Option<Identity> {
         self.check_with(presented, source, path, method, false).await
     }
@@ -94,32 +100,21 @@ impl Auth {
         method: &Method,
         fresh: bool,
     ) -> Option<Identity> {
-        let key = Key::parse(presented)?;
-        // an id nauth did not issue is refused before the store is read
-        if !source.accepts(key.kind) || !self.ops.secrets.id_issued(key.kind.as_str(), &key.id) {
-            return None;
-        }
-        let read = if fresh {
-            self.ops.store.get_fresh::<Cred>(&key.path()).await.map(|found| found.map(|(c, _)| c))
-        } else {
-            self.ops.store.get(&key.path()).await
-        };
-        let cred: Cred = match read {
-            Ok(c) => c?,
+        let key = Key::parse(presented).filter(|key| source.accepts(key.kind))?;
+        let Presented { cred, revocations, user } = match self.ops.presented(&key, fresh).await {
+            Ok(found) => found?,
             Err(e) => {
                 tracing::error!(error = %e, "reading a credential failed");
                 return None;
             }
         };
-        if cred.kind != key.kind.as_str()
-            || !self.ops.secrets.verify_secret(key.kind.as_str(), &key.id, &key.secret, &cred.hash)
-            || cred.expired(now())
-        {
+        if cred.expired(now()) {
             return None;
         }
-        let user = match &cred.user_id {
-            Some(id) => Some(self.active_user(id, fresh).await?),
-            None => None,
+        let user = match (user, &cred.user_id) {
+            (Some((user, _)), _) => Some(self.confirm(user).await.ok()?),
+            (None, Some(id)) => Some(self.holder(id, revocations, fresh).await.ok()?),
+            (None, None) => None,
         };
         match key.kind {
             Kind::Session => Some(Identity {
@@ -129,20 +124,14 @@ impl Auth {
                 link: None,
                 scopes: vec![],
             }),
-            Kind::Token => Some(Identity {
-                user: Some(user?),
-                client_id: "nauth-token".into(),
-                via: Via::Token,
-                link: None,
-                scopes: vec![],
-            }),
-            Kind::Link if link_matches(&cred, path, method) => Some(Identity {
-                user: Some(user?),
-                client_id: "nauth-link".into(),
-                via: Via::Link,
-                link: cred.data.clone(),
-                scopes: vec![],
-            }),
+            Kind::Token | Kind::Link if covers(&cred, path, method) => {
+                let (client_id, via, link) = if key.kind == Kind::Link {
+                    ("nauth-link", Via::Link, cred.data)
+                } else {
+                    ("nauth-token", Via::Token, None)
+                };
+                Some(Identity { user: Some(user?), client_id: client_id.into(), via, link, scopes: vec![] })
+            }
             Kind::Access => {
                 let client_id = cred.client_id.clone()?;
                 // the client must still exist: deleting it ends its tokens
@@ -159,9 +148,26 @@ impl Auth {
         }
     }
 
-    /// The user with that id, if the record exists and is active. A store error is logged and gives `None`.
+    /// The user who holds a key, if [`Auth::confirmed_user`] gives them and the key still works for them.
+    ///
+    /// # Arguments
+    /// * `revocations` - for a key of an OAuth grant, [`User::revocations`] when the grant was made. Another number in
+    ///   the user's record means that the user's grants were ended since.
+    pub async fn holder(&self, id: &str, revocations: Option<u64>, fresh: bool) -> Result<User, Inactive> {
+        let user = self.confirmed_user(id, fresh).await?;
+        let user = match revocations {
+            // the grant was made after this instance read the user
+            Some(made) if made > user.revocations && !fresh => self.confirmed_user(id, true).await?,
+            _ => user,
+        };
+        if revocations.is_none_or(|made| made == user.revocations) { Ok(user) } else { Err(Inactive::Ended) }
+    }
+
+    /// The user with that id, if the record exists, is active, and a provider they signed in with still confirms
+    /// them ([`crate::recheck::Rechecker::confirm`]); otherwise whether that is final. A store error is logged and
+    /// gives [`Inactive::Unknown`].
     /// `fresh` reads the store itself, not the cache.
-    async fn active_user(&self, id: &str, fresh: bool) -> Option<User> {
+    pub async fn confirmed_user(&self, id: &str, fresh: bool) -> Result<User, Inactive> {
         let path = User::path(id);
         let read = if fresh {
             self.ops.store.get_fresh::<User>(&path).await.map(|found| found.map(|(u, _)| u))
@@ -169,12 +175,21 @@ impl Auth {
             self.ops.store.get(&path).await
         };
         match read {
-            Ok(Some(u)) if u.active => Some(u),
-            Ok(_) => None,
+            Ok(Some(user)) => self.confirm(user).await,
+            Ok(None) => Err(Inactive::Ended),
             Err(e) => {
                 tracing::error!(error = %e, "reading a user failed");
-                None
+                Err(Inactive::Unknown)
             }
+        }
+    }
+
+    /// What [`Auth::confirmed_user`] does with the user's record once it is read.
+    async fn confirm(&self, user: User) -> Result<User, Inactive> {
+        match &self.recheck {
+            _ if !user.active => Err(Inactive::Ended),
+            Some(recheck) => recheck.confirm(&self.ops, user).await,
+            None => Ok(user),
         }
     }
 
@@ -212,12 +227,12 @@ impl Auth {
                 }
                 Some(id) => return self.forward(app, req, peer, &path_and_query, &path, key, source, id).await,
                 // a stale session is treated as no session (and cleared), so an old cookie does not break
-                // public pages or stop a browser being sent to sign in
+                // open pages or stop a browser being sent to sign in
                 None if source == Source::Cookie => clear_cookie = true,
                 None => return unauthorized(app, Some("invalid_token")),
             }
         }
-        let mut resp = if app.config.is_public(&path) {
+        let mut resp = if app.config.access.is_open(&path) {
             crate::server::forward(app, req, peer, &path_and_query, None, None).await
         } else if is_navigation(&req) {
             redirect_to_login(app, &path_and_query)
@@ -226,7 +241,7 @@ impl Auth {
         };
         if clear_cookie {
             resp.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static(CLEAR_COOKIE));
-            // a public response may be cacheable, and a cache that kept this header with it would sign out
+            // the response may be cacheable, and a cache that kept this header with it would sign out
             // everyone it served the response to
             resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         }
@@ -365,16 +380,10 @@ mod tests {
     async fn ids_nauth_did_not_issue_cost_no_store_read() {
         let store = crate::store::Store::memory();
         let secrets = Arc::new(crate::crypto::Secrets::new(crate::cli::TEST_SECRET).unwrap());
-        let signer = Signer::load(
-            store.clone(),
-            secrets.clone(),
-            "https://a.example".into(),
-            Duration::from_secs(60),
-            Duration::ZERO,
-        )
-        .await
-        .unwrap();
-        let auth = Auth { ops: Ops::new(store.clone(), secrets.clone()), signer: Arc::new(signer) };
+        let signer = Signer::load(store.clone(), secrets.clone(), "https://a.example".into(), Duration::from_secs(60))
+            .await
+            .unwrap();
+        let auth = Auth { ops: Ops::new(store.clone(), secrets.clone()), signer: Arc::new(signer), recheck: None };
         let other = crate::crypto::Secrets::new("another secret that is long enough to use").unwrap();
         let get = Method::GET;
 
@@ -402,25 +411,41 @@ mod tests {
     }
 
     #[test]
-    fn link_paths() {
+    fn limits_of_links_and_tokens() {
         let mut c = Cred { path: Some("/pages/report.md".into()), ..Cred::default() };
-        assert!(link_matches(&c, "/pages/report.md", &Method::GET));
-        assert!(link_matches(&c, "/pages/report.md", &Method::HEAD));
-        assert!(!link_matches(&c, "/pages/report.md", &Method::POST));
-        assert!(!link_matches(&c, "/pages/report.md/x", &Method::GET));
-        assert!(!link_matches(&c, "/pages/report.mdx", &Method::GET));
-        assert!(!link_matches(&c, "/pages", &Method::GET));
+        assert!(covers(&c, "/pages/report.md", &Method::GET));
+        assert!(covers(&c, "/pages/report.md", &Method::HEAD));
+        assert!(!covers(&c, "/pages/report.md", &Method::POST));
+        assert!(!covers(&c, "/pages/report.md/x", &Method::GET));
+        assert!(!covers(&c, "/pages/report.mdx", &Method::GET));
+        assert!(!covers(&c, "/pages", &Method::GET));
         c.prefix = true;
         c.path = Some("/pages/".into());
-        assert!(link_matches(&c, "/pages/x", &Method::GET));
-        assert!(link_matches(&c, "/pages/", &Method::GET));
-        assert!(!link_matches(&c, "/pagesx", &Method::GET));
+        assert!(covers(&c, "/pages/x", &Method::GET));
+        assert!(covers(&c, "/pages/", &Method::GET));
+        assert!(!covers(&c, "/pagesx", &Method::GET));
         c.path = Some("/pages".into());
-        assert!(link_matches(&c, "/pages/x/y", &Method::GET));
-        assert!(!link_matches(&c, "/pagesx", &Method::GET));
+        assert!(covers(&c, "/pages/x/y", &Method::GET));
+        assert!(!covers(&c, "/pagesx", &Method::GET));
         c.methods = vec!["POST".into()];
-        assert!(link_matches(&c, "/pages/x", &Method::POST));
-        assert!(!link_matches(&c, "/pages/x", &Method::GET));
+        assert!(covers(&c, "/pages/x", &Method::POST));
+        assert!(!covers(&c, "/pages/x", &Method::GET));
+
+        // a record with no path: a token is for every path, and a link for none
+        let token = Cred { kind: "token".into(), ..Cred::default() };
+        assert!(covers(&token, "/", &Method::GET) && covers(&token, "/x/y", &Method::DELETE));
+        for kind in ["link", ""] {
+            let c = Cred { kind: kind.into(), ..Cred::default() };
+            assert!(!covers(&c, "/", &Method::GET), "{kind:?}");
+            let c = Cred { methods: vec!["GET".into()], ..c };
+            assert!(!covers(&c, "/", &Method::GET), "{kind:?}");
+        }
+        // limits in a token's record are applied, not ignored
+        let c = Cred { path: Some("/pages".into()), ..token.clone() };
+        assert!(covers(&c, "/pages", &Method::GET));
+        assert!(!covers(&c, "/pages", &Method::POST) && !covers(&c, "/x", &Method::GET));
+        let c = Cred { methods: vec!["GET".into()], ..token };
+        assert!(covers(&c, "/x", &Method::GET) && !covers(&c, "/x", &Method::POST));
     }
 
     #[test]

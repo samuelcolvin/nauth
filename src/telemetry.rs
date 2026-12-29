@@ -5,13 +5,14 @@
 //! [`init`] exports spans and events to one place: the collector that `otel.endpoint` or
 //! `OTEL_EXPORTER_OTLP_ENDPOINT` names, with the Logfire token as its bearer token when there is one; Logfire, at
 //! the region the token names, when there is only a token; and nowhere with neither. Nothing is printed to the
-//! terminal.
+//! terminal. Spans and events below `INFO` are dropped unless `RUST_LOG` asks for them.
 //! [`continue_trace`] and [`traceparent`] read and write the W3C `traceparent` header.
 
 use std::collections::HashMap;
 
 use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
+use tracing::level_filters::LevelFilter;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::config::Config;
@@ -41,7 +42,12 @@ pub fn init(config: &Config) -> Result<Telemetry, TelemetryError> {
         .with_service_name(&config.service_name)
         .with_service_version(env!("CARGO_PKG_VERSION"))
         .with_install_panic_handler(true)
+        // logfire's default with a token is TRACE, which exports every frame that hyper and h2 log
+        .with_default_level_filter(LevelFilter::INFO)
         .with_console(None);
+    if let Some(environment) = &config.environment {
+        builder = builder.with_environment(environment);
+    }
     // send_to_logfire is explicit in each case, so no LOGFIRE_* variable decides it
     builder = match destination(config) {
         Destination::Logfire(token) => builder.send_to_logfire(true).with_token(token),

@@ -18,8 +18,16 @@ url = "https://app.example.com"
 listen = "0.0.0.0:8080"
 # in place of `listen`, if set the listen address is `0.0.0.0:<port>`; unset by default
 port = 8080
-# forwarded with no sign-in; default value `[]`
-public_paths = ["/public/", "/healthz"]
+# paths that need a sign-in (`auth:`) or not (`open:`): the first match wins, `*` at the end matches any text,
+# and a path that nothing matches needs one; default value `[]`
+access = [
+  "open:/healthz",
+  "open:/favicon.ico",
+  "open:/robots.txt",
+  "auth:/public/drafts*",
+  "open:/public/*",
+  "open:/docs/*",
+]
 
 # leave the table out to give the upstream on the command line: nauth serve -- uv run server.py
 [upstream]
@@ -29,6 +37,14 @@ command = ["uv", "run", "server.py"]
 processes = 1
 # in place of `command`, which nauth refuses beside it: an application that is already running; unset by default
 url = "http://127.0.0.1:9000"
+# remove the request headers of other proxies, platforms and frameworks that nauth knows of, which is a best-effort
+# list and not a complete one; default value `true`
+block_known_headers = true
+# headers of that list to forward all the same, because the proxy in front of nauth sets them: a whole name or
+# `'<prefix>*'`; default value `[]`
+allow_headers = ["cf-connecting-ip", "cf-access-*"]
+# more request headers to remove before forwarding: a whole name or `'<prefix>*'`; default value `[]`
+block_headers = ["x-tenant-id", "x-acme-*"]
 
 [store]
 # also gs://, az:// or file:///var/lib/nauth; default value `file://nauth-store`
@@ -49,6 +65,8 @@ mode = "organizations"
 domains = ["example.com"]
 # only with mode = "organizations": the GitHub organisations whose members may join; default value `[]`
 github_orgs = ["example"]
+# name those GitHub organisations on the page that refuses a person who is in none of them; default value `false`
+show_organizations = true
 
 # leave the table out to turn Google sign-in off
 [login.google]
@@ -84,9 +102,17 @@ identity_jwt = "60s"
 cache = "30s"
 # the longest a temporary link may last; default value `7d`
 link_max = "7d"
+# how long Google's or GitHub's word on a person lasts before nauth asks again; default value `5m`
+recheck = "5m"
+# how long a person's keys work while the provider gives no answer; at least `recheck`; default value `2h`
+recheck_limit = "2h"
 
 # where nauth's traces go; leave the table out to export nothing
 [otel]
+# the service name of the traces; OTEL_SERVICE_NAME replaces it; default value `nauth`
+service_name = "nauth"
+# the deployment environment of the traces, such as "production"; unset by default
+environment = "production"
 # sent to the endpoint as the bearer token; with no endpoint, traces go to the Logfire region it names; unset by default
 # WARNING: not recommended here in production, instead put NAUTH_LOGFIRE_TOKEN in .env.nauth or set that environment variable
 logfire_token = "replace-with-the-logfire-write-token"
@@ -96,6 +122,11 @@ endpoint = "https://logfire-us.pydantic.dev"
 headers = { X-Tenant = "example" }
 # "respect" continues the trace of a request's traceparent header; default value `ignore`
 incoming_traceparent = "ignore"
+# record JSON and form bodies, up to 256 KiB, of requests to other services (Google, GitHub, the store) and of their
+# responses in spans; requests to the application are never recorded; default value `false`
+# WARNING: this exports personal data, such as the names and email addresses of the people who sign in. Fields with a
+# known secret name, such as "client_secret" or "access_token", are exported as "***".
+record_http_bodies = false
 
 [pages]
 # shown on nauth's pages; default value is the site's host
@@ -110,7 +141,7 @@ accent = "#4f46e5"
 theme = "auto"
 # shown above the heading; unset by default
 logo = "https://example.com/logo.svg"
-# fetched at start and served under paths.static, or a public path; unset by default
+# fetched at start and served under paths.static, or an open path; unset by default
 favicon = "https://example.com/favicon.png"
 # the "Secured by nauth" link at the foot of nauth's pages; false removes it; default value `true`
 secured_by = true

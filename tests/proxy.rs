@@ -19,6 +19,54 @@ async fn echo(n: &Nauth, path: &str, headers: &[(&str, &str)]) -> Value {
     r.json().await.unwrap()
 }
 
+/// The headers of other proxies and frameworks are removed unless `block_known_headers` is false, and
+/// `block_headers` removes the names it lists with either setting.
+#[tokio::test]
+async fn blocked_headers() {
+    let up = upstream().await;
+    let known = ["remote-user", "x-auth-request-email", "cf-access-jwt-assertion", "x-astro-path", "x-script-name"];
+    let sent: Vec<(&str, &str)> =
+        known.into_iter().chain(["x-tenant", "x-kept", "x-real-ip"]).map(|n| (n, "1")).collect();
+    for (settings, known_forwarded, tenant_forwarded) in [
+        ("", false, true),
+        ("block_known_headers = true", false, true),
+        ("block_known_headers = false", true, true),
+        ("block_headers = [\"X-Tenant\"]", false, false),
+        ("block_headers = [\"x-ten*\"]", false, false),
+        ("block_known_headers = false\nblock_headers = [\"x-tenant\"]", true, false),
+        ("block_known_headers = false\nallow_headers = [\"remote-user\"]", true, true),
+    ] {
+        let n = nauth(&format!("url = \"http://{up}\"\n{settings}"), "").await;
+        let v = echo(&n, "/public/x", &sent).await;
+        let has = |name: &str| v["headers"].get(name).is_some();
+        for name in known {
+            assert_eq!(has(name), known_forwarded, "{name} with {settings:?}");
+        }
+        assert_eq!(has("x-tenant"), tenant_forwarded, "{settings:?}");
+        assert!(has("x-kept") && !has("x-real-ip"), "{settings:?}");
+        n.shutdown().await;
+    }
+}
+
+/// `allow_headers` forwards the known headers it names, and the others are still removed.
+#[tokio::test]
+async fn allowed_headers() {
+    let up = upstream().await;
+    let settings = "allow_headers = [\"CF-Connecting-IP\", \"cf-access-*\"]\nblock_headers = [\"cf-access-client-id\"]";
+    let n = nauth(&format!("url = \"http://{up}\"\n{settings}"), "").await;
+    let kept = ["cf-connecting-ip", "cf-access-jwt-assertion"];
+    let gone = ["true-client-ip", "cf-access-client-id", "remote-user", "x-real-ip", "x-forwarded-port"];
+    let sent: Vec<(&str, &str)> = kept.into_iter().chain(gone).map(|n| (n, "1")).collect();
+    let v = echo(&n, "/public/x", &sent).await;
+    for name in kept {
+        assert_eq!(v["headers"][name], serde_json::json!(["1"]), "{name}");
+    }
+    for name in gone {
+        assert!(v["headers"].get(name).is_none(), "{name}");
+    }
+    n.shutdown().await;
+}
+
 #[tokio::test]
 async fn forwards_and_rewrites_headers() {
     let up = upstream().await;
@@ -81,6 +129,83 @@ async fn bad_paths_refused() {
         let r = raw(n.addr, req.as_bytes()).await;
         assert!(status_line(&r).contains("400"), "{p}: {r}");
     }
+    n.shutdown().await;
+}
+
+/// `path::check` tests that a path is UTF-8 only once an escape is decoded, because the `http` crate refuses a
+/// request target whose raw bytes are not UTF-8. This fails if a later version of it lets them through: an
+/// upstream that accepts overlong UTF-8 reads `\xc0\xae` as `.`.
+#[tokio::test]
+async fn raw_paths_that_are_not_utf8_refused() {
+    let up = upstream().await;
+    let n = nauth_for(up).await;
+    let host = format!("127.0.0.1:{}", n.addr.port());
+    let paths: [&[u8]; 4] = [b"/public/\xc0\xae\xc0\xae/x", b"/public/a\xc0\xafb", b"/public/\xff", b"/public/jos\xe9"];
+    for p in paths {
+        let mut req = b"GET ".to_vec();
+        req.extend_from_slice(p);
+        req.extend_from_slice(format!(" HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes());
+        let r = raw(n.addr, &req).await;
+        assert!(status_line(&r).contains("400"), "{:?}: {r}", String::from_utf8_lossy(p));
+    }
+    // the same name in UTF-8 is not refused
+    let req = format!("GET /public/jos\u{e9} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let r = raw(n.addr, req.as_bytes()).await;
+    assert!(status_line(&r).contains("200"), "{r}");
+    n.shutdown().await;
+}
+
+/// The frames of an HTTP/2 connection that sends one request with no body: the client preface, an empty SETTINGS
+/// frame, and a HEADERS frame with END_STREAM and END_HEADERS on stream 1. `extra` is HPACK appended to the header
+/// block, after `:method: GET`, `:scheme: http`, `:path` and `:authority`.
+fn http2_request(path: &str, authority: &str, extra: &[u8]) -> Vec<u8> {
+    // a literal header field without indexing, its name from the static table: `index` is below 15
+    let literal = |index: u8, value: &str| [&[index, u8::try_from(value.len()).unwrap()], value.as_bytes()].concat();
+    // 0x82 and 0x86 are `:method: GET` and `:scheme: http` in the static table; 4 and 1 are `:path` and `:authority`
+    let block = [&[0x82, 0x86][..], &literal(4, path), &literal(1, authority), extra].concat();
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    // type 1 is HEADERS, flags 0x05 are END_STREAM and END_HEADERS
+    out.extend_from_slice(&[0, 0, u8::try_from(block.len()).unwrap(), 1, 0x05, 0, 0, 0, 1]);
+    out.extend_from_slice(&block);
+    out
+}
+
+/// Sends `request` and reads frames until one on stream 1 or a GOAWAY arrives. Returns that frame's type: 1 is
+/// HEADERS (a response), 3 is RST_STREAM and 7 is GOAWAY.
+async fn http2_answer(addr: std::net::SocketAddr, request: &[u8]) -> u8 {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(request).await.unwrap();
+    let read = async {
+        loop {
+            let mut head = [0u8; 9];
+            s.read_exact(&mut head).await.unwrap();
+            let len = usize::from(head[0]) << 16 | usize::from(head[1]) << 8 | usize::from(head[2]);
+            let mut payload = vec![0u8; len];
+            s.read_exact(&mut payload).await.unwrap();
+            let stream = u32::from_be_bytes([head[5] & 0x7f, head[6], head[7], head[8]]);
+            if stream == 1 || head[3] == 7 {
+                return head[3];
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), read).await.expect("no answer on stream 1")
+}
+
+/// An HTTP/2 request that ends with its headers and still has a `content-length` above zero is refused by the `h2`
+/// crate, before nauth sees it. Forwarded as HTTP/1.1, the upstream would wait for a body that never comes, or
+/// read the next request on the connection as that body. This fails if a later version of `h2` lets it through.
+#[tokio::test]
+async fn http2_length_with_no_body_refused() {
+    let up = upstream().await;
+    let n = nauth_for(up).await;
+    let host = format!("127.0.0.1:{}", n.addr.port());
+    // the same request with no content-length is answered, so the frames are well formed
+    assert_eq!(http2_answer(n.addr, &http2_request("/public/x", &host, &[])).await, 1);
+    // `content-length` is entry 28 of the static table: 0x0f, then 28 - 15
+    let length = [0x0f, 0x0d, 2, b'1', b'0'];
+    let answer = http2_answer(n.addr, &http2_request("/public/x", &host, &length)).await;
+    assert!(matches!(answer, 3 | 7), "frame type {answer}: the request was answered");
     n.shutdown().await;
 }
 
@@ -244,6 +369,13 @@ async fn odd_request_targets_refused() {
         let c = format!("CONNECT {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
         let r = raw(n.addr, c.as_bytes()).await;
         assert!(status_line(&r).contains("405"), "CONNECT {target}: {r}");
+    }
+    // TRACE: the test upstream answers every method with the headers it received, as a TRACE handler would
+    for target in ["/public/x", "/echo"] {
+        let c = format!("TRACE {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let r = raw(n.addr, c.as_bytes()).await;
+        assert!(status_line(&r).contains("405"), "TRACE {target}: {r}");
+        assert!(!r.contains("x-forwarded-for"), "TRACE {target} reached the upstream: {r}");
     }
     // absolute form naming the site is the same request as the plain path
     let c = format!("GET http://{host}/echo HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
@@ -562,4 +694,17 @@ async fn nauths_error_responses_are_not_stored() {
     assert_eq!(r.status(), 502);
     assert_eq!(r.headers()["cache-control"], "no-store");
     n.shutdown().await;
+}
+
+/// A shutdown waits for a response that is still being sent, which the client gets whole.
+#[tokio::test]
+async fn a_shutdown_waits_for_requests_in_flight() {
+    let n = nauth_for(upstream().await).await;
+    // the upstream sends the three events over 300ms, after the headers
+    let r = client().get(n.url("/sse")).send().await.unwrap();
+    let body = tokio::spawn(r.text());
+    let started = Instant::now();
+    n.shutdown().await;
+    assert!(started.elapsed() > Duration::from_millis(150), "{:?}", started.elapsed());
+    assert_eq!(body.await.unwrap().unwrap(), "data: 0\n\ndata: 1\n\ndata: 2\n\n");
 }

@@ -19,7 +19,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio_util::sync::CancellationToken;
 
-use crate::headers::{self, Forwarding};
+use crate::headers::{self, Blocked, Forwarding};
 use crate::upstream::Upstreams;
 
 /// Something that says, every so often, whether a long-lived request may go on:
@@ -35,6 +35,8 @@ pub struct Proxy {
     timeout: Duration,
     /// `upstream.websockets`: whether a WebSocket upgrade is passed on
     websockets: bool,
+    /// the request headers that the configuration removes
+    blocked: Arc<Blocked>,
 }
 
 pub struct Outgoing<'a> {
@@ -63,12 +65,13 @@ impl Proxy {
     /// # Arguments
     /// * `timeout` - bounds the wait for the upstream's response headers, not for the body
     /// * `websockets` - whether a WebSocket upgrade is passed on; without it one gets a 403
-    pub fn new(upstreams: Arc<Upstreams>, timeout: Duration, websockets: bool) -> Self {
+    /// * `blocked` - the request headers that the configuration removes
+    pub fn new(upstreams: Arc<Upstreams>, timeout: Duration, websockets: bool, blocked: Blocked) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
         let client = Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector);
-        Self { client, upstreams, timeout, websockets }
+        Self { client, upstreams, timeout, websockets, blocked: Arc::new(blocked) }
     }
 
     /// The targets this proxy forwards to.
@@ -106,6 +109,7 @@ impl Proxy {
             jwt: out.jwt.as_deref(),
             traceparent: out.traceparent.as_deref(),
             websocket,
+            blocked: &self.blocked,
         };
         headers::to_upstream(req.headers_mut(), &f);
         if let Ok(v) = HeaderValue::from_str(out.host) {

@@ -2,10 +2,11 @@
 //! they must not disagree in a way that lets a request past nauth or leaks a key.
 
 use std::net::SocketAddr;
+use std::sync::LazyLock;
 
 use http::{HeaderMap, HeaderValue, header};
-use nauth::config::public_match;
-use nauth::headers::{COOKIE_NAME, Forwarding, split_auth_param, to_client, to_upstream};
+use nauth::access::Access;
+use nauth::headers::{Blocked, COOKIE_NAME, Forwarding, split_auth_param, to_client, to_upstream};
 use percent_encoding::percent_decode_str;
 use proptest::prelude::*;
 
@@ -30,6 +31,14 @@ const PATH: &[&str] = &[
     "public",
     "admin",
     "healthz",
+    "shop",
+    "account",
+    "%61ccount",
+    "Account",
+    "bill",
+    "%62ill",
+    "Bills",
+    "free",
     "a",
     "x=1",
     "%20",
@@ -74,10 +83,38 @@ fn byte_pieces(set: &'static [&'static [u8]], max: usize) -> impl Strategy<Value
 }
 const COOKIE: &[&str] = &["__Host-nauth", "__Host-nauth-signin", "=", ";", ",", " ", "\"", "a", "b=1", "\t", "x"];
 const QUERY: &[&str] = &["auth", "=", "&", ";", "a", "b=1", "%61uth", "+", "%26", "%3d", "nauth_link_k", "%20", "AUTH"];
-const PUBLIC: [&str; 2] = ["/public/", "/healthz"];
+const ACCESS: [&str; 8] = [
+    "open:/public/*",
+    "open:/healthz",
+    "open:/free*",
+    "open:/shop/account/public/*",
+    "auth:/shop/account/*",
+    "auth:/shop/bill*",
+    "auth:/shop/orders/private/*",
+    "open:/shop/*",
+];
 
-fn nauth_public(p: &str) -> bool {
-    PUBLIC.iter().any(|pre| public_match(pre, p))
+/// Whether nauth forwards the path with no credential when `site.access` is [`ACCESS`].
+fn nauth_open(p: &str) -> bool {
+    static PARSED: LazyLock<Access> = LazyLock::new(|| Access::parse(&ACCESS.map(String::from), |_| false).unwrap());
+    PARSED.is_open(p)
+}
+
+/// Whether [`ACCESS`] means a path to be open, for the path as an upstream reads it. Written without nauth's own
+/// matcher, and with `/shop/account`, `/shop/bill*` and `/shop/orders/private` private in any case, as for an upstream
+/// that ignores it.
+fn meant_open(seen: &str) -> bool {
+    let lower = seen.to_lowercase();
+    let under =
+        |path: &str, top: &str| path.strip_prefix(top).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    seen == "/healthz"
+        || seen.starts_with("/free")
+        || under(seen, "/public")
+        || under(seen, "/shop/account/public")
+        || (under(seen, "/shop")
+            && !under(&lower, "/shop/account")
+            && !lower.starts_with("/shop/bill")
+            && !under(&lower, "/shop/orders/private"))
 }
 
 /// The path an upstream routes on.
@@ -103,37 +140,102 @@ fn forwarding() -> Forwarding<'static> {
         jwt: None,
         traceparent: None,
         websocket: false,
+        blocked: &KNOWN,
     }
 }
 
-/// Paths that some upstream reads as leaving the public prefix, each found by the fuzzer or the property below.
-/// nauth refuses each, or else every upstream still reads it as public.
+/// What nauth removes with no `[upstream]` setting for it.
+static KNOWN: Blocked = Blocked::known();
+
+/// The start of the names of header families that only a proxy or a platform sets. Kept apart from nauth's own
+/// list, so a prefix dropped from that one fails.
+const FAMILIES: &[&str] = &[
+    "x-forwarded-",
+    "x-auth-request-",
+    "x-authentik-",
+    "x-pomerium-",
+    "x-webauth-",
+    "cf-access-",
+    "cf-cert-",
+    "x-goog-authenticated-user-",
+    "cloudfront-viewer-",
+    "x-amzn-oidc-",
+    "x-ms-client-principal",
+    "tailscale-",
+    "x-consumer-",
+    "ssl-client-",
+    "x-envoy-",
+    "x-astro-",
+    "x-invoke-",
+];
+
+/// Headers that nauth removes whatever the settings are, or sets itself. Kept apart from nauth's own lists.
+const ALWAYS_REMOVED: &[&str] = &[
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-",
+    "forwarded",
+    "nauth-jwt-assertion",
+    "authorization",
+    "cookie",
+    "host",
+    "traceparent",
+    "connection",
+    "transfer-encoding",
+    "x-real-ip",
+    "fastly-client-ip",
+    "x-original-url",
+    "x-http-method-override",
+    "x-host",
+    "x_forwarded_for",
+];
+
+/// Paths that some upstream reads as leaving the open prefix, each found by the fuzzer or the property below.
+/// nauth refuses each, or else every upstream still reads it as open.
 #[test]
-fn paths_that_left_the_public_prefix() {
+fn paths_that_left_the_open_prefix() {
     for raw in [
         "/public/..;/admin",
         "/public/..%3B/admin",
-        "/healthz/..%23555",
+        "/public/..%23555",
         "/public/..%3F/admin",
         // a URL parser drops the space from the end of the decoded path
-        "/healthz/..%20",
-        "/healthz/.%20",
+        "/public/..%20",
+        "/public/.%20",
         "/public/..%20%20",
         "/public/x/..%20",
     ] {
-        if nauth::path::check(raw).is_ok() && nauth_public(raw) {
+        if nauth::path::check(raw).is_ok() && nauth_open(raw) {
             for (how, seen) in upstream_views(raw) {
-                assert!(nauth_public(&seen), "{raw:?} is public to nauth, but {how} routes it to {seen:?}");
+                assert!(meant_open(&seen), "{raw:?} is open to nauth, but {how} routes it to {seen:?}");
             }
         }
     }
 }
 
-/// Every short text that can follow or precede a dot segment under a public prefix: each percent escape and each
-/// printable ASCII character, alone and in pairs. nauth refuses the path, or every upstream still reads it as
-/// public. The dot-segment forms nauth has missed were all one or two of these after the dots.
+/// Paths with an encoded `?` or `#` in `;params`. An upstream that drops `;params` before it decodes reads each as
+/// under `auth:/shop/orders/private/*`, and one that decodes first ends the path before `private`.
 #[test]
-fn nothing_around_a_dot_segment_leaves_the_public_prefix() {
+fn an_encoded_query_in_params_hides_no_private_path() {
+    for raw in [
+        "/shop/orders;%3F/private/x",
+        "/shop/orders;%23/private/x",
+        "/shop/orders;%253F/private",
+        "/shop/orders;a%3Fb/private/x",
+        "/shop/orders;%3F/Private/x",
+    ] {
+        assert_eq!(nauth::path::check(raw), Ok(()), "{raw}");
+        assert!(upstream_views(raw).iter().any(|(_, seen)| !meant_open(seen)), "{raw:?} is private to no upstream");
+        assert!(!nauth_open(raw), "{raw:?} is open");
+    }
+}
+
+/// Every short text that can follow or precede a dot segment under an open prefix: each percent escape and each
+/// printable ASCII character, alone and in pairs. nauth refuses the path, or every upstream still reads it as
+/// open. The dot-segment forms nauth has missed were all one or two of these after the dots.
+#[test]
+fn nothing_around_a_dot_segment_leaves_the_open_prefix() {
     // not '?' or '#': the path of a request ends there
     let mut units: Vec<String> =
         (0x21..0x7f_u8).filter(|b| !b"?#".contains(b)).map(|b| char::from(b).to_string()).collect();
@@ -143,15 +245,15 @@ fn nothing_around_a_dot_segment_leaves_the_public_prefix() {
     around.extend(units.iter().flat_map(|a| units.iter().map(move |b| format!("{a}{b}"))));
 
     let accepted = |raw: &str| {
-        http::uri::PathAndQuery::try_from(raw).is_ok() && nauth::path::check(raw).is_ok() && nauth_public(raw)
+        http::uri::PathAndQuery::try_from(raw).is_ok() && nauth::path::check(raw).is_ok() && nauth_open(raw)
     };
     let mut left = Vec::new();
-    for prefix in ["/public/", "/public/x/", "/healthz/"] {
+    for prefix in ["/public/", "/free", "/shop/", "/shop/account/public/"] {
         for dots in ["..", "."] {
             for text in &around {
                 for raw in [format!("{prefix}{dots}{text}"), format!("{prefix}{text}{dots}")] {
                     let views = if accepted(&raw) { upstream_views(&raw) } else { Vec::new() };
-                    if let Some((how, seen)) = views.into_iter().find(|(_, seen)| !nauth_public(seen)) {
+                    if let Some((how, seen)) = views.into_iter().find(|(_, seen)| !meant_open(seen)) {
                         left.push(format!("{raw:?}: {how} routes it to {seen:?}"));
                     }
                 }
@@ -159,7 +261,7 @@ fn nothing_around_a_dot_segment_leaves_the_public_prefix() {
         }
     }
     let first = left[..left.len().min(40)].join("\n");
-    assert!(left.is_empty(), "{} paths are public to nauth and not to an upstream, the first:\n{first}", left.len());
+    assert!(left.is_empty(), "{} paths are open to nauth and not to an upstream, the first:\n{first}", left.len());
 }
 
 proptest! {
@@ -169,15 +271,39 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// A path nauth treats as public is public however the upstream reads it.
+    /// A path nauth treats as open is meant to be open however the upstream reads it.
     #[test]
-    fn public_paths_agree_with_the_upstream(segs in prop::collection::vec(pieces(PATH, 3), 1..6)) {
-        let raw = format!("/{}", segs.join("/"));
-        if nauth::path::check(&raw).is_ok() && nauth_public(&raw) {
+    fn open_paths_agree_with_the_upstream(
+        top in prop::sample::select(&["/", "/shop/", "/shop/account/", "/shop/bill", "/free"][..]),
+        segs in prop::collection::vec(pieces(PATH, 3), 1..6),
+    ) {
+        let raw = format!("{top}{}", segs.join("/"));
+        if nauth::path::check(&raw).is_ok() && nauth_open(&raw) {
             for (how, seen) in upstream_views(&raw) {
-                prop_assert!(nauth_public(&seen), "{raw:?} is public to nauth, but {how} routes it to {seen:?}");
+                prop_assert!(meant_open(&seen), "{raw:?} is open to nauth, but {how} routes it to {seen:?}");
             }
         }
+    }
+
+    /// No spelling of a path under `auth:` that some upstream routes there is open, although `open:/shop/*` is later.
+    #[test]
+    fn no_spelling_of_a_private_path_is_open(
+        before in prop::sample::select(&["", "/;x", "/%20", "/...", "/;%3F", "/;%2523x"][..]),
+        name in prop::sample::select(&["account", "bill", "bills"][..]),
+        how in prop::collection::vec(0..4_u8, 7),
+        after in prop::sample::select(
+            &["", "/", "/x", ";x", ";x/y", "%3Bx", "%253Bx", "%20", ".", "%23x", "%3Fx/y", "%253Fx"][..]
+        ),
+    ) {
+        let name: String = name.chars().zip(how).map(|(c, how)| match how {
+            0 => c.to_string(),
+            1 => c.to_uppercase().to_string(),
+            2 => format!("%{:02x}", u32::from(c)),
+            _ => format!("%25{:02x}", u32::from(c)),
+        }).collect();
+        let raw = format!("/shop{before}/{name}{after}");
+        prop_assert_eq!(nauth::path::check(&raw), Ok(()), "{}", raw);
+        prop_assert!(!nauth_open(&raw), "{raw:?} is open");
     }
 
     /// A path nauth accepts is UTF-8 once decoded, so no overlong form of `.` or `/` reaches an upstream that
@@ -272,6 +398,41 @@ proptest! {
         }
     }
 
+    /// No header in a family that only a proxy or a platform sets reaches the upstream as the client sent it.
+    #[test]
+    fn header_families_never_reach_the_upstream(prefix in prop::sample::select(FAMILIES), rest in "[a-z0-9-]{0,12}") {
+        let name = format!("{prefix}{rest}");
+        let mut h = HeaderMap::new();
+        h.append(http::HeaderName::from_bytes(name.as_bytes()).unwrap(), HeaderValue::from_static("the client's"));
+        to_upstream(&mut h, &forwarding());
+        // nauth sets three of the forwarding headers itself, to its own values
+        prop_assert!(h.get_all(&name).iter().all(|v| v != "the client's"), "{name} was forwarded");
+        let ours = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"].contains(&name.as_str());
+        prop_assert_eq!(h.contains_key(&name), ours, "{}", name);
+    }
+
+    /// `upstream.allow_headers` forwards the one family it names: a header of any other family is still removed,
+    /// and no entry is accepted for a header that nauth removes whatever the settings are.
+    #[test]
+    fn allow_headers_forwards_only_what_it_names(
+        allowed in prop::sample::select(&FAMILIES[1..]),
+        prefix in prop::sample::select(FAMILIES),
+        rest in "[a-z0-9-]{0,12}",
+        always in prop::sample::select(ALWAYS_REMOVED),
+    ) {
+        let blocked = Blocked::parse(true, &[format!("{allowed}*")], &[]).unwrap();
+        let name = format!("{prefix}{rest}");
+        let mut h = HeaderMap::new();
+        h.append(http::HeaderName::from_bytes(name.as_bytes()).unwrap(), HeaderValue::from_static("the client's"));
+        to_upstream(&mut h, &Forwarding { blocked: &blocked, ..forwarding() });
+        let forwarded = h.get_all(&name).iter().any(|v| v == "the client's");
+        prop_assert_eq!(forwarded, name.starts_with(allowed), "{} with {}*", name, allowed);
+
+        for entry in [always.to_string(), format!("{always}*"), always.to_uppercase()] {
+            prop_assert!(Blocked::parse(true, std::slice::from_ref(&entry), &[]).is_err(), "{} was accepted", entry);
+        }
+    }
+
     /// The upstream cannot set a cookie the browser would store under nauth's name.
     #[test]
     fn upstream_cannot_set_nauth_cookies(v in pieces(COOKIE, 8)) {
@@ -349,14 +510,25 @@ proptest! {
 
     #[test]
     fn keys_parse_only_their_own_format(
-        s in "nauth_(token|session|access|refresh|link|secret|x)_[A-Za-z0-9]{72,76}[A-Za-z0-9_=.-]{0,2}",
+        s in "nauth_((token|link|secret|x)_[A-Za-z0-9]{73,76}|session_[A-Za-z0-9]{95,98}|(access|refresh|code)_[A-Za-z0-9]{105,108})[A-Za-z0-9_=.-]{0,2}",
     ) {
+        use nauth::keys::{Kind, Key};
+        // the user's id is in front of a session's own id, and the grant's in front of an OAuth key's
+        let owner = |kind| match kind {
+            Kind::Session => 22,
+            Kind::Access | Kind::Refresh | Kind::Code => 32,
+            Kind::Token | Kind::Link | Kind::Secret => 0,
+        };
+        let (kind, rest) = s["nauth_".len()..].split_once('_').unwrap();
+        let well_formed = Kind::parse(kind).is_some_and(|kind| rest.len() == owner(kind) + 75)
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric());
+        prop_assert_eq!(Key::parse(&s).is_some(), well_formed);
         if let Some(k) = nauth::keys::Key::parse(&s) {
             let shown = k.reveal();
             prop_assert_eq!(shown.as_str(), s.as_str());
             // the id and the secret are letters and digits of fixed length, so the split has one reading
             let rest = format!("{}{}", k.id, k.secret.as_str());
-            prop_assert_eq!(rest.len(), 75);
+            prop_assert_eq!((k.owner().len(), k.own_id().len(), k.secret.len()), (owner(k.kind), 32, 43));
             prop_assert!(rest.bytes().all(|b| b.is_ascii_alphanumeric()));
             prop_assert!(s.ends_with(&rest));
         }

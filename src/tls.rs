@@ -22,7 +22,7 @@ pub fn check_system_store() -> Result<String, String> {
     }
 }
 
-/// The HTTP client for Google, GitHub and anything else outbound.
+/// The HTTP client for Google, GitHub and `pages.favicon`. [`crate::outbound::Http`] wraps it, which adds the spans.
 pub fn http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .user_agent(concat!("nauth/", env!("CARGO_PKG_VERSION")))

@@ -130,13 +130,16 @@ jobs:
           persist-credentials: false
 
       # no release versioning, see https://github.com/dtolnay/rust-toolchain/issues/180
+      # a dated nightly, the one NIGHTLY in the Makefile names: `make miri` runs `cargo +$(NIGHTLY)`
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-28
           components: miri
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # the cache made by the same compiler under the name `nightly` does not build under the dated name
+          key: nightly-2026-12-28
           lookup-only: false # zizmor: ignore[cache-poisoning] -- Job does not produce release artifacts and does not have sensitive permissions
           cache-on-failure: true
           save-if: ${{ env.SAVE_CI_CACHE }}
@@ -159,12 +162,15 @@ jobs:
           persist-credentials: false
 
       # no release versioning, see https://github.com/dtolnay/rust-toolchain/issues/180
+      # a dated nightly, the one NIGHTLY in the Makefile names: `make fuzz` runs `cargo +$(NIGHTLY)`
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-28
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # the cache made by the same compiler under the name `nightly` does not build under the dated name
+          key: nightly-2026-12-28
           lookup-only: false # zizmor: ignore[cache-poisoning] -- Job does not produce release artifacts and does not have sensitive permissions
           cache-on-failure: true
           save-if: ${{ env.SAVE_CI_CACHE }}
@@ -180,15 +186,23 @@ jobs:
   # Mutation testing of the lines of src that a pull request changes, see "Mutation testing" in AGENTS.md. `check`
   # needs it: a mutant that survives gets a test, or a comment on its line that says why no test can catch it.
   mutants:
-    name: mutants in the diff
+    name: mutants in the diff (${{ matrix.shard }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     timeout-minutes: 60
 
+    # Each runner builds and tests the unmutated tree, about 2 minutes, and then a share of the mutants.
+    strategy:
+      # a mutant that survives on one runner does not hide those on the others
+      fail-fast: false
+      matrix:
+        shard: [0/8, 1/8, 2/8, 3/8, 4/8, 5/8, 6/8, 7/8]
+
     env:
       MUTANTS_BASE: origin/${{ github.base_ref }}
+      SHARD: ${{ matrix.shard }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -219,8 +233,10 @@ jobs:
           tool: cargo-mutants,cargo-nextest
 
       # `--in-place` builds each mutant in this tree: the dependencies are compiled once, and with
-      # incremental compilation a mutant recompiles the one function it changes
-      - run: make mutants-diff ARGS=--in-place
+      # incremental compilation a mutant recompiles the one function it changes.
+      # Mutants of one function are next to each other and take about as long as each other, so
+      # `round-robin` deals them out in turn.
+      - run: make mutants-diff ARGS="--in-place --shard $SHARD --sharding round-robin"
         if: steps.changes.outputs.src
         env:
           CARGO_INCREMENTAL: '1'
@@ -237,7 +253,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && steps.changes.outputs.src }}
         with:
-          name: mutants.out
+          # a name cannot hold the `/` of the shard
+          name: mutants.out-${{ strategy.job-index }}
           path: mutants.out
           if-no-files-found: ignore
 

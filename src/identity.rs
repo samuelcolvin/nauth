@@ -1,12 +1,12 @@
 //! The identity JWT sent to the upstream, and the RSA keys that sign it.
 //!
-//! [`Signer`] holds the signing keys, which are kept in the object store with the private half encrypted under a
-//! key derived from `NAUTH_SECRET`. It signs one RS256 JWT per request and publishes the public keys as a JWKS.
+//! [`Signer`] holds the signing keys, which are kept in one record in the object store with the private half encrypted
+//! under a key derived from `NAUTH_SECRET`. It signs one RS256 JWT per request and publishes the public keys as a JWKS.
 //! [`rotate`] adds a key and retires the others, and [`remove_retired`] deletes a retired key once its
 //! `retire_after` time has passed.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use aws_lc_rs::encoding::AsDer;
@@ -15,11 +15,10 @@ use aws_lc_rs::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::Serialize;
-use tokio::sync::RwLock;
 
 use crate::crypto::{CryptoError, Purpose, Secrets};
-use crate::model::{SigningKey, User, now};
-use crate::store::{Store, StoreError};
+use crate::model::{SigningKey, SigningKeys, User, now};
+use crate::store::{Store, StoreError, Version};
 
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
@@ -122,20 +121,21 @@ impl Loaded {
     }
 }
 
+#[derive(Clone)]
 struct KeySet {
-    keys: Vec<Loaded>,
-    loaded_at: std::time::Instant,
+    keys: Arc<Vec<Loaded>>,
+    /// the version of the record that the keys come from
+    version: Version,
 }
 
 pub struct Signer {
     store: Store,
     secrets: Arc<Secrets>,
+    set: RwLock<KeySet>,
     issuer: String,
     lifetime: Duration,
-    refresh: Duration,
     /// whether the JWT lists a user's GitHub organisations: `login.github.read_orgs` is not `off`
     github_orgs: bool,
-    set: RwLock<KeySet>,
 }
 
 /// Generates a 2048-bit RSA key with a random `kid`. The private half is encrypted with the `kid` as context.
@@ -165,32 +165,83 @@ fn open(secrets: &Secrets, k: &SigningKey) -> Result<RsaKeyPair, IdentityError> 
     RsaKeyPair::from_pkcs8(&der).map_err(|e| IdentityError::Key(k.kid.clone(), e.to_string()))
 }
 
+/// The keys in `records`, newest first. A retired key that cannot be decrypted is skipped with a warning; an active one
+/// is an error.
+fn open_all(secrets: &Secrets, records: SigningKeys) -> Result<Vec<Loaded>, IdentityError> {
+    let mut records = records.keys;
+    records.sort_by_key(|k| std::cmp::Reverse(k.created));
+    let mut out = Vec::new();
+    for record in records {
+        match open(secrets, &record) {
+            Ok(pair) => out.push(Loaded { record, pair: Arc::new(pair) }),
+            Err(e) if record.retire_after.is_some() => {
+                tracing::warn!(error = %e, "a retired signing key cannot be opened; it is not published");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// Whether one of the keys still signs.
+fn any_active(records: &SigningKeys) -> bool {
+    records.keys.iter().any(|k| k.retire_after.is_none())
+}
+
+/// Changes the record of the signing keys, as the store has it, when `change` returns true, and returns the record. `change` runs again when another writer changed the record in between, up to three times.
+async fn change_keys(store: &Store, change: impl Fn(&mut SigningKeys) -> bool) -> Result<SigningKeys, StoreError> {
+    for _ in 0..3 {
+        let read = store.get_fresh::<SigningKeys>(SigningKeys::PATH).await?;
+        let (mut keys, version) = read.map_or_else(Default::default, |(keys, version)| (keys, Some(version)));
+        if !change(&mut keys) {
+            return Ok(keys);
+        }
+        let written = match version {
+            Some(version) => store.update(SigningKeys::PATH, &keys, version).await,
+            None => store.create(SigningKeys::PATH, &keys).await,
+        };
+        match written {
+            Ok(()) => return Ok(keys),
+            Err(StoreError::Precondition | StoreError::AlreadyExists) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(StoreError::Precondition)
+}
+
 impl Signer {
     /// Loads the signing keys, creating the first on first start.
     ///
     /// # Arguments
-    /// * `store` - where the keys are kept, under `keys/`
+    /// * `store` - where the keys are kept. Its cache says how soon a rotation elsewhere is noticed.
     /// * `secrets` - decrypts the private keys
     /// * `issuer` - the `iss` and `aud` of every JWT, which is the site's URL
     /// * `lifetime` - how long each JWT is valid
-    /// * `refresh` - how long the loaded keys are used before the store is read again
     pub async fn load(
         store: Store,
         secrets: Arc<Secrets>,
         issuer: String,
         lifetime: Duration,
-        refresh: Duration,
     ) -> Result<Self, IdentityError> {
-        let keys = Self::read(&store, &secrets, true).await?;
-        Ok(Self {
-            store,
-            secrets,
-            issuer,
-            lifetime,
-            refresh,
-            github_orgs: false,
-            set: RwLock::new(KeySet { keys, loaded_at: std::time::Instant::now() }),
-        })
+        let mut read = store.get_fresh::<SigningKeys>(SigningKeys::PATH).await?;
+        if !read.as_ref().is_some_and(|(records, _)| any_active(records)) {
+            let key = generate(&secrets)?;
+            change_keys(&store, |records| {
+                let create = !any_active(records);
+                if create {
+                    records.keys.push(key.clone());
+                }
+                create
+            })
+            .await?;
+            read = store.get_fresh::<SigningKeys>(SigningKeys::PATH).await?;
+            // another instance may have made it
+            tracing::info!("the store had no signing key; it has one now");
+        }
+        let (records, version) =
+            read.ok_or_else(|| IdentityError::Key("new".into(), "the record of the keys is gone".into()))?;
+        let set = RwLock::new(KeySet { keys: Arc::new(open_all(&secrets, records)?), version });
+        Ok(Self { store, secrets, set, issuer, lifetime, github_orgs: false })
     }
 
     /// Sets whether the JWT has a `github_orgs` claim, for a user whose record lists their organisations. Without
@@ -201,61 +252,31 @@ impl Signer {
         self
     }
 
-    /// Reads every signing key from the store, newest first. With `create`, generates a key when none is active.
-    /// A retired key that cannot be decrypted is skipped with a warning; an active one is an error.
-    async fn read(store: &Store, secrets: &Secrets, create: bool) -> Result<Vec<Loaded>, IdentityError> {
-        let mut records: Vec<SigningKey> = Vec::new();
-        for p in store.list("keys").await? {
-            if let Some((k, _)) = store.get_fresh::<SigningKey>(&p).await? {
-                records.push(k);
+    /// The keys, opened again when the store's cache has another version of their record. They stay as they are when
+    /// the store cannot be read, and when the record has no active key or one that this `NAUTH_SECRET` cannot open.
+    async fn current(&self) -> KeySet {
+        let set = self.set.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let newer = match self.store.read(SigningKeys::PATH).await {
+            // mutants-equivalent: `version == set.version with false` opens the same keys again
+            Ok(Some((_, version))) if version == set.version => return set,
+            Ok(Some((bytes, version))) => serde_json::from_slice(&bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|records| open_all(&self.secrets, records).map_err(|e| e.to_string()))
+                .map(|keys| KeySet { keys: Arc::new(keys), version }),
+            Ok(None) => Err("their record is gone".to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match newer {
+            Ok(newer) if newer.keys.iter().any(Loaded::active) => {
+                *self.set.write().unwrap_or_else(PoisonError::into_inner) = newer.clone();
+                newer
+            }
+            Ok(_) => set,
+            Err(e) => {
+                tracing::warn!(error = %e, "rereading the signing keys failed; keeping the ones loaded");
+                set
             }
         }
-        if create && !records.iter().any(|k| k.retire_after.is_none()) {
-            let k = generate(secrets)?;
-            store.create(&SigningKey::path(&k.kid), &k).await?;
-            tracing::info!(kid = %k.kid, "created a signing key");
-            records.push(k);
-        }
-        records.sort_by_key(|k| std::cmp::Reverse(k.created));
-        let mut out = Vec::new();
-        for record in records {
-            match open(secrets, &record) {
-                Ok(pair) => out.push(Loaded { record, pair: Arc::new(pair) }),
-                Err(e) if record.retire_after.is_some() => {
-                    tracing::warn!(error = %e, "a retired signing key cannot be opened; it is not published");
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(out)
-    }
-
-    /// Rereads the keys after the cache window, so a rotation by another instance or the CLI is picked up.
-    async fn current(&self) -> tokio::sync::RwLockReadGuard<'_, KeySet> {
-        {
-            let set = self.set.read().await;
-            if set.loaded_at.elapsed() < self.refresh {
-                return set;
-            }
-        }
-        let mut set = self.set.write().await;
-        if set.loaded_at.elapsed() >= self.refresh {
-            match Self::read(&self.store, &self.secrets, false).await {
-                Ok(keys) if keys.iter().any(Loaded::active) => {
-                    *set = KeySet { keys, loaded_at: std::time::Instant::now() }
-                }
-                Ok(_) => set.loaded_at = std::time::Instant::now(),
-                Err(e) => tracing::warn!(error = %e, "rereading the signing keys failed; keeping the ones loaded"),
-            }
-        }
-        set.downgrade()
-    }
-
-    /// Reads the keys from the store now, without waiting for `refresh`. Creates a key if none is active.
-    pub async fn reload(&self) -> Result<(), IdentityError> {
-        let keys = Self::read(&self.store, &self.secrets, true).await?;
-        *self.set.write().await = KeySet { keys, loaded_at: std::time::Instant::now() };
-        Ok(())
     }
 
     /// Signs the identity JWT for one request with the newest active key. The JWT is RS256 with `typ: at+jwt`, and
@@ -327,40 +348,37 @@ impl Signer {
 ///
 /// # Arguments
 /// * `lifetime` - the lifetime of an identity JWT
-/// * `cache` - how long an instance uses its loaded keys before rereading the store
+/// * `cache` - how long an instance uses a cached record, and so the old keys
 ///
-/// The old keys are retired `lifetime + 2 * cache + 60` seconds from now.
+/// The old keys are retired `lifetime + cache + 60` seconds from now.
 pub async fn rotate(
     store: &Store,
     secrets: &Secrets,
     lifetime: Duration,
     cache: Duration,
 ) -> Result<String, IdentityError> {
-    let k = generate(secrets)?;
-    store.create(&SigningKey::path(&k.kid), &k).await?;
-    let retire = now() + crate::model::secs(lifetime) + 2 * crate::model::secs(cache) + 60;
-    for p in store.list("keys").await? {
-        if let Some((mut old, version)) = store.get_fresh::<SigningKey>(&p).await?
-            && old.kid != k.kid
-            && old.retire_after.is_none()
-        {
+    let new = generate(secrets)?;
+    let retire = now() + crate::model::secs(lifetime) + crate::model::secs(cache) + 60;
+    change_keys(store, |records| {
+        for old in records.keys.iter_mut().filter(|k| k.retire_after.is_none()) {
             old.retire_after = Some(retire);
-            store.update(&p, &old, version).await?;
         }
-    }
-    Ok(k.kid)
+        records.keys.push(new.clone());
+        true
+    })
+    .await?;
+    Ok(new.kid)
 }
 
-/// Removes keys whose retirement has passed.
+/// Removes keys whose retirement has passed, and returns how many.
 pub async fn remove_retired(store: &Store) -> Result<usize, StoreError> {
-    let mut n = 0;
-    for p in store.list("keys").await? {
-        if let Some((k, _)) = store.get_fresh::<SigningKey>(&p).await?
-            && k.retire_after.is_some_and(|t| t <= now())
-        {
-            store.delete(&p).await?;
-            n += 1;
-        }
-    }
-    Ok(n)
+    let removed = std::sync::atomic::AtomicUsize::new(0);
+    change_keys(store, |records| {
+        let before = records.keys.len();
+        records.keys.retain(|k| k.retire_after.is_none_or(|t| t > now()));
+        removed.store(before - records.keys.len(), std::sync::atomic::Ordering::Relaxed);
+        records.keys.len() < before
+    })
+    .await?;
+    Ok(removed.into_inner())
 }

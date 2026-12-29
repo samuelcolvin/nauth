@@ -1,5 +1,6 @@
 //! Keys derived from `NAUTH_SECRET` with HKDF, and the operations that use them: hashing the secret part of a
-//! key, tagging ids, and encrypting signing keys and sign-in state with AES-256-GCM.
+//! key, tagging ids, and encrypting signing keys with AES-256-GCM and sign-in state and provider
+//! tokens with AES-256-GCM-SIV.
 //! Also the email index name, random bytes, the PKCE challenge and constant-time string comparison.
 //!
 //! Every primitive comes from `aws-lc-rs`; nothing cryptographic is written here.
@@ -24,6 +25,7 @@ pub struct Secrets {
     hash: hmac::Key,
     signing_key: aead::LessSafeKey,
     state: aead::LessSafeKey,
+    provider: aead::LessSafeKey,
     id_tag: hmac::Key,
 }
 
@@ -56,9 +58,9 @@ fn derive(prk: &hkdf::Prk, label: &'static [u8]) -> Result<Zeroizing<[u8; 32]>, 
     Ok(out)
 }
 
-/// An AES-256-GCM key from 32 bytes.
-fn aead_key(bytes: &[u8; 32]) -> Result<aead::LessSafeKey, CryptoError> {
-    let k = aead::UnboundKey::new(&aead::AES_256_GCM, bytes).map_err(|_| CryptoError::Derive)?;
+/// A key for `algorithm` from 32 bytes.
+fn aead_key(algorithm: &'static aead::Algorithm, bytes: &[u8; 32]) -> Result<aead::LessSafeKey, CryptoError> {
+    let k = aead::UnboundKey::new(algorithm, bytes).map_err(|_| CryptoError::Derive)?;
     Ok(aead::LessSafeKey::new(k))
 }
 
@@ -68,21 +70,31 @@ fn aead_key(bytes: &[u8; 32]) -> Result<aead::LessSafeKey, CryptoError> {
 pub enum Purpose {
     SigningKey,
     SignInState,
+    /// a provider's tokens in a user's record. AES-256-GCM-SIV: one is sealed at every sign-in and every refresh,
+    /// under random nonces and a key that never changes, and a repeated nonce there shows only whether two
+    /// plaintexts are equal.
+    ProviderToken,
 }
 
 impl Secrets {
-    /// Derives the four keys from `root` (`NAUTH_SECRET`) with HKDF-SHA-256 and the salt `nauth v1`.
+    /// Derives the five keys from `root` (`NAUTH_SECRET`) with HKDF-SHA-256 and the salt `nauth v1`.
     pub fn new(root: &str) -> Result<Self, CryptoError> {
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"nauth v1");
         let prk = salt.extract(root.as_bytes());
         let hash = derive(&prk, b"nauth key hash")?;
         let signing_key = derive(&prk, b"nauth signing key encryption")?;
-        let state = derive(&prk, b"nauth sign-in state")?;
+        // the label names the cipher, so this key is never the one an earlier version used with AES-256-GCM
+        let state = derive(&prk, b"nauth sign-in state siv")?;
+        let provider = derive(&prk, b"nauth provider token")?;
         let id_tag = derive(&prk, b"nauth id tag")?;
         Ok(Self {
             hash: hmac::Key::new(hmac::HMAC_SHA256, hash.as_ref()),
-            signing_key: aead_key(&signing_key)?,
-            state: aead_key(&state)?,
+            signing_key: aead_key(&aead::AES_256_GCM, &signing_key)?,
+            // Anyone can ask for a sign-in state, as often as they like, and each one is sealed under a random
+            // nonce. With AES-GCM two that share a nonce give away the authentication key; with AES-GCM-SIV they
+            // show only whether the two plaintexts are equal.
+            state: aead_key(&aead::AES_256_GCM_SIV, &state)?,
+            provider: aead_key(&aead::AES_256_GCM_SIV, &provider)?,
             id_tag: hmac::Key::new(hmac::HMAC_SHA256, id_tag.as_ref()),
         })
     }
@@ -149,10 +161,12 @@ impl Secrets {
         match purpose {
             Purpose::SigningKey => &self.signing_key,
             Purpose::SignInState => &self.state,
+            Purpose::ProviderToken => &self.provider,
         }
     }
 
-    /// Encrypts with AES-256-GCM under the key for `purpose` and a random nonce. Returns
+    /// Encrypts under the key for `purpose` and a random nonce: with AES-256-GCM for a signing key, and with
+    /// AES-256-GCM-SIV for sign-in state and a provider's tokens. Returns
     /// base64url(nonce || ciphertext || tag).
     /// `context` is authenticated but not encrypted: [`Secrets::decrypt`] fails unless it gets the same `context`.
     pub fn encrypt(&self, purpose: Purpose, context: &str, plaintext: &[u8]) -> Result<String, CryptoError> {
@@ -194,8 +208,13 @@ impl Secrets {
 /// `email` is hashed as it is, so the caller passes it through `ops::normalise_email` first. Lowercasing here
 /// would give two addresses that normalise differently (`É@x.com`, `é@x.com`) the same index entry.
 pub fn email_index(email: &str) -> String {
+    sha256_hex(email.as_bytes())
+}
+
+/// The SHA-256 of `data` as 64 hex digits.
+pub fn sha256_hex(data: &[u8]) -> String {
     use std::fmt::Write as _;
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, email.as_bytes());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
     digest.as_ref().iter().fold(String::with_capacity(64), |mut hex, byte| {
         let _ = write!(hex, "{byte:02x}");
         hex
@@ -232,6 +251,28 @@ fn base62(mut n: u64) -> [u8; ID_TAG] {
     out
 }
 
+/// Reverses [`base62`]. `None` for text that it does not give.
+fn from_base62(text: &[u8]) -> Option<u64> {
+    let digit = |c: &u8| ALPHANUMERIC.iter().position(|a| a == c).and_then(|n| u64::try_from(n).ok());
+    let n = text.iter().try_fold(0u64, |n, c| n.checked_mul(62)?.checked_add(digit(c)?))?;
+    (base62(n) == text).then_some(n)
+}
+
+/// The length of [`uuid_text`].
+pub const UUID_TEXT_LEN: usize = 2 * ID_TAG;
+
+/// A UUID as [`UUID_TEXT_LEN`] letters and digits: each half in base 62.
+pub fn uuid_text(id: uuid::Uuid) -> String {
+    let (high, low) = id.as_u64_pair();
+    [high, low].into_iter().flat_map(base62).map(char::from).collect()
+}
+
+/// Reverses [`uuid_text`]. `None` for text that it does not give.
+pub fn uuid_from_text(text: &str) -> Option<uuid::Uuid> {
+    let (high, low) = text.as_bytes().split_at_checked(ID_TAG)?;
+    Some(uuid::Uuid::from_u64_pair(from_base62(high)?, from_base62(low)?))
+}
+
 /// Appends the letter or digit of each of `bytes` that has one to `out`, and stops when `out` has `len`
 /// characters.
 fn push_alphanumeric(out: &mut String, len: usize, bytes: &[u8]) {
@@ -253,8 +294,8 @@ fn random_alphanumeric(len: usize) -> Result<String, CryptoError> {
     Err(CryptoError::Random)
 }
 
-/// [`TOKEN_LEN`] random letters and digits: `NAUTH_SECRET` after its prefix, the secret of a key, and the `state`, `nonce` and
-/// PKCE verifier of a sign-in. No other character, so that a terminal selects the whole of it as one word.
+/// [`TOKEN_LEN`] random letters and digits: `NAUTH_SECRET` after its prefix, the secret of a key, and the `state`,
+/// `nonce` and PKCE verifier of a sign-in. No other character, so that a terminal selects the whole of it as one word.
 pub fn random_token() -> Result<String, CryptoError> {
     random_alphanumeric(TOKEN_LEN)
 }
@@ -315,6 +356,11 @@ mod tests {
             (u64::MAX, "V8qRkBGKRiP"),
         ] {
             assert_eq!(std::str::from_utf8(&base62(n)), Ok(want), "{n}");
+            assert_eq!(from_base62(want.as_bytes()), Some(n));
+        }
+        // one more than the largest, a character that is not one, and text that is too short
+        for bad in ["V8qRkBGKRiQ", "99999999999", "AAAAAAAAAA-", "A"] {
+            assert_eq!(from_base62(bad.as_bytes()), None, "{bad}");
         }
     }
 }

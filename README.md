@@ -45,7 +45,8 @@ nauth serve -- http://127.0.0.1:9000         # an application that is already ru
 Everything after `--` is the upstream, and it is a URL when it starts with `http://` or `https://`.
 It replaces `url` or `command` under `[upstream]` in the file, which can then be left out, and `--processes` replaces
 `upstream.processes`.
-`upstream.websockets` is read from the file either way.
+`upstream.websockets`, `upstream.block_known_headers`, `upstream.allow_headers` and `upstream.block_headers` are read
+from the file either way.
 
 The address to bind can be given there too, with `--listen 127.0.0.1:9000` or `--port 9000` (before the `--`).
 `--port`, like `site.port` in the file, binds that port on every address, `0.0.0.0`.
@@ -57,10 +58,19 @@ address and leaves the host alone. `--listen` and `--port` come before `PORT`.
 or the environment set, with `***` in place of each secret.
 `--show-all` prints every setting, with the ones left at their default dimmed.
 When the configuration is refused, they print what it sets and then the error.
-`check` then tries each part and exits 1 if one fails:
+`check` then tries each part and prints a list on stdout: `✓` for a part that passed, `!` for a warning and `✗` for
+a failure.
+A part that fails does not stop the ones after it, except that nothing is tried without system certificates, and
+`check` exits 1 if any failed:
 
-- the store, by writing to it, which tests the `NAUTH_STORE_*` credentials and that it enforces conditional writes.
-  An `s3://`, `gs://` or `az://` store with no `NAUTH_STORE_*` variable is not tried, which is a warning;
+- the store, by writing to it, which tests the credentials and that it enforces conditional writes.
+  With no `NAUTH_STORE_*` variable, an `s3://`, `gs://` or `az://` store is tried with the credentials of the machine,
+  as `serve` does. No answer within 30 seconds is a failure;
+- the client id and secret of Google and GitHub, when they are configured, by sending the provider an authorization
+  code that it never issued: a provider that accepts the client answers that the code is wrong.
+  A provider that gives no answer, or another one, is a failure too.
+  The callback URL is printed and not tested, and neither is anything that a provider decides at a sign-in, such as
+  the consent screen or an organisation's approval of the app;
 - `pages.favicon`, when it is a URL, by fetching it;
 - the upstream, given the same way as to `serve`: a URL must answer a request, with any status, and a command's
   program must exist and be executable. No upstream at all is a warning.
@@ -92,7 +102,7 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 - `github_orgs` is there only with `read_orgs` set to `"all"` or `"public"` in `[login.github]`, for a user who has
   signed in with GitHub since: the names, in lower case, of the organisations nauth read at their last GitHub
   sign-in.
-- The JWT lasts 60 seconds. On a public path with no credential the header is absent.
+- The JWT lasts 60 seconds. On an open path (`site.access`) with no credential the header is absent.
 
 The application must verify the JWT: RS256 only, the key from `https://<site>/.well-known/jwks.json` matching the
 header's `kid`, `iss` and `aud` equal to the site URL, and `exp` in the future.
@@ -112,13 +122,67 @@ parameter, its own cookies, hop-by-hop headers and every `X-Forwarded-*` and `Fo
 It also removes every header whose name has an `_` (CGI-style servers read `X_Forwarded_For` as
 `X-Forwarded-For`), and the headers some frameworks take in place of the request's own client address, host, path
 or method.
-The client address headers are `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `Client-IP`, `X-Cluster-Client-IP`,
-`CF-Connecting-IP`, `Fastly-Client-IP`, `X-Originating-IP`, `X-Remote-IP`, `X-Remote-Addr`, `X-Forwarded` and
-`Forwarded-For`.
+The client address headers are `X-Real-IP`, `X-Client-IP`, `Client-IP`, `X-Cluster-Client-IP`, `Fastly-Client-IP`,
+`X-Originating-IP`, `X-Remote-IP`, `X-Remote-Addr`, `X-Forwarded` and `Forwarded-For`.
 The host headers are `X-Host`, `X-Original-Host` and `X-HTTP-Host-Override`.
 The path and method headers are `X-Original-URL`, `X-Rewrite-URL`, `X-Original-URI`, `X-Original-Method`,
 `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override`.
 A `_method` parameter in a query or form is the application's to refuse.
+
+nauth also removes headers that an application may trust because another proxy, a platform or its own framework
+sets them.
+They say who the person is according to another authenticating proxy (`Remote-User`, `X-Auth-Request-Email`,
+`Cf-Access-Jwt-Assertion`), carry a client certificate, give the client's address, scheme or location as a platform
+saw it, or are read by a framework in place of the request's own path or to skip its middleware (`X-Astro-Path`,
+`X-Script-Name`, `X-Middleware-Subrequest`).
+
+**This list is a best effort and is not complete.**
+It has the names found in the documentation of the about 70 products we read.
+The header of a product we did not read is forwarded as the client sent it, so do not rely on the list: the
+application must take who the person is from `Nauth-Jwt-Assertion` and from no other header.
+A name that ends in `*` stands for every header whose name starts with the text before it.
+
+<!-- known headers -->
+
+```text
+remote-user remote-groups remote-name remote-email remote-role remote-sub x-remote-user x-remote-group x-user
+x-userinfo x-id-token x-jwt-assertion x-auth-user x-auth-userid x-auth-username x-auth-email x-auth-name
+x-auth-given-name x-auth-family-name x-auth-groups x-auth-roles x-auth-subject x-auth-expiresin
+x-authenticated-user x-authenticated-userid x-authenticated-scope x-credential-identifier x-anonymous-consumer
+x-endpoint-api-userinfo x-apigateway-api-userinfo teleport-jwt-assertion x-goog-iap-jwt-assertion client-cert
+client-cert-chain x-arr-clientcert
+cf-connecting-ip true-client-ip cf-connecting-ipv6 cf-pseudo-ipv4 cf-visitor cf-ipcountry cf-worker fly-client-ip
+fly-forwarded-port cloudfront-forwarded-proto x-arr-ssl x-appservice-proto
+x-script-name x-scheme x-url-scheme x-waws-unencoded-url x-sendfile-type x-accel-mapping x-matched-path
+x-now-route-matches x-middleware-subrequest x-middleware-subrequest-id x-middleware-invoke
+x-middleware-rewrite x-middleware-redirect x-middleware-next x-middleware-override-headers
+x-middleware-set-cookie x-middleware-skip x-react-router-prerender-data x-react-router-spa-mode
+x-auth-request-* x-authentik-* x-pomerium-* x-vouch-* x-webauth-* cf-access-* cf-client-cert-* cf-cert-*
+x-goog-authenticated-user-* x-amzn-oidc-* x-amzn-ava-* x-amzn-mtls-* x-ms-client-principal* x-ms-token-*
+ms-aspnetcore-* tailscale-* x-consumer-* x-remote-extra-* x-appengine-* cloudfront-viewer-* x-azure-* x-vercel-*
+x-nf-* ssl-client-* x-ssl-client-* x-client-cert* x-envoy-* l5d-* x-astro-* x-invoke-*
+```
+
+Three settings under `[upstream]` change what is removed.
+nauth removes `X-Forwarded-*`, `Forwarded`, the names with an `_`, and the client address, host, path and method
+headers whatever the three settings are.
+In `allow_headers` and `block_headers` an entry is a whole name, or the start of one and a `*` for every header whose
+name starts with that text, in any letter case.
+A `*` is allowed only at the end, and not alone.
+
+- `allow_headers = ["cf-connecting-ip", "cf-visitor", "cf-access-*"]` forwards those headers of the list above.
+  Use it when nauth runs behind the proxy or platform that sets them, such as Cloudflare.
+  That proxy must replace the header on every request, and no client may reach nauth except through it: otherwise
+  the application reads what a client sent.
+  nauth refuses an entry that is not in the list above or within one of its families, so `x-real-ip` and
+  `x-forwarded-for` cannot be allowed.
+- `block_known_headers = false` forwards every header in the list above.
+- `block_headers = ["x-tenant-id", "x-acme-*"]` removes more headers.
+  Use it for a header that your application trusts and the list does not have.
+  It removes a name that `allow_headers` has too.
+  nauth refuses `host`, `x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto`, `nauth-jwt-assertion` and
+  `traceparent`, which it sets itself after removing the client's.
+
 It then sets `X-Forwarded-Proto` and `X-Forwarded-Host` from `site.url`, `X-Forwarded-For` to the connection's
 address, and `traceparent`.
 The upstream cannot set a cookie named `__Host-nauth*`, nor one with no name whose value starts with that.
@@ -133,21 +197,29 @@ The upstream cannot set a cookie named `__Host-nauth*`, nor one with no name who
 | `?auth=` query parameter | temporary link     | `nauth links create`, or the admin API  |
 
 Every key has the form `nauth_<kind>_<id><secret>`.
-After the kind a key is 75 letters and digits: the id is the first 32, and the secret is the other 43, which is 256
-random bits.
+After the kind a key is letters and digits only.
+The last 43 are the secret, which is 256 random bits, and the 32 before them are the key's own id.
+In a session the user's id comes first, as 22 characters, and in an OAuth access token, refresh token or code the id
+of its grant, which is 32.
 `nauth secret` prints `NAUTH_SECRET_` and a value of the same form as the secret.
-The store holds the record at `cred/<kind>/<id>.json` with an HMAC of the secret, keyed from `NAUTH_SECRET`.
+The store holds an HMAC of the secret, keyed from `NAUTH_SECRET`: for a session in the user's record
+(`users/<id>.json`), for the keys of an OAuth grant in the grant's (`grants/<id>.json`), for a client's secret in
+the client's (`clients/<id>.json`), and for a static token or a link in a record of its own
+(`cred/<kind>/<id>.json`).
+A user has at most 100 sessions and a grant at most 10 access tokens; one more ends the oldest.
 Someone who can read the store gets no usable key.
 Someone who can write it cannot make a key, nor publish a signing key (the JWKS is made from the private keys, which
 are encrypted under `NAUTH_SECRET`), but can change who has access: records are not signed, so they could change a
 user's email, a token's owner or a client's scopes.
 Give write access to the store only to what you would let administer nauth.
-The id ends in a tag, an HMAC of the kind and the id's random part, also keyed from `NAUTH_SECRET`.
+The id ends in a tag, an HMAC of the kind, the user or grant, and the id's random part, also keyed from
+`NAUTH_SECRET`.
+The tag of a refresh token covers its secret too, so a used one is recognised though its hash is no longer stored.
 nauth checks the tag before reading the store, so an id it did not issue costs no store request.
 OAuth client ids carry the same tag.
 Each place accepts only its own kinds: a link does not work as a bearer token, and a token does not work in a URL.
 
-A credential that is present but invalid gets 401, on public paths too.
+A credential that is present but invalid gets 401, on open paths too.
 The one exception is a stale session cookie, which is cleared and treated as absent.
 With no credential, a private path gets a 302 to the sign-in page for a browser page load
 (`Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`).
@@ -175,6 +247,8 @@ only a WebSocket upgrade (a `GET` with no body, over HTTP/1.1) is ever passed on
 Any other `Upgrade`, such as `h2c`, is removed and the request goes on as a plain one.
 A `CONNECT` request gets a 405 on every version of HTTP: its target is an address and not a path, so the
 application would get a request with no path, whatever path nauth had checked.
+A `TRACE` request gets a 405 too: an application that implements it answers with the request it received, which
+holds the identity JWT and the application's `HttpOnly` cookies.
 A request signed in by the session cookie that could change something (any method but `GET`, `HEAD` and `OPTIONS`,
 and any WebSocket) is refused when the browser says it came from another origin (`Sec-Fetch-Site` or `Origin`).
 `SameSite=Lax` alone lets a page on a sibling subdomain post a form with the cookie.
@@ -197,9 +271,51 @@ A user that a sign-in created must pass the rule again at every sign-in, with th
 So a person who leaves the organisation or the Workspace domain is refused the next time they sign in, as is every
 such user once `mode` is `invite`.
 A user added with `nauth users add` or the admin API is never asked.
-A refusal ends nothing the person already holds: their sessions and tokens last until they expire, and
-`nauth users deactivate` revokes them at once.
 Users made before nauth recorded how a user was created count as added by an admin.
+
+### Asking the provider again
+
+A sign-in is not the only time nauth asks.
+It keeps the provider's tokens from each sign-in, encrypted in the user's record: Google's refresh token, and GitHub's
+access token with its refresh token when the GitHub app's tokens expire.
+Once a person's last confirmation is older than `lifetimes.recheck` (5 minutes), the next request with any of their
+keys makes nauth ask the provider again.
+That covers the session cookie, static tokens, OAuth access and refresh tokens, and links.
+
+- Google: nauth uses the refresh token and reads the ID token that comes back.
+- GitHub: nauth reads the account's primary email and organisations again, as at sign-in, and the identity JWT then
+  lists the organisations it read.
+  GitHub accepts a refresh token once, so an instance first marks the user's record with a conditional write, and
+  the others leave the token alone for five minutes.
+
+The answer must give the user's address as verified, and a user that a sign-in created must still pass `signup.mode`.
+What happens next depends on the answer:
+
+- The provider confirms the person: their keys work for another `lifetimes.recheck`.
+- The provider refuses the token, as Google does for a disabled account and for one that has withdrawn nauth's
+  access, or its answer no longer passes: nauth deletes every session, token, link and OAuth grant the person holds.
+  A token made for them afterwards does not work until they sign in again.
+- The provider gives no answer (it cannot be reached, answers 5xx or limits the rate): nothing changes while the last
+  confirmation is younger than `lifetimes.recheck_limit` (2 hours).
+  After that the person's keys are refused and kept, and they work again at the provider's next confirmation.
+  The OAuth token endpoint then answers 503 `temporarily_unavailable` and leaves the client's code or refresh token
+  unused, so the client can send it again.
+
+An instance keeps confirmations in memory, and writes one to the user's record when the one there is older than half of
+`lifetimes.recheck_limit`.
+So each instance asks the provider for itself, and after a restart nauth can count up to that much of the limit as
+already passed.
+
+A person who has signed in with both Google and GitHub keeps their keys while either confirms them.
+A user who has never signed in, such as one made with `nauth users add` for a static token, has no provider to ask
+and is not checked, and neither is a user whose last sign-in was with a version of nauth that kept no tokens.
+A service client's own tokens have no user and are not checked.
+
+Google gives a refresh token only the first time a person allows an application.
+When a sign-in brings none and nauth holds none that works, nauth sends the person to Google once more with
+`prompt=consent`, and Google asks them to allow nauth again.
+If a sign-in method is removed from the configuration, the people who last signed in with it are refused after
+`lifetimes.recheck_limit`, until they sign in with a method that is configured.
 
 Both methods sign in the user with that email, and only verified emails count.
 The user is matched by email alone, not by Google or GitHub account, so whoever controls a verified address at either
@@ -222,11 +338,18 @@ next click from signing the same person in.
 
 nauth keeps the names in lower case on the user, and the identity JWT lists them as `github_orgs`.
 `signup.github_orgs` needs `"all"` or `"public"`.
-The list is as old as the person's last GitHub sign-in: someone who leaves an organisation keeps the old list
-until they sign in again.
+The list is as old as nauth's last answer from GitHub about the person, which is at most `lifetimes.recheck` while
+they use the site (see "Asking the provider again").
 A sign-in fails when GitHub does not return the organisations, or returns 1000 or more.
 With `"all"`, GitHub lists an organisation that restricts OAuth apps only once an owner has approved the app, so
 its members are refused until then.
+
+A person whom GitHub shows in none of `signup.github_orgs` gets a page that says so, with a link to change it.
+With `"all"` the link opens the application's page in their GitHub settings, where they can click "Grant" next to the
+organisation: GitHub offers that during sign-in only until the person has authorised the application.
+With `"public"` it opens the list of their organisations.
+The page does not name the organisations that may sign in unless `show_organizations = true` in `[signup]`, which shows
+them to anyone with a GitHub account.
 
 Sessions last 30 days by default and end at `POST /auth/logout`, sent from one of the site's own pages.
 nauth answers that request with a redirect to the sign-in page, which says that the person has signed out.
@@ -275,6 +398,8 @@ A registered client is always public and can never hold a scope.
 Its redirect URIs are `https`, `http` on loopback, or an application's own scheme (`cursor://`, `com.example.app:/`).
 A redirect URI on the site itself is refused, and so is a scheme the browser or the operating system handles, such
 as `javascript:`, `file:`, `smb:` or `mailto:`.
+A redirect URI whose host ends with a dot (`https://app.example.com./`) is refused too: it names the same host as
+the one without the dot, so it would otherwise let the site's own host be registered.
 Every authorization shows an Allow page naming the client and the host it will redirect to, and nothing is remembered.
 The page and its form answer 403 to a request the browser marks as anything but a page load
 (`Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`), so a script on the application's pages cannot fetch
@@ -284,8 +409,10 @@ redirector by a client anyone can register.
 A client with scopes always gets a token limited to them.
 
 - Authorization code with PKCE `S256` (required), refresh tokens that rotate on every use, and client credentials.
-- Reusing a code or an old refresh token revokes every token in its chain.
+- Presenting a used code or an old refresh token deletes the grant with every token in it.
 - `resource` (RFC 8707) must be the site URL or a URL under it.
+  The site is one resource: an access token is accepted on every path, whatever path `resource` named.
+  An application that gives an OAuth client less than the person reads `nauth_via` and `client_id` in the JWT.
 - The endpoints are under `/auth/login/oauth/`, and revocation is at `/auth/login/oauth/revoke` (RFC 7009).
 
 ## Administration
@@ -319,20 +446,23 @@ for a one-hour token, then calls:
 
 Users are managed with `nauth users` only: the admin API has no endpoint for them.
 Deactivating or deleting a user revokes everything they hold.
-Revoking a user's sessions revokes their sessions, access tokens, refresh tokens and any authorization code not yet
-exchanged; their bearer tokens and links stay.
+Revoking a user's sessions ends their sessions and OAuth grants, with every access token, refresh token and code; their
+bearer tokens and links stay.
+In the list of a user's sessions an entry's `kind` is `session` or `grant`, and a grant stands for one client's access
+with all its tokens.
 No endpoint or command accepts a secret chosen by the caller: nauth generates every secret and shows it once.
 
 ### Temporary links
 
 ```bash
-nauth links create ada@example.com /reports/q3.pdf --expires 1h --data '{"mode": "view"}'
+nauth links create ada@example.com /reports/q3.pdf --expires 30m --data '{"mode": "view"}'
 ```
 
 This prints `https://app.example.com/reports/q3.pdf?auth=nauth_link_...`.
 The link works only on that path, or under it with `--prefix`, and only for `GET` and `HEAD` unless `--method` names
 the methods it allows instead (`--method GET --method POST` for a form and its submission).
-Every link must expire, within `lifetimes.link_max` (7 days by default).
+A link works for 1 hour unless `--expires` gives another lifetime, up to `lifetimes.link_max` (7 days by default).
+If `link_max` is under 1 hour, it is the default too.
 nauth removes the parameter before forwarding, and its responses carry `Referrer-Policy: no-referrer`.
 
 ## Configuration
@@ -347,12 +477,15 @@ The main ones:
 [site]
 url = "https://app.example.com"        # scheme and host come only from here
 listen = "0.0.0.0:8080"                # or: port = 8080
-public_paths = ["/public/", "/healthz"] # "/x/" matches under it; "/x" matches /x and /x/...
+access = ["open:/public/*", "open:/healthz"] # what needs no sign-in; see below
 
 [upstream]
 command = ["uv", "run", "server.py"]   # or: url = "http://127.0.0.1:9000"
 processes = 2
 websockets = true                      # pass WebSocket upgrades to the application; off by default
+# allow_headers = ["cf-connecting-ip", "cf-access-*"] # forward these of the other proxies' headers nauth removes; see above
+# block_known_headers = false          # forward all of them
+# block_headers = ["x-tenant-id", "x-acme-*"] # more request headers to remove; a * at the end is a prefix
 
 [store]
 url = "s3://my-bucket/nauth"           # gs://..., az://..., file:///var/lib/nauth
@@ -375,6 +508,8 @@ refresh_token = "30d"
 identity_jwt = "60s"
 cache = "30s"                           # how long a change takes to reach other instances
 link_max = "7d"
+recheck = "5m"                          # how long a provider's word on a person lasts before nauth asks again
+recheck_limit = "2h"                    # how long their keys work while the provider gives no answer
 
 [pages]
 name = "Example"                        # the site's name on nauth's pages; the default is the site's host
@@ -384,7 +519,7 @@ name = "Example"                        # the site's name on nauth's pages; the 
 accent = "#4f46e5"                      # the focus ring and notices; the pages are otherwise grey
 theme = "auto"                          # "light", "dark", or "auto" to follow the browser's setting
 # logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, no logo is shown
-# favicon = "https://example.com/favicon.png" # a URL nauth fetches once at start, or a public path; see below
+# favicon = "https://example.com/favicon.png" # a URL nauth fetches once at start, or an open path; see below
 # secured_by = false                    # removes the "Secured by nauth" link at the foot of nauth's pages
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 
@@ -406,14 +541,54 @@ The URL must be `https`, or `http` on loopback, and must answer 200 with an ICO,
 nauth follows no redirect.
 If the fetch fails, `serve` logs a warning and starts with no favicon, and `check` exits 1.
 A path, such as `/favicon.svg`, is an image the application serves: nauth's pages link it and nauth fetches nothing.
-It must be under one of `site.public_paths`, because the sign-in page is shown to people who are not signed in.
+`site.access` must open it, because the sign-in page is shown to people who are not signed in.
 Use a path for an icon from the application itself, which is not running yet when nauth fetches a URL.
 The application's own pages are not changed: `/favicon.ico` still goes to the application.
 A template in `pages.dir` gets the favicon's address as `{{ favicon }}`, `paths.static` as `{{ static_path }}`,
 `paths.login` as `{{ login_path }}`, the OAuth prefix as `{{ oauth_path }}` and `pages.secured_by` as
 `{{ secured_by }}`.
+`error.html` also gets `{{ link }}`, which is none or has a `text` and a `url` for a button to another site.
 The only other endpoints are under `/.well-known/`, and those are fixed: `jwks.json` and the two OAuth discovery
 documents.
+
+### Open and private paths
+
+`site.access` says which paths of the application need a credential:
+
+```toml
+[site]
+access = [
+  "open:/account/public/*",
+  "auth:/account/*",
+  "open:/*",
+]
+```
+
+`open:` forwards a request with no credential, and `auth:` requires one.
+`auth:` admits every signed-in user: what each may do is up to the application.
+The first entry that matches decides, so put the narrower ones first.
+A path that no entry matches needs a credential, so with no `access` the whole application does.
+
+- A path that ends in `*` stands for every path that starts with the text before it: `/account*` covers `/account`,
+  `/accounts`, `/account.json` and `/account/x`. A `*` is allowed nowhere else.
+- `/account/*` covers every path that starts with `/account/`.
+  It also covers `/account`, so that the page at the top of a private section is not left open by mistake.
+  To treat that page alone differently, put an entry for `/account` before it.
+- A path with no `*` is exact: `open:/favicon.ico` does not open `/favicon.ico/x`.
+- An `open:` path matches only as it is written.
+  Another spelling of it, such as `/Public/x` for `open:/public/*`, goes on to the next entry, and needs a credential if
+  none matches.
+- An `auth:` path also matches the other spellings that some servers route to the same page: other letter case,
+  percent-encoding (once or twice), `;params`, and a `/`, spaces or dots at the end.
+  So `auth:/account/*` covers `/Account/x`, `/%61ccount/x` and `/account;a=1/x`, which a later `open:/*` would open.
+
+nauth refuses to start if an entry can never apply because an earlier one matches the same paths, as with `open:/*`
+before `auth:/account/*`.
+It also refuses an entry for one of its own paths, which are not affected by `access`.
+
+Where you can, list what is open and leave the rest to the default.
+With `open:/*` last, a private page is open under any other address that the application gives it.
+`auth:/account/*` does not cover `/account.json`, for example, and `auth:/account*` does.
 
 ### Running without a file
 
@@ -442,6 +617,7 @@ The only lines printed without this are the output of `nauth secret` and the sec
 If you lose `NAUTH_SECRET`, set a new one and run `nauth reset-secret --confirm`.
 It deletes every session, token, link, OAuth grant, client and signing key, because only the lost secret could use
 them, and keeps the users: who is added, who is deactivated and who signed up.
+It also deletes the provider tokens kept in each user's record, so nobody is asked about again until they sign in.
 Everyone signs in again, tokens and clients have to be created again, and `serve` makes a new signing key.
 Without `--confirm` the command prints how many of each it would delete and changes nothing.
 It refuses to run when the secret it is given made anything in the store, so it cannot empty a store whose secret
@@ -535,25 +711,79 @@ headers = { X-Tenant = "example" }               # sent with every export
 `serve` and `check` list `headers` as the names of the headers and never print a value.
 
 The token is `NAUTH_LOGFIRE_TOKEN`, or `logfire_token` in `[otel]`.
+`service_name` in `[otel]` is the service name of the traces, `nauth` by default.
+`environment` is their deployment environment, such as `production`, and is unset by default.
 `incoming_traceparent = "respect"` in `[otel]` continues the trace that a request's `traceparent` header names; by
 default nauth ignores the header and starts a trace.
+`nauth serve` and `nauth check` export traces.
+nauth opens a span for each request it handles, and for each HTTP request it sends to another service: Google, GitHub,
+an `s3://`, `gs://` or `az://` store with the service that gives nauth its credentials, and the server of
+`pages.favicon`.
+A request to the application has no span of its own.
+Its `traceparent` header names the span of the request that nauth received.
+The span of a request to another service records the method, server, path and response status.
+It does not record the query string or the headers, which can contain credentials.
+
+`record_http_bodies = true` in `[otel]` records the request and response bodies of the requests to other services in the
+span attributes `http.request.body.text` and `http.response.body.text`.
+The default is `false`.
+Bodies sent to and from the application are never recorded.
+
+**Recorded bodies contain personal data: the names, email addresses and GitHub organisations of the people who sign
+in, and nauth's own records of them. Enable this only if everyone with access to the traces may read that data.**
+
+- In JSON and form bodies, nauth replaces the value of a field with `***` when its name matches a list of secret names,
+  including `client_secret`, `access_token`, `refresh_token` and `code`.
+  JSON is parsed and serialised again to do this, so whitespace and field order can differ from the original.
+- A body is not recorded when it is neither a JSON object or array nor a form, is compressed, is longer than 256 KiB, or
+  was not read to the end, because nauth cannot mask it.
+- `http.request.body.note` and `http.response.body.note` give the reason when a body is not recorded.
+- With `record_http_bodies`, a span ends when the response body has been read or dropped. Without it, a span ends when
+  the response headers arrive.
+
 nauth also reads these OpenTelemetry variables, from the environment only and not from `--env-file`:
 
 | Variable                      | Effect                                                                       |
 | ----------------------------- | ---------------------------------------------------------------------------- |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | replaces `otel.endpoint`                                                     |
 | `OTEL_EXPORTER_OTLP_HEADERS`  | `name=value` pairs separated by commas; each replaces that name in `headers` |
-| `OTEL_SERVICE_NAME`           | the service name of the traces, in place of `nauth`                          |
+| `OTEL_SERVICE_NAME`           | replaces `otel.service_name`                                                 |
 
 A Logfire token is sent to whichever endpoint is set, including one from `OTEL_EXPORTER_OTLP_ENDPOINT`.
 The headers of `OTEL_EXPORTER_OTLP_HEADERS` are used only when there is an endpoint.
 
+nauth exports spans and events of level `info` and above.
+`RUST_LOG` overrides that, for example `RUST_LOG=debug`, which includes what nauth's HTTP libraries log.
+
+With an upstream command, each start of a process has a span named `starting the upstream <command>`, which ends when
+the process accepts connections, or with an error when it cannot be started or exits first.
+The first starts are inside `nauth launch`, and a restart is a trace of its own.
+The span has the command's arguments, so do not pass a secret to the application in one.
+
+A shutdown is one trace, `nauth shutdown`, with a span for the wait for requests in flight and one for stopping the
+processes of the upstream command.
+
 At start, `nauth serve` and `nauth check` test that the store enforces conditional writes, and refuse to run if it
 does not.
 GCS through its S3-compatible API ignores them, so use a `gs://` URL for GCS.
-A `file://` store is for one instance: a local directory cannot update a record only if it is unchanged, so updates
-there are last write wins (single-use codes and refresh tokens are still used once).
+A `file://` store is for one instance.
+nauth and its commands lock the file `.lock` in the directory while they update or delete a record, so the file
+system must support file locks.
 nauth creates the directory, if it does not exist, with mode `0700`.
+
+nauth keeps the records it uses in memory for `lifetimes.cache`.
+After that, the next request that needs one makes nauth list the store, once for all the records in memory, and read
+again only the records that changed.
+Without requests nauth sends the store nothing, apart from a sweep.
+A listing takes one request for each 1,000 objects.
+With more than 5,000 objects, or when a listing would take as many requests as there are records in use, nauth reads
+each record in use again instead.
+
+Once a day one of the instances sweeps the store: it deletes expired static tokens and links, OAuth grants in
+which every key is used or expired, clients that registered themselves and are no longer used, and signing keys that
+were rotated out.
+An expired credential is refused whether or not it has been swept.
+`nauth sweep` does the same at once.
 
 nauth verifies outbound TLS with the operating system's certificates.
 In a minimal container image, install `ca-certificates`, as
@@ -593,7 +823,7 @@ make help       # every recipe; also what `make` alone prints
 It calls the parsing functions with every input, and sends an input that starts with `>` as raw bytes to a running
 nauth, in front of an upstream that records what it receives and answers as the input says.
 It then checks what the upstream received and what the client got back: no request without a credential off a
-public path, no credential or proxy header forwarded, an identity only for the key that was sent, none of nauth's
+open path, no credential or proxy header forwarded, an identity only for the key that was sent, none of nauth's
 cookies set by the upstream, no link response a shared cache would keep, no 500, and the request's place in
 `limits.concurrency` free afterwards.
 `make fuzz TIME=36000 FUZZ_ARGS=-fork=8` runs it for ten hours in eight processes; what it finds is kept in

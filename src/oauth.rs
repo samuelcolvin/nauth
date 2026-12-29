@@ -2,7 +2,8 @@
 //!
 //! An MCP client registers itself (RFC 7591) and uses the authorization code grant with PKCE: [`authorize`]
 //! shows the consent page, [`decide`] issues the code, and [`token`] exchanges it for an access token and a
-//! refresh token. A refresh token is single use, and presenting a used one revokes every token in its chain.
+//! refresh token. All of them are kept in one record, the [`Grant`]: exchanging one is a conditional write to it, so a
+//! code or a refresh token works once, and presenting a used one deletes the grant with every token in it.
 //! A client created by an admin has a secret and uses the client credentials grant.
 //! The discovery metadata (RFC 8414, RFC 9728) and revocation (RFC 7009) are here too.
 
@@ -21,7 +22,9 @@ use crate::auth::Source;
 use crate::crypto::{Purpose, pkce_challenge};
 use crate::endpoints::Shared;
 use crate::keys::{Key, Kind};
-use crate::model::{Client, ClientKind, Cred, now, secs};
+use crate::model::{Client, ClientKind, Cred, Grant, now, secs};
+use crate::recheck::Inactive;
+use crate::store::{StoreError, Version};
 
 /// How long an authorization code lives.
 const CODE_TTL: Duration = Duration::from_secs(60);
@@ -177,10 +180,15 @@ const OTHER_HANDLERS: [&str; 30] = [
 ];
 
 /// Redirect URIs a client may register: https, loopback http (RFC 8252 section 7.3), or a private-use scheme
-/// (section 7.1). Never one that runs or reads something in the browser.
+/// (section 7.1). Never one that runs or reads something in the browser, and never a host that ends with a dot.
 pub fn redirect_uri_ok(u: &str) -> bool {
     let Ok(url) = url::Url::parse(u) else { return false };
     if url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() || u.len() > 2000 {
+        return false;
+    }
+    // `app.example.com.` is the same host as `app.example.com` to DNS and a different one to `resource_ok`, so the
+    // site itself with a dot added would pass as another site
+    if url.host_str().is_some_and(|host| host.ends_with('.')) {
         return false;
     }
     match url.scheme() {
@@ -513,16 +521,12 @@ pub async fn decide(
     if !matches!(s.auth.ops.client(&req.client_id).await, Ok(Some(_))) {
         return s.pages.error(StatusCode::BAD_REQUEST, "Cannot continue", "The application is no longer registered.");
     }
-    let Ok(family) = crate::keys::random_id() else {
-        return s.pages.error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong", "Please try again.");
-    };
     let cred = Cred {
         user_id: Some(req.user_id.clone()),
         client_id: Some(req.client_id.clone()),
         redirect_uri: Some(req.redirect_uri.clone()),
         code_challenge: Some(req.code_challenge.clone()),
         resource: req.resource.clone(),
-        family: Some(family),
         ..Cred::default()
     };
     let code = match s.auth.ops.issue(Kind::Code, cred, Some(CODE_TTL)).await {
@@ -600,118 +604,168 @@ async fn caller(s: &Shared, headers: &HeaderMap, form: &BTreeMap<String, String>
     Ok(Caller { client, authenticated })
 }
 
-/// A presented key of `kind` and its record, if the record exists and the secret matches.
-/// Expiry is not checked here: the callers check it after marking the key used.
-async fn load(s: &Shared, kind: Kind, presented: &str) -> Option<(Key, Cred)> {
-    let key = Key::parse(presented).filter(|k| k.kind == kind && s.auth.ops.secrets.id_issued(kind.as_str(), &k.id))?;
-    let (cred, _) = s.auth.ops.store.get_fresh::<Cred>(&key.path()).await.ok()??;
-    (cred.kind == kind.as_str() && s.auth.ops.secrets.verify_secret(kind.as_str(), &key.id, &key.secret, &cred.hash))
-        .then_some((key, cred))
+/// What a grant's record says about a code or refresh token that nauth issued for it.
+#[derive(Debug, PartialEq, Eq)]
+enum Standing {
+    /// the one that can be exchanged now
+    Current,
+    Expired,
+    /// it was exchanged before
+    Used,
+    /// its secret is wrong
+    Unknown,
 }
 
-/// Marks a single-use key used. `Err` means it was already used: reuse. `Ok(false)` means the store failed.
-async fn use_once(s: &Shared, key: &Key) -> Result<bool, ()> {
-    let r = s
-        .auth
-        .ops
-        .store
-        .consume::<Cred, _>(&key.path(), |c| {
-            if c.used.is_some() {
-                false
-            } else {
-                c.used = Some(now());
-                true
-            }
-        })
-        .await;
-    match r {
-        Ok(Some(_)) => Ok(true),
-        Ok(None) => Err(()),
-        Err(e) => {
-            tracing::error!(error = %e, "marking a key used failed");
-            Ok(false)
-        }
-    }
-}
-
-/// Revokes every key in a refresh chain. Called when a used code or refresh token is presented again.
+/// The [`Standing`] of a code or a refresh token whose id nauth issued for this grant.
 ///
-/// The chain is listed twice. The first pass deletes the used key's record, and [`issue_pair`] revokes its own
-/// new keys when it finds that record gone. A pair that was not listed in the first pass, and was issued before
-/// the record went, is listed in the second.
-async fn revoke_family(s: &Shared, family: Option<&str>) {
-    if let Some(f) = family {
-        let first = s.auth.ops.revoke_all(f).await;
-        let second = s.auth.ops.revoke_all(f).await;
-        match first.and_then(|n| second.map(|late| (n, late))) {
-            Ok((n, late)) => tracing::warn!(
-                family = f,
-                revoked = n,
-                revoked_late = late,
-                "a used code or refresh token was presented again; revoked its chain"
-            ),
-            Err(e) => tracing::error!(error = %e, "revoking a token chain failed"),
-        }
+/// The record holds only the refresh token that works, so another one that nauth issued was used before. Its secret was
+/// checked with its id, by [`Key::issued`].
+fn standing(s: &Shared, grant: &Grant, key: &Key) -> Standing {
+    let (held, used) = match (key.kind, &grant.code, &grant.refresh) {
+        // mutants-equivalent: `code.id == key.own_id() with true` the secret of another code is then refused below
+        (Kind::Code, Some(code), _) if code.id == key.own_id() => (&code.key, code.used),
+        (Kind::Refresh, _, Some((id, held))) if id == key.own_id() => (held, false),
+        (Kind::Refresh, ..) => return Standing::Used,
+        _ => return Standing::Unknown,
+    };
+    if !s.auth.ops.is_secret_of(key, &held.hash) {
+        Standing::Unknown
+    } else if used {
+        Standing::Used
+    } else if held.expired(now()) {
+        Standing::Expired
+    } else {
+        Standing::Current
     }
 }
 
-/// Issues an access token and a refresh token, and returns the token response.
+/// The OAuth error `invalid_grant`.
+fn invalid_grant(description: &str) -> Response<Body> {
+    oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", description)
+}
+
+/// Why a code cannot be exchanged by this request, if it cannot. The code is then used up all the same.
+fn code_refused(s: &Shared, grant: &Grant, caller: &Caller, form: &BTreeMap<String, String>) -> Option<Response<Body>> {
+    let verifier = form.get("code_verifier").map_or("", String::as_str);
+    let matches = grant.client_id == caller.client.client_id
+        && grant.code.as_ref().is_some_and(|code| {
+            form.get("redirect_uri") == code.redirect_uri.as_ref()
+                && (43..=128).contains(&verifier.len())
+                && code.challenge.as_deref().is_some_and(|c| crate::crypto::eq(&pkce_challenge(verifier), c))
+        });
+    if !matches {
+        Some(invalid_grant("the code does not match this request"))
+    } else if form.get("resource").is_some_and(|r| !resource_ok(&s.config.site.origin, r)) {
+        Some(oauth_error(StatusCode::BAD_REQUEST, "invalid_target", "resource must be this site"))
+    } else {
+        None
+    }
+}
+
+/// Exchanges a code or a refresh token (`kind`) for an access token and a refresh token.
 ///
-/// # Arguments
-/// * `client` - the client the tokens are issued to
-/// * `user_id` - the user the tokens act as
-/// * `family` - the refresh chain both belong to; reuse of a refresh token in it revokes them all
-/// * `resource` - the RFC 8707 resource the code was issued for, copied to both records
-/// * `used` - the code or refresh token exchanged for the pair; if its record is gone once the pair is written,
-///   the chain was revoked meanwhile, and the pair is revoked and the request refused
-async fn issue_pair(
-    s: &Shared,
-    client: &Client,
-    user_id: &str,
-    family: &str,
-    resource: Option<String>,
-    used: &Key,
-) -> Response<Body> {
-    let l = &s.config.lifetimes;
-    let base = Cred {
-        user_id: Some(user_id.to_string()),
-        client_id: Some(client.client_id.clone()),
-        family: Some(family.to_string()),
-        resource,
-        ..Cred::default()
+/// The grant's record may come from the cache. The write succeeds only if the record is unchanged in the store, so of
+/// two exchanges of one token, here or on two instances, one succeeds. The other then reads the record again and finds
+/// the token used, which deletes the grant: someone else may have the token.
+async fn exchange(s: &Shared, caller: &Caller, form: &BTreeMap<String, String>, kind: Kind) -> Response<Body> {
+    let (field, name) = if kind == Kind::Code { ("code", "code") } else { ("refresh_token", "refresh token") };
+    let (ops, lifetimes) = (&s.auth.ops, &s.config.lifetimes);
+    let unknown = || invalid_grant(&format!("unknown {name}"));
+    let failed = |e: &dyn std::fmt::Display| {
+        tracing::error!(error = %e, "exchanging a {name} failed");
+        oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error")
     };
-    let (Ok(access), Ok(refresh)) = (
-        s.auth.ops.issue(Kind::Access, base.clone(), Some(l.access_token)).await,
-        s.auth.ops.issue(Kind::Refresh, base, Some(l.refresh_token)).await,
-    ) else {
-        return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
-    };
-    // see `revoke_family`; a store error counts as revoked
-    if !matches!(s.auth.ops.store.get_fresh::<Cred>(&used.path()).await, Ok(Some(_))) {
-        for k in [&access, &refresh] {
-            if let Err(e) = s.auth.ops.revoke(k.kind, &k.id).await {
-                tracing::error!(error = %e, "revoking a token of a revoked chain failed");
+    let presented = Key::parse(form.get(field).map_or("", String::as_str));
+    let Some(key) = presented.filter(|k| k.kind == kind && k.issued(&ops.secrets)) else { return unknown() };
+    let path = key.path();
+    let mut fresh = false;
+    for _ in 0..4 {
+        let read = if fresh { ops.store.get_fresh(&path).await } else { ops.store.get_versioned(&path).await };
+        let (grant, version): (Grant, Version) = match read {
+            Ok(Some(read)) => read,
+            Ok(None) => return unknown(),
+            Err(e) => return failed(&e),
+        };
+        if kind == Kind::Refresh && grant.client_id != caller.client.client_id {
+            return invalid_grant("the refresh token was not issued to this client");
+        }
+        match standing(s, &grant, &key) {
+            Standing::Current => {}
+            Standing::Unknown => return unknown(),
+            Standing::Expired => return invalid_grant(&format!("the {name} has expired")),
+            // another instance may have issued it since this one read the grant
+            Standing::Used if !fresh => {
+                fresh = true;
+                continue;
+            }
+            Standing::Used => {
+                if let Err(e) = ops.delete_grant(&grant).await {
+                    return failed(&e);
+                }
+                tracing::warn!(client = %grant.client_id, "a used {name} was presented again; deleted its grant");
+                return invalid_grant(&format!("the {name} was already used"));
             }
         }
-        return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "the grant was revoked");
+        // Asked before the token is used: when nothing can be said about the user now, the client keeps it. The user is
+        // read from the store, so that one who was deactivated or signed out elsewhere gets no new tokens.
+        let user = match grant.user_id.as_deref() {
+            Some(id) => s.auth.holder(id, Some(grant.revocations), true).await,
+            None => Err(Inactive::Ended),
+        };
+        if matches!(user, Err(Inactive::Unknown)) {
+            return oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "try again later");
+        }
+        let refused = if kind == Kind::Code { code_refused(s, &grant, caller, form) } else { None };
+        let refused = refused.or_else(|| user.is_err().then(|| invalid_grant("the user can no longer sign in")));
+        let new = |kind| Key::generate_for(kind, &grant.id, &ops.secrets);
+        let (access, refresh) = match (new(Kind::Access), new(Kind::Refresh)) {
+            (Ok(access), Ok(refresh)) => (access, refresh),
+            (Err(e), _) | (_, Err(e)) => return failed(&e),
+        };
+        let mut next = grant.clone();
+        if let Some(code) = &mut next.code {
+            code.used = true;
+        }
+        if refused.is_none() {
+            next.add_access(access.own_id(), ops.held(&access, Some(lifetimes.access_token)));
+            next.refresh = Some((refresh.own_id().to_string(), ops.held(&refresh, Some(lifetimes.refresh_token))));
+        }
+        match ops.store.update(&path, &next, version).await {
+            Ok(()) => {}
+            Err(StoreError::Precondition) => {
+                fresh = true;
+                continue;
+            }
+            Err(e) => return failed(&e),
+        }
+        if let Some(refused) = refused {
+            return refused;
+        }
+        note_token(s, &caller.client, now().saturating_add(secs(lifetimes.refresh_token))).await;
+        return json_response(
+            StatusCode::OK,
+            &json!({
+                "access_token": access.reveal().as_str(),
+                "token_type": "Bearer",
+                "expires_in": secs(lifetimes.access_token),
+                "refresh_token": refresh.reveal().as_str(),
+            }),
+        );
     }
-    note_token(s, client, now().saturating_add(secs(l.refresh_token))).await;
-    json_response(
-        StatusCode::OK,
-        &json!({
-            "access_token": access.reveal().as_str(),
-            "token_type": "Bearer",
-            "expires_in": secs(l.access_token),
-            "refresh_token": refresh.reveal().as_str(),
-        }),
-    )
+    oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "try again later")
 }
 
-/// Records when the client's newest token expires, which decides when an unused registration is removed.
+/// How far, in seconds, the expiry in a client's record may be behind. A registration is kept for 30 days after it.
+const NOTE_EVERY: i64 = 24 * 3600;
+
+/// Records when the client's newest token expires, which decides when an unused registration is removed. A record that
+/// is less than a day behind is left as it is.
 async fn note_token(s: &Shared, client: &Client, expires: i64) {
+    let behind = |c: &Client| c.last_token_expires.is_none_or(|e| e.saturating_add(NOTE_EVERY) <= expires);
     let path = Client::path(&client.client_id);
-    if let Ok(Some((mut c, v))) = s.auth.ops.store.get_fresh::<Client>(&path).await
-        && c.last_token_expires.is_none_or(|e| e < expires)
+    if behind(client)
+        && let Ok(Some((mut c, v))) = s.auth.ops.store.get_fresh::<Client>(&path).await
+        && behind(&c)
     {
         c.last_token_expires = Some(expires);
         let _ = s.auth.ops.store.update(&path, &c, v).await;
@@ -731,7 +785,7 @@ fn parse_form(body: &[u8]) -> Result<BTreeMap<String, String>, Response<Body>> {
 }
 
 /// `POST {paths.login}/oauth/token`: the `authorization_code`, `refresh_token` and `client_credentials` grants.
-/// A code or a refresh token is used once, and presenting a used one revokes its whole chain.
+/// A code or a refresh token is used once, and presenting a used one deletes its grant.
 pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
     let form = match parse_form(&body) {
         Ok(f) => f,
@@ -741,76 +795,12 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
         Ok(c) => c,
         Err(r) => return r,
     };
-    let grant = |m: &str| oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", m);
     match form.get("grant_type").map(String::as_str) {
-        Some("authorization_code") => {
-            if caller.client.kind != ClientKind::Dynamic {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "unauthorized_client",
-                    "this client uses client_credentials",
-                );
-            }
-            let Some((key, code)) = load(&s, Kind::Code, form.get("code").map_or("", String::as_str)).await else {
-                return grant("unknown code");
-            };
-            match use_once(&s, &key).await {
-                Ok(true) => {}
-                Ok(false) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error"),
-                Err(()) => {
-                    revoke_family(&s, code.family.as_deref()).await;
-                    return grant("the code was already used");
-                }
-            }
-            let verifier = form.get("code_verifier").map_or("", String::as_str);
-            if code.expired(now())
-                || code.client_id.as_deref() != Some(caller.client.client_id.as_str())
-                || form.get("redirect_uri") != code.redirect_uri.as_ref()
-                || !(43..=128).contains(&verifier.len())
-                || !code.code_challenge.as_deref().is_some_and(|c| crate::crypto::eq(&pkce_challenge(verifier), c))
-            {
-                return grant("the code does not match this request");
-            }
-            if form.get("resource").is_some_and(|r| !resource_ok(&s.config.site.origin, r)) {
-                return oauth_error(StatusCode::BAD_REQUEST, "invalid_target", "resource must be this site");
-            }
-            let (Some(user_id), Some(family)) = (code.user_id.as_deref(), code.family.as_deref()) else {
-                return grant("bad code");
-            };
-            if !matches!(s.auth.ops.user(user_id).await, Ok(Some(u)) if u.active) {
-                return grant("the user can no longer sign in");
-            }
-            issue_pair(&s, &caller.client, user_id, family, code.resource.clone(), &key).await
+        Some("authorization_code") if caller.client.kind != ClientKind::Dynamic => {
+            oauth_error(StatusCode::BAD_REQUEST, "unauthorized_client", "this client uses client_credentials")
         }
-        Some("refresh_token") => {
-            let Some((key, old)) = load(&s, Kind::Refresh, form.get("refresh_token").map_or("", String::as_str)).await
-            else {
-                return grant("unknown refresh token");
-            };
-            if old.client_id.as_deref() != Some(caller.client.client_id.as_str()) {
-                return grant("the refresh token was not issued to this client");
-            }
-            match use_once(&s, &key).await {
-                Ok(true) => {}
-                Ok(false) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error"),
-                Err(()) => {
-                    // reuse of an old refresh token: someone else has the chain, so all of it ends
-                    revoke_family(&s, old.family.as_deref()).await;
-                    return grant("the refresh token was already used");
-                }
-            }
-            if old.expired(now()) {
-                return grant("the refresh token has expired");
-            }
-            let (Some(user_id), Some(family)) = (old.user_id.as_deref(), old.family.as_deref()) else {
-                return grant("bad refresh token");
-            };
-            if !matches!(s.auth.ops.user(user_id).await, Ok(Some(u)) if u.active) {
-                return grant("the user can no longer sign in");
-            }
-            // the used one goes; its record stays only to detect reuse until it would have expired
-            issue_pair(&s, &caller.client, user_id, family, old.resource.clone(), &key).await
-        }
+        Some("authorization_code") => exchange(&s, &caller, &form, Kind::Code).await,
+        Some("refresh_token") => exchange(&s, &caller, &form, Kind::Refresh).await,
         Some("client_credentials") => {
             if !caller.authenticated || caller.client.kind == ClientKind::Dynamic {
                 return oauth_error(
@@ -843,7 +833,6 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
             let Ok(access) = s.auth.ops.issue(Kind::Access, cred, Some(ttl)).await else {
                 return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
             };
-            note_token(&s, &caller.client, now().saturating_add(secs(ttl))).await;
             let mut out =
                 json!({"access_token": access.reveal().as_str(), "token_type": "Bearer", "expires_in": secs(ttl)});
             if !scopes.is_empty() {
@@ -859,7 +848,7 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
 // ---- revocation (RFC 7009) ----
 
 /// `POST {paths.login}/oauth/revoke` (RFC 7009): revokes an access or refresh token of the calling client. Revoking a
-/// refresh token revokes its chain. Answers 200 whether or not the token existed.
+/// refresh token deletes its grant. Answers 200 whether or not the token existed.
 pub async fn revoke(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
     let form = match parse_form(&body) {
         Ok(f) => f,
@@ -870,20 +859,43 @@ pub async fn revoke(State(s): State<Shared>, headers: HeaderMap, body: Bytes) ->
         Err(r) => return r,
     };
     let presented = form.get("token").map_or("", String::as_str);
-    if let Some(key) = Key::parse(presented).filter(|k| matches!(k.kind, Kind::Access | Kind::Refresh))
-        && let Some((_, cred)) = load(&s, key.kind, presented).await
-        // a client can only revoke its own tokens; anything else is answered the same way, and ignored
-        && cred.client_id.as_deref() == Some(caller.client.client_id.as_str())
+    let key = Key::parse(presented)
+        .filter(|k| matches!(k.kind, Kind::Access | Kind::Refresh) && k.issued(&s.auth.ops.secrets));
+    if let Some(key) = key
+        && let Err(e) = end_token(&s, &caller.client, &key).await
     {
-        if key.kind == Kind::Refresh {
-            revoke_family(&s, cred.family.as_deref()).await;
-        }
-        if let Err(e) = s.auth.ops.revoke(key.kind, &key.id).await {
-            tracing::error!(error = %e, "revoking a token failed");
-            return oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "try again");
-        }
+        tracing::error!(error = %e, "revoking a token failed");
+        return oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "try again");
     }
     json_response(StatusCode::OK, &json!({}))
+}
+
+/// Ends a token of `client` whose id nauth issued: a refresh token with its whole grant, an access token by itself. A
+/// client can end only its own tokens; any other is ignored.
+async fn end_token(s: &Shared, client: &Client, key: &Key) -> Result<(), crate::ops::OpError> {
+    let ops = &s.auth.ops;
+    for _ in 0..3 {
+        let Some((mut grant, version)) = ops.store.get_fresh::<Grant>(&key.path()).await? else { return Ok(()) };
+        if grant.client_id != client.client_id {
+            return Ok(());
+        }
+        if key.kind == Kind::Refresh {
+            return if standing(s, &grant, key) == Standing::Unknown { Ok(()) } else { ops.delete_grant(&grant).await };
+        }
+        if !grant.access.get(key.own_id()).is_some_and(|held| ops.is_secret_of(key, &held.hash)) {
+            return Ok(());
+        }
+        grant.access.remove(key.own_id());
+        if grant.refresh.is_none() {
+            // the client credentials grant, whose record holds this one token
+            return ops.delete_grant(&grant).await;
+        }
+        match ops.store.update(&key.path(), &grant, version).await {
+            Err(StoreError::Precondition) => {}
+            other => return Ok(other?),
+        }
+    }
+    Err(StoreError::Precondition.into())
 }
 
 #[cfg(test)]
@@ -964,6 +976,10 @@ mod tests {
             "https://user:pw@example.com/cb",
             "https://user@example.com/cb",
             "https://:pw@example.com/cb",
+            "https://example.com./cb",
+            "https://example.com.:8443/cb",
+            "http://localhost.:5000/cb",
+            "cursor://anysphere.cursor-retrieval./oauth/callback",
             "my+app:/cb",
             "not a url",
             "Foo_Bar:/x",

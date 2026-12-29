@@ -1,6 +1,7 @@
 //! The `nauth` command line.
 //!
-//! `serve` runs the proxy and `check` validates the configuration, the certificate store and the object store.
+//! `serve` runs the proxy and `check` validates the configuration, the certificate store, the object store,
+//! the sign-in providers' credentials and the upstream.
 //! The other subcommands (`users`, `tokens`, `admins`, `clients`, `sessions`, `links`, `keys`, `sweep`, `reset-secret`) act on
 //! the object store directly through [`crate::ops::Ops`], without a running server.
 //! Records are printed as JSON and confirmations as a line of text. An error goes to stderr and the exit code
@@ -18,7 +19,8 @@ use crate::config::{Config, Env, Overrides, Setting, Upstream};
 use crate::crypto::Secrets;
 use crate::identity::Signer;
 use crate::model::ClientKind;
-use crate::ops::{NewUser, Ops};
+use crate::ops::{NewCred, NewLink, NewUser, Ops};
+use crate::outbound::Http;
 use crate::pages::Favicon;
 use crate::proxy::Proxy;
 use crate::server::App;
@@ -68,7 +70,7 @@ pub struct ServeArgs {
 pub enum Command {
     /// Run the proxy
     Serve(ServeArgs),
-    /// Check the configuration, the system certificate store, the object store and the upstream, then exit
+    /// Check the configuration, certificate store, object store, sign-in credentials and upstream, then exit
     Check(ServeArgs),
     /// Print a new random value for NAUTH_SECRET
     Secret,
@@ -136,9 +138,9 @@ pub enum LinksCmd {
     Create {
         user: String,
         path: String,
-        /// how long it works, like 1h; at most lifetimes.link_max
+        /// how long it works, like 30m; 1h if omitted, and at most lifetimes.link_max
         #[arg(long)]
-        expires: String,
+        expires: Option<String>,
         /// also under the path, not only the path itself
         #[arg(long)]
         prefix: bool,
@@ -366,7 +368,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Sessions(c) => sessions(&ops(&config)?, c).await,
         Command::Links(c) => links(&config, c).await,
         Command::Sweep => {
-            json(&crate::sweep::sweep(&ops(&config)?, crate::model::now()).await.map_err(other)?);
+            json(&crate::sweep::sweep(&ops(&config)?, crate::model::now(), 0).await.map_err(other)?);
             Ok(())
         }
         Command::ResetSecret { confirm } => {
@@ -382,8 +384,15 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
 /// The store and secrets, for the commands that act on the store directly. No cache: each command runs once.
 pub fn ops(config: &Config) -> Result<Ops, CliError> {
     let secrets = Arc::new(Secrets::new(config.secret()?).map_err(other)?);
-    let store = Store::open(&config.store_url, &config.store_options, std::time::Duration::ZERO).map_err(other)?;
+    let ttl = std::time::Duration::ZERO;
+    let store = Store::open_recording(&config.store_url, &config.store_options, ttl, config.record_http_bodies)
+        .map_err(other)?;
     Ok(Ops::new(store, secrets))
+}
+
+/// The client for Google, GitHub and `pages.favicon`.
+fn http_client(config: &Config) -> Result<Http, CliError> {
+    Ok(Http::new(crate::tls::http_client().map_err(other)?, config.record_http_bodies))
 }
 
 /// The address a child reaches nauth on: the listening address, or loopback of the same family when nauth listens on
@@ -443,10 +452,53 @@ pub fn setup_text(source: &str, setup: &[Setting], colour: bool, show_all: bool)
     out
 }
 
-/// Whether to colour what goes to stderr: when it is a terminal and `NO_COLOR` is not set.
+/// Whether to colour what goes to stderr.
 fn colour() -> bool {
-    use std::io::IsTerminal as _;
-    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    colour_on(&std::io::stderr())
+}
+
+/// Whether to colour what goes to `stream`: when it is a terminal and `NO_COLOR` is not set.
+fn colour_on(stream: &impl std::io::IsTerminal) -> bool {
+    stream.is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// How one part of `nauth check` went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    Passed,
+    Warned,
+    Failed,
+}
+
+/// The width of the names in the list that `nauth check` prints: that of `configuration`, the longest.
+const CHECK_NAME: usize = 13;
+
+/// One part of `nauth check` as text: a mark and the part's name, then what was found, with the lines after the
+/// first indented to the same column. With `colour` the mark is green, yellow or red, a warning's or a failure's
+/// text has the same colour, and the lines after the first of a part that passed are dimmed.
+pub fn check_text(mark: Mark, name: &str, found: &str, colour: bool) -> String {
+    use std::fmt::Write as _;
+    let paint = |code: &str, text: &str| if colour { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() };
+    let (symbol, code) = match mark {
+        Mark::Passed => ("✓", "32"),
+        Mark::Warned => ("!", "33"),
+        Mark::Failed => ("✗", "31"),
+    };
+    // padded before painting: the colour codes would count towards the width
+    let mut out = format!("  {} {}", paint(code, symbol), paint("36", &format!("{name:CHECK_NAME$}")));
+    for (i, line) in found.lines().enumerate() {
+        let line = match (mark, i) {
+            (Mark::Passed, 0) => line.to_string(),
+            (Mark::Passed, _) => paint("2", line),
+            _ => paint(code, line),
+        };
+        if i == 0 {
+            let _ = write!(out, "  {line}");
+        } else {
+            let _ = write!(out, "\n    {:CHECK_NAME$}  {line}", "");
+        }
+    }
+    out
 }
 
 /// Prints the setup to stderr: the settings that are set, or every setting when `show_all` is true.
@@ -513,7 +565,7 @@ fn secret_warning(secret: &str, colour: bool) -> zeroize::Zeroizing<String> {
     })
 }
 
-/// A warning from `nauth check`: a line on stderr, yellow when it is coloured, and a `tracing` warning.
+/// A warning about the configuration: a line on stderr, yellow when it is coloured, and a `tracing` warning.
 fn warning(message: &str) {
     tracing::warn!("{message}");
     let line = format!("warning: {message}");
@@ -521,13 +573,14 @@ fn warning(message: &str) {
 }
 
 /// What `serve` and `check` say when the configuration file supplied secrets, or `None` when it supplied none.
-/// It names the settings and never their values.
+/// It names the settings and the variables to set in their place, and never a value.
 fn file_secrets_warning(names: &[String]) -> Option<String> {
     (!names.is_empty()).then(|| {
         format!(
             "the configuration file holds secrets ({}); a file is committed, copied and read more easily than a \
-             variable, so set the NAUTH_* variables instead",
-            names.join(", ")
+             variable, so set {} instead",
+            names.join(", "),
+            names.iter().map(|name| crate::config::file_secret_variable(name)).collect::<Vec<_>>().join(", ")
         )
     })
 }
@@ -544,36 +597,52 @@ pub fn store_needs_credentials(url: &str) -> bool {
     !(url.starts_with("file:") || url.starts_with("memory:"))
 }
 
-/// The store part of `nauth check`: writes to the store to test that it enforces conditional writes, which also
-/// tests the credentials. A store that needs credentials and has no `NAUTH_STORE_*` variable is not tried: that
-/// is a warning, not an error.
-async fn check_store(config: &Config) -> Result<(), CliError> {
+/// What a part of `nauth check` that did not fail found: whether that is a warning, and the text for [`check_text`].
+type Found = Result<(Mark, String), CliError>;
+
+/// How long `nauth check` waits for the store. Without credentials `object_store` tries a cloud's metadata server for
+/// three minutes.
+const CHECK_STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The store part of `nauth check`: writes to the store as `serve` does at start, to test that it enforces
+/// conditional writes, which also tests the credentials. They need not be `NAUTH_STORE_*` variables: a cloud store
+/// can use those of the machine, such as an attached service account.
+async fn check_store(config: &Config) -> Found {
     let url = &config.store_url;
     let cloud = store_needs_credentials(url);
-    if cloud && config.store_options.is_empty() {
-        // the secret is still checked, as it is when the store is tried
-        config.secret()?;
-        warning(&format!("no object store credentials: {url} was not checked; set NAUTH_STORE_* variables"));
+    ops(config)?
+        .store
+        .probe_within(CHECK_STORE_TIMEOUT)
+        .await
+        .map_err(|e| other(store_failure(url, &config.store_options, &e.to_string())))?;
+    let with = if cloud { "credentials accepted, " } else { "" };
+    Ok((Mark::Passed, format!("{url}\n{with}conditional writes enforced")))
+}
+
+/// What `nauth check` says of a store that failed with `error`. For a cloud store it says where the credentials came
+/// from. `options` can be only settings such as the region, so it lists their names, and never a value.
+fn store_failure(url: &str, options: &[(String, String)], error: &str) -> String {
+    let login = if url.starts_with("gs:") { "; to use yours, run gcloud auth application-default login" } else { "" };
+    if !store_needs_credentials(url) {
+        format!("{url}\n{error}")
+    } else if options.is_empty() {
+        format!(
+            "{url}\nno NAUTH_STORE_* variable is set, so nauth used the credentials of this machine{login}\n{error}"
+        )
     } else {
-        let o = ops(config)?;
-        o.store.probe().await.map_err(|e| {
-            if cloud {
-                other(format!("store: {url} cannot be used with the NAUTH_STORE_* credentials given: {e}"))
-            } else {
-                other(e)
-            }
-        })?;
-        let with = if cloud { "credentials accepted, " } else { "" };
-        out(&format!("store: ok ({url}), {with}conditional writes enforced"));
+        let names = options.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+        format!(
+            "{url}\nstore settings given: {names}; without credentials among them, nauth uses those of this \
+             machine{login}\n{error}"
+        )
     }
-    Ok(())
 }
 
 /// The upstream part of `nauth check`. A URL must answer an HTTP request, with any status. A command's program
 /// must exist and be executable; it is not run. No upstream is a warning, not an error.
-async fn check_upstream(config: &Config) -> Result<(), CliError> {
+async fn check_upstream(config: &Config) -> Found {
     match &config.upstream {
-        None => warning("no upstream provided; set [upstream] or give one after --"),
+        None => Ok((Mark::Warned, "no upstream provided; set [upstream] or give one after --".into())),
         Some(Upstream::Url(url)) => {
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
@@ -584,18 +653,17 @@ async fn check_upstream(config: &Config) -> Result<(), CliError> {
                 .get(url.clone())
                 .send()
                 .await
-                .map_err(|e| other(format!("upstream: {url} did not answer: {}", root_cause(&e))))?;
-            out(&format!("upstream: ok ({url} answered {})", r.status()));
+                .map_err(|e| other(format!("{url} did not answer: {}", root_cause(&e))))?;
+            Ok((Mark::Passed, format!("{url}\nanswered {}", r.status())))
         }
         Some(Upstream::Command { argv, .. }) => {
             let name = argv.first().map_or("", String::as_str);
             let Some(program) = find_program(name, std::env::var_os("PATH").as_deref()) else {
-                return Err(other(format!("upstream: {name:?} is not an executable file, here or on PATH")));
+                return Err(other(format!("{name:?} is not an executable file, here or on PATH")));
             };
-            out(&format!("upstream: ok ({} is executable)", program.display()));
+            Ok((Mark::Passed, format!("{}\nexecutable, not run", program.display())))
         }
     }
-    Ok(())
 }
 
 /// The innermost source of an error, which for a failed request says why: "connection refused".
@@ -612,28 +680,76 @@ fn json(v: &impl serde::Serialize) {
     out(&serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
-/// The favicon part of `nauth check`: fetches a `pages.favicon` URL as `serve` does. A path is not fetched, since
-/// the upstream serves it, and without the setting it prints nothing.
-async fn check_favicon(config: &Config) -> Result<(), CliError> {
-    let Some(url) = config.pages.favicon.as_ref().filter(|f| !f.starts_with('/')) else {
-        return Ok(());
-    };
-    let http = crate::tls::http_client().map_err(other)?;
-    let f = Favicon::fetch(&http, url).await.map_err(|e| other(format!("favicon: {e}")))?;
-    out(&format!("favicon: ok ({url}, served as {}, {} bytes)", f.name, f.size()));
-    Ok(())
+/// The part of `nauth check` for one configured sign-in provider: sends it the client id and secret
+/// ([`crate::login::check_client`]), and gives the callback URL, which is not tested. An error says whether the
+/// provider refused them or gave no answer to go by.
+async fn check_login(
+    config: &Config,
+    login: &crate::login::Login,
+    provider: &crate::config::Provider,
+    method: crate::login::Method,
+) -> Found {
+    use crate::login::Failure;
+    let callback = crate::login::callback_url(config, method);
+    crate::login::check_client(login, provider, method, &callback).await.map_err(|e| {
+        other(match e {
+            Failure::Refused(why) => format!("the client id or secret was refused: {why}"),
+            Failure::Unknown(why) => format!("the client id and secret could not be checked: {why}"),
+        })
+    })?;
+    Ok((Mark::Passed, format!("client id and secret accepted\ncallback URL to register: {callback}")))
 }
 
-/// `nauth check`: reports the site's origin, checks that the system certificate store is not empty, then checks
-/// the object store with [`check_store`], the favicon with [`check_favicon`] and the upstream with
-/// [`check_upstream`].
+/// The favicon part of `nauth check`: fetches a `pages.favicon` URL as `serve` does.
+async fn check_favicon(http: &Http, url: &str) -> Found {
+    let f = Favicon::fetch(http, url).await.map_err(other)?;
+    Ok((Mark::Passed, format!("{url}\nserved as {}, {} bytes", f.name, f.size())))
+}
+
+/// `nauth check`: tries each part of the configuration and prints how it went ([`check_text`]): the site's origin,
+/// the system certificate store, the object store, each configured sign-in provider, the favicon when it is a URL,
+/// and the upstream. A part that fails does not stop the ones after it, and the error names every part that failed.
+/// An empty certificate store does stop them, because building an HTTPS client then panics.
 async fn check(config: &Config) -> Result<(), CliError> {
-    let certs = crate::tls::check_system_store().map_err(CliError::Other)?;
-    out(&format!("configuration: ok ({})", config.site.origin));
-    out(&format!("certificates: {certs}"));
-    check_store(config).await?;
-    check_favicon(config).await?;
-    check_upstream(config).await
+    use crate::login::{Login, Method};
+    // without the secret there is nothing to try
+    config.secret()?;
+    let colour = colour_on(&std::io::stdout());
+    let mut failed = Vec::new();
+    let mut report = |name: &str, found: Found| {
+        let (mark, text) = found.unwrap_or_else(|e| (Mark::Failed, e.to_string()));
+        match mark {
+            Mark::Passed => {}
+            Mark::Warned => tracing::warn!("{name}: {text}"),
+            Mark::Failed => {
+                tracing::error!("{name}: {text}");
+                failed.push(name.to_string());
+            }
+        }
+        out(&check_text(mark, name, &text, colour));
+    };
+    out(if colour { "\n\x1b[1mchecks\x1b[0m" } else { "\nchecks" });
+    report("configuration", Ok((Mark::Passed, config.site.origin.clone())));
+    let certificates = crate::tls::check_system_store();
+    let no_certificates = certificates.is_err();
+    report("certificates", certificates.map(|found| (Mark::Passed, found)).map_err(CliError::Other));
+    if no_certificates {
+        return Err(other("failed: certificates; the other parts were not tried"));
+    }
+    report("store", check_store(config).await);
+    let http = http_client(config)?;
+    let login = Login::new(http.clone());
+    for method in [Method::Google, Method::Github] {
+        if let Some(provider) = crate::login::provider(config, method) {
+            report(&format!("login.{}", method.slug()), check_login(config, &login, provider, method).await);
+        }
+    }
+    // a path is not fetched, since the upstream serves it
+    if let Some(url) = config.pages.favicon.as_ref().filter(|f| !f.starts_with('/')) {
+        report("favicon", check_favicon(&http, url).await);
+    }
+    report("upstream", check_upstream(config).await);
+    if failed.is_empty() { Ok(()) } else { Err(other(format!("failed: {}", failed.join(", ")))) }
 }
 
 /// `nauth users`: add, list, show, deactivate, activate or remove a user.
@@ -644,8 +760,11 @@ async fn users(o: &Ops, c: UsersCmd) -> Result<(), CliError> {
                 o.create_user(NewUser { email, name, active: !inactive, ..NewUser::default() }).await.map_err(other)?;
             json(&u);
         }
-        UsersCmd::List => json(&o.list_users().await.map_err(other)?),
-        UsersCmd::Show { user } => json(&o.find_user(&user).await.map_err(other)?),
+        UsersCmd::List => {
+            let users: Vec<_> = o.list_users().await.map_err(other)?.into_iter().map(without_tokens).collect();
+            json(&users);
+        }
+        UsersCmd::Show { user } => json(&without_tokens(o.find_user(&user).await.map_err(other)?)),
         UsersCmd::Deactivate { user } => set_active(o, &user, false).await?,
         UsersCmd::Activate { user } => set_active(o, &user, true).await?,
         UsersCmd::Remove { user } => {
@@ -667,19 +786,34 @@ async fn set_active(o: &Ops, user: &str, active: bool) -> Result<(), CliError> {
         })
         .await
         .map_err(other)?;
-    json(&u);
+    json(&without_tokens(u));
     Ok(())
+}
+
+/// A user as the CLI prints one: each provider link without its encrypted tokens, which are of no use to a reader.
+fn without_tokens(mut user: crate::model::User) -> crate::model::User {
+    user.sessions.clear();
+    for link in user.providers.values_mut() {
+        link.sealed.clear();
+    }
+    user
+}
+
+/// Parses `--expires`, a duration written as in `nauth.toml`.
+fn ttl(expires: Option<&str>) -> Result<Option<std::time::Duration>, CliError> {
+    expires.map(|e| crate::config::Span::parse(e).map(|s| s.0)).transpose().map_err(CliError::Other)
 }
 
 /// `nauth tokens`: create, list or revoke a bearer token. `revoke` takes the token's id or the whole token.
 async fn tokens(o: &Ops, c: TokensCmd) -> Result<(), CliError> {
     match c {
         TokensCmd::Create { user, name, expires } => {
-            let ttl =
-                expires.map(|e| crate::config::Span::parse(&e).map(|s| s.0)).transpose().map_err(CliError::Other)?;
-            json(&o.create_token(&user, &name, ttl).await.map_err(other)?);
+            let new = NewCred::Token { name: &name, ttl: ttl(expires.as_deref())? };
+            json(&o.create_cred(&user, new).await.map_err(other)?);
         }
-        TokensCmd::List { user } => json(&o.list_tokens(user.as_deref()).await.map_err(other)?),
+        TokensCmd::List { user } => {
+            json(&o.list_creds(crate::keys::Kind::Token, user.as_deref()).await.map_err(other)?);
+        }
         TokensCmd::Revoke { id } => {
             let id = crate::keys::Key::parse(&id).map_or(id, |k| k.id);
             if !o.revoke(crate::keys::Kind::Token, &id).await.map_err(other)? {
@@ -756,7 +890,7 @@ async fn clients(o: &Ops, c: ClientsCmd) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `nauth sessions`: list or revoke a user's sessions, access tokens and refresh tokens.
+/// `nauth sessions`: list or end a user's sessions and OAuth grants.
 async fn sessions(o: &Ops, c: SessionsCmd) -> Result<(), CliError> {
     match c {
         SessionsCmd::List { user } => json(&o.sessions(&user).await.map_err(other)?),
@@ -774,15 +908,14 @@ async fn links(config: &Config, c: LinksCmd) -> Result<(), CliError> {
     let o = ops(config)?;
     match c {
         LinksCmd::Create { user, path, expires, prefix, methods, data } => {
-            let ttl = crate::config::Span::parse(&expires).map_err(CliError::Other)?.0;
+            let ttl = ttl(expires.as_deref())?;
             let data = data.map(|d| serde_json::from_str(&d)).transpose().map_err(|e| other(format!("--data: {e}")))?;
-            let c = o
-                .create_link(&user, &path, prefix, methods, ttl, config.lifetimes.link_max, &config.paths, data)
-                .await
-                .map_err(other)?;
+            let max = config.lifetimes.link_max;
+            let new = NewLink { path: &path, prefix, methods, data, ttl, max, paths: &config.paths };
+            let c = o.create_cred(&user, NewCred::Link(new)).await.map_err(other)?;
             json(&serde_json::json!({"url": format!("{}?auth={}", config.site.url(&path), c.key), "link": c.record}));
         }
-        LinksCmd::List { user } => json(&o.list_links(user.as_deref()).await.map_err(other)?),
+        LinksCmd::List { user } => json(&o.list_creds(crate::keys::Kind::Link, user.as_deref()).await.map_err(other)?),
         LinksCmd::Revoke { id } => {
             let id = crate::keys::Key::parse(&id).map_or(id, |k| k.id);
             if !o.revoke(crate::keys::Kind::Link, &id).await.map_err(other)? {
@@ -799,11 +932,11 @@ async fn keys(config: &Config, c: KeysCmd) -> Result<(), CliError> {
     let o = ops(config)?;
     match c {
         KeysCmd::List => {
-            let list: Vec<_> = o
-                .store
-                .list_records::<crate::model::SigningKey>("keys")
-                .await
-                .map_err(other)?
+            let record =
+                o.store.get::<crate::model::SigningKeys>(crate::model::SigningKeys::PATH).await.map_err(other)?;
+            let list: Vec<_> = record
+                .unwrap_or_default()
+                .keys
                 .into_iter()
                 .map(|k| serde_json::json!({"kid": k.kid, "created": k.created, "retire_after": k.retire_after}))
                 .collect();
@@ -834,7 +967,6 @@ pub async fn serve(config: Config) -> Result<(), CliError> {
     let s = stop.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
-        tracing::info!("shutting down");
         s.cancel();
     });
     let result = run_server(config, listener, stop).await;
@@ -843,7 +975,9 @@ pub async fn serve(config: Config) -> Result<(), CliError> {
 }
 
 /// Runs nauth on `listener` until `stop`: what `nauth serve` does once telemetry is set up. Tests call it too.
-/// Everything up to accepting requests is inside a `nauth launch` span, which carries the setup.
+/// Everything up to accepting requests is inside a `nauth launch` span, which carries the setup. With an upstream
+/// command it is exported once each process accepts connections, or has failed to start.
+/// Everything from `stop` on is inside a `nauth shutdown` span.
 pub async fn run_server(
     config: Config,
     listener: tokio::net::TcpListener,
@@ -860,18 +994,28 @@ pub async fn run_server(
         setup = %serde_json::Value::Object(setup),
     );
     let (app, stop_children, children) = launch(config, local, &stop).instrument(span).await?;
-    crate::server::serve(app, listener, stop).await;
-    // requests have finished; now the children
-    stop_children.cancel();
-    if let Some(done) = children {
-        let _ = done.await;
-    }
+    let connections = crate::server::accept(app, listener, stop).await;
+    let shutdown = async {
+        crate::server::drain(connections).instrument(tracing::info_span!("waiting for requests in flight")).await;
+        // requests have finished; now the children
+        stop_children.cancel();
+        if let Some(done) = children {
+            let stopped = async {
+                let killed = done.await.unwrap_or(0);
+                if killed > 0 {
+                    tracing::warn!(killed, "the upstream outlasted its grace period and was killed");
+                }
+            };
+            stopped.instrument(tracing::info_span!("stopping the upstream")).await;
+        }
+    };
+    shutdown.instrument(tracing::info_span!("nauth shutdown")).await;
     Ok(())
 }
 
 /// What [`launch`] hands back: the app, the token that stops the upstream's processes, and the task that ends
 /// when they have all stopped.
-type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<()>>);
+type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<usize>>);
 
 /// Opens the store, loads the signing keys, starts the upstream's processes and builds the app.
 async fn launch(
@@ -886,22 +1030,22 @@ async fn launch(
     };
     generate_secret(&mut config)?;
     let secrets = Arc::new(Secrets::new(config.secret()?).map_err(other)?);
-    let store = Store::open(&config.store_url, &config.store_options, config.lifetimes.cache).map_err(other)?;
+    let store = Store::open_recording(
+        &config.store_url,
+        &config.store_options,
+        config.lifetimes.cache,
+        config.record_http_bodies,
+    )
+    .map_err(other)?;
     store.probe().await.map_err(other)?;
     let signer = Arc::new(
-        Signer::load(
-            store.clone(),
-            secrets.clone(),
-            config.site.origin.clone(),
-            config.lifetimes.identity_jwt,
-            config.lifetimes.cache,
-        )
-        .await
-        .map_err(other)?
-        .with_github_orgs(config.github.as_ref().is_some_and(|p| p.read_orgs != crate::config::ReadOrgs::Off)),
+        Signer::load(store.clone(), secrets.clone(), config.site.origin.clone(), config.lifetimes.identity_jwt)
+            .await
+            .map_err(other)?
+            .with_github_orgs(config.github.as_ref().is_some_and(|p| p.read_orgs != crate::config::ReadOrgs::Off)),
     );
-    let auth = Arc::new(Auth { ops: Ops::new(store, secrets), signer });
-    tokio::spawn(crate::sweep::run(auth.ops.clone(), stop.clone()));
+    let ops = Ops::new(store, secrets);
+    tokio::spawn(crate::sweep::run(ops.clone(), stop.clone()));
     let stop_children = CancellationToken::new();
     let (upstreams, children) = match &upstream {
         Upstream::Url(u) => {
@@ -917,9 +1061,9 @@ async fn launch(
             (u, Some(done))
         }
     };
-    let proxy = Proxy::new(upstreams, config.limits.upstream_timeout, config.websockets);
+    let proxy = Proxy::new(upstreams, config.limits.upstream_timeout, config.websockets, config.blocked.clone());
     let config = Arc::new(config);
-    let http = crate::tls::http_client().map_err(other)?;
+    let http = http_client(&config)?;
     // a favicon that cannot be fetched is a warning: nauth still starts, and its pages have no favicon.
     // A path is the upstream's to serve, so nothing is fetched for it.
     let favicon = match config.pages.favicon.as_ref().filter(|f| !f.starts_with('/')) {
@@ -928,6 +1072,8 @@ async fn launch(
     };
     let pages = crate::pages::Pages::load(&config.pages, &config.paths, favicon).map_err(other)?;
     let login = crate::login::shared_login(http);
+    let recheck = Arc::new(crate::recheck::Rechecker::new(config.clone(), login.clone()));
+    let auth = Arc::new(Auth { ops, signer, recheck: Some(recheck) });
     let router = crate::endpoints::router(crate::endpoints::Shared {
         auth: auth.clone(),
         config: config.clone(),
@@ -1062,19 +1208,72 @@ mod tests {
     #[test]
     fn file_secrets_warning_text() {
         assert_eq!(file_secrets_warning(&[]), None);
-        let names = ["secret".to_string(), "login.github.client_secret".to_string()];
+        let names = [
+            "secret",
+            "login.github.client_secret",
+            "login.google.client_secret",
+            "store.sas_key",
+            "otel.logfire_token",
+        ]
+        .map(str::to_string);
         let text = file_secrets_warning(&names).unwrap();
         assert!(
-            text.starts_with("the configuration file holds secrets (secret, login.github.client_secret); "),
+            text.starts_with(
+                "the configuration file holds secrets (secret, login.github.client_secret, \
+                 login.google.client_secret, store.sas_key, otel.logfire_token); "
+            ),
             "{text}"
         );
-        assert!(text.ends_with("set the NAUTH_* variables instead"), "{text}");
+        assert!(
+            text.ends_with(
+                "set NAUTH_SECRET, NAUTH_GITHUB_CLIENT_SECRET, NAUTH_GOOGLE_CLIENT_SECRET, NAUTH_STORE_SAS_KEY, \
+                 NAUTH_LOGFIRE_TOKEN instead"
+            ),
+            "{text}"
+        );
+    }
+
+    /// A failed cloud store says where its credentials came from, with the names of the settings and no value.
+    #[test]
+    fn store_failure_text() {
+        let region = [("region".to_string(), "zzqq".to_string())];
+        assert_eq!(store_failure("file:///s", &[], "refused"), "file:///s\nrefused");
+        let text = store_failure("gs://b", &[], "refused");
+        assert!(text.contains("no NAUTH_STORE_* variable is set") && text.contains("gcloud auth"), "{text}");
+        let text = store_failure("s3://b", &region, "refused");
+        assert!(text.contains("given: region; without credentials") && text.ends_with("\nrefused"), "{text}");
+        assert!(!text.contains("gcloud") && !text.contains("zzqq"), "{text}");
+        assert!(store_failure("gs://b", &region, "refused").contains("gcloud auth"));
     }
 
     #[test]
     fn errors_as_text() {
         assert_eq!(error_text("no upstream", false), "\nERROR: no upstream\n");
         assert_eq!(error_text("no upstream", true), "\n\x1b[1;31mERROR:\x1b[0;31m no upstream\x1b[0m\n");
+    }
+
+    #[test]
+    fn checks_as_text() {
+        let text = |mark, colour| check_text(mark, "store", "file:///s\nconditional writes enforced", colour);
+        let indent = " ".repeat(19);
+        assert_eq!(
+            text(Mark::Passed, false),
+            format!("  ✓ store          file:///s\n{indent}conditional writes enforced")
+        );
+        assert_eq!(
+            text(Mark::Passed, true),
+            format!(
+                "  \x1b[32m✓\x1b[0m \x1b[36mstore        \x1b[0m  file:///s\n\
+                 {indent}\x1b[2mconditional writes enforced\x1b[0m"
+            )
+        );
+        for (mark, symbol, code) in [(Mark::Warned, "!", 33), (Mark::Failed, "✗", 31)] {
+            assert!(text(mark, false).starts_with(&format!("  {symbol} store          file:///s\n")));
+            let coloured = text(mark, true);
+            assert!(coloured.starts_with(&format!("  \x1b[{code}m{symbol}\x1b[0m ")), "{coloured:?}");
+            assert!(coloured.contains(&format!("\x1b[{code}mfile:///s\x1b[0m\n")), "{coloured:?}");
+            assert!(coloured.ends_with(&format!("\x1b[{code}mconditional writes enforced\x1b[0m")), "{coloured:?}");
+        }
     }
 
     #[test]

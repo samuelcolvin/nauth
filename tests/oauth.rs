@@ -487,6 +487,9 @@ async fn registration_rules() {
         // on this site: the consent page would show the site's own host, and the code would go to the application
         json!({"redirect_uris": [format!("{}/callback", n.origin)]}),
         json!({"redirect_uris": [REDIRECT, format!("{}/", n.origin)]}),
+        // a host that ends with a dot: this site's own host with one added is the same site to a browser
+        json!({"redirect_uris": [format!("http://127.0.0.1.:{}/callback", n.addr.port())]}),
+        json!({"redirect_uris": ["https://claude.ai./api/mcp/auth_callback"]}),
         json!({"redirect_uris": ["https://a.com/cb", 5]}),
         json!({"redirect_uris": ["https://a.com/cb"], "grant_types": ["client_credentials"]}),
         json!("x"),
@@ -573,12 +576,12 @@ async fn client_credentials_rules() {
     let (st, _) = token(&n, &[("grant_type", "client_credentials"), ("client_id", &public)]).await;
     assert_eq!(st, 400);
     // nor the code grant for a service client
-    let (st, _) = token(
+    let (st, v) = token(
         &n,
         &[("grant_type", "authorization_code"), ("client_id", &id), ("client_secret", &c.key), ("code", "x")],
     )
     .await;
-    assert_eq!(st, 400);
+    assert_eq!((st, v["error"].as_str()), (400, Some("unauthorized_client")));
     n.shutdown().await;
 }
 
@@ -651,7 +654,8 @@ async fn admin_api() {
     // no token, a user's token, a links token: refused
     assert_eq!(client().get(n.url("/auth/admin/tokens")).send().await.unwrap().status(), 401);
     n.ops().create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
-    let user_token = n.ops().create_token("ada@example.com", "x", None).await.unwrap().key;
+    let user_token =
+        n.ops().create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "x", ttl: None }).await.unwrap().key;
     assert_eq!(status_with(&n, "/auth/admin/tokens", &user_token).await, 401);
 
     // tokens
@@ -726,7 +730,22 @@ async fn admin_api() {
     let url = link["url"].as_str().unwrap();
     assert!(url.starts_with(&n.url("/pages/r.md?auth=nauth_link_")));
     assert_eq!(client().get(url).send().await.unwrap().status(), 200);
+    // a link with no lifetime given works for an hour
+    let r = client()
+        .post(n.url("/auth/admin/links"))
+        .bearer_auth(&links_token)
+        .json(&json!({"user": "ada@example.com", "path": "/x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let link = r.json::<Value>().await.unwrap()["link"].clone();
+    assert_eq!(link["expires"].as_i64().unwrap() - link["created"].as_i64().unwrap(), 3600);
+    let list: Value = api(reqwest::Method::GET, "/auth/admin/links").send().await.unwrap().json().await.unwrap();
+    let kinds: Vec<&Value> = list.as_array().unwrap().iter().map(|l| &l["kind"]).collect();
+    assert_eq!(kinds, ["link", "link"]);
     for bad in [
+        json!({"user": "ada@example.com", "path": "/x", "expires": "soon"}),
         json!({"user": "ada@example.com", "path": "/x", "expires": "8d"}),
         json!({"user": "ada@example.com", "path": "/../x", "expires": "1h"}),
         json!({"user": "ada@example.com", "path": "/auth/login/oauth/x", "expires": "1h"}),
@@ -1032,22 +1051,215 @@ async fn tokens_record_resource_and_client_last_use() {
 
     // both tokens carry the resource the client asked for
     for k in [&v["access_token"], &v["refresh_token"]] {
-        let key = nauth::keys::Key::parse(k.as_str().unwrap()).unwrap();
-        let cred = ops.store.get::<Cred>(&key.path()).await.unwrap().unwrap();
-        assert_eq!(cred.resource.as_deref(), Some(n.url("/mcp").as_str()));
+        assert_eq!(grant_of(&n, k).await.0.resource.as_deref(), Some(n.url("/mcp").as_str()));
     }
+    let refresh = v["refresh_token"].as_str().unwrap().to_string();
 
-    // a client credentials token counts too, for its own lifetime
+    // a record less than a day behind is not written again
+    let recent = nauth::model::now() + thirty_days - 23 * 3600;
+    set_last(recent).await;
+    let (status, _) =
+        token(&n, &[("grant_type", "refresh_token"), ("client_id", &public), ("refresh_token", &refresh)]).await;
+    assert_eq!((status, last().await), (200, recent));
+
+    // the registration of a service client is never removed for want of use, so its record is left as it is
     let svc = ops.create_client(nauth::model::ClientKind::Service, "svc", vec![]).await.unwrap();
-    let (status, _) = token(
-        &n,
-        &[("grant_type", "client_credentials"), ("client_id", &svc.record.client_id), ("client_secret", &svc.key)],
-    )
-    .await;
+    let (status, _) = token(&n, &client_credentials(&svc)).await;
     assert_eq!(status, 200);
-    let svc_last = ops.client(&svc.record.client_id).await.unwrap().unwrap().last_token_expires.unwrap();
-    let now = nauth::model::now();
-    assert!((now + 3600 - 5..=now + 3600).contains(&svc_last), "{svc_last}");
+    assert_eq!(ops.client(&svc.record.client_id).await.unwrap().unwrap().last_token_expires, None);
+    n.shutdown().await;
+}
+
+/// The grant that a code, an access token or a refresh token is of, as the store has it, and its path.
+async fn grant_of(n: &Nauth, key: &Value) -> (nauth::model::Grant, String) {
+    let path = nauth::keys::Key::parse(key.as_str().unwrap()).unwrap().path();
+    (n.ops().store.get_fresh(&path).await.unwrap().unwrap().0, path)
+}
+
+/// The form of a client credentials request.
+fn client_credentials(c: &nauth::ops::Created<nauth::model::Client>) -> [(&'static str, &str); 3] {
+    [("grant_type", "client_credentials"), ("client_id", &c.record.client_id), ("client_secret", &c.key)]
+}
+
+/// Of many exchanges of one code or one refresh token at once, one succeeds. The others show that somebody else has
+/// the token, so the grant ends, with the tokens that the first exchange gave.
+#[tokio::test]
+async fn a_token_exchanged_twice_at_once_ends_its_grant() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let client_id = register(&n).await;
+    let s = session(&n, "ada@example.com").await;
+    let (verifier, challenge) = pkce();
+    let code = code_for(&n, &client_id, &challenge, &s).await;
+    let refresh = refresh_token_for(&n, &client_id).await;
+    let refresh_form = [("grant_type", "refresh_token"), ("client_id", &client_id), ("refresh_token", &refresh)];
+    let codes = futures_util::future::join_all((0..8).map(|_| exchange(&n, &client_id, &code, &verifier))).await;
+    let refreshes = futures_util::future::join_all((0..8).map(|_| token(&n, &refresh_form))).await;
+    for answers in [codes, refreshes] {
+        let (won, lost): (Vec<_>, Vec<_>) = answers.into_iter().partition(|(status, _)| *status == 200);
+        assert_eq!(won.len(), 1, "{lost:?}");
+        assert!(lost.iter().all(|(status, v)| *status == 400 && v["error"] == "invalid_grant"), "{lost:?}");
+        assert_eq!(status_with(&n, "/x", won[0].1["access_token"].as_str().unwrap()).await, 401);
+        let next = won[0].1["refresh_token"].as_str().unwrap();
+        let (status, _) =
+            token(&n, &[("grant_type", "refresh_token"), ("client_id", &client_id), ("refresh_token", next)]).await;
+        assert_eq!(status, 400);
+    }
+    assert_eq!(n.ops().store.list("grants").await.unwrap(), Vec::<String>::new());
+    n.shutdown().await;
+}
+
+/// With the default cache, a refresh token that another instance issued works at once, though this instance has the
+/// grant's record from before. The one it replaced ends the grant.
+#[tokio::test]
+async fn a_refresh_token_issued_elsewhere_works_at_once() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let client_id = register(&n).await;
+    let old = refresh_token_for(&n, &client_id).await;
+    let ops = n.ops();
+    let old_key = nauth::keys::Key::parse(&old).unwrap();
+    let new = nauth::keys::Key::generate_for(Kind::Refresh, old_key.owner(), &ops.secrets).unwrap();
+    let (mut grant, version) = ops.store.get_fresh::<nauth::model::Grant>(&old_key.path()).await.unwrap().unwrap();
+    let hour = std::time::Duration::from_hours(1);
+    grant.refresh = Some((new.own_id().to_string(), ops.held(&new, Some(hour))));
+    ops.store.update(&old_key.path(), &grant, version).await.unwrap();
+    let refresh = async |key: &str| {
+        token(&n, &[("grant_type", "refresh_token"), ("client_id", &client_id), ("refresh_token", key)]).await
+    };
+    let (status, v) = refresh(&new.reveal()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(status_with(&n, "/x", v["access_token"].as_str().unwrap()).await, 200);
+    // the id of the used one with another secret is no refresh token, at either endpoint
+    let wrong = format!("{}{}", &old[..old.len() - nauth::keys::SECRET_LEN], "B".repeat(nauth::keys::SECRET_LEN));
+    let (status, unknown) = refresh(&wrong).await;
+    assert_eq!((status, &unknown["error_description"]), (400, &json!("unknown refresh token")));
+    let form = [("client_id", client_id.as_str()), ("token", wrong.as_str())];
+    client().post(n.url("/auth/login/oauth/revoke")).form(&form).send().await.unwrap();
+    assert_eq!(status_with(&n, "/x", v["access_token"].as_str().unwrap()).await, 200);
+    let (status, reused) = refresh(&old).await;
+    assert_eq!((status, &reused["error_description"]), (400, &json!("the refresh token was already used")));
+    assert_eq!(status_with(&n, "/x", v["access_token"].as_str().unwrap()).await, 401);
+    assert_eq!(refresh(v["refresh_token"].as_str().unwrap()).await.0, 400);
+    n.shutdown().await;
+}
+
+/// A user whose grants were ended by another instance gets no new tokens from this one, although it has the user from
+/// before in its cache and the grants' records are still there.
+#[tokio::test]
+async fn an_exchange_reads_the_user_from_the_store() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let client_id = register(&n).await;
+    let s = session(&n, "ada@example.com").await;
+    let (verifier, challenge) = pkce();
+    let refresh = refresh_token_for(&n, &client_id).await;
+    let code = code_for(&n, &client_id, &challenge, &s).await;
+    let ops = n.ops();
+    let id = ops.find_user("ada@example.com").await.unwrap().id;
+    ops.update_user_retrying(&id, nauth::model::User::end_sessions).await.unwrap();
+    let r = client().get(n.url("/x")).header("cookie", format!("__Host-nauth={s}")).send().await.unwrap();
+    assert_eq!(r.status(), 200, "the user is in the cache");
+    let refreshed =
+        token(&n, &[("grant_type", "refresh_token"), ("client_id", &client_id), ("refresh_token", &refresh)]).await;
+    // the first exchange put the user as they are now in the cache, so the code gets another instance's change
+    ops.update_user_retrying(&id, nauth::model::User::end_sessions).await.unwrap();
+    for (status, v) in [refreshed, exchange(&n, &client_id, &code, &verifier).await] {
+        assert_eq!((status, &v["error_description"]), (400, &json!("the user can no longer sign in")));
+    }
+    n.shutdown().await;
+}
+
+/// A refresh token works only for the client it was issued to. Another client's attempt leaves it as it was.
+#[tokio::test]
+async fn a_refresh_token_is_bound_to_its_client() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let (owner, other) = (register(&n).await, register(&n).await);
+    let refresh = refresh_token_for(&n, &owner).await;
+    let form = |id| [("grant_type", "refresh_token"), ("client_id", id), ("refresh_token", refresh.as_str())];
+    let (status, v) = token(&n, &form(other.as_str())).await;
+    let want = json!("the refresh token was not issued to this client");
+    assert_eq!((status, &v["error_description"]), (400, &want));
+    assert_eq!(token(&n, &form(owner.as_str())).await.0, 200);
+    n.shutdown().await;
+}
+
+/// An expired refresh token is refused, and does not end the grant as a used one does.
+#[tokio::test]
+async fn an_expired_refresh_token_is_refused() {
+    let up = upstream().await;
+    let n = nauth_private(up, NO_CACHE).await;
+    let client_id = register(&n).await;
+    let refresh = json!(refresh_token_for(&n, &client_id).await);
+    let (mut grant, path) = grant_of(&n, &refresh).await;
+    grant.refresh.as_mut().unwrap().1.expires = Some(nauth::model::now());
+    let (_, version) = n.ops().store.get_fresh::<Value>(&path).await.unwrap().unwrap();
+    n.ops().store.update(&path, &grant, version).await.unwrap();
+    let form =
+        [("grant_type", "refresh_token"), ("client_id", &client_id), ("refresh_token", refresh.as_str().unwrap())];
+    for _ in 0..2 {
+        let (status, v) = token(&n, &form).await;
+        assert_eq!((status, &v["error_description"]), (400, &json!("the refresh token has expired")));
+    }
+    assert_eq!(grant_of(&n, &refresh).await.0, grant);
+    n.shutdown().await;
+}
+
+/// Revoking an access token leaves the rest of its grant. A client credentials token has no refresh token, and its
+/// grant's record goes with it. A grant is listed once, and an administrator ends it by that id.
+#[tokio::test]
+async fn revoking_an_access_token_and_a_grant() {
+    let up = upstream().await;
+    let n = nauth_private(up, "").await;
+    let client_id = register(&n).await;
+    let refresh = refresh_token_for(&n, &client_id).await;
+    let (status, v) =
+        token(&n, &[("grant_type", "refresh_token"), ("client_id", &client_id), ("refresh_token", &refresh)]).await;
+    assert_eq!(status, 200);
+    let access = v["access_token"].as_str().unwrap();
+    let revoke = async |form: &[(&str, &str)]| {
+        client().post(n.url("/auth/login/oauth/revoke")).form(form).send().await.unwrap().status().as_u16()
+    };
+    // the right id with a wrong secret revokes nothing
+    for key in [access, v["refresh_token"].as_str().unwrap()] {
+        let (id, _) = key.split_at(key.len() - nauth::keys::SECRET_LEN);
+        let wrong = format!("{id}{}", "B".repeat(nauth::keys::SECRET_LEN));
+        assert_eq!(revoke(&[("client_id", &client_id), ("token", &wrong)]).await, 200);
+        assert_eq!(status_with(&n, "/x", access).await, 200);
+    }
+    assert_eq!(revoke(&[("client_id", &client_id), ("token", access)]).await, 200);
+    assert_eq!(status_with(&n, "/x", access).await, 401);
+    let form = [("grant_type", "refresh_token"), ("client_id", client_id.as_str())];
+    let last = ("refresh_token", v["refresh_token"].as_str().unwrap());
+    let (status, v) = token(&n, &[form.as_slice(), &[last]].concat()).await;
+    assert_eq!(status, 200, "{v}");
+
+    let svc = n.ops().create_client(nauth::model::ClientKind::Service, "svc", vec![]).await.unwrap();
+    let (_, service) = token(&n, &client_credentials(&svc)).await;
+    let path = grant_of(&n, &service["access_token"]).await.1;
+    let (id, secret) = (svc.record.client_id.as_str(), svc.key.as_str());
+    let service = service["access_token"].as_str().unwrap();
+    assert_eq!(revoke(&[("client_id", id), ("client_secret", secret), ("token", service)]).await, 200);
+    assert!(n.ops().store.get_fresh::<Value>(&path).await.unwrap().is_none());
+
+    let listed = n.ops().sessions("ada@example.com").await.unwrap();
+    let grants: Vec<_> = listed.iter().filter(|c| c.kind == "grant").collect();
+    assert_eq!((grants.len(), grants[0].client_id.as_deref()), (1, Some(client_id.as_str())));
+    let admin = admin_token(&n).await;
+    let delete = async |kind: &str| {
+        let url = n.url(&format!("/auth/admin/sessions/{kind}/{}", grants[0].id));
+        client().delete(url).bearer_auth(&admin).send().await.unwrap().status().as_u16()
+    };
+    assert_eq!((delete("session").await, delete("access").await), (404, 404));
+    assert_eq!((delete("grant").await, delete("grant").await), (204, 404));
+    // a session, by its id
+    let left = n.ops().sessions("ada@example.com").await.unwrap();
+    let session = left.iter().find(|c| c.kind == "session").unwrap();
+    let url = n.url(&format!("/auth/admin/sessions/session/{}", session.id));
+    assert_eq!(client().delete(url).bearer_auth(&admin).send().await.unwrap().status(), 204);
+    assert_eq!(n.ops().sessions("ada@example.com").await.unwrap().len(), left.len() - 1);
+    assert_eq!(status_with(&n, "/x", v["access_token"].as_str().unwrap()).await, 401);
     n.shutdown().await;
 }
 
@@ -1060,8 +1272,22 @@ async fn link_responses_stay_out_of_shared_caches() {
     let s = session(&n, "ada@example.com").await;
     let (ttl, max) = (std::time::Duration::from_mins(1), std::time::Duration::from_hours(24));
     let paths = nauth::config::Paths::default();
-    let link =
-        n.ops().create_link("ada@example.com", "/cacheable", false, vec![], ttl, max, &paths, None).await.unwrap();
+    let link = n
+        .ops()
+        .create_cred(
+            "ada@example.com",
+            nauth::ops::NewCred::Link(nauth::ops::NewLink {
+                path: "/cacheable",
+                prefix: false,
+                methods: vec![],
+                data: None,
+                ttl: Some(ttl),
+                max,
+                paths: &paths,
+            }),
+        )
+        .await
+        .unwrap();
     let r = client().get(n.url(&format!("/cacheable?auth={}", link.key))).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["cache-control"], "private");
@@ -1098,7 +1324,8 @@ async fn admin_api_reads_no_body_without_a_token() {
         assert_eq!(post(path).send().await.unwrap().status(), 401, "{path}");
     }
     n.ops().create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
-    let user_token = n.ops().create_token("ada@example.com", "x", None).await.unwrap().key;
+    let user_token =
+        n.ops().create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "x", ttl: None }).await.unwrap().key;
     assert_eq!(post("/auth/admin/tokens").bearer_auth(&user_token).send().await.unwrap().status(), 401);
     // with an admin's token the body is read, and refused for what it is
     let t = admin_token(&n).await;

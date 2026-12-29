@@ -1,8 +1,8 @@
 //! The HTTP listener and the steps every request goes through.
 //!
-//! [`serve`] accepts HTTP/1 and HTTP/2 connections until shutdown, then waits up to [`DRAIN`] for requests in
-//! flight. [`handle`] applies the concurrency limit, the header size limit and the body idle timeout, and checks
-//! the path and the host. A reserved path then goes to nauth's own router, and any other path to
+//! [`accept`] accepts HTTP/1 and HTTP/2 connections until shutdown, then [`drain`] waits up to [`DRAIN`] for
+//! requests in flight. [`handle`] applies the concurrency limit, the header size limit and the body idle timeout,
+//! and checks the path and the host. A reserved path then goes to nauth's own router, and any other path to
 //! [`crate::auth::Auth::proxy`].
 
 use std::convert::Infallible;
@@ -19,6 +19,7 @@ use http_body::{Frame, SizeHint};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
+use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Sleep;
@@ -151,7 +152,10 @@ fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Bo
 async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response<Body> {
     // a client sends CONNECT with the server's address as the target, so the upstream would get no path at all,
     // whatever path was checked here. nauth has no tunnel to offer, on any version of HTTP.
-    if req.method() == Method::CONNECT {
+    //
+    // An upstream that implements TRACE answers with the request it received, which holds the identity JWT and
+    // the application's HttpOnly cookies. If you need this, let us know and we can add a switch.
+    if req.method() == Method::CONNECT || req.method() == Method::TRACE {
         return plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     let path = req.uri().path();
@@ -184,7 +188,7 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
 /// # Arguments
 /// * `peer` - the client's address, sent as `X-Forwarded-For`
 /// * `path_and_query` - the target to send, with any `auth` parameter already removed
-/// * `jwt` - the identity JWT, or `None` for an anonymous request to a public path
+/// * `jwt` - the identity JWT, or `None` for an anonymous request to an open path
 /// * `recheck` - called every minute while the response is open; the response ends when it returns false
 pub async fn forward(
     app: &App,
@@ -303,8 +307,8 @@ impl http_body::Body for Idle {
     }
 }
 
-/// Accepts connections until `shutdown`, then lets requests in flight finish (up to [`DRAIN`]).
-pub async fn serve(app: Arc<App>, listener: TcpListener, shutdown: CancellationToken) {
+/// Accepts connections until `shutdown`. Returns the connections that are still open, for [`drain`].
+pub async fn accept(app: Arc<App>, listener: TcpListener, shutdown: CancellationToken) -> GracefulShutdown {
     let limits = app.config.limits.clone();
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
@@ -319,7 +323,7 @@ pub async fn serve(app: Arc<App>, listener: TcpListener, shutdown: CancellationT
         .max_header_list_size(u32::try_from(limits.header_bytes).unwrap_or(u32::MAX))
         .keep_alive_interval(Some(limits.idle_timeout))
         .keep_alive_timeout(Duration::from_secs(20));
-    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+    let graceful = GracefulShutdown::new();
 
     loop {
         let (stream, peer) = tokio::select! {
@@ -348,9 +352,12 @@ pub async fn serve(app: Arc<App>, listener: TcpListener, shutdown: CancellationT
             }
         });
     }
-    drop(listener);
-    tracing::info!("stopped accepting; waiting for requests in flight");
-    if tokio::time::timeout(DRAIN, graceful.shutdown()).await.is_err() {
+    graceful
+}
+
+/// Lets the requests in flight on `connections` finish, for up to [`DRAIN`].
+pub async fn drain(connections: GracefulShutdown) {
+    if tokio::time::timeout(DRAIN, connections.shutdown()).await.is_err() {
         tracing::warn!("requests were still in flight after {DRAIN:?}");
     }
 }

@@ -25,8 +25,8 @@ use nauth::model::Cred;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    NEVER_FORWARDED, has_auth_param, has_nauth_cookie, kept_from_shared_caches, nauth_public, sets_nauth_cookie,
-    upstream_views,
+    NEVER_FORWARDED, has_auth_param, has_nauth_cookie, kept_from_shared_caches, known_blocked, meant_open,
+    sets_nauth_cookie, upstream_views,
 };
 
 const SECRET: &str = "NAUTH_SECRET_a-fuzzing-secret-that-is-long-enough-to-use";
@@ -144,9 +144,9 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
         let store = format!("file://{}", dir.path().display());
         // one place in the concurrency limit: a request that keeps its place makes the next one a 503
         let text = format!(
-            "[site]\nurl = \"{SITE}\"\nlisten = \"{addr}\"\npublic_paths = {:?}\n\
+            "[site]\nurl = \"{SITE}\"\nlisten = \"{addr}\"\naccess = {:?}\n\
              [upstream]\nurl = \"http://{up_addr}\"\n[store]\nurl = \"{store}\"\n[limits]\nconcurrency = 1\n",
-            crate::PUBLIC
+            crate::ACCESS
         );
         let env = nauth::config::Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), SECRET.into())]));
         let config = nauth::config::Config::parse(&text, std::path::Path::new("nauth.toml"), &env).unwrap();
@@ -158,13 +158,32 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
         let new = |email: &str| nauth::ops::NewUser { email: email.into(), active: true, ..Default::default() };
         let u = ops.create_user(new("ada@example.com")).await.unwrap();
         ops.create_user(new("bob@example.com")).await.unwrap();
-        let hidden = ops.create_token("bob@example.com", "hidden", None).await.unwrap().key;
-        let token = ops.create_token("ada@example.com", "fuzz", None).await.unwrap().key;
+        let hidden = ops
+            .create_cred("bob@example.com", nauth::ops::NewCred::Token { name: "hidden", ttl: None })
+            .await
+            .unwrap()
+            .key;
+        let token = ops
+            .create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "fuzz", ttl: None })
+            .await
+            .unwrap()
+            .key;
         let cred = Cred { user_id: Some(u.id.clone()), ..Cred::default() };
         let session = ops.issue(Kind::Session, cred, None).await.unwrap().reveal().to_string();
         let day = Duration::from_secs(86_400);
         let link = ops
-            .create_link(&u.id, "/doc", false, vec![], day, day, &nauth::config::Paths::default(), None)
+            .create_cred(
+                &u.id,
+                nauth::ops::NewCred::Link(nauth::ops::NewLink {
+                    path: "/doc",
+                    prefix: false,
+                    methods: vec![],
+                    data: None,
+                    ttl: Some(day),
+                    max: day,
+                    paths: &nauth::config::Paths::default(),
+                }),
+            )
             .await
             .unwrap()
             .key;
@@ -359,6 +378,7 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
     let target = &sent.target;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     assert_ne!(sent.method, "CONNECT", "a CONNECT reached the upstream, which gets it with no path: {target:?}");
+    assert_ne!(sent.method, "TRACE", "a TRACE reached the upstream, which may answer with the headers it got");
     assert!(nauth::path::check(path).is_ok(), "a path nauth refuses reached the upstream: {target:?}");
     assert!(!has_auth_param(query), "an auth parameter reached the upstream: {target:?}");
     for secret in w.withheld(input) {
@@ -369,6 +389,7 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
     for (name, value) in &sent.headers {
         assert!(!NEVER_FORWARDED.contains(&name.as_str()), "{name} reached the upstream");
         assert!(!name.contains('_'), "{name} reached the upstream");
+        assert!(!known_blocked(name), "{name} reached the upstream");
         for secret in w.withheld(input) {
             assert!(!contains(value, secret.as_bytes()), "a secret reached the upstream in {name}");
         }
@@ -395,7 +416,7 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
 
     let Some(jwt) = jwt else {
         for (how, seen) in upstream_views(path) {
-            assert!(nauth_public(&seen), "{target:?} reached the upstream with no identity; {how}: {seen:?}");
+            assert!(meant_open(&seen), "{target:?} reached the upstream with no identity; {how}: {seen:?}");
         }
         return None;
     };

@@ -4,9 +4,17 @@ use std::sync::LazyLock;
 
 use http::{HeaderMap, HeaderName, HeaderValue, header};
 use nauth::crypto::{Purpose, Secrets};
-use nauth::headers::{COOKIE_NAME, Forwarding, JWT_HEADER, session_cookie, split_auth_param, to_client, to_upstream};
+use nauth::headers::{
+    Blocked, COOKIE_NAME, Forwarding, JWT_HEADER, session_cookie, split_auth_param, to_client, to_upstream,
+};
 
-use crate::{NEVER_FORWARDED, has_auth_param, has_nauth_cookie, nauth_public, sets_nauth_cookie, upstream_views};
+use crate::{
+    KNOWN_BLOCKED, NEVER_FORWARDED, has_auth_param, has_nauth_cookie, known_blocked, meant_open, nauth_open,
+    sets_nauth_cookie, upstream_views,
+};
+
+/// What nauth removes with no `[upstream]` setting for it.
+static BLOCKED: Blocked = Blocked::known();
 
 const SITE: &str = "https://app.example.com";
 
@@ -54,6 +62,7 @@ pub fn headers(request: &[u8], reply: &[u8]) {
         jwt: Some("the.jwt"),
         traceparent: None,
         websocket: false,
+        blocked: &BLOCKED,
     };
     let sent = header_map(request);
 
@@ -75,7 +84,9 @@ pub fn headers(request: &[u8], reply: &[u8]) {
 
     let mut h = sent;
     // every name that is never forwarded is sent, whatever the input holds
-    for name in NEVER_FORWARDED.into_iter().chain(["x-forwarded-for", "x-forwarded-port", "x_real_ip", JWT_HEADER]) {
+    let families = ["x-auth-request-email", "x-amzn-oidc-data", "x-ms-client-principal-name", "x-astro-path"];
+    let more = ["x-forwarded-for", "x-forwarded-port", "x_real_ip", JWT_HEADER];
+    for name in NEVER_FORWARDED.into_iter().chain(KNOWN_BLOCKED).chain(families).chain(more) {
         h.append(HeaderName::from_static(name), HeaderValue::from_static("6.6.6.6"));
     }
     to_upstream(&mut h, &f);
@@ -87,6 +98,7 @@ pub fn headers(request: &[u8], reply: &[u8]) {
         let n = name.as_str();
         assert!(!NEVER_FORWARDED.contains(&n), "{n} reached the upstream");
         assert!(!n.contains('_'), "{n} reached the upstream");
+        assert!(!known_blocked(n), "{n} reached the upstream");
         let ours = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"].contains(&n);
         assert!(ours || !n.starts_with("x-forwarded-"), "{n} reached the upstream");
         assert!(!["connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade"].contains(&n), "{n}");
@@ -112,7 +124,7 @@ pub fn path(s: &str) {
     // the request target's path ends at '?'
     let s = s.split(['?', '#']).next().unwrap_or("");
     path_as_sent(&format!("/{s}"));
-    for prefix in ["/public/", "/public/x/", "/healthz/", "/doc/"] {
+    for prefix in ["/public/", "/public/x/", "/free", "/shop/", "/shop/account/public/", "/doc/"] {
         for dots in ["..", "."] {
             path_as_sent(&format!("{prefix}{dots}{s}"));
             path_as_sent(&format!("{prefix}{s}{dots}"));
@@ -120,26 +132,26 @@ pub fn path(s: &str) {
     }
 }
 
-/// A path nauth accepts as public is public however the upstream reads it, and decodes to UTF-8.
+/// A path nauth accepts as open is meant to be open however the upstream reads it, and decodes to UTF-8.
 fn path_as_sent(raw: &str) {
     // only what a request can carry: hyper parses the target with the http crate
     if http::uri::PathAndQuery::try_from(raw).is_err() || nauth::path::check(raw).is_err() {
         return;
     }
     assert!(percent_encoding::percent_decode_str(raw).decode_utf8().is_ok(), "{raw:?} is not UTF-8 once decoded");
-    if nauth_public(raw) {
+    if nauth_open(raw) {
         for (how, seen) in upstream_views(raw) {
-            assert!(nauth_public(&seen), "{raw:?} is public to nauth, but {how} routes it to {seen:?}");
+            assert!(meant_open(&seen), "{raw:?} is open to nauth, but {how} routes it to {seen:?}");
         }
     }
     // a link for /doc covers only what every upstream reads as /doc, or as under it with a prefix
     let exact = nauth::model::Cred { path: Some("/doc".into()), ..Default::default() };
     let under = nauth::model::Cred { prefix: true, ..exact.clone() };
     for (how, seen) in upstream_views(raw) {
-        if nauth::auth::link_matches(&exact, raw, &http::Method::GET) {
+        if nauth::auth::covers(&exact, raw, &http::Method::GET) {
             assert_eq!(seen, "/doc", "a link for /doc covers {raw:?}, which {how} routes elsewhere");
         }
-        if nauth::auth::link_matches(&under, raw, &http::Method::GET) {
+        if nauth::auth::covers(&under, raw, &http::Method::GET) {
             assert!(seen == "/doc" || seen.starts_with("/doc/"), "a link under /doc covers {raw:?}; {how}: {seen:?}");
         }
     }
@@ -189,9 +201,11 @@ fn urls(s: &str) {
 fn decode(s: &str) {
     if let Some(k) = nauth::keys::Key::parse(s) {
         assert_eq!(k.reveal().as_str(), s);
-        assert!(nauth::keys::valid_id(&k.id));
+        // the owner and the key's own id name objects in the store
+        assert!(nauth::keys::valid_id(k.own_id()));
+        assert!(k.owner().bytes().all(|b| b.is_ascii_alphanumeric()), "{s:?}");
         // the fuzzer does not have the secret, so it cannot make an id nauth issued
-        assert!(!SECRETS.id_issued(k.kind.as_str(), &k.id), "{s:?} passes as an id nauth issued");
+        assert!(!k.issued(&SECRETS), "{s:?} passes as an id nauth issued");
     }
     assert!(SECRETS.decrypt(Purpose::SignInState, "ctx", s).is_err(), "{s:?} decrypted");
     if let Ok(e) = nauth::ops::normalise_email(s) {

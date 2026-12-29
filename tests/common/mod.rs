@@ -111,15 +111,21 @@ impl Nauth {
     }
 }
 
-/// nauth with every path public, for tests of the proxy itself.
+/// nauth with every path open, for tests of the proxy itself.
 /// `upstream` is the body of the `[upstream]` table, and `extra` is TOML appended to the config.
 pub async fn nauth(upstream: &str, extra: &str) -> Nauth {
-    nauth_with(upstream, &["/"], extra, BTreeMap::new()).await
+    nauth_with(upstream, &["open:/*"], extra, BTreeMap::new()).await
 }
 
-/// nauth with `/public/` and `/healthz` public, the rest private.
+/// nauth with everything under `/public/` and the path `/healthz` open, the rest private.
 pub async fn nauth_private(upstream_addr: SocketAddr, extra: &str) -> Nauth {
-    nauth_with(&format!("url = \"http://{upstream_addr}\""), &["/public/", "/healthz"], extra, BTreeMap::new()).await
+    nauth_with(
+        &format!("url = \"http://{upstream_addr}\""),
+        &["open:/public/*", "open:/healthz"],
+        extra,
+        BTreeMap::new(),
+    )
+    .await
 }
 
 /// Sends nauth's log to the test's captured output, which nextest prints when the test fails.
@@ -134,10 +140,10 @@ fn log_to_test_output() {
 ///
 /// # Arguments
 /// * `upstream` - the body of the `[upstream]` table, such as `url = "http://127.0.0.1:9000"`
-/// * `public` - `site.public_paths`
+/// * `access` - `site.access`
 /// * `extra` - TOML appended to the config
 /// * `env` - the `NAUTH_*` variables; `NAUTH_SECRET` is set to [`SECRET`] unless given
-pub async fn nauth_with(upstream: &str, public: &[&str], extra: &str, mut env: BTreeMap<String, String>) -> Nauth {
+pub async fn nauth_with(upstream: &str, access: &[&str], extra: &str, mut env: BTreeMap<String, String>) -> Nauth {
     log_to_test_output();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -147,7 +153,7 @@ pub async fn nauth_with(upstream: &str, public: &[&str], extra: &str, mut env: B
     let upstream =
         if upstream.contains("websockets") { upstream.to_string() } else { format!("{upstream}\nwebsockets = true") };
     let text = format!(
-        "[site]\nurl = \"{origin}\"\nlisten = \"{addr}\"\npublic_paths = {public:?}\n\
+        "[site]\nurl = \"{origin}\"\nlisten = \"{addr}\"\naccess = {access:?}\n\
          [upstream]\n{upstream}\n[store]\nurl = \"file://{}\"\n{extra}\n",
         dir.path().join("store").display()
     );
@@ -169,7 +175,7 @@ pub async fn nauth_with(upstream: &str, public: &[&str], extra: &str, mut env: B
     Nauth { addr, origin, stop, done, dir, env_secret: SECRET.into() }
 }
 
-/// nauth with every path public in front of an upstream at `upstream_addr`.
+/// nauth with every path open in front of an upstream at `upstream_addr`.
 pub async fn nauth_for(upstream_addr: SocketAddr) -> Nauth {
     nauth(&format!("url = \"http://{upstream_addr}\""), "").await
 }

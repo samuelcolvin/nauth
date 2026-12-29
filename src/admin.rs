@@ -17,7 +17,7 @@ use crate::endpoints::Shared;
 use crate::identity::{Identity, Via};
 use crate::keys::Kind;
 use crate::model::{ClientKind, SCOPE_ADMIN, SCOPE_LINKS};
-use crate::ops::OpError;
+use crate::ops::{NewCred, OpError};
 
 type R = Response<Body>;
 
@@ -109,7 +109,7 @@ pub struct UserFilter {
 /// `GET {admin}/tokens`: every bearer token, or one user's with `?user=`.
 pub async fn list_tokens(State(s): State<Shared>, h: HeaderMap, Query(q): Query<UserFilter>) -> R {
     admin!(s, h);
-    s.auth.ops.list_tokens(q.user.as_deref()).await.map_or_else(|e| op_error(&e), ok)
+    list_kind(&s, Kind::Token, &q).await
 }
 
 #[derive(Deserialize)]
@@ -123,14 +123,27 @@ pub struct NewToken {
 pub async fn create_token(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewToken>) -> R {
     admin!(s, h);
     match ttl(b.expires.as_deref()) {
-        Ok(ttl) => s.auth.ops.create_token(&b.user, &b.name, ttl).await.map_or_else(|e| op_error(&e), created),
+        Ok(ttl) => {
+            let new = NewCred::Token { name: &b.name, ttl };
+            s.auth.ops.create_cred(&b.user, new).await.map_or_else(|e| op_error(&e), created)
+        }
         Err(r) => r,
     }
 }
 
+/// The response for a listing of tokens or links: all of them, or one user's.
+async fn list_kind(s: &Shared, kind: Kind, q: &UserFilter) -> R {
+    s.auth.ops.list_creds(kind, q.user.as_deref()).await.map_or_else(|e| op_error(&e), ok)
+}
+
 /// Revokes one key: 204, or 404 if there is no such key.
 async fn revoke_kind(s: &Shared, kind: Kind, id: &str) -> R {
-    match s.auth.ops.revoke(kind, id).await {
+    revoked(s.auth.ops.revoke(kind, id).await)
+}
+
+/// The response for a revocation: 204, or 404 if there was nothing with that id.
+fn revoked(result: Result<bool, OpError>) -> R {
+    match result {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => error(StatusCode::NOT_FOUND, "no such key"),
         Err(e) => op_error(&e),
@@ -250,14 +263,13 @@ pub struct NeedUser {
     user: String,
 }
 
-/// `GET {admin}/sessions?user=`: a user's sessions, access tokens and refresh tokens.
+/// `GET {admin}/sessions?user=`: a user's sessions and OAuth grants.
 pub async fn list_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Query<NeedUser>) -> R {
     admin!(s, h);
     s.auth.ops.sessions(&q.user).await.map_or_else(|e| op_error(&e), ok)
 }
 
-/// `DELETE {admin}/sessions?user=`: revokes a user's sessions, access tokens, refresh tokens and authorization
-/// codes, and returns how many.
+/// `DELETE {admin}/sessions?user=`: ends a user's sessions and OAuth grants, and returns how many.
 pub async fn revoke_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Query<NeedUser>) -> R {
     admin!(s, h);
     match s.auth.ops.revoke_sessions(&q.user).await {
@@ -266,11 +278,12 @@ pub async fn revoke_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Qu
     }
 }
 
-/// `DELETE {admin}/sessions/{kind}/{id}`: revokes one session, access token or refresh token.
+/// `DELETE {admin}/sessions/{kind}/{id}`: ends one session, or one OAuth grant with every token in it.
 pub async fn revoke_session(State(s): State<Shared>, h: HeaderMap, Path((kind, id)): Path<(String, String)>) -> R {
     admin!(s, h);
-    match Kind::parse(&kind) {
-        Some(k @ (Kind::Session | Kind::Access | Kind::Refresh)) => revoke_kind(&s, k, &id).await,
+    match kind.as_str() {
+        "session" => revoke_kind(&s, Kind::Session, &id).await,
+        crate::model::GRANT_KIND => revoked(s.auth.ops.revoke_grant(&id).await),
         _ => error(StatusCode::NOT_FOUND, "no such kind"),
     }
 }
@@ -285,7 +298,8 @@ pub struct NewLink {
     prefix: bool,
     #[serde(default)]
     methods: Vec<String>,
-    expires: String,
+    /// [`crate::ops::DEFAULT_LINK_TTL`] if absent
+    expires: Option<String>,
     data: Option<Value>,
 }
 
@@ -295,17 +309,20 @@ pub async fn create_link(State(s): State<Shared>, h: HeaderMap, axum::Json(b): a
     if let Err(r) = caller(&s, &h, &[SCOPE_ADMIN, SCOPE_LINKS]).await {
         return r;
     }
-    let ttl = match ttl(Some(&b.expires)) {
-        Ok(Some(t)) => t,
-        Ok(None) => return error(StatusCode::BAD_REQUEST, "expires is required"),
+    let ttl = match ttl(b.expires.as_deref()) {
+        Ok(ttl) => ttl,
         Err(r) => return r,
     };
-    match s
-        .auth
-        .ops
-        .create_link(&b.user, &b.path, b.prefix, b.methods, ttl, s.config.lifetimes.link_max, &s.config.paths, b.data)
-        .await
-    {
+    let new = NewCred::Link(crate::ops::NewLink {
+        path: &b.path,
+        prefix: b.prefix,
+        methods: b.methods,
+        data: b.data,
+        ttl,
+        max: s.config.lifetimes.link_max,
+        paths: &s.config.paths,
+    });
+    match s.auth.ops.create_cred(&b.user, new).await {
         Ok(c) => {
             let url = format!("{}?auth={}", s.config.site.url(&b.path), c.key);
             created(json!({"url": url, "key": c.key, "link": c.record}))
@@ -317,7 +334,7 @@ pub async fn create_link(State(s): State<Shared>, h: HeaderMap, axum::Json(b): a
 /// `GET {admin}/links`: every link, or one user's with `?user=`.
 pub async fn list_links(State(s): State<Shared>, h: HeaderMap, Query(q): Query<UserFilter>) -> R {
     admin!(s, h);
-    s.auth.ops.list_links(q.user.as_deref()).await.map_or_else(|e| op_error(&e), ok)
+    list_kind(&s, Kind::Link, &q).await
 }
 
 /// `DELETE {admin}/links/{id}`: revokes a link.
@@ -342,17 +359,12 @@ pub async fn list_keys(State(s): State<Shared>, h: HeaderMap) -> R {
     ok(keys)
 }
 
-/// `POST {admin}/keys/rotate`: adds a signing key, retires the others and reloads this instance's keys.
+/// `POST {admin}/keys/rotate`: adds a signing key and retires the others. This instance signs with the new key at once.
 pub async fn rotate_keys(State(s): State<Shared>, h: HeaderMap) -> R {
     admin!(s, h);
     let l = &s.config.lifetimes;
     match crate::identity::rotate(&s.auth.ops.store, &s.auth.ops.secrets, l.identity_jwt, l.cache).await {
-        Ok(kid) => {
-            if let Err(e) = s.auth.signer.reload().await {
-                tracing::error!(error = %e, "reloading signing keys failed");
-            }
-            ok(json!({"kid": kid}))
-        }
+        Ok(kid) => ok(json!({"kid": kid})),
         Err(e) => {
             tracing::error!(error = %e, "rotating signing keys failed");
             error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")

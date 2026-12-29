@@ -25,6 +25,7 @@ Risks to consider in every change:
 - nauth and the upstream reading the same path, query, header or cookie differently
 - a client setting a header that only nauth may set: the identity JWT, `X-Forwarded-*`, method and URL overrides
 - a credential of one kind accepted where only another is allowed, such as a link used as a bearer token
+- a key that works for a user whom no sign-in provider confirms any more, or a provider's outage read as a refusal
 - a secret in a log line, a span attribute, an error message, a `Debug` output or a child's environment
 - a redirect to another site, from `next` or an OAuth redirect URI
 - a single-use code or refresh token used twice, including by two instances at once
@@ -91,18 +92,36 @@ A request goes through these steps:
 5. `proxy::Proxy::forward` sends the request to the upstream.
    `headers::to_upstream` and `headers::to_client` rewrite the headers in each direction.
 
+`outbound` opens a span for each HTTP request nauth sends to another service: send it with `outbound::Http`, not
+`reqwest::Client`. A request to the upstream has no span, and `traceparent` names the span of the incoming request.
+Spans must not record query strings, headers or error messages, which can contain credentials.
+`otel.record_http_bodies` masks fields by name, so add the name of any new secret field to `outbound::sensitive`.
+
 All state is in an object store (`store`): a directory, S3, GCS or Azure. There is no database.
 `model` defines the records and their paths.
 Several instances run against one store with no coordination, so uniqueness and single use depend on conditional
-writes (`Store::create`, `Store::update`, `Store::consume`), and `Store::get` may return a record up to
-`lifetimes.cache` old.
+writes (`Store::create`, `Store::update`), and `Store::get` may return a record up to `lifetimes.cache` old.
 Code that must see the current record uses `Store::get_fresh`.
+A request to the store takes tens of milliseconds and is paid for, so put what is read or changed together in one
+record: a user's sessions are in `model::User`, and the code and tokens of an OAuth grant in `model::Grant`.
+Once the cache is old, `Store` revalidates every cached record with one listing, or reads each again when a listing
+would take as many requests or has just failed.
+So a record nauth reads for each request must be read through `Store::get`, `get_versioned` or `get_holding`.
+`User::revocations` ends all of a user's grants in one write: a grant works only while its number is the user's.
+`sweep` runs once a day on one instance, and nothing may depend on it having run.
 
-Every credential has the form `nauth_<kind>_<id><secret>` (`keys`): 32 letters and digits of id, then 43 of secret.
+Every credential has the form `nauth_<kind>_<id><secret>` (`keys`), in letters and digits.
+The secret is the last 43, and the key's own id the 32 before it.
+The id of a session begins with the user's id, and that of an OAuth key with the grant's id.
 The store holds an HMAC of the secret, never the secret, and every key in `crypto::Secrets` is derived from
 `NAUTH_SECRET`.
-An id carries a tag that only this `NAUTH_SECRET` can make, so an id nauth did not issue is refused without reading
-the store.
+An id carries a tag that only this `NAUTH_SECRET` can make, for the kind and the user or grant, so an id nauth did not
+issue is refused without reading the store.
+
+A user's record keeps the provider's tokens from each sign-in, encrypted (`model::ProviderLink`).
+`recheck::Rechecker::confirm` runs in `Auth::confirmed_user`, which every key that names a user passes through, and asks
+the provider about the person again once `lifetimes.recheck` has passed.
+Code that accepts a user's key by another route must call `Auth::confirmed_user` too.
 
 `ops::Ops` holds the operations on users, credentials and clients.
 The CLI and the admin API both call it, so a new operation goes there and not in a handler.
@@ -116,12 +135,12 @@ The file is optional: every setting has a default, and `--site-url` and `--store
 
 Include a regression test with every behaviour change.
 
-- Unit tests are in a `mod tests` at the end of the module they test.
-  Only tests that miri can run go there: no call into aws-lc, which is C, and no tokio runtime.
-  `make miri` runs them, and nothing in `tests/`.
-- A test that needs only public functions and calls aws-lc or the store goes in the appropriate file in `tests/`,
-  such as the `keys` module in `tests/auth.rs`.
-  One that needs a private item stays in `src` with `#[cfg_attr(miri, ignore = "...")]`; there are five.
+- A test that needs only public functions goes in `tests/`, in the file for its module, such as `tests/access.rs` or
+  the `keys` module in `tests/auth.rs`.
+- A test that needs a private item stays in a `mod tests` at the end of the module it tests.
+  `make miri` runs these tests, and nothing in `tests/`.
+  One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
+  eleven.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.
@@ -156,7 +175,8 @@ copies each compile every dependency first.
 Results go to `mutants.out/`: the survivors and timeouts that no comment accounts for are in `unexplained.txt` and
 `unexplained-timeout.txt`.
 
-The `mutants` job in CI runs `make mutants-diff` on a pull request that changes `src`.
+The `mutants` job in CI runs `make mutants-diff` on a pull request that changes `src`, split over eight runners.
+Each lists its own survivors in its summary.
 `check` needs it, so a survivor that no comment accounts for blocks the merge. Treat it as a missing test:
 
 1. If the survivor changes behaviour a caller could see, write a test that fails with the mutant, then rerun that

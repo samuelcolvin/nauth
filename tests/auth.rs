@@ -21,7 +21,7 @@ async fn user(n: &Nauth, email: &str) -> nauth::model::User {
 }
 
 async fn token(n: &Nauth, email: &str) -> String {
-    n.ops().create_token(email, "test", None).await.unwrap().key
+    n.ops().create_cred(email, nauth::ops::NewCred::Token { name: "test", ttl: None }).await.unwrap().key
 }
 
 async fn get(n: &Nauth, path: &str, bearer: Option<&str>) -> reqwest::Response {
@@ -60,6 +60,33 @@ async fn token_reaches_upstream_as_user() {
     assert_eq!(claims["name"], "Ada");
     assert_eq!(claims["nauth_via"], "token");
     assert_eq!(claims["client_id"], "nauth-token");
+    // the claim is for a link's data only, whatever a token's record holds
+    let cred =
+        nauth::model::Cred { user_id: Some(u.id), data: Some(serde_json::json!({"a": 1})), ..Default::default() };
+    let t = n.ops().issue(nauth::keys::Kind::Token, cred, None).await.unwrap();
+    let echo: Value = get(&n, "/private", Some(&t.reveal())).await.json().await.unwrap();
+    let claims = verify(&n, &jwt_of(&echo).unwrap()).await;
+    assert_eq!((claims["nauth_via"].as_str(), claims.get("nauth_link")), (Some("token"), None));
+    n.shutdown().await;
+}
+
+/// `auth:` before `open:/*` makes part of an open site private, however the path is spelled, and a token opens it.
+#[tokio::test]
+async fn a_private_part_of_an_open_site() {
+    let up = upstream().await;
+    let access = ["open:/account/public/*", "auth:/account/*", "auth:/bill*", "open:/*"];
+    let n = nauth_with(&format!("url = \"http://{up}\""), &access, "", std::collections::BTreeMap::new()).await;
+    for path in ["/", "/x", "/accounts", "/account/public", "/account/public/x"] {
+        let r = get(&n, path, None).await;
+        assert_eq!(r.status(), 200, "{path}");
+        assert!(jwt_of(&r.json().await.unwrap()).is_none(), "{path}");
+    }
+    user(&n, "ada@example.com").await;
+    let t = token(&n, "ada@example.com").await;
+    for path in ["/account", "/account/x", "/%61ccount/x", "/Account/x", "/account;a=1/x", "/bill", "/Bills/x"] {
+        assert_eq!(get(&n, path, None).await.status(), 401, "{path}");
+        assert_eq!(get(&n, path, Some(&t)).await.status(), 200, "{path}");
+    }
     n.shutdown().await;
 }
 
@@ -67,14 +94,16 @@ async fn token_reaches_upstream_as_user() {
 async fn anonymous() {
     let up = upstream().await;
     let n = nauth_private(up, "").await;
-    // public: proxied with no identity
+    // open: proxied with no identity
     let echo: Value = get(&n, "/public/x", None).await.json().await.unwrap();
     assert!(jwt_of(&echo).is_none());
     let echo: Value = get(&n, "/healthz", None).await.json().await.unwrap();
     assert_eq!(echo["uri"], "/healthz");
-    // `/healthz` is exact or a directory, never a prefix of another name
+    // `open:/healthz` is for that path only, and `open:/public/*` for what is under it
+    assert_eq!(get(&n, "/healthz/deep", None).await.status(), 401);
     assert_eq!(get(&n, "/healthzz", None).await.status(), 401);
-    assert_eq!(get(&n, "/public", None).await.status(), 401);
+    assert_eq!(get(&n, "/public", None).await.status(), 200);
+    assert_eq!(get(&n, "/publicity", None).await.status(), 401);
 
     // private, an API client: 401 pointing at the protected resource metadata
     let r = get(&n, "/private?x=1", None).await;
@@ -181,7 +210,9 @@ async fn user_made_inactive_elsewhere_refused() {
     let t = token(&n, "ada@example.com").await;
     assert_eq!(get(&n, "/private", Some(&t)).await.status(), 200);
     let ops = n.ops();
-    ops.store.put(&nauth::model::User::path(&u.id), &nauth::model::User { active: false, ..u.clone() }).await.unwrap();
+    let path = nauth::model::User::path(&u.id);
+    let (stored, version) = ops.store.get_fresh::<nauth::model::User>(&path).await.unwrap().unwrap();
+    ops.store.update(&path, &nauth::model::User { active: false, ..stored }, version).await.unwrap();
     assert_eq!(get(&n, "/private", Some(&t)).await.status(), 401);
     ops.store.delete(&nauth::model::User::path(&u.id)).await.unwrap();
     assert_eq!(get(&n, "/private", Some(&t)).await.status(), 401);
@@ -297,7 +328,6 @@ async fn store_shared_by_two_instances() {
         ops.secrets.clone(),
         n.origin.clone(),
         std::time::Duration::from_secs(60),
-        std::time::Duration::ZERO,
     )
     .await
     .unwrap();
@@ -378,13 +408,54 @@ mod keys {
             assert_eq!(shown.as_str(), format!("nauth_{kind}_{}{}", k.id, k.secret.as_str()));
             // the kind's separators are the only characters that are not letters or digits
             let rest = &shown[format!("nauth_{kind}_").len()..];
-            assert_eq!(rest.len(), ID_LEN + SECRET_LEN);
+            // a key that is kept in its owner's record names the owner first
+            let owner = match kind {
+                Kind::Session => 22,
+                Kind::Access | Kind::Refresh | Kind::Code => ID_LEN,
+                Kind::Token | Kind::Link | Kind::Secret => 0,
+            };
+            assert_eq!((k.owner().len(), k.own_id().len(), rest.len()), (owner, ID_LEN, owner + ID_LEN + SECRET_LEN));
             assert!(rest.bytes().all(|b| b.is_ascii_alphanumeric()), "{rest}");
             let p = Key::parse(&shown).unwrap();
             assert_eq!(p, k);
-            assert!(s.id_issued(kind.as_str(), &p.id));
-            assert_eq!(p.path(), format!("cred/{kind}/{}.json", k.id));
+            assert!(p.issued(&s));
+            // the id of a refresh token is issued for its secret, so it says nothing without it
+            assert_eq!(kind.issued(&s, &p.id), kind != Kind::Refresh);
+            let other = Key { secret: Key::generate(kind, &s).unwrap().secret, ..p.clone() };
+            assert_eq!(other.issued(&s), kind != Kind::Refresh);
+            let path = match kind {
+                Kind::Session => format!("users/{}.json", session_user(&k.id).unwrap()),
+                Kind::Access | Kind::Refresh | Kind::Code => format!("grants/{}.json", k.owner()),
+                Kind::Token | Kind::Link | Kind::Secret => format!("cred/{kind}/{}.json", k.id),
+            };
+            assert_eq!(p.path(), path);
         }
+    }
+
+    /// The tag covers the owner: a key's own id does not work with another owner, nor for another kind.
+    #[test]
+    fn an_id_is_issued_for_one_owner_and_kind() {
+        let s = secrets();
+        for kind in [Kind::Session, Kind::Refresh] {
+            let (a, b) = (Key::generate(kind, &s).unwrap(), Key::generate(kind, &s).unwrap());
+            assert!(!kind.issued(&s, &format!("{}{}", a.owner(), b.own_id())));
+            assert!(!kind.issued(&s, a.own_id()));
+            assert!(!Key { id: format!("{}{}", b.owner(), a.own_id()), ..a.clone() }.issued(&s));
+            assert!(!Key { id: a.own_id().into(), ..a }.issued(&s));
+        }
+        let access = Key::generate(Kind::Access, &s).unwrap();
+        assert!(!Kind::Refresh.issued(&s, &access.id));
+        // a session names its user
+        let user = "0197c3a2-7d1e-7c53-b1a4-6f0e2d9b8a11";
+        let key = Key::for_session(user, &s).unwrap().unwrap();
+        assert_eq!(session_user(&key.id).as_deref(), Some(user));
+        assert!(Key::for_session("ada", &s).unwrap().is_none());
+        // only the grant is shown of a refresh token
+        let refresh = Key::generate(Kind::Refresh, &s).unwrap();
+        assert!(!format!("{refresh:?}").contains(refresh.own_id()));
+        // the fields are public, so an id can be of any length
+        let short = Key { id: "x".into(), ..refresh };
+        assert_eq!(format!("{short:?}"), "Key(nauth_refresh_<redacted>)");
     }
 
     #[test]
@@ -430,6 +501,57 @@ mod keys {
     fn debug_redacts() {
         let k = Key::generate(Kind::Session, &secrets()).unwrap();
         assert!(!format!("{k:?}").contains(k.secret.as_str()));
+    }
+}
+
+/// `nauth::auth`, without a server.
+mod holder {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use nauth::auth::Auth;
+    use nauth::crypto::Secrets;
+    use nauth::model::User;
+    use nauth::ops::{NewUser, Ops};
+    use nauth::recheck::Inactive;
+    use nauth::store::Store;
+
+    /// A grant works while its number of revocations is the user's. When it has a higher number than the cached user,
+    /// it was made after this instance read the user, whose record is then read again, once.
+    #[tokio::test]
+    async fn a_grant_works_until_the_users_grants_are_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
+        let open = |cache| {
+            let store = Store::open(&format!("file://{}", dir.path().display()), &[], cache).unwrap();
+            Ops::new(store, secrets.clone())
+        };
+        let (ops, other) = (open(Duration::from_secs(30)), open(Duration::ZERO));
+        let minute = Duration::from_secs(60);
+        let signer = nauth::identity::Signer::load(ops.store.clone(), secrets.clone(), "https://a".into(), minute);
+        let auth = Auth { ops: ops.clone(), signer: Arc::new(signer.await.unwrap()), recheck: None };
+        let new = NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() };
+        let id = other.create_user(new).await.unwrap().id;
+        // whether a grant works, and how many reads that took
+        let holder = async |made: u64, fresh: bool| {
+            let before = ops.store.reads();
+            let works = match auth.holder(&id, Some(made), fresh).await {
+                Ok(user) => user.id == id,
+                Err(Inactive::Ended) => false,
+                Err(e) => panic!("{e:?}"),
+            };
+            (works, ops.store.reads() - before)
+        };
+        assert_eq!(holder(0, false).await, (true, 1));
+        assert_eq!(holder(0, false).await, (true, 0));
+        other.update_user_retrying(&id, User::end_sessions).await.unwrap();
+        // a grant made since then, on another instance
+        assert_eq!(holder(1, false).await, (true, 1));
+        assert_eq!(holder(1, false).await, (true, 0));
+        assert_eq!(holder(0, false).await, (false, 0));
+        assert_eq!(holder(2, false).await, (false, 1));
+        assert_eq!(holder(2, true).await, (false, 1));
+        assert_eq!(holder(1, true).await, (true, 1));
     }
 }
 
@@ -524,6 +646,39 @@ mod crypto {
         let last = tampered.len() - 2;
         tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
         assert!(s.decrypt(Purpose::SignInState, "ctx", std::str::from_utf8(&tampered).unwrap()).is_err());
+    }
+
+    /// Sign-in state is sealed with AES-256-GCM-SIV: anyone can ask for one, as often as they like, and with
+    /// AES-GCM two sealed under the same random nonce would give away the authentication key. A signing key, which
+    /// the store holds, stays AES-256-GCM, so that a store written by an earlier version still opens.
+    #[test]
+    fn sign_in_state_is_sealed_with_gcm_siv() {
+        use aws_lc_rs::hkdf;
+        struct Len32;
+        impl hkdf::KeyType for Len32 {
+            fn len(&self) -> usize {
+                32
+            }
+        }
+        let open = |algorithm: &'static aead::Algorithm, label: &'static [u8], context: &str, sealed: &str| {
+            let prk =
+                hkdf::Salt::new(hkdf::HKDF_SHA256, b"nauth v1").extract(b"a test secret that is long enough to use");
+            let mut key = [0u8; 32];
+            prk.expand(&[label], Len32).unwrap().fill(&mut key).unwrap();
+            let key = aead::LessSafeKey::new(aead::UnboundKey::new(algorithm, &key).unwrap());
+            let raw = B64.decode(sealed).unwrap();
+            let (nonce, ciphertext) = raw.split_at(aead::NONCE_LEN);
+            let mut buf = ciphertext.to_vec();
+            let nonce = aead::Nonce::try_assume_unique_for_key(nonce).unwrap();
+            key.open_in_place(nonce, aead::Aad::from(context.as_bytes()), &mut buf).map(|plain| plain.to_vec())
+        };
+        let state = s().encrypt(Purpose::SignInState, "ctx", b"hello").unwrap();
+        assert_eq!(open(&aead::AES_256_GCM_SIV, b"nauth sign-in state siv", "ctx", &state).unwrap(), b"hello");
+        assert!(open(&aead::AES_256_GCM, b"nauth sign-in state siv", "ctx", &state).is_err());
+        // not the key an earlier version used with AES-256-GCM
+        assert!(open(&aead::AES_256_GCM_SIV, b"nauth sign-in state", "ctx", &state).is_err());
+        let signing = s().encrypt(Purpose::SigningKey, "kid", b"hello").unwrap();
+        assert_eq!(open(&aead::AES_256_GCM, b"nauth signing key encryption", "kid", &signing).unwrap(), b"hello");
     }
 
     #[test]
@@ -627,7 +782,7 @@ mod identity {
     use nauth::crypto::Secrets;
     use nauth::identity::*;
     use nauth::jwt::decode_header;
-    use nauth::model::{SigningKey, User, now};
+    use nauth::model::{SigningKey, SigningKeys, User, now};
     use nauth::store::Store;
 
     fn user() -> User {
@@ -640,7 +795,10 @@ mod identity {
             picture: None,
             github_orgs: None,
             signed_up: false,
+            providers: std::collections::BTreeMap::new(),
             active: true,
+            sessions: std::collections::BTreeMap::new(),
+            revocations: 0,
             created: 0,
             updated: 0,
         }
@@ -659,9 +817,7 @@ mod identity {
         let store = Store::memory();
         let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
         let iss = "https://app.example.com";
-        let s = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60), Duration::ZERO)
-            .await
-            .unwrap();
+        let s = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60)).await.unwrap();
         let id = Identity {
             user: Some(user()),
             client_id: "nauth-session".into(),
@@ -681,9 +837,7 @@ mod identity {
         assert_eq!(c["exp"].as_i64().unwrap() - c["iat"].as_i64().unwrap(), 60);
 
         // a second instance loads the same key, it does not make another
-        let s2 = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60), Duration::ZERO)
-            .await
-            .unwrap();
+        let s2 = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60)).await.unwrap();
         assert_eq!(s2.jwks().await["keys"].as_array().unwrap().len(), 1);
 
         let new_kid = rotate(&store, &secrets, Duration::from_secs(60), Duration::from_secs(30)).await.unwrap();
@@ -694,15 +848,92 @@ mod identity {
         verify(&jwks, &t, iss);
         verify(&jwks, &t2, iss);
         assert_eq!(remove_retired(&store).await.unwrap(), 0);
+        // a store that has lost the keys does not stop the ones loaded from signing
+        store.delete(SigningKeys::PATH).await.unwrap();
+        assert_eq!(decode_header(&s.sign(&id).await.unwrap()).unwrap().kid.unwrap(), new_kid);
+    }
+
+    /// Signing reads the store only as often as the cache of the keys' record says, and then uses a rotation made
+    /// elsewhere. A record with no active key, or with one that another secret made, changes nothing.
+    #[tokio::test]
+    async fn a_rotation_elsewhere_is_used_once_the_cache_is_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |cache| Store::open(&format!("file://{}", dir.path().display()), &[], cache).unwrap();
+        let ttl = Duration::from_secs(1);
+        let (store, other) = (open(ttl), open(Duration::ZERO));
+        let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
+        let minute = Duration::from_secs(60);
+        let s = Signer::load(store.clone(), secrets.clone(), "https://a".into(), minute).await.unwrap();
+        let id = Identity { user: None, client_id: "c".into(), via: Via::Oauth, link: None, scopes: vec![] };
+        let kid = async || decode_header(&s.sign(&id).await.unwrap()).unwrap().kid.unwrap();
+        tokio::time::sleep(ttl).await;
+        let (first, reads) = (kid().await, store.reads());
+        assert_eq!((kid().await, store.reads()), (first.clone(), reads));
+
+        let second = rotate(&other, &secrets, minute, ttl).await.unwrap();
+        tokio::time::sleep(ttl).await;
+        assert_eq!((kid().await, store.reads()), (second.clone(), reads + 1));
+        assert_eq!(s.records().await.first().map(|k| k.kid.clone()), Some(second.clone()));
+
+        let change = async |change: &dyn Fn(&mut SigningKey)| {
+            let (mut keys, version) = other.get_fresh::<SigningKeys>(SigningKeys::PATH).await.unwrap().unwrap();
+            keys.keys.iter_mut().for_each(change);
+            other.update(SigningKeys::PATH, &keys, version).await.unwrap();
+            tokio::time::sleep(ttl).await;
+        };
+        // a retired key that cannot be opened does not stop a new one from being used
+        change(&|key| {
+            if key.retire_after.is_some() {
+                key.private_sealed = "garbage".into();
+            }
+        })
+        .await;
+        let before = now();
+        let second = rotate(&other, &secrets, minute, Duration::from_secs(20)).await.unwrap();
+        let after = now();
+        let (keys, _) = other.get_fresh::<SigningKeys>(SigningKeys::PATH).await.unwrap().unwrap();
+        // the key before it stays for the lifetime of a JWT, the cache and a minute
+        let retired = keys.keys.iter().filter_map(|k| k.retire_after).max().unwrap();
+        assert!((before + 140..=after + 140).contains(&retired), "{}", retired - before);
+        tokio::time::sleep(ttl).await;
+        assert_eq!(kid().await, second);
+
+        change(&|key| key.retire_after = Some(now() + 3600)).await;
+        assert_eq!(kid().await, second);
+        change(&|key| (key.retire_after, key.private_sealed) = (None, "garbage".into())).await;
+        assert_eq!(kid().await, second);
+    }
+
+    /// Two rotations at once both add their key, and two instances that start at once make one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_changes_of_the_keys_are_all_kept() {
+        let store = Store::memory();
+        let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
+        let minute = Duration::from_secs(60);
+        let load = || Signer::load(store.clone(), secrets.clone(), "https://a".into(), minute);
+        let (a, b) = tokio::join!(load(), load());
+        let kid = async |s: Signer| s.records().await.remove(0).kid;
+        assert_eq!(kid(a.unwrap()).await, kid(b.unwrap()).await);
+        let (a, b) = tokio::join!(rotate(&store, &secrets, minute, minute), rotate(&store, &secrets, minute, minute));
+        let (keys, _) = store.get_fresh::<SigningKeys>(SigningKeys::PATH).await.unwrap().unwrap();
+        assert_eq!(keys.keys.len(), 3);
+        for kid in [a.unwrap(), b.unwrap()] {
+            assert!(keys.keys.iter().any(|k| k.kid == kid));
+        }
+        assert_eq!(keys.keys.iter().filter(|k| k.retire_after.is_none()).count(), 1);
+        // a retired key is removed when its time has passed
+        let (mut keys, version) = store.get_fresh::<SigningKeys>(SigningKeys::PATH).await.unwrap().unwrap();
+        keys.keys.iter_mut().filter(|k| k.retire_after.is_some()).for_each(|k| k.retire_after = Some(now()));
+        store.update(SigningKeys::PATH, &keys, version).await.unwrap();
+        assert_eq!(remove_retired(&store).await.unwrap(), 2);
+        assert_eq!(remove_retired(&store).await.unwrap(), 0);
     }
 
     #[tokio::test]
     async fn client_credentials_have_no_person() {
         let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
         let s =
-            Signer::load(Store::memory(), secrets, "https://a.example".into(), Duration::from_secs(60), Duration::ZERO)
-                .await
-                .unwrap();
+            Signer::load(Store::memory(), secrets, "https://a.example".into(), Duration::from_secs(60)).await.unwrap();
         let id =
             Identity { user: None, client_id: "nauth_client_x".into(), via: Via::Oauth, link: None, scopes: vec![] };
         let c = verify(&s.jwks().await, &s.sign(&id).await.unwrap(), "https://a.example");
@@ -716,9 +947,7 @@ mod identity {
         let store = Store::memory();
         let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
         let iss = "https://a.example";
-        let s = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60), Duration::ZERO)
-            .await
-            .unwrap();
+        let s = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60)).await.unwrap();
         let real = s.jwks().await["keys"][0].clone();
         // a planted key: retired (so it is never used to sign), its own n and e, a sealed key that is not nauth's
         let theirs = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
@@ -731,13 +960,11 @@ mod identity {
             private_sealed: "garbage".into(),
             retire_after: Some(now() + 3600),
         };
-        store.create(&SigningKey::path(&planted.kid), &planted).await.unwrap();
+        let (mut keys, v) = store.get_fresh::<SigningKeys>(SigningKeys::PATH).await.unwrap().unwrap();
         // and the active key's n changed to theirs
-        let path = store.list("keys").await.unwrap().into_iter().find(|p| !p.contains("planted")).unwrap();
-        let (mut active, v) = store.get_fresh::<SigningKey>(&path).await.unwrap().unwrap();
-        active.n = B64.encode(&p.n);
-        store.update(&path, &active, v).await.unwrap();
-        s.reload().await.unwrap();
+        keys.keys[0].n = B64.encode(&p.n);
+        keys.keys.push(planted);
+        store.update(SigningKeys::PATH, &keys, v).await.unwrap();
         let keys = s.jwks().await["keys"].as_array().unwrap().clone();
         assert_eq!(keys, vec![real]);
     }
@@ -746,8 +973,8 @@ mod identity {
     async fn wrong_secret_cannot_open_key() {
         let store = Store::memory();
         let a = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
-        Signer::load(store.clone(), a, "https://a".into(), Duration::from_secs(60), Duration::ZERO).await.unwrap();
+        Signer::load(store.clone(), a, "https://a".into(), Duration::from_secs(60)).await.unwrap();
         let b = Arc::new(Secrets::new("another secret that is long enough to be used").unwrap());
-        assert!(Signer::load(store, b, "https://a".into(), Duration::from_secs(60), Duration::ZERO).await.is_err());
+        assert!(Signer::load(store, b, "https://a".into(), Duration::from_secs(60)).await.is_err());
     }
 }

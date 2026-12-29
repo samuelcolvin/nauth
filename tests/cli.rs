@@ -25,6 +25,30 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
+/// With no system certificates `check` says so and exits 1 without trying the parts after it, which would panic when
+/// they build an HTTPS client.
+#[test]
+#[cfg_attr(target_vendor = "apple", ignore = "nauth reads no certificate files on Apple systems")]
+fn check_stops_without_certificates() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("none.pem"), "").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
+        .arg("check")
+        .current_dir(dir.path())
+        .env_remove("NAUTH_CONFIG")
+        .env_remove("SSL_CERT_DIR")
+        .env("SSL_CERT_FILE", dir.path().join("none.pem"))
+        .env("NO_COLOR", "1")
+        .env("NAUTH_SECRET", format!("NAUTH_SECRET_{}", "x".repeat(40)))
+        .output()
+        .unwrap();
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(1), "{out}{err}");
+    assert!(out.contains("✗ certificates   the system certificate store is empty"), "{out}{err}");
+    assert!(!out.contains("store   ") && !err.contains("panicked"), "{out}{err}");
+    assert!(err.contains("ERROR: failed: certificates; the other parts were not tried"), "{err}");
+}
+
 /// With no `nauth.toml` every command uses the defaults: the site is `http://localhost:8080` and the store is
 /// `./nauth-store`, which `users add` writes and `users list` then reads.
 #[test]
@@ -35,9 +59,9 @@ fn runs_without_a_configuration_file() {
     assert!(o.status.success(), "{out}{err}");
     assert!(err.contains("no configuration file"), "{err}");
     assert!(err.contains("http://localhost:8080"), "{err}");
-    assert!(out.contains("configuration: ok (http://localhost:8080)"), "{out}");
+    assert!(out.contains("✓ configuration  http://localhost:8080"), "{out}");
     // where nauth loads the system store itself it reports how many certificates it found
-    let certs = out.lines().find_map(|l| l.strip_prefix("certificates: ")).unwrap_or_else(|| panic!("{out}"));
+    let certs = out.lines().find_map(|l| l.strip_prefix("  ✓ certificates   ")).unwrap_or_else(|| panic!("{out}"));
     if cfg!(all(unix, not(target_vendor = "apple"))) {
         let count = certs.strip_suffix(" system certificates").unwrap_or_else(|| panic!("{out}"));
         assert!(count.parse::<usize>().unwrap() > 0, "{out}");
@@ -201,7 +225,7 @@ fn site_and_store_from_the_command_line() {
     let o = nauth(dir.path(), &["check", "--site-url", "https://app.example.com", "--store", "file://data"]);
     let (out, err) = (stdout(&o), stderr(&o));
     assert!(o.status.success(), "{out}{err}");
-    assert!(out.contains("configuration: ok (https://app.example.com)"), "{out}");
+    assert!(out.contains("✓ configuration  https://app.example.com"), "{out}");
     assert!(dir.path().join("data").is_dir() && !dir.path().join("nauth-store").exists());
 
     let o = nauth(dir.path(), &["check", "--site-url", "app.example.com"]);
@@ -224,7 +248,7 @@ fn reads_the_file_when_there_is_one() {
         let (out, err) = (stdout(&o), stderr(&o));
         assert!(o.status.success(), "{out}{err}");
         assert!(err.contains("nauth.toml") && !err.contains("no configuration file"), "{err}");
-        assert!(out.contains("configuration: ok (https://file.example)"), "{out}");
+        assert!(out.contains("✓ configuration  https://file.example"), "{out}");
     }
     assert!(dir.path().join("kept").is_dir() && !dir.path().join("nauth-store").exists());
 
@@ -387,4 +411,126 @@ fn serve_generates_a_secret() {
         .output()
         .unwrap();
     assert!(stderr(&o).contains("no upstream") && !stderr(&o).contains("NAUTH_SECRET="), "{}", stderr(&o));
+}
+
+/// A token endpoint that gives one request `status` and `body`. Returns its URL, and a handle that gives the form
+/// it was sent.
+fn token_endpoint(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    let answer = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let served = std::thread::spawn(move || {
+        let mut reader = BufReader::new(listener.accept().unwrap().0);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut form = vec![0; length];
+        reader.read_exact(&mut form).unwrap();
+        reader.get_mut().write_all(answer.as_bytes()).unwrap();
+        String::from_utf8(form).unwrap()
+    });
+    (url, served)
+}
+
+/// `check` sends each provider the client id and secret with a code it never issued. The answer that the code is
+/// wrong means the client was accepted; a refused client and every other answer exit 1, with different messages.
+#[test]
+fn check_tests_the_sign_in_credentials() {
+    let refused = "the client id or secret was refused";
+    let unchecked = "the client id and secret could not be checked";
+    let cases = [
+        ("google", "400 Bad Request", r#"{"error":"invalid_grant"}"#, None),
+        ("google", "401 Unauthorized", r#"{"error":"invalid_client"}"#, Some(refused)),
+        ("google", "404 Not Found", r#"{"error":"Not Found"}"#, Some(unchecked)),
+        ("google", "400 Bad Request", r#"{"error":"bad_verification_code"}"#, Some(unchecked)),
+        ("google", "200 OK", "{}", Some(unchecked)),
+        ("google", "502 Bad Gateway", "oops", Some(unchecked)),
+        ("github", "200 OK", r#"{"error":"bad_verification_code"}"#, None),
+        ("github", "200 OK", r#"{"error":"incorrect_client_credentials"}"#, Some(refused)),
+        ("github", "404 Not Found", r#"{"error":"Not Found"}"#, Some(refused)),
+        ("github", "200 OK", r#"{"error":"redirect_uri_mismatch"}"#, Some(unchecked)),
+    ];
+    for (provider, status, body, failure) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, served) = token_endpoint(status, body);
+        let text = format!(
+            "[site]\nurl = \"https://app.example.com\"\n[login.{provider}]\nclient_id = \"the-id\"\n\
+             client_secret = \"zzqq-secret\"\ntoken_url = \"{url}\"\n"
+        );
+        std::fs::write(dir.path().join("nauth.toml"), text).unwrap();
+        let o = nauth(dir.path(), &["check"]);
+        let (out, err) = (stdout(&o), stderr(&o));
+        let case = format!("{provider} {status} {body}: {out}{err}");
+        // ends the wait for a request if nauth sent none, so that the test fails and does not hang
+        let _ = std::net::TcpStream::connect(url.trim_start_matches("http://").trim_end_matches("/token"));
+        let form = served.join().unwrap();
+        let callback = format!("https://app.example.com/auth/login/{provider}/callback");
+        let sent: std::collections::HashMap<_, _> = url::form_urlencoded::parse(form.as_bytes()).collect();
+        assert_eq!((&*sent["client_id"], &*sent["client_secret"]), ("the-id", "zzqq-secret"), "{case}");
+        assert_eq!((&*sent["grant_type"], &*sent["code"]), ("authorization_code", "nauth-check"), "{case}");
+        assert_eq!(sent["redirect_uri"], callback, "{case}");
+        assert_eq!(o.status.success(), failure.is_none(), "{case}");
+        match failure {
+            None => assert!(
+                out.contains(&format!("✓ login.{provider}   client id and secret accepted")) && out.contains(&callback),
+                "{case}"
+            ),
+            Some(message) => {
+                assert!(out.contains(&format!("✗ login.{provider}   {message}")), "{case}");
+                // the parts after the one that failed are still tried
+                assert!(out.contains("! upstream"), "{case}");
+                assert!(err.contains(&format!("ERROR: failed: login.{provider}\n")), "{case}");
+            }
+        }
+        assert!(!format!("{out}{err}").contains("zzqq"), "{case}");
+    }
+}
+
+/// `check` tries a cloud store with no `NAUTH_STORE_*` variable, using the credentials of the machine: here those of a
+/// metadata server that has none, so the store is a failure and not a warning.
+#[test]
+fn check_tries_the_store_with_the_credentials_of_the_machine() {
+    use std::io::{Read as _, Write as _};
+    let metadata = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = metadata.local_addr().unwrap().to_string();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        for stream in metadata.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
+        .args(["--store", "gs://nauth-no-such-bucket/x", "check"])
+        .current_dir(dir.path())
+        // no credentials or login of the person who runs the test are found
+        .env_clear()
+        .env("NO_COLOR", "1")
+        .env("NAUTH_SECRET", format!("NAUTH_SECRET_{}", "x".repeat(40)))
+        .env("HOME", dir.path())
+        .env("GCE_METADATA_HOST", &address)
+        .env("GCE_METADATA_IP", &address)
+        .output()
+        .unwrap();
+    let out = stdout(&o);
+    assert!(!o.status.success() && stderr(&o).contains("failed: store"), "{out}{}", stderr(&o));
+    assert!(out.contains("✗ store          gs://nauth-no-such-bucket/x\n"), "{out}");
+    assert!(out.contains("no NAUTH_STORE_* variable is set") && out.contains("gcloud auth"), "{out}");
+    assert!(asked.load(std::sync::atomic::Ordering::SeqCst) > 0, "{out}");
 }
