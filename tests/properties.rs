@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use http::{HeaderMap, HeaderValue, header};
 use nauth::access::Access;
-use nauth::headers::{COOKIE_NAME, Forwarding, split_auth_param, to_client, to_upstream};
+use nauth::headers::{Blocked, COOKIE_NAME, Forwarding, split_auth_param, to_client, to_upstream};
 use percent_encoding::percent_decode_str;
 use proptest::prelude::*;
 
@@ -140,8 +140,56 @@ fn forwarding() -> Forwarding<'static> {
         jwt: None,
         traceparent: None,
         websocket: false,
+        blocked: &KNOWN,
     }
 }
+
+/// What nauth removes with no `[upstream]` setting for it.
+static KNOWN: Blocked = Blocked::known();
+
+/// The start of the names of header families that only a proxy or a platform sets. Kept apart from nauth's own
+/// list, so a prefix dropped from that one fails.
+const FAMILIES: &[&str] = &[
+    "x-forwarded-",
+    "x-auth-request-",
+    "x-authentik-",
+    "x-pomerium-",
+    "x-webauth-",
+    "cf-access-",
+    "cf-cert-",
+    "x-goog-authenticated-user-",
+    "cloudfront-viewer-",
+    "x-amzn-oidc-",
+    "x-ms-client-principal",
+    "tailscale-",
+    "x-consumer-",
+    "ssl-client-",
+    "x-envoy-",
+    "x-astro-",
+    "x-invoke-",
+];
+
+/// Headers that nauth removes whatever the settings are, or sets itself. Kept apart from nauth's own lists.
+const ALWAYS_REMOVED: &[&str] = &[
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-",
+    "forwarded",
+    "nauth-jwt-assertion",
+    "authorization",
+    "cookie",
+    "host",
+    "traceparent",
+    "connection",
+    "transfer-encoding",
+    "x-real-ip",
+    "fastly-client-ip",
+    "x-original-url",
+    "x-http-method-override",
+    "x-host",
+    "x_forwarded_for",
+];
 
 /// Paths that some upstream reads as leaving the open prefix, each found by the fuzzer or the property below.
 /// nauth refuses each, or else every upstream still reads it as open.
@@ -347,6 +395,41 @@ proptest! {
                 let name = pair.split('=').next().unwrap_or("").trim().trim_matches('"');
                 prop_assert!(!name.starts_with(COOKIE_NAME), "{values:?} forwarded as {s:?}");
             }
+        }
+    }
+
+    /// No header in a family that only a proxy or a platform sets reaches the upstream as the client sent it.
+    #[test]
+    fn header_families_never_reach_the_upstream(prefix in prop::sample::select(FAMILIES), rest in "[a-z0-9-]{0,12}") {
+        let name = format!("{prefix}{rest}");
+        let mut h = HeaderMap::new();
+        h.append(http::HeaderName::from_bytes(name.as_bytes()).unwrap(), HeaderValue::from_static("the client's"));
+        to_upstream(&mut h, &forwarding());
+        // nauth sets three of the forwarding headers itself, to its own values
+        prop_assert!(h.get_all(&name).iter().all(|v| v != "the client's"), "{name} was forwarded");
+        let ours = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"].contains(&name.as_str());
+        prop_assert_eq!(h.contains_key(&name), ours, "{}", name);
+    }
+
+    /// `upstream.allow_headers` forwards the one family it names: a header of any other family is still removed,
+    /// and no entry is accepted for a header that nauth removes whatever the settings are.
+    #[test]
+    fn allow_headers_forwards_only_what_it_names(
+        allowed in prop::sample::select(&FAMILIES[1..]),
+        prefix in prop::sample::select(FAMILIES),
+        rest in "[a-z0-9-]{0,12}",
+        always in prop::sample::select(ALWAYS_REMOVED),
+    ) {
+        let blocked = Blocked::parse(true, &[format!("{allowed}*")], &[]).unwrap();
+        let name = format!("{prefix}{rest}");
+        let mut h = HeaderMap::new();
+        h.append(http::HeaderName::from_bytes(name.as_bytes()).unwrap(), HeaderValue::from_static("the client's"));
+        to_upstream(&mut h, &Forwarding { blocked: &blocked, ..forwarding() });
+        let forwarded = h.get_all(&name).iter().any(|v| v == "the client's");
+        prop_assert_eq!(forwarded, name.starts_with(allowed), "{} with {}*", name, allowed);
+
+        for entry in [always.to_string(), format!("{always}*"), always.to_uppercase()] {
+            prop_assert!(Blocked::parse(true, std::slice::from_ref(&entry), &[]).is_err(), "{} was accepted", entry);
         }
     }
 

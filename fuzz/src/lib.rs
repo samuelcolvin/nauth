@@ -25,16 +25,14 @@ pub const ACCESS: [&str; 8] = [
 
 /// Headers the README says no client can send to the upstream: frameworks read them in place of the request's own
 /// client address, host, path or method. Kept apart from nauth's own list, so a name dropped from that one fails.
-pub const NEVER_FORWARDED: [&str; 25] = [
+pub const NEVER_FORWARDED: [&str; 23] = [
     "authorization",
     "forwarded",
     "proxy-authorization",
     "x-real-ip",
     "x-client-ip",
-    "true-client-ip",
     "client-ip",
     "x-cluster-client-ip",
-    "cf-connecting-ip",
     "fastly-client-ip",
     "x-originating-ip",
     "x-remote-ip",
@@ -52,6 +50,49 @@ pub const NEVER_FORWARDED: [&str; 25] = [
     "x-http-method",
     "x-method-override",
 ];
+
+/// Headers of other proxies, platforms and frameworks that nauth removes unless `upstream.block_known_headers` is
+/// false, which the target leaves on. A sample of nauth's list, kept apart from it, so a name dropped from that one
+/// fails.
+pub const KNOWN_BLOCKED: [&str; 16] = [
+    "cf-connecting-ip",
+    "true-client-ip",
+    "remote-user",
+    "remote-groups",
+    "x-remote-user",
+    "x-user",
+    "x-auth-user",
+    "x-authenticated-userid",
+    "teleport-jwt-assertion",
+    "x-goog-iap-jwt-assertion",
+    "client-cert",
+    "x-script-name",
+    "x-waws-unencoded-url",
+    "x-matched-path",
+    "x-middleware-subrequest",
+    "x-accel-mapping",
+];
+
+/// The start of the names of header families that nauth removes with [`KNOWN_BLOCKED`].
+pub const KNOWN_BLOCKED_PREFIXES: [&str; 12] = [
+    "x-auth-request-",
+    "x-authentik-",
+    "x-pomerium-",
+    "x-webauth-",
+    "cf-access-",
+    "x-goog-authenticated-user-",
+    "x-amzn-oidc-",
+    "x-ms-client-principal",
+    "tailscale-",
+    "x-envoy-",
+    "x-astro-",
+    "x-invoke-",
+];
+
+/// Whether a header name is in [`KNOWN_BLOCKED`] or starts with one of [`KNOWN_BLOCKED_PREFIXES`].
+pub fn known_blocked(name: &str) -> bool {
+    KNOWN_BLOCKED.contains(&name) || KNOWN_BLOCKED_PREFIXES.iter().any(|p| name.starts_with(p))
+}
 
 /// Whether nauth forwards the path with no credential when `site.access` is [`ACCESS`].
 pub fn nauth_open(p: &str) -> bool {

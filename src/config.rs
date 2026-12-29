@@ -204,6 +204,11 @@ struct UpstreamFile {
     processes: Option<usize>,
     #[serde(default)]
     websockets: bool,
+    block_known_headers: Option<bool>,
+    #[serde(default)]
+    allow_headers: Vec<String>,
+    #[serde(default)]
+    block_headers: Vec<String>,
 }
 
 /// `[store]`: `url`, and beside it the store's options, which [`store_option_known`] checks in place of
@@ -898,7 +903,7 @@ pub(crate) fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 51] = [
+const ORDER: [&str; 54] = [
     "env_file",
     "secret",
     "site.url",
@@ -908,6 +913,9 @@ const ORDER: [&str; 51] = [
     "upstream.url",
     "upstream.command",
     "upstream.processes",
+    "upstream.block_known_headers",
+    "upstream.allow_headers",
+    "upstream.block_headers",
     "store.url",
     "store",
     "signup.mode",
@@ -1266,6 +1274,9 @@ pub struct Config {
     /// `upstream.websockets`: whether a WebSocket upgrade is passed to the upstream. After the upgrade nauth
     /// copies bytes it does not read, so it is off unless the application needs it.
     pub websockets: bool,
+    /// `upstream.block_known_headers`, `upstream.allow_headers` and `upstream.block_headers`: the request headers
+    /// removed before forwarding, beyond those nauth always removes
+    pub blocked: crate::headers::Blocked,
     pub store_url: String,
     pub store_options: Vec<(String, String)>,
     pub signup_mode: SignupMode,
@@ -1319,6 +1330,7 @@ impl std::fmt::Debug for Config {
             .field("access", &self.access.entries())
             .field("upstream", &self.upstream)
             .field("websockets", &self.websockets)
+            .field("blocked", &self.blocked)
             .field("store_url", &self.store_url)
             .field("store_options", &self.store_options.iter().map(|(k, _)| k).collect::<Vec<_>>())
             .field("signup_mode", &self.signup_mode)
@@ -1417,6 +1429,10 @@ impl Config {
 
         // kept when the command line replaces the upstream: it says what the application needs, not where it is
         let websockets = file.upstream.websockets;
+        // on unless the file says false: the application may read another proxy's header without anyone knowing
+        let known = file.upstream.block_known_headers.unwrap_or(true);
+        let blocked = crate::headers::Blocked::parse(known, &file.upstream.allow_headers, &file.upstream.block_headers)
+            .map_err(invalid)?;
         let upstream = resolve_upstream(file.upstream, over)?;
 
         let store_url = match &over.store {
@@ -1660,6 +1676,7 @@ impl Config {
             access,
             upstream,
             websockets,
+            blocked,
             store_url,
             store_options,
             signup_mode: file.signup.mode,
@@ -1716,6 +1733,9 @@ impl Config {
             }
             None => add("upstream", NOT_SET.to_string()),
         }
+        add("upstream.block_known_headers", self.blocked.known_blocked().to_string());
+        add("upstream.allow_headers", list(&self.blocked.allowed()));
+        add("upstream.block_headers", list(&self.blocked.more()));
         // a password in the store's URL is a credential like any other
         add("store.url", mask_url(&self.store_url));
         for name in self.file_secrets.iter().filter(|s| s.starts_with("store.")) {
@@ -2505,6 +2525,44 @@ url = "memory://"
         assert!(parse(&on, &over).unwrap());
         assert!(!parse(MIN, &over).unwrap());
         assert!(parse(&MIN.replace("[upstream]\n", "[upstream]\nwebsockets = \"yes\"\n"), &none).is_err());
+    }
+
+    /// The known headers are removed unless the file says otherwise, like `websockets` whatever names the upstream.
+    #[test]
+    fn blocked_headers() {
+        use crate::headers::Blocked;
+        let parse = |upstream: &str, over: &Overrides| {
+            let text = MIN.replace("[upstream]\n", &format!("[upstream]\n{upstream}\n"));
+            Config::parse_with(&text, Path::new("nauth.toml"), &Env::default(), over).map(|c| c.blocked)
+        };
+        let none = Overrides::default();
+        assert_eq!(parse("", &none).unwrap(), Blocked::known());
+        assert_eq!(parse("block_known_headers = true", &none).unwrap(), Blocked::known());
+        let off = parse("block_known_headers = false", &none).unwrap();
+        assert_eq!(off, Blocked::parse(false, &[], &[]).unwrap());
+        let more = parse("block_headers = [\"X-Tenant\", \"X-Acme-*\"]", &none).unwrap();
+        assert_eq!(more, Blocked::parse(true, &[], &["x-tenant".to_string(), "x-acme-*".to_string()]).unwrap());
+        let allow = parse("allow_headers = [\"CF-Visitor\", \"Cf-Access-*\"]", &none).unwrap();
+        assert_eq!(allow, Blocked::parse(true, &["cf-visitor".to_string(), "cf-access-*".to_string()], &[]).unwrap());
+        assert_eq!(allow.allowed(), ["cf-visitor", "cf-access-*"]);
+        let over = Overrides { upstream: Some(vec!["http://127.0.0.1:7000".into()]), ..Overrides::default() };
+        assert_eq!(parse("block_known_headers = false", &over).unwrap(), off);
+        for (bad, why) in [
+            ("block_headers = [\"x tenant\"]", "upstream.block_headers entry \"x tenant\" is not a header name"),
+            ("block_headers = [\"x-*-app\"]", "may have a * only at its end"),
+            ("block_headers = [\"*\"]", "stands for every header"),
+            (
+                "block_headers = [\"X-Forwarded-For\"]",
+                "upstream.block_headers entry \"X-Forwarded-For\" is a header nauth",
+            ),
+            ("allow_headers = [\"x-real-ip\"]", "upstream.allow_headers entry \"x-real-ip\" is not a header"),
+            ("allow_headers = \"cf-visitor\"", "expected a sequence"),
+            ("block_headers = \"x-tenant\"", "expected a sequence"),
+            ("block_known_headers = \"no\"", "expected a boolean"),
+        ] {
+            let e = parse(bad, &none).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
     }
 
     #[test]

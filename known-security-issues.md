@@ -226,14 +226,21 @@ Listing only what is open has no such gap, because a path that no entry matches 
 **Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under an
 `open:` prefix reaches a private path.**
 
-## Headers that only a proxy should set are removed from a list
+## Headers that only a proxy should set are removed from lists
 
 nauth removes `Forwarded`, every `X-Forwarded-*` header, every header with an underscore in its name, and a list of
 client address, host and method override headers.
-A header outside the list that the application or its framework trusts is forwarded as the client sent it.
+Unless `upstream.block_known_headers` is false, it also removes a list of headers that other authenticating proxies,
+platforms and frameworks set: who the person is, a client certificate, the client's address, and the path a
+framework serves in place of the request's own.
+That list was gathered from the documentation of about 70 products and is not complete.
+`upstream.block_headers` adds names to it, and `upstream.allow_headers` takes names out of it.
+A header in `upstream.allow_headers` is forwarded as the client sent it unless the proxy in front of nauth replaces it
+on every request.
+A header outside the lists that the application or its framework trusts is forwarded as the client sent it.
 
-**Potential impact: an application that reads such a header takes the client's word for its address, host or
-method.**
+**Potential impact: an application that reads such a header takes the client's word for its address, host, method
+or path, or for who the person is.**
 
 ## `NAUTH_SECRET` is checked for its prefix and length only
 

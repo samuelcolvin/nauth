@@ -19,6 +19,54 @@ async fn echo(n: &Nauth, path: &str, headers: &[(&str, &str)]) -> Value {
     r.json().await.unwrap()
 }
 
+/// The headers of other proxies and frameworks are removed unless `block_known_headers` is false, and
+/// `block_headers` removes the names it lists with either setting.
+#[tokio::test]
+async fn blocked_headers() {
+    let up = upstream().await;
+    let known = ["remote-user", "x-auth-request-email", "cf-access-jwt-assertion", "x-astro-path", "x-script-name"];
+    let sent: Vec<(&str, &str)> =
+        known.into_iter().chain(["x-tenant", "x-kept", "x-real-ip"]).map(|n| (n, "1")).collect();
+    for (settings, known_forwarded, tenant_forwarded) in [
+        ("", false, true),
+        ("block_known_headers = true", false, true),
+        ("block_known_headers = false", true, true),
+        ("block_headers = [\"X-Tenant\"]", false, false),
+        ("block_headers = [\"x-ten*\"]", false, false),
+        ("block_known_headers = false\nblock_headers = [\"x-tenant\"]", true, false),
+        ("block_known_headers = false\nallow_headers = [\"remote-user\"]", true, true),
+    ] {
+        let n = nauth(&format!("url = \"http://{up}\"\n{settings}"), "").await;
+        let v = echo(&n, "/public/x", &sent).await;
+        let has = |name: &str| v["headers"].get(name).is_some();
+        for name in known {
+            assert_eq!(has(name), known_forwarded, "{name} with {settings:?}");
+        }
+        assert_eq!(has("x-tenant"), tenant_forwarded, "{settings:?}");
+        assert!(has("x-kept") && !has("x-real-ip"), "{settings:?}");
+        n.shutdown().await;
+    }
+}
+
+/// `allow_headers` forwards the known headers it names, and the others are still removed.
+#[tokio::test]
+async fn allowed_headers() {
+    let up = upstream().await;
+    let settings = "allow_headers = [\"CF-Connecting-IP\", \"cf-access-*\"]\nblock_headers = [\"cf-access-client-id\"]";
+    let n = nauth(&format!("url = \"http://{up}\"\n{settings}"), "").await;
+    let kept = ["cf-connecting-ip", "cf-access-jwt-assertion"];
+    let gone = ["true-client-ip", "cf-access-client-id", "remote-user", "x-real-ip", "x-forwarded-port"];
+    let sent: Vec<(&str, &str)> = kept.into_iter().chain(gone).map(|n| (n, "1")).collect();
+    let v = echo(&n, "/public/x", &sent).await;
+    for name in kept {
+        assert_eq!(v["headers"][name], serde_json::json!(["1"]), "{name}");
+    }
+    for name in gone {
+        assert!(v["headers"].get(name).is_none(), "{name}");
+    }
+    n.shutdown().await;
+}
+
 #[tokio::test]
 async fn forwards_and_rewrites_headers() {
     let up = upstream().await;
