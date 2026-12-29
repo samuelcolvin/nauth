@@ -25,9 +25,15 @@ uv tool install nauth          # the same binary, from PyPI
 ```bash
 export NAUTH_SECRET=$(nauth secret)          # keep this; it is the root of every key
 nauth -c examples/nauth.toml check
-nauth -c examples/nauth.toml users add ada@example.com
-nauth -c examples/nauth.toml tokens create ada@example.com --name laptop
+nauth -c examples/nauth.toml admins add me   # writes nauth_key.json, which the next commands use
 nauth -c examples/nauth.toml serve
+```
+
+Then in another terminal, in the same directory:
+
+```bash
+nauth users add ada@example.com
+nauth tokens create ada@example.com --name laptop
 curl -H "Authorization: Bearer nauth_token_..." http://localhost:8080/api/whoami
 ```
 
@@ -467,7 +473,7 @@ Keep it out of version control and container images: add `nauth_key.json` to `.g
 The file has the site's URL and the paths of the admin API and the OAuth endpoints.
 After changing `site.url`, `paths.login` or `paths.admin`, edit the file or create a new admin.
 The URL must be `https`, except on `localhost` and loopback addresses, because the secret is sent to it.
-It cannot be an internal address, because nauth answers only requests for the site's own host.
+It is always the site's own URL: nauth refuses a request for any other host, such as another name of the same server.
 
 With `--key-file -` the key is printed and not written, which is how to get it out of a container:
 
@@ -476,8 +482,8 @@ With `--key-file -` the key is printed and not written, which is how to get it o
 ```
 
 If a key leaks, run `nauth admins remove`.
-That does not revoke what was made with the key: look through `nauth users list`, `tokens list`, `links list` and
-`clients list` for what should not be there.
+That does not revoke what was made with the key: look through `nauth users list`, `tokens list`, `links list`,
+`clients list` and `keys list` for what should not be there.
 
 ### Listings
 

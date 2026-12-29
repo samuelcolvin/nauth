@@ -184,7 +184,7 @@ The upstream sees `nauth_via: "link"` in the identity JWT, and nothing else tell
 Each instance caches a record for `lifetimes.cache` (30 s).
 A credential that is revoked, or a user that is deactivated, on one instance stays valid on the others until their
 copy expires.
-An admin that `nauth admins remove` deletes from the store stays valid on every instance for that time.
+An admin that `nauth admins remove` deletes stays valid for that time on every instance that has a copy of its record.
 A read that was in flight during a revocation can put the record back in the revoking instance's cache for the same
 time.
 Issuing an authorization code reads the store itself, so no new grant starts in a revoked session.

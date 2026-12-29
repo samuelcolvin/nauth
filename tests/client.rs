@@ -425,6 +425,37 @@ async fn answers_that_are_not_nauths() {
     assert!(!err(&o).contains("may have been made"), "{}", err(&o));
 }
 
+/// The name of an admin and the path of the key are printed without the characters that control a terminal.
+#[tokio::test]
+async fn admins_add_prints_no_control_characters() {
+    let (n, dir) = with_key().await;
+    let o = admins(&n, dir.path(), &["add", "a\u{1b}[31mb", "--key-file", "k\u{1b}[2J.json"]).await;
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).starts_with("wrote the key of a") && !out(&o).contains('\u{1b}'), "{:?}", out(&o));
+}
+
+/// Only a 200 with a token and no error is a token.
+#[tokio::test]
+async fn answers_of_the_token_endpoint() {
+    for (status, body, want) in [
+        (200, json!({}), "answered 200 OK, and not as nauth's admin API does"),
+        (500, json!({"access_token": "t"}), "answered 500 Internal Server Error, and not as"),
+        (200, json!({"access_token": "t", "error": "server_error"}), "gave no access token: \"server_error\""),
+        (503, json!({"error": "temporarily_unavailable"}), "gave no access token: \"temporarily_unavailable\""),
+        (401, json!({"error": "invalid_client"}), "refused the key in nauth_key.json"),
+        (400, json!({"error": "unauthorized_client"}), "refused the key in nauth_key.json"),
+    ] {
+        let answer = move |_: &str| (StatusCode::from_u16(status).unwrap(), axum::Json(body.clone())).into_response();
+        let (seen, dir) = fake(answer).await;
+        let key = std::fs::read_to_string(dir.path().join("nauth_key.json")).unwrap();
+        let url = serde_json::from_str::<Value>(&key).unwrap()["url"].as_str().unwrap().to_string();
+        // the fake server gives a token only under /o
+        write_key(dir.path(), &url, "/p");
+        refused(&remote(dir.path(), &["users", "list"]).await, want);
+        assert_eq!(*seen.lock().unwrap(), ["POST /p/token"], "{want}");
+    }
+}
+
 /// A connection that closes without an answer leaves it open whether the change was made. A read changes nothing.
 #[tokio::test]
 async fn no_answer_to_a_change() {

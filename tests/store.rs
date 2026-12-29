@@ -740,6 +740,22 @@ mod ops {
         assert_eq!((of(&last), last.next), (emails[6..].to_vec(), None));
     }
 
+    /// The marker of a token whose record is gone is deleted when the user's tokens are listed.
+    #[tokio::test]
+    async fn a_listing_tidies_the_index() {
+        let o = ops();
+        let u = o.create_user(new("a@b.com")).await.unwrap();
+        let mut ids = Vec::new();
+        for name in ["gone", "kept"] {
+            ids.push(o.create_cred("a@b.com", NewCred::Token { name, ttl: None }).await.unwrap().record.id);
+        }
+        o.store.delete(&nauth::keys::record_path(Kind::Token, &ids[0])).await.unwrap();
+        let listed = o.list_creds(Kind::Token, Some(&u.id), &Listing::default()).await.unwrap().items;
+        assert_eq!(listed.iter().map(|c| &c.id).collect::<Vec<_>>(), [&ids[1]]);
+        let kept = nauth::model::index_path(&u.id, Kind::Token, &ids[1]);
+        assert_eq!(o.store.list("index").await.unwrap(), [kept]);
+    }
+
     /// Admins are not among the clients, and a record that cannot be read fails the listing.
     #[tokio::test]
     async fn listing_of_clients() {
@@ -778,7 +794,7 @@ mod ops {
         assert!(matches!(o.set_active("b@b.com", true).await, Err(OpError::NotFound(_))));
     }
 
-    /// An instance whose cache still has a user's old address does not delete them, or deactivate them, by it.
+    /// An instance whose cache still has a user's old address does not delete or deactivate them, or create a token, by it.
     #[tokio::test]
     async fn an_old_address_in_the_cache_names_nobody() {
         let dir = tempfile::tempdir().unwrap();
@@ -799,7 +815,12 @@ mod ops {
         assert_eq!(server.find_user("old@b.com").await.unwrap().email, "old@b.com", "the cache has the old record");
         assert!(matches!(server.current_user("old@b.com").await, Err(OpError::NotFound(_))));
         assert!(matches!(server.set_active("old@b.com", false).await, Err(OpError::NotFound(_))));
+        let token = || NewCred::Token { name: "ci", ttl: None };
+        assert!(matches!(server.create_cred("old@b.com", token()).await, Err(OpError::NotFound(_))));
         assert_eq!(server.current_user(&u.id).await.unwrap().email, "new@b.com");
+        // nor does it create a token for a user whom another instance has deactivated
+        other.set_active(&u.id, false).await.unwrap();
+        assert!(matches!(server.create_cred(&u.id, token()).await, Err(OpError::Invalid(_))));
         // by id it deletes the address the user has now
         server.delete_user(&u.id).await.unwrap();
         other.create_user(new("new@b.com")).await.unwrap();

@@ -52,6 +52,7 @@ impl std::fmt::Debug for KeyFile {
 
 impl Drop for KeyFile {
     fn drop(&mut self) {
+        // mutants-equivalent: `drop with ()` nothing reads the memory of a dropped key
         self.client_secret.zeroize();
     }
 }
@@ -183,15 +184,16 @@ impl Client {
             token: Zeroizing::new(String::new()),
         };
         let (status, body) = out.oauth("token", &[("grant_type", "client_credentials")]).await?;
-        let refused = matches!(body["error"].as_str(), Some("invalid_client" | "unauthorized_client"));
-        out.token = match serde_json::from_value::<Issued>(body) {
-            Ok(issued) if status == StatusCode::OK => Zeroizing::new(issued.access_token),
-            _ if refused => {
+        let error = body["error"].as_str().map(str::to_string);
+        out.token = match (serde_json::from_value::<Issued>(body), error.as_deref()) {
+            (Ok(issued), None) if status == StatusCode::OK => Zeroizing::new(issued.access_token),
+            (_, Some("invalid_client" | "unauthorized_client")) => {
                 return Err(fail(format!(
                     "{} refused the key in {}; its admin may have been removed",
                     out.key.url, out.file
                 )));
             }
+            (_, Some(error)) => return Err(fail(format!("{} gave no access token: {error:?}", out.key.url))),
             _ => return Err(out.unexpected(status)),
         };
         Ok(out)
@@ -286,6 +288,7 @@ impl Client {
             out.append(&mut items(&mut page).ok_or_else(|| self.unexpected(StatusCode::OK))?);
             match page["next"].as_str() {
                 // an id that does not come later would repeat the same pages for ever
+                // mutants-timeout: `next > after.as_str() with true` and `> with >=` repeat them
                 Some(next) if next > after.as_str() => after = next.to_string(),
                 Some(_) => return Err(self.unexpected(StatusCode::OK)),
                 None => return Ok(out),

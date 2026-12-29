@@ -87,6 +87,7 @@ pub async fn caller(s: &Shared, headers: &HeaderMap, scopes: &[&str]) -> Result<
 /// which would leave a change half made and not logged, such as a user who is inactive and whose tokens still exist.
 pub async fn authenticate(State(s): State<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> R {
     match caller(&s, req.headers(), &[SCOPE_ADMIN, SCOPE_LINKS]).await {
+        // mutants-equivalent: `req.method() == http::Method::GET with false` a read answers the same from its own task
         Ok(_) if req.method() == http::Method::GET => next.run(req).await,
         Ok(_) => match tokio::spawn(next.run(req).instrument(tracing::Span::current())).await {
             Ok(r) => r,

@@ -176,6 +176,22 @@ async fn each_change_is_logged_once() {
     std::fs::remove_dir_all(&record).unwrap();
     logged();
 
+    // links that cannot be stored, because a file is where their directory was: only the admin's is recorded
+    call(t, Method::PATCH, &user, json!({"active": true})).await;
+    logged();
+    let (links, aside) = (store.join("cred/link"), n.dir.path().join("aside"));
+    std::fs::rename(&links, &aside).unwrap();
+    std::fs::write(&links, "").unwrap();
+    let link = json!({"user": ada, "path": "/doc"});
+    assert_eq!(call(t, Method::POST, "/links", link.clone()).await.0, 500);
+    let (_, text) = logged();
+    assert!(text.contains(&format!("may be partly made {by} change=\"create link\"")), "{text}");
+    assert_eq!(call(&app_token, Method::POST, "/links", link).await.0, 500);
+    let (_, text) = logged();
+    assert!(!text.contains("may be partly made"), "{text}");
+    std::fs::remove_file(&links).unwrap();
+    std::fs::rename(&aside, &links).unwrap();
+
     call(t, Method::DELETE, &user, Value::Null).await;
     expect(vec![format!("{by} change=\"delete user\" id=\"{ada}\"")]);
     n.shutdown().await;

@@ -879,7 +879,8 @@ impl Ops {
     /// Creates a bearer token or a link for a user, given by id or email. The returned `key` is the only copy of the
     /// secret. Both are refused for a user who is not active: [`Ops::set_active`] deletes what such a user holds.
     pub async fn create_cred(&self, user: &str, new: NewCred<'_>) -> Result<Created<CredInfo>, OpError> {
-        let user = self.find_user(user).await?;
+        // not from the cache, in which the user can still be active, or have an email that is now another user's
+        let user = self.current_user(user).await?;
         if !user.active {
             return Err(OpError::Invalid(format!("{} is not active", user.email)));
         }
@@ -923,6 +924,7 @@ impl Ops {
             match cred {
                 Some(c) => out.push(CredInfo::new(id_of(path), &c)),
                 // the key went (expired and swept, or revoked half way): tidy the marker
+                // mutants-equivalent: `user.is_some() with true` then `path` is the record's, which is not there
                 None if user.is_some() => self.store.delete(path).await?,
                 None => {}
             }

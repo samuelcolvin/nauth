@@ -19,6 +19,21 @@ use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
+/// The client for other services names itself and does not follow a redirect, which could lead to another host.
+#[tokio::test]
+async fn redirects_are_not_followed() {
+    let answer = |h: HeaderMap| async move {
+        (StatusCode::FOUND, [("location", "/x")], h["user-agent"].to_str().unwrap().to_string())
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/", get(answer));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let r = nauth::tls::http_client().unwrap().get(url).send().await.unwrap();
+    assert_eq!(r.status(), 302);
+    assert!(r.text().await.unwrap().starts_with("nauth/"));
+}
+
 /// Every span that has ended.
 #[derive(Clone, Debug, Default)]
 struct Exported(Arc<Mutex<Vec<SpanData>>>);

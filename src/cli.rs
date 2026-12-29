@@ -31,7 +31,7 @@ use crate::pages::Favicon;
 use crate::proxy::Proxy;
 use crate::server::App;
 use crate::store::Store;
-use crate::table::{Column, Show, table};
+use crate::table::{Column, Show, printable, table};
 use crate::upstream::{ChildEnv, Upstreams};
 
 #[derive(Debug, Parser)]
@@ -1023,7 +1023,8 @@ async fn add_admin(config: &Config, o: &Ops, name: &str, path: &Path) -> Result<
         }
         return Err(other(format!("{e}{}", left.unwrap_or_default())));
     }
-    out(&format!("wrote the key of {} ({}) to {}", key.name, key.client_id, path.display()));
+    let (name, path) = (printable(&key.name), printable(&path.display().to_string()));
+    out(&format!("wrote the key of {name} ({}) to {path}", key.client_id));
     Ok(())
 }
 
