@@ -45,7 +45,8 @@ nauth serve -- http://127.0.0.1:9000         # an application that is already ru
 Everything after `--` is the upstream, and it is a URL when it starts with `http://` or `https://`.
 It replaces `url` or `command` under `[upstream]` in the file, which can then be left out, and `--processes` replaces
 `upstream.processes`.
-`upstream.websockets` is read from the file either way.
+`upstream.websockets`, `upstream.block_known_headers`, `upstream.allow_headers` and `upstream.block_headers` are read
+from the file either way.
 
 The address to bind can be given there too, with `--listen 127.0.0.1:9000` or `--port 9000` (before the `--`).
 `--port`, like `site.port` in the file, binds that port on every address, `0.0.0.0`.
@@ -121,9 +122,8 @@ parameter, its own cookies, hop-by-hop headers and every `X-Forwarded-*` and `Fo
 It also removes every header whose name has an `_` (CGI-style servers read `X_Forwarded_For` as
 `X-Forwarded-For`), and the headers some frameworks take in place of the request's own client address, host, path
 or method.
-The client address headers are `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `Client-IP`, `X-Cluster-Client-IP`,
-`CF-Connecting-IP`, `Fastly-Client-IP`, `X-Originating-IP`, `X-Remote-IP`, `X-Remote-Addr`, `X-Forwarded` and
-`Forwarded-For`.
+The client address headers are `X-Real-IP`, `X-Client-IP`, `Client-IP`, `X-Cluster-Client-IP`, `Fastly-Client-IP`,
+`X-Originating-IP`, `X-Remote-IP`, `X-Remote-Addr`, `X-Forwarded` and `Forwarded-For`.
 The host headers are `X-Host`, `X-Original-Host` and `X-HTTP-Host-Override`.
 The path and method headers are `X-Original-URL`, `X-Rewrite-URL`, `X-Original-URI`, `X-Original-Method`,
 `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override`.
@@ -132,12 +132,12 @@ A `_method` parameter in a query or form is the application's to refuse.
 nauth also removes headers that an application may trust because another proxy, a platform or its own framework
 sets them.
 They say who the person is according to another authenticating proxy (`Remote-User`, `X-Auth-Request-Email`,
-`Cf-Access-Jwt-Assertion`), carry a client certificate, give the client's address or scheme as a platform saw it, or
-are read by a framework in place of the request's own path or to skip its middleware (`X-Astro-Path`,
+`Cf-Access-Jwt-Assertion`), carry a client certificate, give the client's address, scheme or location as a platform
+saw it, or are read by a framework in place of the request's own path or to skip its middleware (`X-Astro-Path`,
 `X-Script-Name`, `X-Middleware-Subrequest`).
 
 **This list is a best effort and is not complete.**
-It has the names found in the documentation of the products we read, about 70 of them.
+It has the names found in the documentation of the about 70 products we read.
 The header of a product we did not read is forwarded as the client sent it, so do not rely on the list: the
 application must take who the person is from `Nauth-Jwt-Assertion` and from no other header.
 A name that ends in `*` stands for every header whose name starts with the text before it.
@@ -151,28 +151,37 @@ x-auth-given-name x-auth-family-name x-auth-groups x-auth-roles x-auth-subject x
 x-authenticated-user x-authenticated-userid x-authenticated-scope x-credential-identifier x-anonymous-consumer
 x-endpoint-api-userinfo x-apigateway-api-userinfo teleport-jwt-assertion x-goog-iap-jwt-assertion client-cert
 client-cert-chain x-arr-clientcert
-cf-connecting-ipv6 cf-visitor cf-worker fly-client-ip fly-forwarded-port cloudfront-viewer-address
-cloudfront-forwarded-proto
+cf-connecting-ip true-client-ip cf-connecting-ipv6 cf-pseudo-ipv4 cf-visitor cf-ipcountry cf-worker fly-client-ip
+fly-forwarded-port cloudfront-forwarded-proto x-arr-ssl x-appservice-proto
 x-script-name x-scheme x-url-scheme x-waws-unencoded-url x-sendfile-type x-accel-mapping x-matched-path
 x-now-route-matches x-middleware-subrequest x-middleware-subrequest-id x-middleware-invoke
 x-middleware-rewrite x-middleware-redirect x-middleware-next x-middleware-override-headers
 x-middleware-set-cookie x-middleware-skip x-react-router-prerender-data x-react-router-spa-mode
-x-auth-request-* x-authentik-* x-pomerium-* x-vouch-* x-webauth-* cf-access-* cf-client-cert-*
+x-auth-request-* x-authentik-* x-pomerium-* x-vouch-* x-webauth-* cf-access-* cf-client-cert-* cf-cert-*
 x-goog-authenticated-user-* x-amzn-oidc-* x-amzn-ava-* x-amzn-mtls-* x-ms-client-principal* x-ms-token-*
-ms-aspnetcore-* tailscale-* x-consumer-* x-remote-extra-* x-appengine-* x-azure-* x-vercel-* x-nf-*
-ssl-client-* x-ssl-client-* x-client-cert* x-envoy-* l5d-* x-astro-* x-invoke-*
+ms-aspnetcore-* tailscale-* x-consumer-* x-remote-extra-* x-appengine-* cloudfront-viewer-* x-azure-* x-vercel-*
+x-nf-* ssl-client-* x-ssl-client-* x-client-cert* x-envoy-* l5d-* x-astro-* x-invoke-*
 ```
 
-Two settings under `[upstream]` change what is removed:
+Three settings under `[upstream]` change what is removed.
+nauth removes `X-Forwarded-*`, `Forwarded`, the names with an `_`, and the client address, host, path and method
+headers whatever the three settings are.
+In `allow_headers` and `block_headers` an entry is a whole name, or the start of one and a `*` for every header whose
+name starts with that text, in any letter case.
+A `*` is allowed only at the end, and not alone.
 
-- `block_known_headers = false` forwards the headers in the list above.
-  Set it when the application verifies one of them itself, such as the signed `Cf-Access-Jwt-Assertion` of a
-  Cloudflare Access in front of nauth.
-  The headers named in the paragraphs before the list are removed whatever this setting is.
-- `block_headers = ["x-tenant-id", "x-acme-*"]` removes more headers, in any letter case.
-  An entry is a whole name, or the start of one and a `*` for every header whose name starts with that text.
-  A `*` is allowed only at the end, and not alone.
+- `allow_headers = ["cf-connecting-ip", "cf-visitor", "cf-access-*"]` forwards those headers of the list above.
+  Use it when nauth runs behind the proxy or platform that sets them, such as Cloudflare.
+  That proxy must replace the header on every request, and no client may reach nauth except through it: otherwise
+  the application reads what a client sent.
+  nauth refuses an entry that is not in the list above or within one of its families, so `x-real-ip` and
+  `x-forwarded-for` cannot be allowed.
+- `block_known_headers = false` forwards every header in the list above.
+- `block_headers = ["x-tenant-id", "x-acme-*"]` removes more headers.
   Use it for a header that your application trusts and the list does not have.
+  It removes a name that `allow_headers` has too.
+  nauth refuses `host`, `x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto`, `nauth-jwt-assertion` and
+  `traceparent`, which it sets itself after removing the client's.
 
 It then sets `X-Forwarded-Proto` and `X-Forwarded-Host` from `site.url`, `X-Forwarded-For` to the connection's
 address, and `traceparent`.
@@ -474,7 +483,8 @@ access = ["open:/public/*", "open:/healthz"] # what needs no sign-in; see below
 command = ["uv", "run", "server.py"]   # or: url = "http://127.0.0.1:9000"
 processes = 2
 websockets = true                      # pass WebSocket upgrades to the application; off by default
-# block_known_headers = false          # forward other proxies' headers, which nauth removes by default; see above
+# allow_headers = ["cf-connecting-ip", "cf-access-*"] # forward these of the other proxies' headers nauth removes; see above
+# block_known_headers = false          # forward all of them
 # block_headers = ["x-tenant-id", "x-acme-*"] # more request headers to remove; a * at the end is a prefix
 
 [store]

@@ -3,7 +3,8 @@
 //! [`to_upstream`] removes hop-by-hop headers, `Authorization`, nauth's cookies and every forwarding or override
 //! header a client could have set, then adds `X-Forwarded-*`, the identity JWT and `traceparent`.
 //! [`Blocked`] holds what the configuration adds to that: the headers of other proxies and frameworks in
-//! `known_names!`, which is a best-effort list, and the names in `upstream.block_headers`.
+//! `known_names!`, which is a best-effort list, less those in `upstream.allow_headers`, and the names in
+//! `upstream.block_headers`.
 //! [`to_client`] removes hop-by-hop headers and any `Set-Cookie` for one of nauth's cookies from the response.
 //! [`split_auth_param`] takes the `auth` parameter out of the query.
 
@@ -20,7 +21,7 @@ pub const COOKIE_NAME: &str = "__Host-nauth";
 /// (`X-Original-URI`, `X-Original-Method`), method overrides (Express, Rails, Laravel and others), host overrides,
 /// and the client address headers that servers and client-address libraries read when `X-Forwarded-For` holds a
 /// private address. A link is limited to its methods, so a GET link must not become a POST.
-const OVERRIDES: [&str; 22] = [
+const OVERRIDES: [&str; 20] = [
     "x-original-url",
     "x-rewrite-url",
     "x-original-uri",
@@ -30,12 +31,10 @@ const OVERRIDES: [&str; 22] = [
     "x-method-override",
     "x-real-ip",
     "x-client-ip",
-    "true-client-ip",
     "x-forwarded",
     "forwarded-for",
     "client-ip",
     "x-cluster-client-ip",
-    "cf-connecting-ip",
     "fastly-client-ip",
     "x-originating-ip",
     "x-remote-ip",
@@ -64,11 +63,11 @@ known_names! {
     /// or its own framework sets it. nauth sets none of them, and `upstream.block_known_headers` removes them. With
     /// [`KNOWN_PREFIXES`] this is a best effort and not a complete list: it has the names found in the documentation
     /// of the products read for it, and a product nobody read is not in it. `README.md` has the same names, which a
-    /// test checks. The comment on each says which product sets or reads it, and what it holds.
-    ///
-    /// In order: who the person is, an assertion about them or a client certificate, from an authenticating proxy, a
-    /// gateway or a platform; the client's address or scheme from a platform; and the headers a framework reads in
-    /// place of the request's own path, or to skip its own middleware.
+    /// test checks.
+    // The comment on each name says which product sets or reads it, and what it holds. In order: who the person is,
+    // an assertion about them or a client certificate, from an authenticating proxy, a gateway or a platform; the
+    // client's address, scheme or location from a platform; and the headers a framework reads in place of the
+    // request's own path, or to skip its own middleware.
     // Authelia, tinyauth and Pangolin: the username
     "remote-user",
     // Authelia and tinyauth: the user's groups
@@ -139,20 +138,30 @@ known_names! {
     "client-cert-chain",
     // Azure App Service: the client certificate
     "x-arr-clientcert",
+    // Cloudflare: the client's address
+    "cf-connecting-ip",
+    // Cloudflare Enterprise and Akamai: the client's address
+    "true-client-ip",
     // Cloudflare: the client's IPv6 address when Pseudo IPv4 is on
     "cf-connecting-ipv6",
+    // Cloudflare: the IPv4 address it makes up for an IPv6 client when Pseudo IPv4 adds a header
+    "cf-pseudo-ipv4",
     // Cloudflare: JSON with the scheme the visitor used
     "cf-visitor",
+    // Cloudflare: the visitor's country, which applications that block by country read
+    "cf-ipcountry",
     // Cloudflare: the host of the Worker that sent the request
     "cf-worker",
     // Fly.io: the client's address
     "fly-client-ip",
     // Fly.io: the port the client connected to
     "fly-forwarded-port",
-    // AWS CloudFront: the client's address and port
-    "cloudfront-viewer-address",
     // AWS CloudFront: the scheme the client used
     "cloudfront-forwarded-proto",
+    // Azure App Service: set when the client used TLS, in Microsoft's posts on redirecting to HTTPS
+    "x-arr-ssl",
+    // Azure App Service: the scheme the client used. Seen on its requests, and not in its documentation
+    "x-appservice-proto",
     // pgAdmin's container: the path prefix the application is served under
     "x-script-name",
     // pgAdmin's container: the scheme of the URLs it generates
@@ -196,7 +205,7 @@ known_names! {
 /// The start of the names of the header families that [`is_known_name`] describes: every header whose name starts
 /// with one is removed. `x-auth-`, `x-goog-` and `x-middleware-` are not here, because clients send `X-Auth-Token`,
 /// `X-Goog-Api-Key` and `X-Middleware-Prefetch` themselves.
-const KNOWN_PREFIXES: [&str; 28] = [
+const KNOWN_PREFIXES: [&str; 30] = [
     // oauth2-proxy: the user, email address and groups, for nginx auth_request
     "x-auth-request-",
     // authentik's proxy provider: the username, groups, email address and others
@@ -211,6 +220,8 @@ const KNOWN_PREFIXES: [&str; 28] = [
     "cf-access-",
     // Cloudflare mTLS: the client certificate and its fingerprint
     "cf-client-cert-",
+    // Cloudflare's managed transform for mTLS: whether a client certificate was presented and verified, and its fields
+    "cf-cert-",
     // Google IAP: the email address and id, unsigned
     "x-goog-authenticated-user-",
     // AWS ALB: the user's claims as a signed JWT, the subject and the access token
@@ -233,6 +244,8 @@ const KNOWN_PREFIXES: [&str; 28] = [
     "x-remote-extra-",
     // Google App Engine: the user, whether they are an admin, cron requests and the client's address
     "x-appengine-",
+    // AWS CloudFront: the client's address and port, location, TLS version and fingerprints
+    "cloudfront-viewer-",
     // Azure Front Door: the client's address and the id of the Front Door
     "x-azure-",
     // Vercel: the client's address and location, the deployment and a signature
@@ -255,46 +268,104 @@ const KNOWN_PREFIXES: [&str; 28] = [
     "x-invoke-",
 ];
 
-/// Which request headers nauth removes beyond those it always removes: `upstream.block_known_headers` and
-/// `upstream.block_headers`.
+/// The headers that nauth sets after it has removed the client's, so a setting cannot remove them.
+const SET_BY_NAUTH: [&str; 6] =
+    ["host", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", JWT_HEADER, "traceparent"];
+
+/// The entries of `upstream.allow_headers` or `upstream.block_headers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Blocked {
-    /// whether the headers of [`is_known_name`] and [`KNOWN_PREFIXES`] are removed
-    known: bool,
-    /// the entries of `upstream.block_headers` that are whole names
-    more: Vec<HeaderName>,
+struct Names {
+    /// the entries that are whole names
+    whole: Vec<HeaderName>,
     /// the entries that end in `*`, without it and in lower case: the start of the names of a family
     prefixes: Vec<String>,
 }
 
-impl Blocked {
-    /// What nauth removes with neither setting: the known headers, and no others.
-    pub const fn known() -> Self {
-        Self { known: true, more: Vec::new(), prefixes: Vec::new() }
+impl Names {
+    const fn new() -> Self {
+        Self { whole: Vec::new(), prefixes: Vec::new() }
     }
 
-    /// Reads the two settings. An entry of `upstream.block_headers` is a header name, or the start of one and a
-    /// `*` for every header whose name starts with it. The error says which entry is neither.
-    pub fn parse(known: bool, more: &[String]) -> Result<Self, String> {
-        let mut blocked = Self { known, more: Vec::new(), prefixes: Vec::new() };
-        for entry in more {
+    /// Reads the entries of `setting`. An entry is a header name, or the start of one and a `*` for every header
+    /// whose name starts with it. The error says which entry is neither, or which entry `refuse` gave a reason for.
+    ///
+    /// # Arguments
+    /// * `refuse` - takes an entry in lower case without its `*`, and whether it had one; returns why the setting
+    ///   may not hold it
+    fn parse(
+        setting: &str,
+        entries: &[String],
+        refuse: impl Fn(&str, bool) -> Option<&'static str>,
+    ) -> Result<Self, String> {
+        let mut names = Self::new();
+        for entry in entries {
             let (text, family) = entry.strip_suffix('*').map_or((entry.as_str(), false), |start| (start, true));
             // a header name may have a `*`, so one elsewhere would be read as part of the name
             let name = if text.contains('*') {
                 Err("may have a * only at its end, as in x-acme-*")
             } else if family && text.is_empty() {
-                Err("would remove every header")
+                Err("stands for every header")
             } else {
                 HeaderName::from_bytes(text.as_bytes()).map_err(|_| "is not a header name")
             }
-            .map_err(|why| format!("upstream.block_headers entry {entry:?} {why}"))?;
+            .and_then(|name| refuse(name.as_str(), family).map_or(Ok(name), Err))
+            .map_err(|why| format!("upstream.{setting} entry {entry:?} {why}"))?;
             if family {
-                blocked.prefixes.push(name.as_str().to_string());
+                names.prefixes.push(name.as_str().to_string());
             } else {
-                blocked.more.push(name);
+                names.whole.push(name);
             }
         }
-        Ok(blocked)
+        Ok(names)
+    }
+
+    /// Whether an entry is this name, which is in lower case, or a family that the name is in.
+    fn contains(&self, name: &str) -> bool {
+        self.whole.iter().any(|whole| whole == name) || self.prefixes.iter().any(|prefix| name.starts_with(prefix))
+    }
+
+    /// The entries in lower case: the whole names, then the families with their `*`.
+    fn list(&self) -> Vec<String> {
+        let families = self.prefixes.iter().map(|prefix| format!("{prefix}*"));
+        self.whole.iter().map(ToString::to_string).chain(families).collect()
+    }
+}
+
+/// Which request headers nauth removes beyond those it always removes: `upstream.block_known_headers`,
+/// `upstream.allow_headers` and `upstream.block_headers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blocked {
+    /// whether the headers of [`is_known_name`] and [`KNOWN_PREFIXES`] are removed
+    known: bool,
+    /// `upstream.allow_headers`: the known headers that are forwarded all the same
+    allowed: Names,
+    /// `upstream.block_headers`: the headers removed beside the known ones
+    more: Names,
+}
+
+impl Blocked {
+    /// What nauth removes with none of the settings: the known headers, and no others.
+    pub const fn known() -> Self {
+        Self { known: true, allowed: Names::new(), more: Names::new() }
+    }
+
+    /// Reads the three settings. An entry of `allow` or `more` is a header name, or the start of one and a `*`.
+    /// `allow` takes only known headers, so it cannot forward a header nauth always removes, and `more` takes no
+    /// whole name in [`SET_BY_NAUTH`], which nauth would set again. The error names the entry.
+    ///
+    /// # Arguments
+    /// * `known` - `upstream.block_known_headers`
+    /// * `allow` - `upstream.allow_headers`
+    /// * `more` - `upstream.block_headers`
+    pub fn parse(known: bool, allow: &[String], more: &[String]) -> Result<Self, String> {
+        let allowed = Names::parse("allow_headers", allow, |name, family| {
+            let removed = if family { KNOWN_PREFIXES.iter().any(|p| name.starts_with(p)) } else { is_known(name) };
+            (!removed).then_some("is not a header, or within a family of headers, that block_known_headers removes")
+        })?;
+        let more = Names::parse("block_headers", more, |name, family| {
+            (!family && SET_BY_NAUTH.contains(&name)).then_some("is a header nauth sets itself, so it is always sent")
+        })?;
+        Ok(Self { known, allowed, more })
     }
 
     /// `upstream.block_known_headers`.
@@ -302,22 +373,27 @@ impl Blocked {
         self.known
     }
 
+    /// `upstream.allow_headers` in lower case: the whole names, then the families with their `*`.
+    pub fn allowed(&self) -> Vec<String> {
+        self.allowed.list()
+    }
+
     /// `upstream.block_headers` in lower case: the whole names, then the families with their `*`.
     pub fn more(&self) -> Vec<String> {
-        let families = self.prefixes.iter().map(|prefix| format!("{prefix}*"));
-        self.more.iter().map(ToString::to_string).chain(families).collect()
+        self.more.list()
+    }
+
+    /// Whether a header of this name, in lower case, is removed. `upstream.block_headers` removes a name that
+    /// `upstream.allow_headers` has too.
+    fn removes(&self, name: &str) -> bool {
+        (self.known && is_known(name) && !self.allowed.contains(name)) || self.more.contains(name)
     }
 
     /// Removes the blocked headers from a request.
     fn remove(&self, headers: &mut HeaderMap) {
-        let in_family = |name: &str| self.prefixes.iter().any(|prefix| name.starts_with(prefix.as_str()));
-        let found: Vec<HeaderName> =
-            headers.keys().filter(|k| (self.known && is_known(k.as_str())) || in_family(k.as_str())).cloned().collect();
+        let found: Vec<HeaderName> = headers.keys().filter(|k| self.removes(k.as_str())).cloned().collect();
         for k in found {
             headers.remove(k);
-        }
-        for name in &self.more {
-            headers.remove(name);
         }
     }
 }
@@ -650,7 +726,7 @@ mod tests {
             assert_eq!(m.get(n).unwrap(), "the client's", "{n}");
         }
 
-        let off = Blocked::parse(false, &[]).unwrap();
+        let off = Blocked::parse(false, &[], &[]).unwrap();
         let mut m = sent();
         to_upstream(&mut m, &Forwarding { blocked: &off, ..fwd() });
         for n in names.iter().chain(&kept) {
@@ -668,7 +744,7 @@ mod tests {
     fn more_headers_removed() {
         let more = ["X-Tenant", "x-debug-user", "X-Acme-*", "x-gw*"].map(String::from);
         for known in [true, false] {
-            let blocked = Blocked::parse(known, &more).unwrap();
+            let blocked = Blocked::parse(known, &[], &more).unwrap();
             assert_eq!(blocked.more(), ["x-tenant", "x-debug-user", "x-acme-*", "x-gw*"]);
             assert_eq!(blocked.known_blocked(), known);
             let gone = ["x-tenant", "X-Debug-User", "x-acme-user", "X-Acme-", "x-gw", "x-gwy-id"];
@@ -686,18 +762,80 @@ mod tests {
             }
             assert_eq!(m.contains_key("remote-user"), !known);
         }
-        assert_eq!(Blocked::parse(true, &[]).unwrap(), Blocked::known());
+        assert_eq!(Blocked::parse(true, &[], &[]).unwrap(), Blocked::known());
         assert_eq!(Blocked::known().more(), Vec::<String>::new());
+        assert_eq!(Blocked::known().allowed(), Vec::<String>::new());
         for (bad, why) in [
             ("x tenant", "is not a header name"),
             ("", "is not a header name"),
             ("x tenant*", "is not a header name"),
-            ("x-*-id", "only at its end"),
-            ("x-app-**", "only at its end"),
-            ("*", "would remove every header"),
+            ("x-*-id", "may have a * only at its end, as in x-acme-*"),
+            ("x-app-**", "may have a * only at its end, as in x-acme-*"),
+            ("*", "stands for every header"),
         ] {
-            let e = Blocked::parse(true, &[bad.to_string()]).unwrap_err();
-            assert!(e.contains(&format!("{bad:?}")) && e.contains(why), "{e}");
+            for (setting, parsed) in [
+                ("allow_headers", Blocked::parse(true, &[bad.to_string()], &[])),
+                ("block_headers", Blocked::parse(true, &[], &[bad.to_string()])),
+            ] {
+                assert_eq!(parsed.unwrap_err(), format!("upstream.{setting} entry {bad:?} {why}"));
+            }
+        }
+    }
+
+    /// `upstream.block_headers` refuses a whole name that nauth sets after the removal, which it could not remove.
+    #[test]
+    fn headers_nauth_sets_are_not_blocked() {
+        for name in SET_BY_NAUTH.iter().copied().chain(["Host", "X-Forwarded-For"]) {
+            let e = Blocked::parse(true, &[], &[name.to_string()]).unwrap_err();
+            assert_eq!(
+                e,
+                format!("upstream.block_headers entry {name:?} is a header nauth sets itself, so it is always sent")
+            );
+        }
+        // a family may cover one of them, and a name beside them is an ordinary one
+        let blocked = Blocked::parse(true, &[], &["x-forwarded-*", "x-forwarded-port", "trace*"].map(String::from));
+        let mut m = h(&[("x-forwarded-for", "6.6.6.6"), ("traceparent", "forged"), ("trace-id", "1")]);
+        to_upstream(&mut m, &Forwarding { blocked: &blocked.unwrap(), ..fwd() });
+        assert_eq!(m.get("x-forwarded-for").unwrap(), "10.0.0.1");
+        assert_eq!(m.get("traceparent").unwrap(), fwd().traceparent.unwrap());
+        assert!(m.get("trace-id").is_none());
+    }
+
+    /// `upstream.allow_headers` forwards the known headers it names and no others, in any letter case, and
+    /// `upstream.block_headers` removes a name that both have.
+    #[test]
+    fn allowed_headers_forwarded() {
+        let allow = ["CF-Visitor", "cf-access-*", "X-Ms-Client-Principal*", "cf-connecting-ip"].map(String::from);
+        let more = ["cf-access-authenticated-user-email", "x-tenant"].map(String::from);
+        let blocked = Blocked::parse(true, &allow, &more).unwrap();
+        assert_eq!(blocked.allowed(), ["cf-visitor", "cf-connecting-ip", "cf-access-*", "x-ms-client-principal*"]);
+        let kept = ["cf-visitor", "cf-access-jwt-assertion", "x-ms-client-principal", "x-ms-client-principal-id"];
+        let kept = kept.into_iter().chain(["cf-connecting-ip", "x-kept"]);
+        let gone =
+            ["cf-access-authenticated-user-email", "x-tenant", "cf-ipcountry", "cf-worker", "cf-client-cert-sha256"];
+        let gone = gone.into_iter().chain(["true-client-ip", "x-ms-token-aad-id-token", "remote-user", "x-real-ip"]);
+        let mut m = HeaderMap::new();
+        for n in kept.clone().chain(gone.clone()) {
+            m.insert(HeaderName::from_bytes(n.as_bytes()).unwrap(), HeaderValue::from_static("1"));
+        }
+        to_upstream(&mut m, &Forwarding { blocked: &blocked, ..fwd() });
+        for n in kept {
+            assert!(m.get(n).is_some(), "{n}");
+        }
+        for n in gone {
+            assert!(m.get(n).is_none(), "{n}");
+        }
+        // with the known headers forwarded the entries change nothing, and are checked all the same
+        assert_eq!(Blocked::parse(false, &allow, &[]).unwrap().allowed(), blocked.allowed());
+        let why = "is not a header, or within a family of headers, that block_known_headers removes";
+        let always = ["x-real-ip", "x-forwarded-for", "X-Forwarded-*", "x-http-method-override", "authorization"];
+        // `cf-*` and `x-middleware-*` cover headers that are not known, and `x-tenant` is no known header
+        for bad in always.into_iter().chain([JWT_HEADER, "cookie", "host", "cf-*", "x-middleware-*", "x-tenant", "x*"])
+        {
+            for known in [true, false] {
+                let e = Blocked::parse(known, &[bad.to_string()], &[]).unwrap_err();
+                assert_eq!(e, format!("upstream.allow_headers entry {bad:?} {why}"));
+            }
         }
     }
 

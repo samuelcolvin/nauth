@@ -34,6 +34,7 @@ async fn blocked_headers() {
         ("block_headers = [\"X-Tenant\"]", false, false),
         ("block_headers = [\"x-ten*\"]", false, false),
         ("block_known_headers = false\nblock_headers = [\"x-tenant\"]", true, false),
+        ("block_known_headers = false\nallow_headers = [\"remote-user\"]", true, true),
     ] {
         let n = nauth(&format!("url = \"http://{up}\"\n{settings}"), "").await;
         let v = echo(&n, "/public/x", &sent).await;
@@ -45,6 +46,25 @@ async fn blocked_headers() {
         assert!(has("x-kept") && !has("x-real-ip"), "{settings:?}");
         n.shutdown().await;
     }
+}
+
+/// `allow_headers` forwards the known headers it names, and the others are still removed.
+#[tokio::test]
+async fn allowed_headers() {
+    let up = upstream().await;
+    let settings = "allow_headers = [\"CF-Connecting-IP\", \"cf-access-*\"]\nblock_headers = [\"cf-access-client-id\"]";
+    let n = nauth(&format!("url = \"http://{up}\"\n{settings}"), "").await;
+    let kept = ["cf-connecting-ip", "cf-access-jwt-assertion"];
+    let gone = ["true-client-ip", "cf-access-client-id", "remote-user", "x-real-ip", "x-forwarded-port"];
+    let sent: Vec<(&str, &str)> = kept.into_iter().chain(gone).map(|n| (n, "1")).collect();
+    let v = echo(&n, "/public/x", &sent).await;
+    for name in kept {
+        assert_eq!(v["headers"][name], serde_json::json!(["1"]), "{name}");
+    }
+    for name in gone {
+        assert!(v["headers"].get(name).is_none(), "{name}");
+    }
+    n.shutdown().await;
 }
 
 #[tokio::test]

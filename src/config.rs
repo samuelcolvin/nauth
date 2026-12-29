@@ -206,6 +206,8 @@ struct UpstreamFile {
     websockets: bool,
     block_known_headers: Option<bool>,
     #[serde(default)]
+    allow_headers: Vec<String>,
+    #[serde(default)]
     block_headers: Vec<String>,
 }
 
@@ -901,7 +903,7 @@ pub(crate) fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 53] = [
+const ORDER: [&str; 54] = [
     "env_file",
     "secret",
     "site.url",
@@ -912,6 +914,7 @@ const ORDER: [&str; 53] = [
     "upstream.command",
     "upstream.processes",
     "upstream.block_known_headers",
+    "upstream.allow_headers",
     "upstream.block_headers",
     "store.url",
     "store",
@@ -1271,8 +1274,8 @@ pub struct Config {
     /// `upstream.websockets`: whether a WebSocket upgrade is passed to the upstream. After the upgrade nauth
     /// copies bytes it does not read, so it is off unless the application needs it.
     pub websockets: bool,
-    /// `upstream.block_known_headers` and `upstream.block_headers`: the request headers removed before forwarding,
-    /// beyond those nauth always removes
+    /// `upstream.block_known_headers`, `upstream.allow_headers` and `upstream.block_headers`: the request headers
+    /// removed before forwarding, beyond those nauth always removes
     pub blocked: crate::headers::Blocked,
     pub store_url: String,
     pub store_options: Vec<(String, String)>,
@@ -1428,7 +1431,8 @@ impl Config {
         let websockets = file.upstream.websockets;
         // on unless the file says false: the application may read another proxy's header without anyone knowing
         let known = file.upstream.block_known_headers.unwrap_or(true);
-        let blocked = crate::headers::Blocked::parse(known, &file.upstream.block_headers).map_err(invalid)?;
+        let blocked = crate::headers::Blocked::parse(known, &file.upstream.allow_headers, &file.upstream.block_headers)
+            .map_err(invalid)?;
         let upstream = resolve_upstream(file.upstream, over)?;
 
         let store_url = match &over.store {
@@ -1730,6 +1734,7 @@ impl Config {
             None => add("upstream", NOT_SET.to_string()),
         }
         add("upstream.block_known_headers", self.blocked.known_blocked().to_string());
+        add("upstream.allow_headers", list(&self.blocked.allowed()));
         add("upstream.block_headers", list(&self.blocked.more()));
         // a password in the store's URL is a credential like any other
         add("store.url", mask_url(&self.store_url));
@@ -2534,15 +2539,24 @@ url = "memory://"
         assert_eq!(parse("", &none).unwrap(), Blocked::known());
         assert_eq!(parse("block_known_headers = true", &none).unwrap(), Blocked::known());
         let off = parse("block_known_headers = false", &none).unwrap();
-        assert_eq!(off, Blocked::parse(false, &[]).unwrap());
+        assert_eq!(off, Blocked::parse(false, &[], &[]).unwrap());
         let more = parse("block_headers = [\"X-Tenant\", \"X-Acme-*\"]", &none).unwrap();
-        assert_eq!(more, Blocked::parse(true, &["x-tenant".to_string(), "x-acme-*".to_string()]).unwrap());
+        assert_eq!(more, Blocked::parse(true, &[], &["x-tenant".to_string(), "x-acme-*".to_string()]).unwrap());
+        let allow = parse("allow_headers = [\"CF-Visitor\", \"Cf-Access-*\"]", &none).unwrap();
+        assert_eq!(allow, Blocked::parse(true, &["cf-visitor".to_string(), "cf-access-*".to_string()], &[]).unwrap());
+        assert_eq!(allow.allowed(), ["cf-visitor", "cf-access-*"]);
         let over = Overrides { upstream: Some(vec!["http://127.0.0.1:7000".into()]), ..Overrides::default() };
         assert_eq!(parse("block_known_headers = false", &over).unwrap(), off);
         for (bad, why) in [
             ("block_headers = [\"x tenant\"]", "upstream.block_headers entry \"x tenant\" is not a header name"),
             ("block_headers = [\"x-*-app\"]", "may have a * only at its end"),
-            ("block_headers = [\"*\"]", "would remove every header"),
+            ("block_headers = [\"*\"]", "stands for every header"),
+            (
+                "block_headers = [\"X-Forwarded-For\"]",
+                "upstream.block_headers entry \"X-Forwarded-For\" is a header nauth",
+            ),
+            ("allow_headers = [\"x-real-ip\"]", "upstream.allow_headers entry \"x-real-ip\" is not a header"),
+            ("allow_headers = \"cf-visitor\"", "expected a sequence"),
             ("block_headers = \"x-tenant\"", "expected a sequence"),
             ("block_known_headers = \"no\"", "expected a boolean"),
         ] {

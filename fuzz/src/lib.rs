@@ -25,16 +25,14 @@ pub const ACCESS: [&str; 8] = [
 
 /// Headers the README says no client can send to the upstream: frameworks read them in place of the request's own
 /// client address, host, path or method. Kept apart from nauth's own list, so a name dropped from that one fails.
-pub const NEVER_FORWARDED: [&str; 25] = [
+pub const NEVER_FORWARDED: [&str; 23] = [
     "authorization",
     "forwarded",
     "proxy-authorization",
     "x-real-ip",
     "x-client-ip",
-    "true-client-ip",
     "client-ip",
     "x-cluster-client-ip",
-    "cf-connecting-ip",
     "fastly-client-ip",
     "x-originating-ip",
     "x-remote-ip",
@@ -56,7 +54,9 @@ pub const NEVER_FORWARDED: [&str; 25] = [
 /// Headers of other proxies, platforms and frameworks that nauth removes unless `upstream.block_known_headers` is
 /// false, which the target leaves on. A sample of nauth's list, kept apart from it, so a name dropped from that one
 /// fails.
-pub const KNOWN_BLOCKED: [&str; 14] = [
+pub const KNOWN_BLOCKED: [&str; 16] = [
+    "cf-connecting-ip",
+    "true-client-ip",
     "remote-user",
     "remote-groups",
     "x-remote-user",
