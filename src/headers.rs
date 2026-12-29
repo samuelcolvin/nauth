@@ -351,7 +351,7 @@ impl Blocked {
 
     /// Reads the three settings. An entry of `allow` or `more` is a header name, or the start of one and a `*`.
     /// `allow` takes only known headers, so it cannot forward a header nauth always removes, and `more` takes no
-    /// whole name in [`SET_BY_NAUTH`], which nauth would set again. The error names the entry.
+    /// whole name in `SET_BY_NAUTH`, which nauth would set again. The error names the entry.
     ///
     /// # Arguments
     /// * `known` - `upstream.block_known_headers`
