@@ -207,9 +207,20 @@ It does not model an upstream that decodes three times, that normalises Unicode 
 With such an upstream, a path under an `open:` prefix or a link's prefix could be routed outside it.
 
 An `auth:` entry of `site.access` that comes before a wider `open:` one has more to cover.
-It also matches other letter case, percent-encodings, `;params`, and spaces and dots at the end of a segment.
-It does not match a second address that the application gives the same page, such as a rewritten URL, or
-`/account.json` with `auth:/account/*` (`auth:/account*` matches that one).
+It also matches other letter case, percent-encoding once or twice, `;params`, an encoded `?` or `#`, and spaces and
+dots at the end of a segment.
+With `auth:/account/*` followed by `open:/*`, these are open:
+
+- a second address that the application gives the same page: a rewritten URL, an extension (`/account.json`, which
+  `auth:/account*` does match), a script name in front (`/index.php/account`), a framework's data route
+  (`/_next/data/<build>/account.json`), or a route that the application takes from the query or from a request
+  header
+- a path that is percent-encoded three times (`/%252561ccount`)
+- letters that only Unicode normalisation makes equal: a fullwidth `ａ`, or a letter and a combining accent
+- white space other than a space at the end of a segment, such as a no-break space (`/account%C2%A0/x`), and a space
+  at the start of one (`/%20account/x`)
+- the other names Windows has for a file: an 8.3 short name (`/accoun~1`) and a data stream (`/account::$DATA`)
+
 Listing only what is open has no such gap, because a path that no entry matches needs a credential.
 
 **Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under an
