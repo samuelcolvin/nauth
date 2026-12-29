@@ -130,6 +130,15 @@ def test_find_leaves_out_known_ids_and_repeats(tmp_path: Path, monkeypatch: pyte
     assert ids('bypass', cwes={'CWE-287'}) == []
 
 
+def test_find_marks_a_link_to_a_known_advisory(monkeypatch: pytest.MonkeyPatch):
+    record = {'published': '2026-01-01', 'cwes': [], 'cvss': None, 'products': [], 'text': 'x'}
+    urls = {'CVE-2026-1': 'https://github.com/o/r/security/advisories/GHSA-aaaa-bbbb-cccc', 'CVE-2026-2': 'https://x.y'}
+    source = [{**record, 'ids': [i], 'references': [url]} for i, url in urls.items()]
+    monkeypatch.setitem(advisories.SOURCES, 'nvd', lambda: iter(source))
+    found = list(advisories.find('x', '', set(), ['nvd'], {'ghsa-aaaa-bbbb-cccc'}))
+    assert [r.get('links_to_known') for r in found] == [['ghsa-aaaa-bbbb-cccc'], None]
+
+
 def test_the_skills_have_a_name_and_a_description():
     for path in SKILLS.glob('*/SKILL.md'):
         assert re.match(rf'---\nname: {path.parent.name}\ndescription: \S', path.read_text()), path

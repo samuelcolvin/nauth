@@ -10,7 +10,8 @@ vulnerabilities, and the OSV records for Rust, Go, npm and PyPI. A file less tha
 `ghsa` asks the GitHub advisory database through `gh`, month by month and one request at a time, and adds to a
 local file. Run one copy at a time: GitHub refuses parallel requests for minutes.
 `find` searches what the two commands stored, offline. It matches the regex against the id, the products and the
-text, ignoring case, and prints one JSON object for each finding whose ids the catalog does not have.
+text, ignoring case, and prints one JSON object for each finding whose ids the catalog does not have. One with
+`links_to_known` links to an advisory that the catalog has, and may be the same finding.
 
 The files are kept in `~/.cache/nauth-advisories`, or in `$ADVISORIES_CACHE`. Only the standard library is used.
 """
@@ -34,6 +35,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
+ADVISORY_PAGE = re.compile(r'/advisories/(GHSA(?:-[0-9a-z]{4}){3})', re.IGNORECASE)
 CACHE = Path(os.environ.get('ADVISORIES_CACHE') or Path.home() / '.cache/nauth-advisories')
 ECOSYSTEMS = ['crates.io', 'Go', 'npm', 'PyPI']
 MAX_AGE = 12 * 3600
@@ -188,6 +190,9 @@ def find(regex: str, since: str, cwes: set[str], sources: list[str], known: set[
     since: a date as YYYY-MM-DD; earlier findings are left out
     cwes: such as `{'CWE-287'}`; empty for any weakness
     known: ids in lower case
+
+    A finding that links to the page of a known advisory has the ids of those in `links_to_known`: a CVE that was
+    given to the advisory later, or another fault.
     """
     pattern = re.compile(regex, re.IGNORECASE)
     seen = set(known)
@@ -198,7 +203,8 @@ def find(regex: str, since: str, cwes: set[str], sources: list[str], known: set[
                 continue
             if pattern.search(' '.join([*r['ids'], *r['products'], r['text']])):
                 seen |= ids
-                yield {'source': source, **r}
+                linked = {i.lower() for url in r['references'] for i in ADVISORY_PAGE.findall(url)} & known
+                yield {'source': source, **r, **({'links_to_known': sorted(linked)} if linked else {})}
 
 
 def main() -> int:
