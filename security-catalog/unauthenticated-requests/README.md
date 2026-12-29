@@ -59,7 +59,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-58399, GHSA-gfj5-979r-92pw](acastellon-auth-cve-2026-58399.md)**: @acastellon/auth (critical severity, 2026-06-18, internal marker header).
   validateToken() skipped token validation when auth-user was service-brother and Host began with the service host name.
 - **[CVE-2026-61568, GHSA-vmp7-252j-cwp7](zereight-mcp-gitlab-cve-2026-61568.md)**: @zereight/mcp-gitlab (critical severity, 2026-09-15, missing header fails open).
-  mcp-gitlab accepted attacker-controlled Host and Origin on its Streamable HTTP endpoint and reached MCP initialisation.
+  mcp-gitlab accepted attacker-controlled Host and Origin on its Streamable HTTP endpoint and reached MCP initialization.
 - **[CVE-2026-32136, GHSA-5fg6-wrq4-w5gh](adguard-home-cve-2026-32136.md)**: AdGuard Home (critical severity, 2026-03-12, websocket or upgrade bypass).
   After an h2c upgrade the HTTP/2 connection was served by an inner mux that has no authentication middleware.
 - **[CVE-2026-27739, GHSA-x288-3778-4hhx](angular-ssr-angular-ssr-cve-2026-27739.md)**: Angular SSR (@angular/ssr) (critical severity, 2026-02-25, location from request header).
@@ -83,7 +83,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-126539, GHSA-mgp5-77q8-6g32](directus-cve-2026-126539.md)**: Directus (critical severity, 2026-11-11, websocket or upgrade bypass).
   An invalid token in an auth message set accountability to null, which later code treated as no permission checks.
 - **[CVE-2026-61594, GHSA-xhhm-f6hp-2qwj](djust-cve-2026-61594.md)**: djust (critical severity, 2026-09-16, websocket or upgrade bypass).
-  The live transport authorised a mount with check\_view\_auth, so mixins and dispatch() guards applied only to HTTP GET.
+  The live transport authorized a mount with check\_view\_auth, so mixins and dispatch() guards applied only to HTTP GET.
 - **[CVE-2026-118264, GHSA-cxf3-9h37-7rr8](echo-cve-2026-118264.md)**: Echo (critical severity, 2026-10-23, websocket or upgrade bypass).
   A WebSocket upgrade request got a raw tunnel even if the upstream refused it, and later requests skipped the router.
 - **[CVE-2026-54089, GHSA-xqp3-jq6g-x3qm](file-browser-cve-2026-54089.md)**: File Browser (critical severity, 2026-07-10, auth skipped by header).
@@ -133,7 +133,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-86863, GHSA-rc4w-fwh9-f5j9](pgadmin-4-cve-2026-86863.md)**: pgAdmin 4 (critical severity, 2026-09-17, auth skipped by header).
   When the WSGI environment had no remote user, get\_user() read the same name from the request headers.
 - **[CVE-2026-70376, GHSA-qg2j-83g4-98r4](pluck-cms-cve-2026-70376.md)**: Pluck CMS (critical severity, 2026-08-05, missing header fails open).
-  Pluck's only CSRF defence, requestedByTheSameDomain(), treated a request with no Referer as same-origin.
+  Pluck's only CSRF defense, requestedByTheSameDomain(), treated a request with no Referer as same-origin.
 - **[CVE-2026-54588, GHSA-3735-5339-xfwx](poweradmin-cve-2026-54588.md)**: Poweradmin (critical severity, 2026-07-28, location from request header).
   Callback and logout URLs are built from the Host header without validation, so the IdP can be made to return the code to another host.
 - **[CVE-2026-55536, GHSA-6g6r-q6gw-w8fg](praisonai-browser-server-cve-2026-55536.md)**: PraisonAI Browser Server (critical severity, 2026-08-25, origin check bypass).
@@ -177,7 +177,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-102343, GHSA-x439-jhfh-v9x2](chrome-devtools-axi-cve-2026-102343.md)**: chrome-devtools-axi (high severity, 2026-12-22, missing header fails open).
   The chrome-devtools-axi bridge on 127.0.0.1:9224 ran CDP commands for any request, reachable through DNS rebinding.
 - **[CVE-2026-59723, GHSA-3cj3-hqcr-g934](cline-hub-dashboard-cve-2026-59723.md)**: Cline Hub dashboard (high severity, 2026-09-24, cross site websocket).
-  The Cline dashboard WebSocket did not check Origin and authorised every request by default on loopback, letting any site send commands.
+  The Cline dashboard WebSocket did not check Origin and authorized every request by default on loopback, letting any site send commands.
 - **[CVE-2026-151902, GHSA-r9qw-2hmq-c8xg](countbot-cve-2026-151902.md)**: CountBot (high severity, 2026-12-15, missing header fails open).
   CountBot treated loopback requests as the local administrator and did not check Host or Origin.
 - **[CVE-2026-8621, GHSA-4g9m-rffv-h6wq](crabbox-cve-2026-8621.md)**: Crabbox (high severity, 2026-05-14, auth skipped by header).
@@ -203,7 +203,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-160870, GHSA-xxrr-m2vh-6v45](fusio-fusio-impl-cve-2026-160870.md)**: Fusio (fusio/impl) (high severity, 2026-12-28, return url parser differential).
   A backslash in redirect\_uri passes the host validation of the identity login, and the access and refresh tokens are appended to it.
 - **[CVE-2026-55637, GHSA-cmwv-wf9p-p8wx](genieacs-mcp-cve-2026-55637.md)**: genieacs-mcp (high severity, 2026-08-25, missing header fails open).
-  genieacs-mcp initialised sessions and ran tools for requests with attacker-controlled Host and Origin.
+  genieacs-mcp initialized sessions and ran tools for requests with attacker-controlled Host and Origin.
 - **[CVE-2026-120708, GHSA-9j5h-q8xc-hppq](geoserver-acl-module-cve-2026-120708.md)**: GeoServer ACL module (high severity, 2026-12-09, auth skipped by header).
   The ACL module took the request source IP from the client-supplied X-Forwarded-For header first.
 - **[CVE-2026-120707, GHSA-37mm-jp7f-64jp](geoserver-geofence-cve-2026-120707.md)**: GeoServer GeoFence (high severity, 2026-12-09, auth skipped by header).
@@ -319,7 +319,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-96635, GHSA-r2r4-v3vq-qv2g](adminneo-cve-2026-96635.md)**: AdminNeo (medium severity, 2026-12-11, location from request header).
   A client-set X-Forwarded-Prefix is prepended to REQUEST\_URI unchecked, so redirects, the cookie path and self links can point at another site.
 - **[CVE-2026-111754, GHSA-w739-gvwx-grc3](angular-angular-platform-server-cve-2026-111754.md)**: Angular (@angular/platform-server) (medium severity, 2026-10-20, return url parser differential).
-  The check for a leading // ran before URL normalisation, so /.//evil.test became the pathname //evil.test and was sent as Location.
+  The check for a leading // ran before URL normalization, so /.//evil.test became the pathname //evil.test and was sent as Location.
 - **[CVE-2026-25604, GHSA-rv5f-ccpm-xjj4](apache-airflow-aws-auth-manager-providers-amazon-cve-2026-25604.md)**: Apache Airflow (AWS Auth Manager, providers-amazon) (medium severity, 2026-03-09, location from request header).
   The SAML origin was taken from the request and not checked against the instance URL, so a response from another instance was accepted.
 - **[CVE-2026-50630, GHSA-xf62-wr5p-5p95](apache-cxf-cxf-rt-rs-security-oauth2-cve-2026-50630.md)**: Apache CXF (cxf-rt-rs-security-oauth2) (medium severity, 2026-06-12, www authenticate injection).
@@ -371,7 +371,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[GHSA-f42p-ffpq-jh5c](d9-directus-fork-wbce-d9-api-ghsa-f42p-ffpq-jh5c.md)**: d9 (Directus fork, @wbce-d9/api) (medium severity, 2026-12-08, return url parser differential).
   The login redirect validator rejects only a leading //, so /\\host passes as a relative path and browsers read it as //host.
 - **[CVE-2026-35410, GHSA-cf45-hxwj-4cfj](directus-cve-2026-35410.md)**: Directus (medium severity, 2026-04-04, return url parser differential).
-  The login redirect check treats URL paths containing backslashes as safe relative paths; browsers normalise them into external hosts.
+  The login redirect check treats URL paths containing backslashes as safe relative paths; browsers normalize them into external hosts.
 - **[CVE-2026-54625, GHSA-fwjf-m4qw-9f2x](django-cms-cve-2026-54625.md)**: django CMS (medium severity, 2026-08-24, cached refusal or redirect).
   django CMS adds plugin-declared headers to Vary but not to its own cache key, so one visitor's variant is served to all.
 - **[CVE-2026-160652, GHSA-fh94-9gqq-h333](drawio-mcp-server-cve-2026-160652.md)**: drawio-mcp-server (medium severity, 2026-12-28, cross site websocket).
@@ -395,7 +395,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[GHSA-w2j7-f3c6-g8cw](flask-security-ghsa-w2j7-f3c6-g8cw.md)**: Flask-Security (medium severity, 2026-06-23, return url parser differential).
   With SECURITY\_REDIRECT\_ALLOW\_SUBDOMAINS, http://evil.com\\.whitelist.com passes the suffix check and browsers go to evil.com.
 - **[CVE-2026-160081, GHSA-7mc8-2h4r-8p2p](gin-cve-2026-160081.md)**: Gin (medium severity, 2026-12-26, location from request header).
-  The trailing-slash redirect prepends a sanitised X-Forwarded-Prefix; a value reduced to empty leaves a Location that starts with //.
+  The trailing-slash redirect prepends a sanitized X-Forwarded-Prefix; a value reduced to empty leaves a Location that starts with //.
 - **[CVE-2026-25779, GHSA-j5r2-4c8j-xc3m](gitea-cve-2026-25779.md)**: Gitea (medium severity, 2026-06-17, return url parser differential).
   A traversal segment followed by a backslash passes urlIsRelative, and the browser resolves it to another host after login.
 - **[CVE-2026-52802, GHSA-xxhq-69mf-w8cr](gogs-cve-2026-52802.md)**: Gogs (medium severity, 2026-06-23, return url parser differential).
@@ -467,7 +467,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-77360, GHSA-j9v4-rhgr-4m5f](orpc-cve-2026-77360.md)**: oRPC (medium severity, 2026-09-17, cached refusal or redirect).
   oRPC's CORS plugin reflected the request's Vary header in the response, letting a client change how caches key it.
 - **[CVE-2026-82464, GHSA-f668-xfp8-vhf5](pac4j-pac4j-core-cve-2026-82464.md)**: pac4j (pac4j-core) (medium severity, 2026-08-29, return url parser differential).
-  A logout redirect target that starts with a backslash form matches logoutUrlPattern, and browsers normalise it to //host.
+  A logout redirect target that starts with a backslash form matches logoutUrlPattern, and browsers normalize it to //host.
 - **[CVE-2026-32594, GHSA-p2x3-8689-cwpg](parse-server-cve-2026-32594.md)**: Parse Server (medium severity, 2026-03-13, websocket or upgrade bypass).
   GraphQL subscriptions over WebSocket skipped the middleware that checks keys, introspection and query complexity.
 - **[CVE-2026-1698, GHSA-35x7-r658-wx7f](pcvue-webclient-and-webscheduler-cve-2026-1698.md)**: PcVue (WebClient and WebScheduler) (medium severity, 2026-02-26, location from request header).
@@ -483,7 +483,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-123727, GHSA-3vqj-55g2-xwh3](posit-shiny-server-cve-2026-123727.md)**: Posit Shiny Server (medium severity, 2026-12-14, cross site websocket).
   Shiny Server's SockJS transports let a page on another origin open an application session with the victim's authority.
 - **[CVE-2026-49820, GHSA-x7qq-m748-8p2c](probo-cve-2026-49820.md)**: Probo (medium severity, 2026-06-30, return url parser differential).
-  The redirect validator looks only at the second character, so /../\\evil.com passes and Go's http.Redirect normalises it to /\\evil.com.
+  The redirect validator looks only at the second character, so /../\\evil.com passes and Go's http.Redirect normalizes it to /\\evil.com.
 - **[CVE-2026-77339, GHSA-5gm3-9crp-6g3v](process-compose-cve-2026-77339.md)**: Process Compose (medium severity, 2026-09-18, missing header fails open).
   process-compose's MCP SSE transport accepted browser requests with no Host or Origin validation.
 - **[CVE-2026-104380, GHSA-cmh9-2wr3-4x64](punk-perl-cve-2026-104380.md)**: Punk (Perl) (medium severity, 2026-10-06, cross site websocket).
@@ -642,7 +642,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-101152, GHSA-8xp4-5fqf-wj9g](arista-cloudvision-cve-2026-101152.md)**: Arista CloudVision (high severity, 2026-10-06, credential in redirect url).
   A crafted SSO login URL causes the identity provider to send authentication material to an attacker-controlled URL.
 - **[CVE-2026-107231, GHSA-rqf5-2wxv-rjf4](asynchttpclient-cve-2026-107231.md)**: AsyncHttpClient (high severity, 2026-10-08, challenge followed by client).
-  A 401 or 407 labelled Digest but lacking a nonce makes AsyncHttpClient send Authorization: Basic with the password.
+  A 401 or 407 labeled Digest but lacking a nonce makes AsyncHttpClient send Authorization: Basic with the password.
 - **[CVE-2026-146404, GHSA-x3f4-v83f-7wp2](authorizer-authorizerdev-cve-2026-146404.md)**: Authorizer (authorizerdev) (high severity, 2026-04-06, credential in redirect url).
   Forgot-password, magic link, signup, invite, OAuth login and verify-email accept any redirect\_uri and append tokens to it.
 - **[CVE-2026-43873, GHSA-qm9p-p5pw-jrx2](avideo-cve-2026-43873.md)**: AVideo (high severity, 2026-05-05, refusal reveals reason).
@@ -712,7 +712,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-145651, GHSA-jp4f-g7r7-gvjv](obot-cve-2026-145651.md)**: Obot (high severity, 2026-12-06, cookie scope or samesite).
   Obot had no origin check, so a sibling subdomain could send text/plain POSTs that the session cookie authenticated.
 - **[CVE-2026-44203, GHSA-fq9h-c788-fx73](openam-open-identity-platform-cve-2026-44203.md)**: OpenAM (Open Identity Platform) (high severity, 2026-06-22, error response reflection).
-  OpenAM's authorization endpoint writes the state parameter into the form\_post HTML without enough sanitising.
+  OpenAM's authorization endpoint writes the state parameter into the form\_post HTML without enough sanitizing.
 - **[CVE-2026-81029, GHSA-j399-mfvr-j893](openmetadata-cve-2026-81029.md)**: OpenMetadata (high severity, 2026-08-26, credential in redirect url).
   The login servlets store a caller-supplied callback in the session and later redirect to it with the new JWT, email and name.
 - **[CVE-2026-160113, GHSA-hq67-3jx6-v7q5](password-pusher-cve-2026-160113.md)**: Password Pusher (high severity, 2026-12-26, csrf method or content type).
@@ -724,7 +724,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-147395, GHSA-vrq3-q4cj-mvwj](psono-server-enterprise-edition-cve-2026-147395.md)**: Psono Server Enterprise Edition (high severity, 2026-12-08, credential in redirect url).
   An empty WEB\_CLIENT\_URL was added to the allowed prefixes, so every return\_to\_url matched and received the OIDC token id.
 - **[CVE-2026-106106, GHSA-r5mf-4r5x-q78f](quasar-framework-cve-2026-106106.md)**: Quasar Framework (high severity, 2026-10-07, refusal reveals reason).
-  Quasar's dev error page serialises process.env, request headers and cookies, and its script escape can be bypassed.
+  Quasar's dev error page serializes process.env, request headers and cookies, and its script escape can be bypassed.
 - **[CVE-2026-85472](quay-cve-2026-85472.md)**: Quay (high severity, 2026-12-20, challenge followed by client).
   Quay requests tokens from the realm an upstream registry names, which can be internal and receives stored credentials.
 - **[CVE-2026-144234, GHSA-fjr3-7xch-8pf4](rabbitmq-management-api-cve-2026-144234.md)**: RabbitMQ Management API (high severity, 2026-12-03, csrf method or content type).
@@ -744,9 +744,9 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-111622, GHSA-7rfc-8j8f-xgwj](smart-sso-cve-2026-111622.md)**: smart-sso (high severity, 2026-10-16, credential in redirect url).
   The SSO /login handler redirects a user with an active session to any redirectUri with a code that any valid client can redeem.
 - **[CVE-2026-59427, GHSA-93gv-r4cm-28cf](spring-cloud-gateway-cve-2026-59427.md)**: Spring Cloud Gateway (high severity, 2026-12-02, prefetch or cache bypass).
-  A combined value such as private, no-store was not recognised, so protected responses were cached and replayed.
+  A combined value such as private, no-store was not recognized, so protected responses were cached and replayed.
 - **[CVE-2026-47889, GHSA-53cv-4frm-9p27](spring-framework-webflux-on-jetty-cve-2026-47889.md)**: Spring Framework (WebFlux on Jetty) (high severity, 2026-08-27, cookie scope or samesite).
-  WebFlux on the Jetty 12 Core reactive adapter serialised response cookies without the configured sameSite attribute.
+  WebFlux on the Jetty 12 Core reactive adapter serialized response cookies without the configured sameSite attribute.
 - **[CVE-2026-47893, GHSA-vw3r-pj6g-mjg8](spring-framework-webflux-cve-2026-47893.md)**: Spring Framework (WebFlux) (high severity, 2026-08-27, refusal reveals reason).
   A failed WebSocket handshake in WebFlux can produce an exception reason that contains the request headers.
 - **[CVE-2026-155354, GHSA-xpxc-c5jg-frgg](stump-cve-2026-155354.md)**: Stump (high severity, 2026-12-18, credential in redirect url).
@@ -764,11 +764,11 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-142296, GHSA-8r7w-vr59-fxvw](zoraxy-zorxauth-sso-gateway-cve-2026-142296.md)**: Zoraxy (ZorxAuth SSO gateway) (high severity, 2026-12-02, credential in redirect url).
   The SSO gateway redirects a signed-in user to any redirect value with a one-time session\_id code, which the attacker then redeems.
 - **[CVE-2026-61833, GHSA-qg67-7m6v-qg25](zot-cve-2026-61833.md)**: zot (high severity, 2026-09-18, auth skipped by method).
-  DELETE was authorised as push for bearer tokens, and the authz middleware was skipped for bearer requests.
+  DELETE was authorized as push for bearer tokens, and the authz middleware was skipped for bearer requests.
 - **[CVE-2026-110008, GHSA-7fcr-mwg4-pw9q](fastify-oauth2-cve-2026-110008.md)**: @fastify/oauth2 (medium severity, 2026-10-19, login or logout csrf).
   @fastify/oauth2 set state cookies with no Path on a nested login route but cleared them at path /, so a learned state stayed valid.
 - **[GHSA-3mjm-x6gw-2x42](grackle-ai-server-ghsa-3mjm-x6gw-2x42.md)**: @grackle-ai/server (medium severity, 2026-03-25, login page framing).
-  Every response sets only Content-Type, leaving no defence against framing or content sniffing.
+  Every response sets only Content-Type, leaving no defense against framing or content sniffing.
 - **[CVE-2026-130372, GHSA-h8cc-x865-xfx6](adminneo-cve-2026-130372.md)**: AdminNeo (medium severity, 2026-11-17, return url forged state).
   The edit form stores the Referer header in a hidden field and redirects to it after the edit, so an external referrer leaves the site.
 - **[CVE-2026-40255, GHSA-6qvv-pj99-48qm](adonisjs-adonisjs-http-server-cve-2026-40255.md)**: AdonisJS (@adonisjs/http-server) (medium severity, 2026-04-14, return url open redirect).
@@ -782,7 +782,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-40948](apache-airflow-providers-keycloak-cve-2026-40948.md)**: Apache Airflow Providers Keycloak (medium severity, 2026-04-18, login or logout csrf).
   Airflow's Keycloak auth manager used no state parameter and no PKCE on login, allowing login CSRF by a same-realm attacker.
 - **[CVE-2026-49365, GHSA-42q5-xw42-xf9g](apache-camel-camel-netty-http-cve-2026-49365.md)**: Apache Camel (camel-netty-http) (medium severity, 2026-07-06, refusal reveals reason).
-  An uninitialised boolean left muteException false, so camel-netty-http returned stack traces to clients.
+  An uninitialized boolean left muteException false, so camel-netty-http returned stack traces to clients.
 - **[CVE-2026-56139, GHSA-hjg2-f45w-c566](apache-camel-camel-undertow-cve-2026-56139.md)**: Apache Camel (camel-undertow) (medium severity, 2026-07-06, refusal reveals reason).
   A route processing error in camel-undertow returned the full stack trace in the HTTP response body by default.
 - **[CVE-2026-84178, GHSA-v54j-mph4-jrf2](apache-camel-oauth-component-cve-2026-84178.md)**: Apache Camel OAuth component (medium severity, 2026-10-19, login or logout csrf).
@@ -934,7 +934,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-88986, GHSA-g3qx-frcg-j979](kubeflow-pipelines-cve-2026-88986.md)**: Kubeflow Pipelines (medium severity, 2026-11-09, error response reflection).
   The pipelines frontend puts the requested pod name and namespace into HTML error responses unescaped.
 - **[CVE-2026-66414, GHSA-pjx9-wh57-j26p](leantime-cve-2026-66414.md)**: Leantime (medium severity, 2026-07-30, return url open redirect).
-  The Login controller sanitises redirectUrl with FILTER\_SANITIZE\_URL, which removes characters but does not restrict the host.
+  The Login controller sanitizes redirectUrl with FILTER\_SANITIZE\_URL, which removes characters but does not restrict the host.
 - **[CVE-2026-130871, GHSA-mfpp-38qg-cw5h](linkdotnet-blog-cve-2026-130871.md)**: linkdotnet Blog (medium severity, 2026-11-17, return url forged state).
   Login and Logout follow an unvalidated redirectUri, and a returnTo stored in a shared object changes other users' logout redirect.
 - **[CVE-2026-24845, GHSA-9m43-p3cx-w8j5](malcontent-cve-2026-24845.md)**: malcontent (medium severity, 2026-01-29, challenge followed by client).
@@ -1016,7 +1016,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-12047](pgadmin-4-cve-2026-12047.md)**: pgAdmin 4 (medium severity, 2026-06-19, error response reflection).
   pgAdmin returns exception text quoting the submitted access key in JSON errors, and the wizard renders it as HTML.
 - **[CVE-2026-12049, GHSA-7r93-vp6c-cw5m](pgadmin-4-cve-2026-12049.md)**: pgAdmin 4 (medium severity, 2026-06-19, return url open redirect).
-  /mfa/validate and /mfa/register honoured a next query or form parameter without checking that it points inside pgAdmin.
+  /mfa/validate and /mfa/register honored a next query or form parameter without checking that it points inside pgAdmin.
 - **[CVE-2026-46362, GHSA-hpgw-ww76-c68r](phpmyfaq-cve-2026-46362.md)**: phpMyFAQ (medium severity, 2026-05-06, body sent with refusal).
   userHasPermission() sent a forbidden page without stopping, and the protected admin page was sent after it.
 - **[CVE-2026-80327, GHSA-hp83-m8f3-mcqc](pinggateway-cve-2026-80327.md)**: PingGateway (medium severity, 2026-10-06, return url open redirect).
@@ -1026,7 +1026,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-147445, GHSA-c8qj-gc38-pfc7](plone-products-cmfplone-cve-2026-147445.md)**: Plone (Products.CMFPlone) (medium severity, 2026-12-08, return url open redirect).
   came\_from is checked only to start with the root URL, so the root URL used as userinfo or as a host name prefix redirects off-site.
 - **[CVE-2026-149867, GHSA-4cp8-hwmh-32wf](postiz-cve-2026-149867.md)**: Postiz (medium severity, 2026-12-10, login page framing).
-  Postiz let other sites frame its OAuth consent screen, so a signed-in user could be misled into authorising.
+  Postiz let other sites frame its OAuth consent screen, so a signed-in user could be misled into authorizing.
 - **[CVE-2026-44226, GHSA-c3gc-9pf2-84gg](pyload-cve-2026-44226.md)**: pyLoad (medium severity, 2026-05-06, refusal reveals reason).
   An unauthenticated request for a missing template makes pyLoad return a full traceback.
 - **[CVE-2026-75597, GHSA-j92p-c242-7hfx](pyload-cve-2026-75597.md)**: pyLoad (medium severity, 2026-10-09, refusal reveals reason).
@@ -1327,11 +1327,11 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[GHSA-j9gf-vw2f-9hrw](appsmith-ghsa-j9gf-vw2f-9hrw.md)**: Appsmith (high severity, 2026-06-12, host header poisoned link).
   Reset and email verification links take their base URL from the Origin header unless APPSMITH\_BASE\_URL is configured.
 - **[CVE-2026-134329, GHSA-q92c-m2xh-v2q4](arcadedb-cve-2026-134329.md)**: ArcadeDB (high severity, 2026-11-21, user or path enumeration).
-  ArcadeDB's MCP tools check that a database exists before authorisation and return a different error for each.
+  ArcadeDB's MCP tools check that a database exists before authorization and return a different error for each.
 - **[CVE-2025-70758, GHSA-pvgq-2pr4-wxj6](chetans9-core-php-admin-panel-cve-2025-70758.md)**: chetans9 core-php-admin-panel (high severity, 2026-02-03, execution after redirect).
   The auth include redirected unauthenticated users with header() and did not call exit(), so pages still rendered.
 - **[CVE-2026-55571, GHSA-xx4j-w367-7247](djust-cve-2026-55571.md)**: djust (high severity, 2026-08-25, execution after redirect).
-  An unauthorised mount got a navigate frame, but the socket stayed open with the view instance still set.
+  An unauthorized mount got a navigate frame, but the socket stayed open with the view instance still set.
 - **[CVE-2026-155584, GHSA-xhwj-4cp2-p9r6](easydiscuss-joomla-extension-cve-2026-155584.md)**: EasyDiscuss (Joomla extension) (high severity, 2026-12-26, other classification).
   The front-end AJAX endpoint accepted calls to administrator controllers with no authentication, token or permission check.
 - **[CVE-2026-16323, GHSA-6g9g-vxr2-9mwv](fuyaweb-architectpanel-web-admin-panel-cve-2026-16323.md)**: FuyaWeb ArchitectPanel Web Admin Panel (high severity, 2026-08-21, execution after redirect).
@@ -1345,9 +1345,9 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-46608, GHSA-87qc-fj39-wccr](glances-cve-2026-46608.md)**: Glances (high severity, 2026-06-22, cors credentials).
   Glances XML-RPC server sent Access-Control-Allow-Origin: \* whenever cors\_origins had more than one entry.
 - **[CVE-2026-52810, GHSA-wmfg-5p4h-5fw3](gogs-cve-2026-52810.md)**: Gogs (high severity, 2026-06-23, other classification).
-  POST to git-receive-pack with ?service=git-upload-pack was authorised as a read but executed as a push.
+  POST to git-receive-pack with ?service=git-upload-pack was authorized as a read but executed as a push.
 - **[CVE-2026-34581, GHSA-jgfx-74g2-9r6g](goshs-cve-2026-34581.md)**: goshs (high severity, 2026-04-01, other classification).
-  BasicAuthMiddleware let any request with a valid ?token= through, and the handler then honoured other query parameters.
+  BasicAuthMiddleware let any request with a valid ?token= through, and the handler then honored other query parameters.
 - **[CVE-2026-109325, GHSA-pm6p-v8qr-5mmg](grav-cve-2026-109325.md)**: Grav (high severity, 2026-10-12, other classification).
   The Clockwork profiler served its records to loopback addresses, which includes everyone behind a same-host proxy.
 - **[CVE-2026-117604, GHSA-xgqw-2hp2-cf72](grav-cve-2026-117604.md)**: Grav (high severity, 2026-10-27, other classification).
@@ -1417,7 +1417,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
 - **[CVE-2026-114391, GHSA-crpg-r4ww-5jx4](zentao-pms-cve-2026-114391.md)**: ZenTao PMS (high severity, 2026-10-21, other classification).
   commonModel::isOpenMethod() skipped group ACL checks for every method with ajax in its name.
 - **[CVE-2026-132063, GHSA-4fjh-vxmw-xcgv](2c2p-redirect-api-for-woocommerce-cve-2026-132063.md)**: 2C2P Redirect API for WooCommerce (medium severity, 2026-12-04, execution after redirect).
-  A callback whose checksum failed was not dropped; the plugin marked the order failed and then cancelled.
+  A callback whose checksum failed was not dropped; the plugin marked the order failed and then canceled.
 - **[CVE-2025-70948, GHSA-qw8v-34ww-6q9p](perfood-couch-auth-cve-2025-70948.md)**: @perfood/couch-auth (medium severity, 2026-03-05, host header poisoned link).
   The mailer builds reset links from the Host header, so a forged host sends the victim's reset token to the attacker.
 - **[CVE-2026-34383, GHSA-4rwm-c5mj-wh7x](admidio-cve-2026-34383.md)**: Admidio (medium severity, 2026-03-31, csrf token flaw).

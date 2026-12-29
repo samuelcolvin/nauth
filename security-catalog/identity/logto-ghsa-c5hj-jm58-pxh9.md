@@ -15,7 +15,7 @@ summary: "Logto Account API let third-party OAuth apps fetch a user's stored ups
 # GHSA-c5hj-jm58-pxh9: Third-party OAuth app can steal a user's live upstream social/SSO provider access tokens via the Account API (missing assertFirstPartyClient on the third-party-token endpoints)
 
 ## What happened
-The Account API endpoints that return stored provider tokens lacked the first-party-client check that the other Account API routes had. A third-party application a user had authorised could call them and receive the user's live tokens for the upstream social or SSO provider. Fixed in 1.46.0 by rejecting third-party access tokens there.
+The Account API endpoints that return stored provider tokens lacked the first-party-client check that the other Account API routes had. A third-party application a user had authorized could call them and receive the user's live tokens for the upstream social or SSO provider. Fixed in 1.46.0 by rejecting third-party access tokens there.
 
 ## Relevance to nauth
 nauth does not store provider tokens. The analogous boundary is between MCP client tokens issued by src/oauth.rs and nauth's own admin API: src/auth.rs refuses scoped tokens at the proxy, and admin routes in src/admin.rs should accept only admin credentials, never a DCR client's access token.

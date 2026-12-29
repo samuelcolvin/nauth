@@ -1,11 +1,11 @@
-/* Greys only; --accent is used for the focus ring and notices. */
+/* Grays only; --accent is used for the focus ring and notices. */
 :root {
   color-scheme: light dark;
   --accent: #4f46e5;
   --bg: #f3f3f3; --text: #0a0a0a; --muted: #5d5d5d; --border: #e5e5e5; --button: #fff; --hover: #f5f5f5;
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
-/* The dark colours apply when the system asks for dark and pages.theme is not light, or when pages.theme is dark.
+/* The dark colors apply when the system asks for dark and pages.theme is not light, or when pages.theme is dark.
    The template puts pages.theme in data-theme, and leaves the attribute out for auto. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) { --bg: #131313; --text: #fafafa; --muted: #afafaf; --border: #262626;
@@ -32,7 +32,7 @@ code { font-size: .9em; padding: .1em .3em; border-radius: 4px; background: colo
   font-size: 14px; letter-spacing: 0; padding: 10px 12px; border-radius: 8px; color: var(--text); border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
   background: color-mix(in srgb, var(--accent) 10%, var(--bg));
 }
-/* something that worked, such as signing out: grey, where a refusal has the accent colour */
+/* something that worked, such as signing out: gray, where a refusal has the accent color */
 .notice.done { border-color: var(--border); background: var(--button); }
 .actions { list-style: none; padding: 0; margin: 22px 0 0; display: grid; gap: 10px; }
 .actions.row { grid-template-columns: 1fr 1fr; }

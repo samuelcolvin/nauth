@@ -15,7 +15,7 @@ summary: "Pathless router middleware silently dropped when router.prefix() repla
 # GHSA-j4wm-g2pr-wg42: Pathless router middleware silently dropped when router.prefix() replaces an existing prefix
 
 ## What happened
-When router.prefix() is called on a router that already has a prefix (from the constructor or an earlier prefix() call), routes move to the new prefix but pathless middleware (router.use(mw), router.use('', mw)) does not. The middleware ends up under a doubled prefix that no request matches, while the routes stay reachable. Authentication or authorisation middleware registered this way stops running for every route on the router, with no error or warning. Affects 15.5.0 - 15.7.0.
+When router.prefix() is called on a router that already has a prefix (from the constructor or an earlier prefix() call), routes move to the new prefix but pathless middleware (router.use(mw), router.use('', mw)) does not. The middleware ends up under a doubled prefix that no request matches, while the routes stay reachable. Authentication or authorization middleware registered this way stops running for every route on the router, with no error or warning. Affects 15.5.0 - 15.7.0.
 
 ## Relevance to nauth
 This bug is inside the application framework or library; nauth in front neither introduces nor fixes it, apart from limiting non-public routes to signed-in users.

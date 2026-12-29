@@ -40,9 +40,9 @@ Everything these vendors make is here, including FortiAuthenticator and Cisco IS
 - **[CVE-2026-26035](fortinet-fortiweb-cve-2026-26035.md)**: Fortinet FortiWeb (critical severity, 2026-08-12, improper authentication).
   An unauthenticated attacker could log in to the FortiWeb GUI or CLI with an arbitrary username and password.
 - **[CVE-2026-0257](paloalto-panos-cve-2026-0257.md)**: Palo Alto Networks PAN-OS (GlobalProtect) (critical severity, 2026-05-13, authentication bypass).
-  Authentication bypass flaws in the GlobalProtect portal and gateway let attackers set up unauthorised VPN sessions; exploited and in CISA KEV.
+  Authentication bypass flaws in the GlobalProtect portal and gateway let attackers set up unauthorized VPN sessions; exploited and in CISA KEV.
 - **[CVE-2026-107413](citrix-netscaler-cve-2026-107413.md)**: Citrix NetScaler ADC / NetScaler Gateway (high severity, 2026-11-13, memory overflow in SAML authentication).
-  A memory overflow in NetScaler SAML authentication could cause erroneous behaviour or DoS.
+  A memory overflow in NetScaler SAML authentication could cause erroneous behavior or DoS.
 - **[CVE-2026-4368](citrix-netscaler-cve-2026-4368.md)**: Citrix NetScaler ADC / NetScaler Gateway (high severity, 2026-03-23, race condition causing user session mixup).
   A race condition in NetScaler Gateway and AAA virtual servers could hand one user's session to another.
 - **[CVE-2026-8451](citrix-netscaler-cve-2026-8451.md)**: Citrix NetScaler ADC / NetScaler Gateway (high severity, 2026-06-30, memory overread in SAML IdP).
@@ -83,11 +83,11 @@ Everything these vendors make is here, including FortiAuthenticator and Cisco IS
 - **[CVE-2026-16232](checkpoint-smartconsole-management-server-cve-2026-16232.md)**: Check Point SmartConsole / Management Server (critical severity, 2026-07-22, authentication bypass in login process).
   An unauthenticated attacker could obtain a SmartConsole login token with full admin rights; it is in KEV.
 - **[CVE-2026-107415](citrix-netscaler-cve-2026-107415.md)**: Citrix NetScaler ADC / NetScaler Gateway (critical severity, 2026-11-13, memory overflow in Email OTP authentication).
-  A memory overflow in NetScaler Email OTP authentication could cause erroneous behaviour or denial of service.
+  A memory overflow in NetScaler Email OTP authentication could cause erroneous behavior or denial of service.
 - **[CVE-2026-111334](citrix-netscaler-cve-2026-111334.md)**: Citrix NetScaler ADC / NetScaler Gateway (critical severity, 2026-11-13, memory overflow in Endpoint Analysis (EPA/EPAS)).
-  A memory overflow in NetScaler Endpoint Analysis (EPA/EPAS) could cause erroneous behaviour or denial of service.
+  A memory overflow in NetScaler Endpoint Analysis (EPA/EPAS) could cause erroneous behavior or denial of service.
 - **[CVE-2026-120864](citrix-netscaler-cve-2026-120864.md)**: Citrix NetScaler ADC / NetScaler Gateway (critical severity, 2026-11-13, memory overflow in ICA proxy).
-  A memory overflow in NetScaler ICA proxy could cause erroneous behaviour or denial of service.
+  A memory overflow in NetScaler ICA proxy could cause erroneous behavior or denial of service.
 - **[CVE-2026-141111](citrix-netscaler-cve-2026-141111.md)**: Citrix NetScaler ADC / NetScaler Gateway (critical severity, 2026-12-10, memory buffer error).
   Citrix bulletin CTX697390 fixed a memory buffer error (CWE-119) in NetScaler ADC and Gateway with few public details.
 - **[CVE-2026-141112](citrix-netscaler-cve-2026-141112.md)**: Citrix NetScaler ADC / NetScaler Gateway (critical severity, 2026-12-10, memory buffer error).
@@ -111,9 +111,9 @@ Everything these vendors make is here, including FortiAuthenticator and Cisco IS
 - **[CVE-2026-149138](fortinet-fortiauthenticator-cve-2026-149138.md)**: Fortinet FortiAuthenticator (critical severity, 2026-12-09, weak password recovery).
   An unauthenticated attacker could take over FortiAuthenticator user accounts through the password recovery mechanism.
 - **[CVE-2026-44277](fortinet-fortiauthenticator-cve-2026-44277.md)**: Fortinet FortiAuthenticator (critical severity, 2026-05-12, improper access control).
-  An improper access control flaw in FortiAuthenticator let an attacker run unauthorised code or commands via crafted requests.
+  An improper access control flaw in FortiAuthenticator let an attacker run unauthorized code or commands via crafted requests.
 - **[CVE-2026-147577](fortinet-fortimanager-cve-2026-147577.md)**: Fortinet FortiManager / FortiAnalyzer (critical severity, 2026-12-09, improper authentication).
-  An unauthenticated attacker could execute unauthorised commands on FortiManager and FortiAnalyzer; Fortinet confirmed exploitation and CISA added it to KEV.
+  An unauthenticated attacker could execute unauthorized commands on FortiManager and FortiAnalyzer; Fortinet confirmed exploitation and CISA added it to KEV.
 - **[CVE-2026-0300](paloalto-panos-cve-2026-0300.md)**: Palo Alto Networks PAN-OS (User-ID Authentication Portal) (critical severity, 2026-05-06, buffer overflow in captive portal).
   A buffer overflow in the Captive Portal service gave unauthenticated attackers root code execution; it is in CISA KEV.
 - **[CVE-2026-152654](sonicwall-sma1000-management-rest-api-cve-2026-152654.md)**: SonicWall SMA1000 (management REST API) (critical severity, 2026-12-17, authentication bypass).
@@ -133,17 +133,17 @@ Everything these vendors make is here, including FortiAuthenticator and Cisco IS
 - **[CVE-2026-76418](cisco-asa-ftd-cve-2026-76418.md)**: Cisco Secure Firewall ASA / FTD (high severity, 2026-10-28, logic error with secondary authentication).
   Logic errors when secondary authentication is configured let unauthenticated attackers reload ASA/FTD via the SSL VPN; it is in KEV.
 - **[CVE-2026-107414](citrix-netscaler-cve-2026-107414.md)**: Citrix NetScaler ADC / NetScaler Gateway (high severity, 2026-11-13, memory overflow in WebAuth authentication).
-  A memory overflow in NetScaler WebAuth authentication could cause erroneous behaviour or denial of service.
+  A memory overflow in NetScaler WebAuth authentication could cause erroneous behavior or denial of service.
 - **[CVE-2026-10816](citrix-netscaler-cve-2026-10816.md)**: Citrix NetScaler ADC / NetScaler Gateway (high severity, 2026-06-30, unauthenticated arbitrary file read).
   NetScaler allowed unauthenticated arbitrary file reads when management access was enabled on NSIP, cluster IP or SNIP.
 - **[CVE-2026-111336](citrix-netscaler-cve-2026-111336.md)**: Citrix NetScaler ADC / NetScaler Gateway (high severity, 2026-11-13, memory overflow in HTTP/2 handling).
-  A memory overflow in NetScaler HTTP/2 handling could cause erroneous behaviour or denial of service.
+  A memory overflow in NetScaler HTTP/2 handling could cause erroneous behavior or denial of service.
 - **[CVE-2026-111340](citrix-netscaler-cve-2026-111340.md)**: Citrix NetScaler ADC / NetScaler Gateway (high severity, 2026-11-13, memory overflow in knowledge-based authentication (KBA)).
-  A memory overflow in NetScaler knowledge-based authentication (KBA) could cause erroneous behaviour or denial of service.
+  A memory overflow in NetScaler knowledge-based authentication (KBA) could cause erroneous behavior or denial of service.
 - **[CVE-2026-111341](citrix-netscaler-cve-2026-111341.md)**: Citrix NetScaler ADC / NetScaler Gateway (high severity, 2026-11-13, memory overflow in client-certificate authentication).
-  A memory overflow in NetScaler client-certificate authentication could cause erroneous behaviour or denial of service.
+  A memory overflow in NetScaler client-certificate authentication could cause erroneous behavior or denial of service.
 - **[CVE-2026-111342](citrix-netscaler-cve-2026-111342.md)**: Citrix NetScaler ADC / NetScaler Gateway (high severity, 2026-11-13, memory overflow in LDAP authentication).
-  A memory overflow in NetScaler LDAP authentication could cause erroneous behaviour or denial of service.
+  A memory overflow in NetScaler LDAP authentication could cause erroneous behavior or denial of service.
 - **[CVE-2026-13474](citrix-netscaler-cve-2026-13474.md)**: Citrix NetScaler ADC / NetScaler Gateway (high severity, 2026-06-30, HTTP/2 DoS).
   Malformed HTTP/2 requests could take down NetScaler when HTTP/2 is enabled on LB, CS or VPN virtual servers.
 - **[CVE-2026-141120](citrix-netscaler-cve-2026-141120.md)**: Citrix NetScaler ADC / NetScaler Gateway (high severity, 2026-12-10, out-of-bounds read).
@@ -246,7 +246,7 @@ Everything these vendors make is here, including FortiAuthenticator and Cisco IS
 - **[CVE-2026-84393](fortinet-fortios-cve-2026-84393.md)**: Fortinet FortiOS / FortiProxy (high severity, 2026-09-08, certificate host mismatch not validated).
   FortiOS and FortiProxy did not validate certificate hostnames properly, allowing information disclosure.
 - **[CVE-2026-0283](paloalto-panos-cve-2026-0283.md)**: Palo Alto Networks PAN-OS (Large Scale VPN) (high severity, 2026-07-09, authentication bypass).
-  Attackers with network access could bypass authentication in Large Scale VPN and set up an unauthorised site-to-site VPN.
+  Attackers with network access could bypass authentication in Large Scale VPN and set up an unauthorized site-to-site VPN.
 - **[CVE-2026-0322](paloalto-panos-cve-2026-0322.md)**: Palo Alto Networks PAN-OS (management interface) (high severity, 2026-10-14, authenticated RCE in management interface).
   An authenticated attacker with access to the PAN-OS management interface could run code as root; it is in CISA KEV.
 - **[CVE-2026-15410](sonicwall-sma1000-amc-cve-2026-15410.md)**: SonicWall SMA1000 (AMC) (high severity, 2026-07-14, post-auth code injection).

@@ -9,7 +9,7 @@ affected: "< 1.22.0"
 fixed: "1.22.0"
 class: auth bypass
 relevance: high
-summary: "Share-link access tokens were not bound to their resource, authenticating to any resource across organisations"
+summary: "Share-link access tokens were not bound to their resource, authenticating to any resource across organizations"
 ---
 
 # GHSA-5ph5-x9xv-86fv: Pangolin: a share-link access token authenticates to any resource on the instance, across organizations

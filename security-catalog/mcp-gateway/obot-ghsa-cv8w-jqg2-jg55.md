@@ -18,7 +18,7 @@ summary: "The sign-in rd redirect check could be bypassed with a tab character, 
 The redirect validation saw a path on Obot's own site, but browsers strip tabs and newlines from URLs, turning the value into //evil.example.com and sending users off site after sign-in.
 
 ## Relevance to nauth
-Relevant: nauth redirects to a stored return-to path after Google or GitHub login (src/login.rs around line 147). Check the validation rejects control characters, backslashes and anything that a browser would normalise to //host.
+Relevant: nauth redirects to a stored return-to path after Google or GitHub login (src/login.rs around line 147). Check the validation rejects control characters, backslashes and anything that a browser would normalize to //host.
 
 ## References
 - https://github.com/obot-platform/obot/security/advisories/GHSA-cv8w-jqg2-jg55

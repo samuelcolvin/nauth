@@ -15,7 +15,7 @@ summary: "Missing nil checks on session lookups crashed the MCP handlers."
 # GHSA-76mr-h444-pcqq: Missing nil session-entry checks cause ExtProc crash / Denial of Service in MCP handlers
 
 ## What happened
-Two MCP handlers used the result of a session lookup without checking for nil, so a request naming an unknown backend or uninitialised session crashed the processor.
+Two MCP handlers used the result of a session lookup without checking for nil, so a request naming an unknown backend or uninitialized session crashed the processor.
 
 ## Relevance to nauth
 nauth keeps no MCP session state. Not applicable.

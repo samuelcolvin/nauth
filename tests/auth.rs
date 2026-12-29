@@ -743,9 +743,9 @@ mod crypto {
 
     #[test]
     fn email_index_hashes_the_address_as_given() {
-        // the caller normalises: two addresses that normalise differently must not share an index entry
+        // the caller normalizes: two addresses that normalize differently must not share an index entry
         let s = nauth::crypto::email_index;
-        let norm = |e: &str| nauth::ops::normalise_email(e).unwrap();
+        let norm = |e: &str| nauth::ops::normalize_email(e).unwrap();
         assert_eq!(s(&norm("Ada@Example.com ")), s("ada@example.com"));
         assert_ne!(s(&norm("\u{c9}ric@x.com")), s(&norm("\u{e9}ric@x.com")));
         assert_ne!(s(&norm("\u{212a}ate@x.com")), s(&norm("kate@x.com")));

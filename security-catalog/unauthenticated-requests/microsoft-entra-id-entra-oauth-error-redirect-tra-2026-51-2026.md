@@ -15,7 +15,7 @@ summary: "An authorize link for the attacker's own app triggers an error and Ent
 # Entra ID: one-click redirect to an attacker's registered redirect_uri through OAuth error handling (Tenable TRA-2026-51)
 
 ## What happened
-The attacker registers an OAuth application in their own tenant with a redirect URI on their domain. An authorize link for that application on login.microsoftonline.com that requests a flow the application has disabled produces an error, and Entra ID delivers the error by redirecting to the registered URI. The link has no malformed parameter, so it looks legitimate to users and URL scanners. Tenable reported it in March 2026 and Microsoft assessed it as low severity and has not changed the behaviour.
+The attacker registers an OAuth application in their own tenant with a redirect URI on their domain. An authorize link for that application on login.microsoftonline.com that requests a flow the application has disabled produces an error, and Entra ID delivers the error by redirecting to the registered URI. The link has no malformed parameter, so it looks legitimate to users and URL scanners. Tenable reported it in March 2026 and Microsoft assessed it as low severity and has not changed the behavior.
 
 Mechanism: https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id={app}&response_type=token&scope=User.Read (errors AADSTS700051, AADSTS700054, AADSTS9002331).
 

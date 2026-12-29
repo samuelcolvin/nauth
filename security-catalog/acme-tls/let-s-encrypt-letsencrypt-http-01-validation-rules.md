@@ -7,7 +7,7 @@ severity: unknown
 cvss: unknown
 affected: HTTP-01 validation as Let's Encrypt performs it
 fixed: Not applicable (documented behaviour; page last updated 2026-02-12)
-class: validation behaviour, redirects
+class: validation behavior, redirects
 relevance: medium
 summary: "Let's Encrypt starts HTTP-01 on port 80, follows up to 10 redirects, accepts only http: and https: targets on ports 80 and 443, and does not validate the certificate of an HTTPS redirect target."
 ---

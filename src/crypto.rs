@@ -205,8 +205,8 @@ impl Secrets {
 
 /// The name of an email's index entry: the SHA-256 of the address as 64 hex digits. No key goes into it, so the
 /// index does not depend on `NAUTH_SECRET`, and anyone who can list the store can test a guess at an address.
-/// `email` is hashed as it is, so the caller passes it through `ops::normalise_email` first. Lowercasing here
-/// would give two addresses that normalise differently (`É@x.com`, `é@x.com`) the same index entry.
+/// `email` is hashed as it is, so the caller passes it through `ops::normalize_email` first. Lowercasing here
+/// would give two addresses that normalize differently (`É@x.com`, `é@x.com`) the same index entry.
 pub fn email_index(email: &str) -> String {
     sha256_hex(email.as_bytes())
 }

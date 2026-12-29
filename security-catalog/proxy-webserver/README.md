@@ -18,7 +18,7 @@ nginx, Caddy, Traefik, Envoy, HAProxy, Apache httpd, lighttpd, Pingora and other
   Pingora allowed close-delimited HTTP/1.0 request bodies and mishandled multiple Transfer-Encoding values, enabling request smuggling
 - **[CVE-2026-124679](apisix-cve-2026-124679.md)**: Apache APISIX (high severity, 2026-11-13, identity header spoofing / fail-open).
   jwe-decrypt (strict: false) and forward-auth (allow\_degradation) could pass a client-supplied identity header upstream
-- **[CVE-2026-124680](apisix-cve-2026-124680.md)**: Apache APISIX (high severity, 2026-11-13, path normalisation auth bypass).
+- **[CVE-2026-124680](apisix-cve-2026-124680.md)**: Apache APISIX (high severity, 2026-11-13, path normalization auth bypass).
   encoded dot segments route to an unauthenticated route while the upstream serves a protected path
 - **[CVE-2026-39999](apisix-cve-2026-39999.md)**: Apache APISIX (high severity, 2026-06-19, JWT algorithm confusion).
   jwt-auth algorithm confusion lets an attacker bypass authentication in some configurations
@@ -26,7 +26,7 @@ nginx, Caddy, Traefik, Envoy, HAProxy, Apache httpd, lighttpd, Pingora and other
   Two swallowed errors made Caddy mTLS accept any system-trusted client cert when the configured CA file was missing or malformed
 - **[CVE-2026-30851, GHSA-7r4p-vjf4-gxv4](caddy-cve-2026-30851.md)**: Caddy (high severity, 2026-03-06, identity header injection).
   forward\_auth copy\_headers only set headers the auth service returned and never removed client-supplied ones, allowing identity injection
-- **[CVE-2026-52844, GHSA-qrp7-cvwr-j2c6](caddy-cve-2026-52844.md)**: Caddy (high severity, 2026-06-08, path normalisation auth bypass (encoded backslash)).
+- **[CVE-2026-52844, GHSA-qrp7-cvwr-j2c6](caddy-cve-2026-52844.md)**: Caddy (high severity, 2026-06-08, path normalization auth bypass (encoded backslash)).
   On Windows, /private%5csecret.txt missed /private/\* path rules but file\_server opened private\\secret.txt
 - **[CVE-2026-52845, GHSA-f59h-q822-g45g](caddy-cve-2026-52845.md)**: Caddy (high severity, 2026-06-08, identity header injection (underscore alias)).
   forward\_auth copy\_headers deleted Remote-User but not Remote\_User, which FastCGI maps to the same HTTP\_REMOTE\_USER variable
@@ -72,19 +72,19 @@ nginx, Caddy, Traefik, Envoy, HAProxy, Apache httpd, lighttpd, Pingora and other
   Forwarded alias spoofing top pre-auth decision bypass
 - **[CVE-2026-40912, GHSA-6jwx-7vp4-9847](traefik-cve-2026-40912.md)**: traefik (high severity, 2026-04-24, auth bypass (Path/RawPath desync)).
   StripPrefixRegex auth bypass via Path/RawPath desync
-- **[CVE-2026-48020, GHSA-xf64-8mw2-4gr2](traefik-cve-2026-48020.md)**: traefik (high severity, 2026-06-05, auth bypass (path normalisation)).
+- **[CVE-2026-48020, GHSA-xf64-8mw2-4gr2](traefik-cve-2026-48020.md)**: traefik (high severity, 2026-06-05, auth bypass (path normalization)).
   Traefik StripPrefix Route-Level Auth Bypass via Path Normalization
 - **[CVE-2026-54763, GHSA-x677-9fxg-v5c5](traefik-cve-2026-54763.md)**: traefik (high severity, 2026-07-01, header injection (identity spoofing)).
   Incomplete fix for CVE-2026-33433 + CVE-2026-39858 cross-cohort: headerField underscore-variant identity spoofing in BasicAuth / DigestAuth / ForwardAuth
 - **[CVE-2026-65600, GHSA-cxjq-mrr5-89rv](traefik-cve-2026-65600.md)**: traefik (high severity, 2026-07-09, auth bypass (path traversal after rewrite)).
   Authentication Bypass via Path Traversal in ReplacePathRegex Middleware
 - **[CVE-2026-88004, GHSA-v67p-phpq-fc8x](traefik-cve-2026-88004.md)**: traefik (high severity, 2026-09-07, header injection via trailers).
-  Entrypoint header sanitisation (aliasing names, X-Forwarded-\*) scans headers only, so the same names sent as request trailers reach the backend
+  Entrypoint header sanitization (aliasing names, X-Forwarded-\*) scans headers only, so the same names sent as request trailers reach the backend
 - **[CVE-2026-88008, GHSA-w4v4-9rw7-5326](traefik-cve-2026-88008.md)**: traefik (high severity, 2026-09-07, request smuggling (h2c upgrade tunnel)).
   Client Upgrade: h2c and HTTP2-Settings are forwarded; a backend answering 101 gives a raw tunnel that bypasses routing and all middleware
 - **[CVE-2026-88009, GHSA-f52w-8j3h-j724](traefik-cve-2026-88009.md)**: traefik (high severity, 2026-09-07, routing/auth bypass (request-target parsing differential)).
   Rootless HTTP/1 request-target (e.g. http:http://vhost/admin) is routed as '/' but forwarded verbatim, bypassing path guards and logging
-- **[GHSA-cp28-5662-543f](traefik-ghsa-cp28-5662-543f.md)**: traefik (high severity, 2026-11-12, path normalisation auth bypass).
+- **[GHSA-cp28-5662-543f](traefik-ghsa-cp28-5662-543f.md)**: traefik (high severity, 2026-11-12, path normalization auth bypass).
   sanitizePath leaves dot-segments with path parameters (/..;x/) unresolved, so Servlet/Spring backends resolve a different path than Traefik routed
 - **[GHSA-h7j7-gm2j-mq6j](traefik-ghsa-h7j7-gm2j-mq6j.md)**: traefik (high severity, 2026-12-18, auth bypass (client-supplied trusted headers)).
   Ingress NGINX provider forwards client X-Original-URL/X-Original-Method/X-Real-IP etc. to the auth-url service, which authorizes on them
@@ -98,17 +98,17 @@ nginx, Caddy, Traefik, Envoy, HAProxy, Apache httpd, lighttpd, Pingora and other
   jwe-decrypt did not validate the integrity tag under default config, allowing authentication bypass
 - **[CVE-2026-63041](apisix-cve-2026-63041.md)**: Apache APISIX (medium severity, 2026-08-26, identity header spoofing).
   attach-consumer-label did not strip client-supplied consumer-label headers, enabling privilege escalation upstream
-- **[CVE-2026-94269](apisix-cve-2026-94269.md)**: Apache APISIX (medium severity, 2026-10-01, path normalisation auth bypass).
-  servlet-style path normalisation mismatch lets an encoded path reach a protected upstream endpoint via a permissive route
+- **[CVE-2026-94269](apisix-cve-2026-94269.md)**: Apache APISIX (medium severity, 2026-10-01, path normalization auth bypass).
+  servlet-style path normalization mismatch lets an encoded path reach a protected upstream endpoint via a permissive route
 - **[CVE-2026-94276](apisix-cve-2026-94276.md)**: Apache APISIX (medium severity, 2026-10-01, token validation (issuer)).
   openid-connect introspection accepted a token active for one issuer on a route restricted to another
-- **[GHSA-f278-mgc7-46j3](caddy-ghsa-f278-mgc7-46j3.md)**: Caddy (medium severity, 2026-11-04, path normalisation auth bypass).
+- **[GHSA-f278-mgc7-46j3](caddy-ghsa-f278-mgc7-46j3.md)**: Caddy (medium severity, 2026-11-04, path normalization auth bypass).
   Caddy matchers saw the cleaned path while php\_fastcgi derived SCRIPT\_FILENAME from the raw path, so /admin.php/../x.php ran a protected script
 - **[CVE-2026-47775, GHSA-396h-jpq4-vc7p](envoy-cve-2026-47775.md)**: envoy (medium severity, 2026-06-23, padding oracle (OAuth cookie encryption)).
   OAuth2 Filter: Padding Oracle via AES-256-CBC Cookie Decryption
 - **[CVE-2026-73511, GHSA-m745-gh6x-349x](envoy-cve-2026-73511.md)**: envoy (medium severity, 2026-08-26, path confusion / auth bypass).
   Potential path-matching/authentication bypass when using Envoy in combination with a backend stripping per-segment path (matrix) parameters (e.g. Apache Tomcat)
-- **[CVE-2026-73551, GHSA-2w8w-rfw7-8gg4](envoy-cve-2026-73551.md)**: envoy (medium severity, 2026-08-26, path normalisation / auth bypass).
+- **[CVE-2026-73551, GHSA-2w8w-rfw7-8gg4](envoy-cve-2026-73551.md)**: envoy (medium severity, 2026-08-26, path normalization / auth bypass).
   Path normalization does not handle dot and dotdot segments with parameters
 - **[CVE-2026-145236, GHSA-7m6f-j3gp-2r53](istio-cve-2026-145236.md)**: Istio (medium severity, 2026-11-06, authorization bypass (host case)).
   AuthorizationPolicy conditions on request.headers\[:authority\] or \[host\] were matched case-sensitively while Envoy routes hosts case-insensitively, so a differently cased host bypassed them
@@ -151,7 +151,7 @@ nginx, Caddy, Traefik, Envoy, HAProxy, Apache httpd, lighttpd, Pingora and other
 
 ### Medium relevance (117)
 
-- **[CVE-2026-53713, GHSA-wcrf-9vrr-854f](envoy-gateway-cve-2026-53713.md)**: Envoy Gateway (critical severity, 2026-06-05, path normalisation bypass / secret disclosure).
+- **[CVE-2026-53713, GHSA-wcrf-9vrr-854f](envoy-gateway-cve-2026-53713.md)**: Envoy Gateway (critical severity, 2026-06-05, path normalization bypass / secret disclosure).
   The Lua sandbox path check did not collapse double slashes, so //etc/passwd or //var/run/secrets/... escaped the critical-path deny list during controller validation
 - **[CVE-2026-123007](kong-cve-2026-123007.md)**: Kong Gateway Enterprise, Kong AI Gateway (bundled NGINX) (critical severity, 2026-11-19, memory corruption (HTTP/2)).
   Bundled NGINX HTTP/2 flow-control window overflow allows worker crash, memory disclosure or RCE on Kong HTTP/2 listeners
@@ -289,7 +289,7 @@ nginx, Caddy, Traefik, Envoy, HAProxy, Apache httpd, lighttpd, Pingora and other
   A remote admin cert limited to /config/.../routes/0 could also reach routes/01 because authz used string prefix matching
 - **[CVE-2026-77281, GHSA-j8px-rmrx-76h9](caddy-cve-2026-77281.md)**: Caddy (medium severity, 2026-07-10, placeholder injection, DoS (unbounded body buffer), hidden-file bypass).
   Three Caddy 2.11.3 bugs: rewrite placeholder re-expansion, an unbounded request body buffer, and case-sensitive fileHidden matching
-- **[GHSA-25cw-38mq-q7m6](caddy-ghsa-25cw-38mq-q7m6.md)**: Caddy (medium severity, 2026-11-04, path normalisation / access rule bypass).
+- **[GHSA-25cw-38mq-q7m6](caddy-ghsa-25cw-38mq-q7m6.md)**: Caddy (medium severity, 2026-11-04, path normalization / access rule bypass).
   try\_files resolved /file/./ to the regular file while path matchers saw a directory path, bypassing suffix deny rules
 - **[GHSA-69hv-5jfc-mvmv](caddy-ghsa-69hv-5jfc-mvmv.md)**: Caddy (medium severity, 2026-11-04, double decoding / path deny-rule bypass).
   rewrite inserted {http.matchers.file.remainder} unescaped and decoded it again, turning ..%252f into ../ past deny rules
@@ -393,9 +393,9 @@ nginx, Caddy, Traefik, Envoy, HAProxy, Apache httpd, lighttpd, Pingora and other
 - **[GHSA-gmx8-fhfh-mgjx](envoy-gateway-ghsa-gmx8-fhfh-mgjx.md)**: Envoy Gateway (critical severity, 2026-09-29, privilege escalation).
   In ControllerNamespace mode a namespace admin could make Envoy Gateway run a proxy pod under the controller or certgen service account, gaining cluster-wide Secret access
 - **[CVE-2026-55203](haproxy-cve-2026-55203.md)**: HAProxy (critical severity, 2026-06-18, response smuggling (FastCGI record length overflow)).
-  Integer overflow in HAProxy FCGI record length tracking let a malicious FastCGI backend desynchronise the framing parser
+  Integer overflow in HAProxy FCGI record length tracking let a malicious FastCGI backend desynchronize the framing parser
 - **[CVE-2026-119618](httpd-cve-2026-119618.md)**: httpd (critical severity, 2026-11-11, memory corruption (race condition, RCE)).
-  mod\_http2 heap corruption and possible RCE through unsynchronised access in assign\_headers()
+  mod\_http2 heap corruption and possible RCE through unsynchronized access in assign\_headers()
 - **[CVE-2026-137827](httpd-cve-2026-137827.md)**: httpd (critical severity, 2026-12-10, memory corruption (race condition)).
   Heap corruption and possible RCE in mod\_http2 when concurrent HTTP/2 requests hit a resource needing a reverse DNS lookup of the client
 - **[CVE-2026-123633](kong-cve-2026-123633.md)**: Kong Gateway Enterprise, Kong AI Gateway (bundled NGINX) (critical severity, 2026-11-19, memory corruption (HTTP/2)).
@@ -644,7 +644,7 @@ nginx, Caddy, Traefik, Envoy, HAProxy, Apache httpd, lighttpd, Pingora and other
   Caddy file matcher did not escape backslashes in try\_files glob patterns, enabling bypass of path protections
 - **[CVE-2026-30852, GHSA-m2w3-8f23-hxxf](caddy-cve-2026-30852.md)**: Caddy (medium severity, 2026-03-06, placeholder injection / secret disclosure).
   vars\_regexp expanded user input a second time, so {env.X} or {file.path} in a header leaked env vars and files
-- **[CVE-2026-52846, GHSA-vcc4-2c75-vc9v](caddy-cve-2026-52846.md)**: Caddy (medium severity, 2026-06-08, XSS (sanitiser bypass)).
+- **[CVE-2026-52846, GHSA-vcc4-2c75-vc9v](caddy-cve-2026-52846.md)**: Caddy (medium severity, 2026-06-08, XSS (sanitizer bypass)).
   Caddy's stripHTML template function could be bypassed with malformed tags such as \<\<>img onerror=...>
 - **[GHSA-6365-7ppr-5r92](caddy-ghsa-6365-7ppr-5r92.md)**: Caddy (medium severity, 2026-07-10, connection reuse confusion).
   With forward\_auth and reverse\_proxy in one handler, Caddy sometimes sent the auth subrequest over the upstream's connection
@@ -832,10 +832,10 @@ nginx, Caddy, Traefik, Envoy, HAProxy, Apache httpd, lighttpd, Pingora and other
   `allowCrossNamespace=false` bypass via `@kubernetescrd` TraefikService backendRef
 - **[GHSA-2272-4vv8-65ww](traefik-ghsa-2272-4vv8-65ww.md)**: traefik (medium severity, 2026-10-07, mTLS bypass (TLS option conflict fallback)).
   A negated Host matcher counts as serving the host, causing a TLS-option conflict that falls back to default options without client auth
-- **[GHSA-9657-c2gv-wjpj](traefik-ghsa-9657-c2gv-wjpj.md)**: traefik (medium severity, 2026-11-24, mTLS bypass (host normalisation mismatch)).
+- **[GHSA-9657-c2gv-wjpj](traefik-ghsa-9657-c2gv-wjpj.md)**: traefik (medium severity, 2026-11-24, mTLS bypass (host normalization mismatch)).
   Trailing-dot host names evade TLS-option conflict detection, letting a router serve an mTLS-protected host without client certs
 - **[GHSA-mhjw-hmjv-p99x](traefik-ghsa-mhjw-hmjv-p99x.md)**: traefik (medium severity, 2026-10-07, race condition).
-  Per-connection NTLM/Kerberos sticky round tripper slot written without synchronisation by concurrent HTTP/2 and HTTP/3 streams
+  Per-connection NTLM/Kerberos sticky round tripper slot written without synchronization by concurrent HTTP/2 and HTTP/3 streams
 - **[CVE-2026-40396](varnish-cve-2026-40396.md)**: Varnish Cache (medium severity, 2026-04-12, DoS (workspace overflow on pipelined requests after linger)).
   Varnish Cache 9.0.0 could overflow its workspace when a lingering HTTP/1 session resumed with pipelined requests
 - **[CVE-2026-40394](varnish-cve-2026-40394.md)**: Varnish Cache / Varnish Enterprise (medium severity, 2026-04-12, DoS (workspace overflow on h2 upgrade)).

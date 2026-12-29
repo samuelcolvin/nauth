@@ -18,7 +18,7 @@ summary: "Nuxt route rules for a page are not applied to its `_payload.json`, so
 Route rules set for a page's own path are not applied to the page's payload URL ( /_payload.json). When a catch-all rule caches pages, that URL falls back to the catch-all rule and renders the page anyway. This skips the page's redirect, proxy, headers, ssr: false and cache exclusion rules, and returns the data the page fetched during server rendering as cacheable JSON.
 
 ## Relevance to nauth
-nauth does not strip framework-internal request headers (only hop-by-hop, `Authorization`, `Nauth-Jwt-Assertion`, `traceparent`/`tracestate`, forwarding headers and its own cookies, see src/headers.rs `to_upstream`), so a header-based trigger passes through it unchanged. nauth only authenticates: it gates the whole site (except the `open:` paths of `site.access`) on a valid credential, but any per-route authorisation the app enforces in this framework layer is still exposed to every signed-in user.
+nauth does not strip framework-internal request headers (only hop-by-hop, `Authorization`, `Nauth-Jwt-Assertion`, `traceparent`/`tracestate`, forwarding headers and its own cookies, see src/headers.rs `to_upstream`), so a header-based trigger passes through it unchanged. nauth only authenticates: it gates the whole site (except the `open:` paths of `site.access`) on a valid credential, but any per-route authorization the app enforces in this framework layer is still exposed to every signed-in user.
 
 ## References
 - https://github.com/nuxt/nuxt/security/advisories/GHSA-jxc9-w3j6-pwp2

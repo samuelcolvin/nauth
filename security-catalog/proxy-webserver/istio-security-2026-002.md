@@ -15,7 +15,7 @@ summary: "A user with VirtualService permission in one namespace can claim arbit
 # ISTIO-SECURITY-2026-002: Man-in-the-middle attack through VirtualService
 
 ## What happened
-With the mesh gateway, a user allowed to create a VirtualService in one namespace can set arbitrary hostnames and so intercept, redirect or drop traffic between mesh services and to external services. AuthorizationPolicy and mTLS on the destination still apply. Istio treats this as expected behaviour and recommends Gateway API or extra hardening in namespace-based multi-tenant meshes, so there is no patch.
+With the mesh gateway, a user allowed to create a VirtualService in one namespace can set arbitrary hostnames and so intercept, redirect or drop traffic between mesh services and to external services. AuthorizationPolicy and mTLS on the destination still apply. Istio treats this as expected behavior and recommends Gateway API or extra hardening in namespace-based multi-tenant meshes, so there is no patch.
 
 ## Relevance to nauth
 Multi-tenant service-mesh configuration; nauth has a single configured site and upstream (src/config.rs), so nothing comparable. Low relevance.

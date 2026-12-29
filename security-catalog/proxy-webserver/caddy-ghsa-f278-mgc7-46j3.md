@@ -7,7 +7,7 @@ severity: medium
 cvss: 5.9
 affected: ">= 2.4.6, <= 2.11.7"
 fixed: "2.11.8"
-class: path normalisation auth bypass
+class: path normalization auth bypass
 relevance: high
 summary: "Caddy matchers saw the cleaned path while php_fastcgi derived SCRIPT_FILENAME from the raw path, so /admin.php/../x.php ran a protected script"
 ---

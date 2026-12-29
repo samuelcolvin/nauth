@@ -16,7 +16,7 @@ summary: "SuperTokens Core TOTP checks raced under concurrency and were stored p
 
 ## What happened
 
-SuperTokens Core's TOTP verification read used codes and failure counts without serialising concurrent requests under READ COMMITTED, so a burst could reuse one code or exceed the attempt limit. Used codes and attempts were stored per tenant while devices were app-wide, so a code reused across tenants passed and each tenant had its own limit. Verifying an already-verified device returned OK without checking the code.
+SuperTokens Core's TOTP verification read used codes and failure counts without serializing concurrent requests under READ COMMITTED, so a burst could reuse one code or exceed the attempt limit. Used codes and attempts were stored per tenant while devices were app-wide, so a code reused across tenants passed and each tenant had its own limit. Verifying an already-verified device returned OK without checking the code.
 
 ## Relevance to nauth
 

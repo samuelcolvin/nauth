@@ -9,7 +9,7 @@ affected: github.com/dadrus/heimdall <= v0.17.28
 fixed: v0.17.29
 class: unparseable X-Forwarded-Uri discarded
 relevance: high
-summary: "heimdall dropped an unparseable X-Forwarded-Uri silently and authorised its own subrequest path in place of the original request."
+summary: "heimdall dropped an unparseable X-Forwarded-Uri silently and authorized its own subrequest path in place of the original request."
 ---
 
 # GHSA-r382-jfx6-4jcg: Unparseable X-Forwarded-Uri discarded in heimdall

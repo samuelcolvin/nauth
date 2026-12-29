@@ -7,7 +7,7 @@ severity: high
 cvss: 7.8
 affected: v2 <= v2.11.61; v3 >= v3.0.0, <= v3.7.17; v3 >= v3.8.0-rc.1, <= v3.8.0-rc.1
 fixed: v2.11.62, v3.7.18, v3.8.0-rc.2
-class: path normalisation auth bypass
+class: path normalization auth bypass
 relevance: high
 summary: "sanitizePath leaves dot-segments with path parameters (/..;x/) unresolved, so Servlet/Spring backends resolve a different path than Traefik routed"
 ---

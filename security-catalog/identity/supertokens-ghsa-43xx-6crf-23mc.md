@@ -16,7 +16,7 @@ summary: "supertokens-python: dashboard write restriction checked whether the ra
 
 ## What happened
 
-The supertokens-python user management dashboard allowed non-admin dashboard users write access only to sign-out and analytics, deciding this by testing whether the request URL ended with those paths (should_allow_access). The URL tested included the query string while routing used the normalised path, so appending ?x=/api/signout to any write endpoint passed the exemption and reached the real handler. Non-admin dashboard users, or everyone in read-only mode, could change passwords, delete users and perform every other dashboard write.
+The supertokens-python user management dashboard allowed non-admin dashboard users write access only to sign-out and analytics, deciding this by testing whether the request URL ended with those paths (should_allow_access). The URL tested included the query string while routing used the normalized path, so appending ?x=/api/signout to any write endpoint passed the exemption and reached the real handler. Non-admin dashboard users, or everyone in read-only mode, could change passwords, delete users and perform every other dashboard write.
 
 ## Relevance to nauth
 

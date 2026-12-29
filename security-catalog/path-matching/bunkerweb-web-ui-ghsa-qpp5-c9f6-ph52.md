@@ -7,7 +7,7 @@ severity: low
 cvss: unknown
 affected: bunkerweb >= 1.6.9-rc2, < 1.6.17-rc2
 fixed: 1.6.17-rc2
-class: path suffix match for authorisation
+class: path suffix match for authorization
 relevance: high
 summary: "BunkerWeb's web UI classified POST requests as read-only by path suffix, so a reader passed the check on a configuration editor route."
 ---

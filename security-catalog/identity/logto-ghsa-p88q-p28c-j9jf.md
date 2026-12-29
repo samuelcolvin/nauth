@@ -9,7 +9,7 @@ affected: "<= 1.42.0"
 fixed: "1.43.0"
 class: account takeover
 relevance: medium
-summary: "Logto social/SSO landing flow honoured an attacker-controlled native_callback parameter, leaking provider authorization codes for cross-session takeover."
+summary: "Logto social/SSO landing flow honored an attacker-controlled native_callback parameter, leaking provider authorization codes for cross-session takeover."
 ---
 
 # GHSA-p88q-p28c-j9jf: OAuth/SSO authorization-code exfiltration and cross-session account takeover via attacker-controlled native_callback parameter in social/SSO landing flow

@@ -249,7 +249,7 @@ struct Writers {
     overlap: bool,
 }
 
-/// A write or delete under way. When it is dropped, also because the request that made it was cancelled, the cache
+/// A write or delete under way. When it is dropped, also because the request that made it was canceled, the cache
 /// holds `record`, or nothing for the path.
 struct Writing<'a> {
     store: &'a Store,
@@ -606,13 +606,13 @@ impl Store {
         read.map(|(bytes, version)| Ok((Self::decode(path, &bytes)?, version))).transpose()
     }
 
-    /// Serialises a record as JSON.
+    /// Serializes a record as JSON.
     fn encode<T: Serialize>(value: &T) -> Bytes {
-        // serialising these plain structs cannot fail
+        // serializing these plain structs cannot fail
         Bytes::from(serde_json::to_vec(value).unwrap_or_default())
     }
 
-    /// [`Store::put_now`]. An update in a local directory is a task of its own, which a cancelled request does not stop:
+    /// [`Store::put_now`]. An update in a local directory is a task of its own, which a canceled request does not stop:
     /// the write would go on without the lock, and after the cache was updated.
     async fn put_mode(&self, path: &str, bytes: Bytes, mode: PutMode) -> Result<(), StoreError> {
         match (&self.local, &mode) {
@@ -990,7 +990,7 @@ mod tests {
         finish(early, "early");
         finish(other, "other");
         assert_eq!((cached("a"), cached("b").as_deref()), (None, Some(&b"other"[..])));
-        // a delete, then a write that was cancelled
+        // a delete, then a write that was canceled
         finish(s.begin("a"), "two");
         assert!(cached("a").is_some());
         drop(s.begin("a"));

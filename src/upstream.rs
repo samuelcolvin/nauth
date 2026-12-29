@@ -92,7 +92,7 @@ pub struct ChildEnv {
 /// * `argv` - the command and its arguments
 /// * `processes` - how many copies to run, each with its own `PORT`
 /// * `env` - the JWKS URL and issuer set in each child's environment
-/// * `shutdown` - when cancelled, each child gets SIGTERM, then SIGKILL after [`CHILD_GRACE`]
+/// * `shutdown` - when canceled, each child gets SIGTERM, then SIGKILL after [`CHILD_GRACE`]
 pub fn supervise(
     argv: &[String],
     processes: usize,

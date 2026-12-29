@@ -1,6 +1,6 @@
 # Path matching and access rules
 
-A request path was matched, normalised or decoded wrongly, so that an access rule, a route or an authentication requirement was bypassed.
+A request path was matched, normalized or decoded wrongly, so that an access rule, a route or an authentication requirement was bypassed.
 Any product, published in 2026. Older path findings are in the groups of their products.
 
 ## What recurs
@@ -15,7 +15,7 @@ taken from the query or a header (Anubis, FUXA, Budibase), and Windows file name
 Checking the `access-rules` branch against them found one bypass, fixed there in commit dcd716f: `/a;%3F/b/x` was
 open under `auth:/a/b/*` followed by `open:/*`.
 Open after the check, when `open:/*` is the last entry: a second address for a page (`/account.json`,
-`/index.php/account`), three levels of percent-encoding, Unicode normalisation, white space other than a space at
+`/index.php/account`), three levels of percent-encoding, Unicode normalization, white space other than a space at
 the end of a segment, Windows short names and data streams, and route override headers outside nauth's list
 (`X-Astro-Path`, `X-Script-Name`, `X-Invoke-Path`, `X-Matched-Path`).
 
@@ -85,7 +85,7 @@ There are 24 notes, one per path form, each written after checking the branch fo
   OFBiz authorizes on the public request name and renders a protected view appended as a path suffix, as in /control/ListLocales/showPortalPage.
 - **[CVE-2026-8100, GHSA-36qg-x8h8-59g2](chef-360-cve-2026-8100.md)**: Chef 360 (high severity, 2026-06-19, URL-encoded path authorization bypass).
   Chef 360 handled URL-encoded paths wrongly, letting an authenticated request reach API endpoints reserved for higher roles.
-- **[CVE-2026-140180](cisa-malcolm-cve-2026-140180.md)**: CISA Malcolm (nginx gateway with Lua RBAC) (high severity, 2026-12-10, URI fragment handling mismatch in RBAC normalisation).
+- **[CVE-2026-140180](cisa-malcolm-cve-2026-140180.md)**: CISA Malcolm (nginx gateway with Lua RBAC) (high severity, 2026-12-10, URI fragment handling mismatch in RBAC normalization).
   Malcolm's Lua RBAC handled a # fragment in the URI differently from nginx, letting a signed-in user bypass role restrictions.
 - **[CVE-2026-59335, GHSA-m647-7qf2-2rmg](cloud-foundry-uaa-cve-2026-59335.md)**: Cloud Foundry UAA (high severity, 2026-08-25, case-sensitivity rule bypass).
   UAA compares the system zone id case-sensitively, so a zones.write holder can address it as UAA and modify the system zone.
@@ -93,8 +93,8 @@ There are 24 notes, one per path form, each written after checking the branch fo
   Arrowhead gates management endpoints by an undecoded "/mgmt/" substring test, so /%6Dgmt/ skips the check and still routes to the controller.
 - **[CVE-2026-73270, GHSA-mh78-93cr-jx8f](erlang-otp-inets-httpd-cve-2026-73270.md)**: Erlang/OTP inets httpd (mod\_auth) (high severity, 2026-09-01, case-sensitive directory match on case-insensitive filesystem).
   Erlang inets httpd matched protected directories case-sensitively, so a case variant bypassed mod\_auth on case-insensitive filesystems.
-- **[CVE-2026-72835, GHSA-8jx5-5rq8-69m2](file-browser-cve-2026-72835.md)**: File Browser (high severity, 2026-08-14, path normalisation auth bypass).
-  File Browser before v2.63.21 does not canonicalise paths before evaluating access rules, so case or backslash variants bypass deny rules.
+- **[CVE-2026-72835, GHSA-8jx5-5rq8-69m2](file-browser-cve-2026-72835.md)**: File Browser (high severity, 2026-08-14, path normalization auth bypass).
+  File Browser before v2.63.21 does not canonicalize paths before evaluating access rules, so case or backslash variants bypass deny rules.
 - **[CVE-2026-159177, GHSA-53h4-wjv8-jfhv, GHSA-5pqf-4ghr-v979](godoxy-cve-2026-159177.md)**: GoDoxy (high severity, 2026-12-22, semicolon and ambiguous paths in middleware exemption).
   GoDoxy's path-dependent middleware exemptions could disagree with upstream routing, exposing protected information.
 - **[CVE-2026-62230, GHSA-5mv9-76r9-rprq](grav-cve-2026-62230.md)**: Grav (high severity, 2026-07-17, case-sensitivity rule bypass).
@@ -107,14 +107,14 @@ There are 24 notes, one per path form, each written after checking the branch fo
   heimdall read a # in X-Forwarded-Uri as part of the path, so a rule for a static path missed and a less restrictive rule applied.
 - **[GHSA-5gqf-g35x-qxgp](heimdall-ghsa-5gqf-g35x-qxgp.md)**: heimdall (high severity, 2026-11-04, leading double slash read as authority).
   heimdall parsed an X-Forwarded-Uri starting with // as host plus path, losing the first segment and bypassing path rules.
-- **[GHSA-j7gq-v6c3-938j](heimdall-ghsa-j7gq-v6c3-938j.md)**: heimdall (high severity, 2026-08-05, percent-encoded unreserved characters not canonicalised).
+- **[GHSA-j7gq-v6c3-938j](heimdall-ghsa-j7gq-v6c3-938j.md)**: heimdall (high severity, 2026-08-05, percent-encoded unreserved characters not canonicalized).
   heimdall matched routes on paths with percent-encoded unreserved characters as sent, so /%61dmin-style paths hit a broader rule.
 - **[GHSA-r382-jfx6-4jcg](heimdall-ghsa-r382-jfx6-4jcg.md)**: heimdall (high severity, 2026-11-23, unparseable X-Forwarded-Uri discarded).
-  heimdall dropped an unparseable X-Forwarded-Uri silently and authorised its own subrequest path in place of the original request.
+  heimdall dropped an unparseable X-Forwarded-Uri silently and authorized its own subrequest path in place of the original request.
 - **[CVE-2026-59221, GHSA-frvj-c5qp-xj4w](open-webui-cve-2026-59221.md)**: Open WebUI (high severity, 2026-07-24, encoded path auth bypass).
   Open WebUI's terminal proxy path guard stops decoding after eight passes, so a 9x-encoded ../ path gets through.
 - **[CVE-2026-32004, GHSA-v865-p3gq-hw6m](openclaw-cve-2026-32004.md)**: OpenClaw (high severity, 2026-03-03, encoded path auth bypass).
-  OpenClaw plugin route auth for /api/channels/\* could be skipped with deeply encoded slash variants that the router still canonicalised to the route.
+  OpenClaw plugin route auth for /api/channels/\* could be skipped with deeply encoded slash variants that the router still canonicalized to the route.
 - **[CVE-2026-57920, GHSA-69xh-mqwf-cxv2](peplink-incontrol-2-cve-2026-57920.md)**: Peplink InControl 2 (high severity, 2026-06-26, semicolon path parameter access-control bypass).
   A semicolon in the path bypasses access-control rules on some /rest/o/{orgId} endpoints of Peplink InControl 2.
 - **[CVE-2026-39852, GHSA-rc95-pcm8-65v9](quarkus-cve-2026-39852.md)**: Quarkus (high severity, 2026-05-04, semicolon path parameter differential).
@@ -159,7 +159,7 @@ There are 24 notes, one per path form, each written after checking the branch fo
   DataEase's authentication filter exempts URIs by suffix, which left a static-resource upload endpoint reachable without authentication.
 - **[CVE-2026-18047, GHSA-5xgg-8pvj-x39g](dogtag-pki-acme-responder-cve-2026-18047.md)**: Dogtag PKI ACME responder (medium severity, 2026-07-28, trailing slash rule bypass).
   Dogtag PKI's ACME admin endpoints are protected by exact-match constraints that a trailing slash bypasses.
-- **[CVE-2026-126094, GHSA-rj66-q3rc-f56g](dotcms-cve-2026-126094.md)**: dotCMS (medium severity, 2026-12-04, path normalisation auth bypass).
+- **[CVE-2026-126094, GHSA-rj66-q3rc-f56g](dotcms-cve-2026-126094.md)**: dotCMS (medium severity, 2026-12-04, path normalization auth bypass).
   dotCMS's back-end login interceptor matched protected paths against the raw URI, so an encoded path reached /html/ JSP pages unauthenticated.
 - **[CVE-2026-118655, GHSA-xwq5-6cqp-vx96](echo-cve-2026-118655.md)**: Echo (labstack/echo) (medium severity, 2026-10-28, double decoding traversal).
   Echo static middleware decoded the path twice, rebuilding ../ from double-encoded input.
@@ -200,10 +200,10 @@ There are 24 notes, one per path form, each written after checking the branch fo
 - **[CVE-2026-145190, GHSA-5q7j-cp69-5qqr](wiki-js-cve-2026-145190.md)**: Wiki.js (medium severity, 2026-12-04, case-varied path authorization bypass).
   Wiki.js checks page rules case-sensitively before lower-casing the path, so a move to HR/Announcement lands in a denied branch.
 - **[CVE-2026-145192, GHSA-m338-9768-373h](wiki-js-cve-2026-145192.md)**: Wiki.js (medium severity, 2026-12-04, case-varied path authorization bypass).
-  Wiki.js normalises page paths after the case-sensitive write:pages check, so case-varied paths create pages in denied branches.
+  Wiki.js normalizes page paths after the case-sensitive write:pages check, so case-varied paths create pages in denied branches.
 - **[CVE-2026-114737, GHSA-x34h-946r-fv4v](apache-shiro-cve-2026-114737.md)**: Apache Shiro (low severity, 2026-11-16, case sensitivity differential).
   Incomplete fix: a manually created ShiroFilterFactoryBean still matches paths case-sensitively.
-- **[GHSA-qpp5-c9f6-ph52](bunkerweb-web-ui-ghsa-qpp5-c9f6-ph52.md)**: BunkerWeb web UI (low severity, 2026-11-09, path suffix match for authorisation).
+- **[GHSA-qpp5-c9f6-ph52](bunkerweb-web-ui-ghsa-qpp5-c9f6-ph52.md)**: BunkerWeb web UI (low severity, 2026-11-09, path suffix match for authorization).
   BunkerWeb's web UI classified POST requests as read-only by path suffix, so a reader passed the check on a configuration editor route.
 - **[bonita-badbonita-blackhat-2026](bonita-bpm-bonita-badbonita-blackhat-2026.md)**: Bonita BPM (unknown severity, 2026-08-05, semicolon path parameter bypass).
   Novee's Black Hat 2026 write-up shows Bonita's auth filter reading ..; as a literal segment while Tomcat resolves it to /serverAPI/.
@@ -212,9 +212,9 @@ There are 24 notes, one per path form, each written after checking the branch fo
 
 - **[CVE-2026-147579, GHSA-phf3-hfc9-3jh6](aio-sandbox-cve-2026-147579.md)**: AIO Sandbox (nginx API-key gateway) (critical severity, 2026-12-08, nginx regex matched on $request\_uri including query).
   AIO Sandbox's nginx static-file exemption regex matched the query string, so ?x=.json skipped the API-key check.
-- **[CVE-2026-85978, GHSA-6whh-7r9p-c8q2](akana-api-platform-cve-2026-85978.md)**: Akana API Platform (Policy Manager console) (critical severity, 2026-09-09, auth filter and servlet dispatcher path normalisation mismatch).
-  Akana Policy Manager authenticates on a path its servlet dispatcher normalises differently, giving unauthenticated access to a code-evaluating endpoint.
-- **[CVE-2026-133642, GHSA-mxcr-j5q5-7m98](apache-struts-cve-2026-133642.md)**: Apache Struts (critical severity, 2026-11-30, action mapped from raw path, not container-normalised path).
+- **[CVE-2026-85978, GHSA-6whh-7r9p-c8q2](akana-api-platform-cve-2026-85978.md)**: Akana API Platform (Policy Manager console) (critical severity, 2026-09-09, auth filter and servlet dispatcher path normalization mismatch).
+  Akana Policy Manager authenticates on a path its servlet dispatcher normalizes differently, giving unauthenticated access to a code-evaluating endpoint.
+- **[CVE-2026-133642, GHSA-mxcr-j5q5-7m98](apache-struts-cve-2026-133642.md)**: Apache Struts (critical severity, 2026-11-30, action mapped from raw path, not container-normalized path).
   Struts mapped actions from the raw request path, so a request authorized by the container or a proxy under one path ran a different action.
 - **[CVE-2026-160086, GHSA-9m75-x7w8-mxpp](authentik-proxy-outpost-cve-2026-160086.md)**: authentik proxy outpost (critical severity, 2026-12-26, encoded path auth bypass).
   authentik's nginx forward-auth handler skips checks for paths under /outpost.goauthentik.io, and encoded traversal leads back to the app.
@@ -231,11 +231,11 @@ There are 24 notes, one per path form, each written after checking the branch fo
 - **[CVE-2026-159160, GHSA-6c7v-9v63-cw3q](libopenapi-validator-cve-2026-159160.md)**: libopenapi-validator (critical severity, 2026-12-24, prefix match without segment boundary).
   libopenapi-validator strips the server base path without a segment boundary, so /apistatus validates as a public operation.
 - **[CVE-2026-124306, GHSA-jxcx-rhqf-4r8c](net-server-http-cve-2026-124306.md)**: Net::Server::HTTP (Perl) (critical severity, 2026-11-29, dot segments not removed before prefix dispatch).
-  Net::Server::HTTP dispatched on the unnormalised path, so /admin/../pub ran the /admin handler that a normalising proxy would block.
+  Net::Server::HTTP dispatched on the unnormalized path, so /admin/../pub ran the /admin handler that a normalizing proxy would block.
 - **[CVE-2026-53519, GHSA-5c25-7vpj-9mqh](nezha-monitoring-cve-2026-53519.md)**: Nezha Monitoring (critical severity, 2026-06-26, prefix match without segment boundary).
   Nezha accepted /dashboard../data/config.yaml as a frontend asset by raw prefix match, serving config.yaml and its JWT secret unauthenticated.
-- **[CVE-2026-0650, GHSA-rwp9-5g7q-73q3](openflagr-cve-2026-0650.md)**: OpenFlagr (critical severity, 2026-01-07, path normalisation auth bypass).
-  OpenFlagr's auth middleware whitelist mishandles path normalisation, so crafted requests reach protected API endpoints.
+- **[CVE-2026-0650, GHSA-rwp9-5g7q-73q3](openflagr-cve-2026-0650.md)**: OpenFlagr (critical severity, 2026-01-07, path normalization auth bypass).
+  OpenFlagr's auth middleware whitelist mishandles path normalization, so crafted requests reach protected API endpoints.
 - **[CVE-2026-114139, GHSA-mchm-gjx6-7h55](sentry-javascript-sdk-cve-2026-114139.md)**: Sentry JavaScript SDK (@sentry/nextjs) (critical severity, 2026-10-22, route pattern over-match).
   Sentry Next.js tunnelRoute skipped middleware for all paths under the tunnel path, not only tunnel requests.
 - **[GHSA-q9xq-w3q4-p9jc](skipper-ghsa-q9xq-w3q4-p9jc.md)**: Skipper (critical severity, 2026-11-09, raw request target passed to OPA policy).
@@ -256,68 +256,68 @@ There are 24 notes, one per path form, each written after checking the branch fo
   Arc lists /debug/pprof as a public prefix, exposing pprof without auth; the prefix check also matches /debug/pprofX.
 - **[GHSA-78xx-29qj-496p](caddy-ghsa-78xx-29qj-496p.md)**: Caddy (high severity, 2026-12-24, rewrite-then-match non-canonical path).
   Caddy's handle\_path and uri strip\_prefix could produce a non-canonical path that later path matchers missed but file\_server still served.
-- **[GHSA-c293-7rw2-3gwv](caddy-ghsa-c293-7rw2-3gwv.md)**: Caddy (Windows) (high severity, 2026-12-24, backslash not normalised in path\_regexp matcher).
-  On Windows, Caddy's path\_regexp matcher did not normalise backslashes, so /private\\secret.txt bypassed a ^/private/ guard.
-- **[CVE-2026-6540, GHSA-gm75-wg2c-p77x](calico-application-layer-policy-cve-2026-6540.md)**: Calico Application Layer Policy (Dikastes) (high severity, 2026-07-30, unnormalised path in L7 prefix policy).
-  Calico's Dikastes matched Prefix path rules on unnormalised paths, so traversal, encoded-slash and repeated-slash forms bypassed L7 policy.
-- **[CVE-2026-63177, GHSA-m5fr-rv3h-xg2r](cisa-malcolm-cve-2026-63177.md)**: CISA Malcolm (nginx OpenResty Lua RBAC) (high severity, 2026-08-11, dot-segment path normalisation RBAC bypass).
-  Malcolm's Lua role check read the raw request\_uri while nginx routed the normalised path, so /x/../upload/ bypassed RBAC.
-- **[CVE-2026-107333, GHSA-x76r-x5vc-mv69, GHSA-v66f-cwcm-hf73](cisa-malcolm-cve-2026-107333.md)**: CISA Malcolm (nginx reverse proxy with Lua RBAC) (high severity, 2026-10-08, path normalisation mismatch between Lua RBAC and nginx routing).
-  Malcolm's Lua RBAC layer and nginx normalised the request path differently, so a signed-in user could reach role-gated endpoints.
+- **[GHSA-c293-7rw2-3gwv](caddy-ghsa-c293-7rw2-3gwv.md)**: Caddy (Windows) (high severity, 2026-12-24, backslash not normalized in path\_regexp matcher).
+  On Windows, Caddy's path\_regexp matcher did not normalize backslashes, so /private\\secret.txt bypassed a ^/private/ guard.
+- **[CVE-2026-6540, GHSA-gm75-wg2c-p77x](calico-application-layer-policy-cve-2026-6540.md)**: Calico Application Layer Policy (Dikastes) (high severity, 2026-07-30, unnormalized path in L7 prefix policy).
+  Calico's Dikastes matched Prefix path rules on unnormalized paths, so traversal, encoded-slash and repeated-slash forms bypassed L7 policy.
+- **[CVE-2026-63177, GHSA-m5fr-rv3h-xg2r](cisa-malcolm-cve-2026-63177.md)**: CISA Malcolm (nginx OpenResty Lua RBAC) (high severity, 2026-08-11, dot-segment path normalization RBAC bypass).
+  Malcolm's Lua role check read the raw request\_uri while nginx routed the normalized path, so /x/../upload/ bypassed RBAC.
+- **[CVE-2026-107333, GHSA-x76r-x5vc-mv69, GHSA-v66f-cwcm-hf73](cisa-malcolm-cve-2026-107333.md)**: CISA Malcolm (nginx reverse proxy with Lua RBAC) (high severity, 2026-10-08, path normalization mismatch between Lua RBAC and nginx routing).
+  Malcolm's Lua RBAC layer and nginx normalized the request path differently, so a signed-in user could reach role-gated endpoints.
 - **[CVE-2026-76530, GHSA-6vr6-2g9h-34wg](cisco-cve-2026-76530.md)**: Cisco (product not named on the page) (high severity, 2026-10-22, non-canonical URL path authorization).
   Cisco grouped internally found issues about non-canonical URL paths in authorization decisions under CVE-2026-76530.
-- **[CVE-2026-41491, GHSA-85gx-3qv6-4463](dapr-cve-2026-41491.md)**: Dapr (high severity, 2026-04-17, path normalisation auth bypass).
-  Dapr service invocation ACLs evaluated a differently normalised method path than the one delivered to the target app, allowing policy bypass.
+- **[CVE-2026-41491, GHSA-85gx-3qv6-4463](dapr-cve-2026-41491.md)**: Dapr (high severity, 2026-04-17, path normalization auth bypass).
+  Dapr service invocation ACLs evaluated a differently normalized method path than the one delivered to the target app, allowing policy bypass.
 - **[CVE-2026-118650, GHSA-375p-5qhx-8wq4](echo-cve-2026-118650.md)**: Echo (labstack/echo) (high severity, 2026-10-28, encoded slash differential).
   Echo middleware.Static serves a %2F-encoded path that route or group middleware was meant to guard.
 - **[CVE-2026-55677, GHSA-vfp3-v2gw-7wfq](echo-cve-2026-55677.md)**: Echo (labstack/echo) (high severity, 2026-08-25, encoded slash route protection bypass).
   Echo routed on the encoded path but its static handler decoded %2F, so /admin%2Fsecret.txt skipped /admin/\* protection.
-- **[CVE-2026-76184, GHSA-j5fg-j6xp-mjwf](eclipse-jetty-cve-2026-76184.md)**: Eclipse Jetty (HttpClient) (high severity, 2026-10-15, redirect path normalisation).
-  Jetty HttpClient matches credentials on a redirect path before normalising it, sending them to another path.
+- **[CVE-2026-76184, GHSA-j5fg-j6xp-mjwf](eclipse-jetty-cve-2026-76184.md)**: Eclipse Jetty (HttpClient) (high severity, 2026-10-15, redirect path normalization).
+  Jetty HttpClient matches credentials on a redirect path before normalizing it, sending them to another path.
 - **[CVE-2026-150091, GHSA-gjj9-5h78-cg42](eclipse-vert-x-web-cve-2026-150091.md)**: Eclipse Vert.x Web (high severity, 2026-12-17, encoded separator route matching versus handler decoding).
   Vert.x Web matches routes on encoded separators that StaticHandler and others decode, bypassing route-based auth for protected paths.
 - **[CVE-2026-66835, GHSA-r4vv-vc2c-2fw6](erlang-otp-inets-httpd-cve-2026-66835.md)**: Erlang/OTP inets httpd (mod\_auth) (high severity, 2026-09-01, doubled slash bypasses directory protection).
   Erlang inets httpd did not collapse a doubled slash, so mod\_auth's directory match missed and protected files were served.
-- **[CVE-2026-6321, GHSA-q3j6-qgpj-74h6](fast-uri-cve-2026-6321.md)**: fast-uri (high severity, 2026-05-08, percent-encoding normalisation).
+- **[CVE-2026-6321, GHSA-q3j6-qgpj-74h6](fast-uri-cve-2026-6321.md)**: fast-uri (high severity, 2026-05-08, percent-encoding normalization).
   fast-uri decodes encoded dots and slashes before dot-segment removal, collapsing distinct URIs.
 - **[GHSA-65v2-g5fc-7r73](ferron-ghsa-65v2-g5fc-7r73.md)**: Ferron (high severity, 2026-09-25, encoded slash bypasses location block).
   Ferron kept %2F encoded for routing but decoded it for file lookup, so /private%2Fsecret bypassed a location block.
-- **[CVE-2026-25890, GHSA-4mh3-h929-w968](file-browser-cve-2026-25890.md)**: File Browser (high severity, 2026-02-10, path normalisation auth bypass).
-  File Browser Disallow rules are bypassed by adding extra slashes to the URL path, because rules are prefix-matched on the unnormalised path.
+- **[CVE-2026-25890, GHSA-4mh3-h929-w968](file-browser-cve-2026-25890.md)**: File Browser (high severity, 2026-02-10, path normalization auth bypass).
+  File Browser Disallow rules are bypassed by adding extra slashes to the URL path, because rules are prefix-matched on the unnormalized path.
 - **[CVE-2026-155360, GHSA-5mf9-x5g8-g82p](floci-cve-2026-155360.md)**: Floci (high severity, 2026-12-18, dot-segment object key policy bypass).
-  Floci checks prefix-restricted bucket policies on the literal key but stores by normalised path, so docs/../file.txt escapes the prefix.
+  Floci checks prefix-restricted bucket policies on the literal key but stores by normalized path, so docs/../file.txt escapes the prefix.
 - **[CVE-2026-70636, GHSA-rm9r-9424-cccf](flowise-cve-2026-70636.md)**: Flowise (high severity, 2026-08-07, prefix match without segment boundary).
   Flowise's auth whitelist matches by prefix, so the OAuth2 credential refresh route with an id appended needs no authentication.
 - **[CVE-2026-24895, GHSA-g966-83w7-6w38](frankenphp-cve-2026-24895.md)**: FrankenPHP (high severity, 2026-02-12, Unicode case conversion changes byte index).
   FrankenPHP computed the .php split index on a lower-cased path and applied it to the original, misplacing the split for some Unicode characters.
 - **[CVE-2026-45062, GHSA-3g8v-8r37-cgjm](frankenphp-cve-2026-45062.md)**: FrankenPHP (high severity, 2026-05-15, Unicode case-insensitive search in path splitting).
   FrankenPHP's Unicode-aware search for .php in the path could treat a non-PHP file as a PHP script.
-- **[CVE-2026-13207, GHSA-cgxf-x59w-2x25](fuxa-cve-2026-13207.md)**: FUXA (high severity, 2026-06-30, dot-segment path normalisation auth bypass).
-  FUXA applies authentication middleware before normalising dot segments, so /api/./users reaches protected REST endpoints without credentials.
+- **[CVE-2026-13207, GHSA-cgxf-x59w-2x25](fuxa-cve-2026-13207.md)**: FUXA (high severity, 2026-06-30, dot-segment path normalization auth bypass).
+  FUXA applies authentication middleware before normalizing dot segments, so /api/./users reaches protected REST endpoints without credentials.
 - **[CVE-2026-43945, GHSA-p69w-mmfv-xrfj](fuxa-cve-2026-43945.md)**: FUXA (high severity, 2026-05-26, query string matched as path).
   FUXA's auth middleware excluded paths by substring match on the full URL including the query, so any request could be marked as public.
 - **[CVE-2026-158803, GHSA-48h9-h626-q23x](gitolite-cve-2026-158803.md)**: Gitolite (high severity, 2026-12-23, path equivalence rule bypass).
   Gitolite deny rules are bypassed by requesting a repository with // or /./ in its path.
 - **[CVE-2026-160570, GHSA-x4h6-rx8q-75w2](godoxy-cve-2026-160570.md)**: GoDoxy (high severity, 2026-12-27, non-canonical path bypass-rule match).
-  GoDoxy parseOnAtom() matches bypass exemptions on non-canonical paths that upstreams normalise to protected resources.
+  GoDoxy parseOnAtom() matches bypass exemptions on non-canonical paths that upstreams normalize to protected resources.
 - **[GHSA-g5ph-6r2m-mqm3](godoxy-ghsa-g5ph-6r2m-mqm3.md)**: GoDoxy (high severity, 2026-12-27, opaque request target).
   GoDoxy evaluated path rules on a different path than the upstream received for opaque HTTP request targets.
-- **[GHSA-5w9x-ppq4-vc54](h2o-ghsa-5w9x-ppq4-vc54.md)**: h2o (high severity, 2026-12-08, route on normalised path, forward raw path).
-  h2o routed on the normalised path but built the upstream path from the raw one, so dot segments escaped the configured upstream prefix.
+- **[GHSA-5w9x-ppq4-vc54](h2o-ghsa-5w9x-ppq4-vc54.md)**: h2o (high severity, 2026-12-08, route on normalized path, forward raw path).
+  h2o routed on the normalized path but built the upstream path from the raw one, so dot segments escaped the configured upstream prefix.
 - **[CVE-2026-150515, GHSA-r8fw-p94j-93mp](hacdias-webdav-cve-2026-150515.md)**: hacdias/webdav (high severity, 2026-12-12, dot-segment path rule bypass).
   hacdias webdav matches path rules on unresolved paths, so /public/%2e%2e/secret/ reads or writes files a rule denies.
 - **[CVE-2026-42272, GHSA-43jv-5j4x-qv67](heimdall-cve-2026-42272.md)**: heimdall (high severity, 2026-04-21, case-sensitive check for encoded slash).
-  heimdall recognised only upper-case %2F as an encoded slash, so %2f got through with allow\_encoded\_slashes off.
+  heimdall recognized only upper-case %2F as an encoded slash, so %2f got through with allow\_encoded\_slashes off.
 - **[CVE-2026-42273, GHSA-72h4-mxfc-jx37](heimdall-cve-2026-42273.md)**: Heimdall (high severity, 2026-04-25, case-sensitive host matching).
   Heimdall matched hosts case-sensitively, so a Host differing only in letter case missed its rule and fell to the default rule.
-- **[CVE-2026-42274, GHSA-3q34-rx83-r6mq](heimdall-cve-2026-42274.md)**: heimdall (high severity, 2026-04-21, dot-segment path normalisation mismatch).
-  heimdall matched rules on the raw path, so /user/../admin was authorised under the /user rule while the downstream served /admin.
+- **[CVE-2026-42274, GHSA-3q34-rx83-r6mq](heimdall-cve-2026-42274.md)**: heimdall (high severity, 2026-04-21, dot-segment path normalization mismatch).
+  heimdall matched rules on the raw path, so /user/../admin was authorized under the /user rule while the downstream served /admin.
 - **[GHSA-r9fw-vxmp-hwf2](heimdall-ghsa-r9fw-vxmp-hwf2.md)**: heimdall (high severity, 2026-08-13, path re-encoding loses encoded dot segments and slashes).
   heimdall's use of EscapedPath() could rebuild a path from its decoded form, changing %2e and %2f into real dot segments and slashes.
 - **[CVE-2026-32811, GHSA-r8x2-fhmf-6mxp](heimdall-cve-2026-32811.md)**: heimdall (Envoy gRPC decision API) (high severity, 2026-03-16, path corrupted when query string present).
   heimdall encoded the path wrongly in Envoy gRPC mode when a query string was present, bypassing rules with non-wildcard path expressions.
-- **[GHSA-647x-xcgh-6rpq](heimdall-ghsa-647x-xcgh-6rpq.md)**: heimdall (Envoy gRPC decision API) (high severity, 2026-08-05, duplicate slashes not normalised).
-  heimdall did not normalise duplicate slashes in Envoy gRPC decision mode, so a different rule applied than for the normalised path.
+- **[GHSA-647x-xcgh-6rpq](heimdall-ghsa-647x-xcgh-6rpq.md)**: heimdall (Envoy gRPC decision API) (high severity, 2026-08-05, duplicate slashes not normalized).
+  heimdall did not normalize duplicate slashes in Envoy gRPC decision mode, so a different rule applied than for the normalized path.
 - **[CVE-2026-100351, GHSA-23vg-4cjm-66q5](kin-openapi-cve-2026-100351.md)**: kin-openapi (high severity, 2026-10-15, encoded slash differential).
   kin-openapi validates the decoded path while gorilla/mux routes on the encoded one, skipping AuthenticationFunc.
 - **[CVE-2026-160790, GHSA-qq67-5hh9-95qr](mikopbx-cve-2026-160790.md)**: MikoPBX (nginx location with Lua) (high severity, 2026-12-28, validate-then-rewrite in nginx location).
@@ -328,25 +328,25 @@ There are 24 notes, one per path form, each written after checking the branch fo
   opa-envoy-plugin parsed paths starting with // as URIs with an authority, dropping the first segment from input.parsed\_path.
 - **[CVE-2026-1616, GHSA-4mf9-4xp5-f638](open-security-issue-management-nginx-configuration-cve-2026-1616.md)**: Open Security Issue Management (OSIM) nginx configuration (high severity, 2026-01-29, nginx $uri$args concatenation).
   OSIM's nginx configuration concatenated $uri$args, allowing path traversal through query parameters.
-- **[CVE-2026-126312, GHSA-p45h-4w5c-x9r9](openbao-cve-2026-126312.md)**: OpenBao (high severity, 2026-11-13, path normalisation auth bypass).
-  OpenBao auth methods canonicalise paths implicitly, so non-canonical request paths evade ACL deny rules.
+- **[CVE-2026-126312, GHSA-p45h-4w5c-x9r9](openbao-cve-2026-126312.md)**: OpenBao (high severity, 2026-11-13, path normalization auth bypass).
+  OpenBao auth methods canonicalize paths implicitly, so non-canonical request paths evade ACL deny rules.
 - **[CVE-2026-32036, GHSA-mwxv-35wr-4vvj](openclaw-cve-2026-32036.md)**: OpenClaw (high severity, 2026-03-03, encoded path auth bypass).
-  OpenClaw gateway auth for /api/channels could be bypassed with encoded dot-segment paths that plugin handlers normalised to the protected route.
+  OpenClaw gateway auth for /api/channels could be bypassed with encoded dot-segment paths that plugin handlers normalized to the protected route.
 - **[CVE-2026-54650, GHSA-fh2f-xfxc-q9cc](openhole-cve-2026-54650.md)**: openhole (high severity, 2026-07-28, proxy forwards decoded path).
   openhole-server forwarded the decoded path, turning %2e and %2f into dot segments and slashes at the tunnelled service.
 - **[CVE-2026-140330, GHSA-7wqc-48c8-x8g8](openshift-oauth-proxy-cve-2026-140330.md)**: OpenShift oauth-proxy (high severity, 2026-12-01, decoded match and raw forward in skip-auth-regex).
   oauth-proxy matched skip-auth rules on the decoded path but forwarded the encoded one, so encoded traversal reached protected paths unauthenticated.
-- **[CVE-2026-72533, GHSA-588v-59vc-3xh9](portainer-ce-cve-2026-72533.md)**: Portainer CE (Docker proxy) (high severity, 2026-08-11, non-canonical path in proxy authorisation).
-  Portainer's Docker proxy applied authorisation before normalising the path, so non-canonical URLs bypassed the authorisation middleware.
+- **[CVE-2026-72533, GHSA-588v-59vc-3xh9](portainer-ce-cve-2026-72533.md)**: Portainer CE (Docker proxy) (high severity, 2026-08-11, non-canonical path in proxy authorization).
+  Portainer's Docker proxy applied authorization before normalizing the path, so non-canonical URLs bypassed the authorization middleware.
 - **[CVE-2026-152629, GHSA-25h5-49q2-8hxc](powerdns-admin-cve-2026-152629.md)**: PowerDNS-Admin (high severity, 2026-12-15, dot-segment scope check bypass).
   PowerDNS-Admin checks the zone id before the forwarded path is collapsed, so dot segments after an allowed zone reach other zones.
-- **[CVE-2026-87743, GHSA-pw2v-hfg7-72m6](quarkus-cve-2026-87743.md)**: Quarkus (high severity, 2026-09-18, security matcher and router path normalisation mismatch).
-  Quarkus HTTP security normalises paths differently from the request dispatchers, so a URL matched as public is routed to a protected endpoint.
+- **[CVE-2026-87743, GHSA-pw2v-hfg7-72m6](quarkus-cve-2026-87743.md)**: Quarkus (high severity, 2026-09-18, security matcher and router path normalization mismatch).
+  Quarkus HTTP security normalizes paths differently from the request dispatchers, so a URL matched as public is routed to a protected endpoint.
 - **[CVE-2026-34785, GHSA-h2jq-g4cq-5ppq](rack-cve-2026-34785.md)**: Rack (Rack::Static) (high severity, 2026-04-02, route pattern over-match).
   Rack::Static serves any file under the root whose name merely begins with a configured URL prefix.
-- **[CVE-2026-59733, GHSA-fqj9-69pf-6pjg](rclone-serve-restic-cve-2026-59733.md)**: rclone serve restic (high severity, 2026-08-05, path normalisation auth bypass).
+- **[CVE-2026-59733, GHSA-fqj9-69pf-6pjg](rclone-serve-restic-cve-2026-59733.md)**: rclone serve restic (high severity, 2026-08-05, path normalization auth bypass).
   rclone serve restic --private-repos lets an authenticated user reach other users' repositories with .. in the URL path.
-- **[CVE-2025-71399, GHSA-9fq7-6g6p-g9rm](rou3-cve-2025-71399.md)**: rou3 (via Better Auth / better-call) (high severity, 2026-08-02, duplicate slash normalisation).
+- **[CVE-2025-71399, GHSA-9fq7-6g6p-g9rm](rou3-cve-2025-71399.md)**: rou3 (via Better Auth / better-call) (high severity, 2026-08-02, duplicate slash normalization).
   rou3 collapses repeated slashes, letting //path bypass Better Auth disabledPaths and path rate limits.
 - **[CVE-2026-45567, GHSA-4fcm-qgg8-w2vf](roxy-wi-cve-2026-45567.md)**: Roxy-WI (HAProxy management UI) (high severity, 2026-05-15, substring match on URL for auth exemption).
   Roxy-WI skipped authentication for any URL containing "api", including in the query string.
@@ -354,43 +354,43 @@ There are 24 notes, one per path form, each written after checking the branch fo
   sabre/dav filesystem backend lets %2e%2e segments escape the configured root.
 - **[CVE-2026-32716, GHSA-w8fp-g9rh-34jh](scitokens-cve-2026-32716.md)**: SciTokens (Python) (high severity, 2026-03-31, prefix match without segment boundary).
   SciTokens Enforcer compared scope paths with startswith, so a token scoped to /john also authorized /johnathan.
-- **[CVE-2026-32727, GHSA-3x2w-63fp-3qvw](scitokens-cve-2026-32727.md)**: SciTokens (Python) (high severity, 2026-03-31, dot-dot in scope path normalised before compare).
-  SciTokens normalised a scope like /home/user1/.. to /home before comparing, widening the token to sibling directories.
+- **[CVE-2026-32727, GHSA-3x2w-63fp-3qvw](scitokens-cve-2026-32727.md)**: SciTokens (Python) (high severity, 2026-03-31, dot-dot in scope path normalized before compare).
+  SciTokens normalized a scope like /home/user1/.. to /home before comparing, widening the token to sibling directories.
 - **[CVE-2026-72921, GHSA-gv5w-hfx8-8cwq](seaweedfs-cve-2026-72921.md)**: SeaweedFS (high severity, 2026-09-02, prefix match without segment boundary).
   SeaweedFS filer JWT allowed\_prefixes used a literal prefix match, giving a token access to sibling paths with the same prefix.
 - **[CVE-2026-54917, GHSA-w62w-66v9-vvgv](seaweedfs-s3-and-iceberg-rest-gateways-cve-2026-54917.md)**: SeaweedFS S3 and Iceberg REST gateways (high severity, 2026-06-25, router path cleaning disabled).
-  SeaweedFS gateways routed with path cleaning off, so /bucket-A/../evil-bucket/key was authorised as bucket-A and served from evil-bucket.
+  SeaweedFS gateways routed with path cleaning off, so /bucket-A/../evil-bucket/key was authorized as bucket-A and served from evil-bucket.
 - **[CVE-2026-71518, GHSA-rw94-73mp-v8hw](typemill-cve-2026-71518.md)**: Typemill (high severity, 2026-08-17, path-equivalent URL authorization bypass).
   Typemill checks media download restrictions on the literal path, so ./, // or percent-encoded variants download restricted files without credentials.
 - **[GHSA-32m8-9wxx-jx87](voidauth-ghsa-32m8-9wxx-jx87.md)**: VoidAuth (ProxyAuth with NGINX) (high severity, 2026-12-15, doubled slash before dot-dot segment).
   VoidAuth and NGINX resolved /auth//../admin differently, letting an unauthenticated visitor reach the protected application.
 - **[GHSA-88xv-fc8r-rm67](voidauth-ghsa-88xv-fc8r-rm67.md)**: VoidAuth (ProxyAuth with NGINX) (high severity, 2026-11-24, raw URI in self-URL boundary check).
-  VoidAuth tested its self-URL path boundary on the raw URI while NGINX routed the normalised one, returning 200 without authentication.
+  VoidAuth tested its self-URL path boundary on the raw URI while NGINX routed the normalized one, returning 200 without authentication.
 - **[CVE-2026-134802, GHSA-x6jf-79r5-273h](voidauth-cve-2026-134802.md)**: VoidAuth (ProxyAuth) (high severity, 2026-11-22, encoded path separator rule bypass).
   VoidAuth matched ProxyAuth rules on paths with encoded separators left as they were, so a broader rule applied to a restricted path.
 - **[CVE-2026-109586, GHSA-33gp-r9rq-c9mx](wp-staging-cve-2026-109586.md)**: WP STAGING (WordPress plugin) (high severity, 2026-11-26, query string matched as path).
   WP STAGING skips its staging-site login gate for any REST-looking REQUEST\_URI, which core then renders as a normal page.
-- **[CVE-2026-126354, GHSA-8gmh-2hhj-2hv9](addressable-cve-2026-126354.md)**: Addressable (Ruby) (medium severity, 2026-11-12, path normalisation differential).
+- **[CVE-2026-126354, GHSA-8gmh-2hhj-2hv9](addressable-cve-2026-126354.md)**: Addressable (Ruby) (medium severity, 2026-11-12, path normalization differential).
   Addressable resolves some .. sequences to a different path than RFC 3986 does.
 - **[CVE-2026-114156, GHSA-8w29-6cjc-h6w4](asp-net-core-cve-2026-114156.md)**: ASP.NET Core (medium severity, 2026-11-11, encoded backslash path matching).
   ASP.NET Core PathString.StartsWithSegments mishandles encoded backslashes, so checks match the wrong path.
-- **[CVE-2026-115923, GHSA-w658-mh9p-ww8f](backstage-catalog-backend-cve-2026-115923.md)**: Backstage catalog backend (medium severity, 2026-10-28, URL rule matched before canonicalisation).
+- **[CVE-2026-115923, GHSA-w658-mh9p-ww8f](backstage-catalog-backend-cve-2026-115923.md)**: Backstage catalog backend (medium severity, 2026-10-28, URL rule matched before canonicalization).
   Backstage matched catalog location rules against the raw URL, so %2e%2e segments made an untrusted location look trusted.
 - **[GHSA-jq3r-fm75-36v3](caddy-ghsa-jq3r-fm75-36v3.md)**: Caddy (Windows) (medium severity, 2026-12-24, NTFS 8.3 short name path rule bypass).
-  On Windows, Caddy's 8.3 short-name check only covered the last path component, so a short directory name bypassed path-based authorisation.
-- **[CVE-2026-156156, GHSA-7v27-gpq4-28vc](coder-cve-2026-156156.md)**: Coder (medium severity, 2026-12-20, path normalisation auth bypass).
+  On Windows, Caddy's 8.3 short-name check only covered the last path component, so a short directory name bypassed path-based authorization.
+- **[CVE-2026-156156, GHSA-7v27-gpq4-28vc](coder-cve-2026-156156.md)**: Coder (medium severity, 2026-12-20, path normalization auth bypass).
   Coder's API rate limiter keys on the raw path, so /api/v2/users//login evades the sign-in limit.
-- **[CVE-2026-156160, GHSA-w2cv-jfh9-j8m9](coder-cve-2026-156160.md)**: Coder (medium severity, 2026-12-20, path normalisation auth bypass).
+- **[CVE-2026-156160, GHSA-w2cv-jfh9-j8m9](coder-cve-2026-156160.md)**: Coder (medium severity, 2026-12-20, path normalization auth bypass).
   Coder's CSRF middleware checks the raw path, so a doubled slash before /api/v2 skips protection while the router still matches.
-- **[CVE-2026-93709, GHSA-8fpv-59mj-6jfr](dancer2-cve-2026-93709.md)**: Dancer2 (medium severity, 2026-09-22, path normalisation auth bypass).
+- **[CVE-2026-93709, GHSA-8fpv-59mj-6jfr](dancer2-cve-2026-93709.md)**: Dancer2 (medium severity, 2026-09-22, path normalization auth bypass).
   Dancer2's AutoPage handler guards the layout directory by text comparison, so an equivalent spelling serves a layout as a page.
 - **[CVE-2026-118654, GHSA-3pmx-cf9f-34xr](echo-cve-2026-118654.md)**: Echo (labstack/echo) (medium severity, 2026-10-28, encoded dot-dot route protection bypass).
   Echo 5.2.0 still let /public/%2E%2E/admin/secret.txt through the static handler, bypassing middleware on /admin/\*.
 - **[CVE-2026-137662, GHSA-vrf5-h62v-mf7h](eclipse-mojarra-cve-2026-137662.md)**: Eclipse Mojarra (medium severity, 2026-12-15, servlet prefix stripping).
   Mojarra strips the /faces prefix inside a segment, rendering views a security constraint does not cover.
-- **[CVE-2026-1002, GHSA-cphf-4846-3xx9](eclipse-vert-x-cve-2026-1002.md)**: Eclipse Vert.x (vertx-core, Vert.x Web StaticHandler) (medium severity, 2026-01-15, path normalisation differential).
+- **[CVE-2026-1002, GHSA-cphf-4846-3xx9](eclipse-vert-x-cve-2026-1002.md)**: Eclipse Vert.x (vertx-core, Vert.x Web StaticHandler) (medium severity, 2026-01-15, path normalization differential).
   A crafted URI like /foo/bar%2F..%2Findex.html poisons the Vert.x static handler cache so the real file answers 404.
-- **[CVE-2026-32758, GHSA-9f3r-2vgw-m8xp](file-browser-cve-2026-32758.md)**: File Browser (medium severity, 2026-03-16, rule checked before normalisation).
+- **[CVE-2026-32758, GHSA-9f3r-2vgw-m8xp](file-browser-cve-2026-32758.md)**: File Browser (medium severity, 2026-03-16, rule checked before normalization).
   File Browser checks copy and rename destinations against access rules before cleaning the path, so .. bypasses them.
 - **[CVE-2026-35605, GHSA-5q48-q4fm-g3m6](file-browser-cve-2026-35605.md)**: File Browser (medium severity, 2026-04-08, prefix match without segment boundary).
   File Browser access rules match by raw string prefix, so a rule for one directory also applies to siblings sharing the prefix.
@@ -410,7 +410,7 @@ There are 24 notes, one per path form, each written after checking the branch fo
   On Windows, FrankenPHP kept components of encoded dots or spaces that Caddy's escaped-path matchers dropped, bypassing path rules.
 - **[GHSA-2x5w-724c-prfh](godoxy-ghsa-2x5w-724c-prfh.md)**: GoDoxy (medium severity, 2026-12-27, ambiguous path in middleware exemption).
   GoDoxy's path-based middleware exemptions could fire for a path the upstream read differently, skipping access-control middleware.
-- **[CVE-2026-22641, GHSA-9r7m-2qj2-8f7h](grafana-cve-2026-22641.md)**: Grafana (medium severity, 2026-01-15, path normalisation auth bypass).
+- **[CVE-2026-22641, GHSA-9r7m-2qj2-8f7h](grafana-cve-2026-22641.md)**: Grafana (medium severity, 2026-01-15, path normalization auth bypass).
   Grafana datasource proxy authorization is bypassed by adding an extra slash to the URL path.
 - **[CVE-2026-158935, GHSA-9m53-rwq3-2j8m](gravitee-api-management-gateway-cve-2026-158935.md)**: Gravitee API Management Gateway (medium severity, 2026-12-23, dot-segment path confusion between APIs).
   Gravitee Gateway matched /open/../protected/data to a keyless API, and the shared upstream served the key-protected path.
@@ -418,8 +418,8 @@ There are 24 notes, one per path form, each written after checking the branch fo
   Hono mount() forwards a wrong path with a prefixing getPath, bypassing path-scoped middleware.
 - **[CVE-2026-150302, GHSA-hvxw-79fj-vxcv](hono-cve-2026-150302.md)**: Hono (on Bun) (medium severity, 2026-12-11, first path segment dropped without Host).
   Hono on Bun drops the first path segment when the URL has no host, so requests without Host reach routes a reverse proxy blocks by path.
-- **[CVE-2026-102679, GHSA-c534-2w9c-x7fm](kite-cve-2026-102679.md)**: Kite (Kubernetes dashboard proxy) (medium severity, 2026-12-21, check-before-normalise proxy path RBAC bypass).
-  Kite checked RBAC on a Kubernetes proxy request before normalising the upstream path, so a user could leave the authorised proxy path.
+- **[CVE-2026-102679, GHSA-c534-2w9c-x7fm](kite-cve-2026-102679.md)**: Kite (Kubernetes dashboard proxy) (medium severity, 2026-12-21, check-before-normalize proxy path RBAC bypass).
+  Kite checked RBAC on a Kubernetes proxy request before normalizing the upstream path, so a user could leave the authorized proxy path.
 - **[GHSA-p9mv-4x95-hm55](modsecurity-ghsa-p9mv-4x95-hm55.md)**: ModSecurity (libmodsecurity3) (medium severity, 2026-12-21, absolute-form request target in WAF variables).
   libModSecurity v3 set REQUEST\_URI and REQUEST\_FILENAME wrongly for absolute-form request targets, so path rules could be bypassed.
 - **[GHSA-367x-ppw2-2mrv](modsecurity-ghsa-367x-ppw2-2mrv.md)**: ModSecurity (v2 and libmodsecurity3) (medium severity, 2026-12-14, normalizePath transformation error).
@@ -427,11 +427,11 @@ There are 24 notes, one per path form, each written after checking the branch fo
 - **[CVE-2026-111712, GHSA-5r7c-rr63-2rwm](netcore-nr256cn-cve-2026-111712.md)**: Netcore NR256CN (medium severity, 2026-10-16, public route prefix auth bypass).
   Netcore NR256CN treats a URI prefixed with a public route such as l7\_web\_auth.cgi or an .ico path as public, exposing management CGI handlers.
 - **[GHSA-2phx-h598-cv4x](nginx-ui-ghsa-2phx-h598-cv4x.md)**: Nginx UI (cluster proxy) (medium severity, 2026-12-01, non-canonical path forwarded to child node).
-  Nginx UI's cluster proxy authorised by the matched route but forwarded non-canonical paths that a child node could read as another route.
+  Nginx UI's cluster proxy authorized by the matched route but forwarded non-canonical paths that a child node could read as another route.
 - **[CVE-2026-147610, GHSA-fh3h-2pm3-gwx2](nuxt-cve-2026-147610.md)**: Nuxt (medium severity, 2026-12-10, repeated or encoded slash route rule bypass).
   Nuxt matches route rules without collapsing repeated or encoded slashes, so //admin/secret renders without the configured auth middleware.
-- **[CVE-2026-32031, GHSA-8j2w-6fmm-m587](openclaw-cve-2026-32031.md)**: OpenClaw (medium severity, 2026-03-12, path normalisation auth bypass).
-  OpenClaw applied gateway auth to /api/channels only on an exact raw-path match, while plugin handlers canonicalised the path and still served it.
+- **[CVE-2026-32031, GHSA-8j2w-6fmm-m587](openclaw-cve-2026-32031.md)**: OpenClaw (medium severity, 2026-03-12, path normalization auth bypass).
+  OpenClaw applied gateway auth to /api/channels only on an exact raw-path match, while plugin handlers canonicalized the path and still served it.
 - **[CVE-2026-69160, GHSA-86cx-wwf4-phq4](openlist-cve-2026-69160.md)**: OpenList (medium severity, 2026-07-24, prefix match without segment boundary).
   OpenList share creation checked BasePath by plain string prefix, so users could share and read files outside their base directory.
 - **[GHSA-p6ph-3jx2-3337](openlist-ghsa-p6ph-3jx2-3337.md)**: OpenList (medium severity, 2026-07-24, prefix match without segment boundary).
@@ -452,31 +452,31 @@ There are 24 notes, one per path form, each written after checking the branch fo
   Presenton's nginx /static alias lacked a trailing slash, so /static../server.py read backend source files.
 - **[CVE-2026-125110, GHSA-wvg4-6p58-3gh3](rack-cve-2026-125110.md)**: Rack (Rack::Static) (medium severity, 2026-11-10, dot-segment differential).
   Dot segments let a request get a Rack::Static file without the header\_rules configured for its location.
-- **[CVE-2026-78153, GHSA-2hp9-5v75-v9jj](restrict-user-access-cve-2026-78153.md)**: Restrict User Access (WordPress plugin) (medium severity, 2026-09-02, path normalisation auth bypass).
-  Restrict User Access does not normalise the REST route before matching it, so unauthenticated users bypass content protection.
-- **[CVE-2026-120011, GHSA-c88h-53qv-x5m7](sap-netweaver-application-server-java-cve-2026-120011.md)**: SAP NetWeaver Application Server Java (Web Container) (medium severity, 2026-12-08, path normalisation URL authorization bypass).
-  SAP NetWeaver AS Java applies URL authorization before normalising the path, letting a low-privileged user read restricted resources.
-- **[CVE-2026-30914, GHSA-x8qh-7475-c5mp](sftpgo-cve-2026-30914.md)**: SFTPGo (medium severity, 2026-03-13, path normalisation auth bypass).
-  SFTPGo normalised paths differently in protocol handlers and virtual filesystem routing, allowing folder permission bypass.
+- **[CVE-2026-78153, GHSA-2hp9-5v75-v9jj](restrict-user-access-cve-2026-78153.md)**: Restrict User Access (WordPress plugin) (medium severity, 2026-09-02, path normalization auth bypass).
+  Restrict User Access does not normalize the REST route before matching it, so unauthenticated users bypass content protection.
+- **[CVE-2026-120011, GHSA-c88h-53qv-x5m7](sap-netweaver-application-server-java-cve-2026-120011.md)**: SAP NetWeaver Application Server Java (Web Container) (medium severity, 2026-12-08, path normalization URL authorization bypass).
+  SAP NetWeaver AS Java applies URL authorization before normalizing the path, letting a low-privileged user read restricted resources.
+- **[CVE-2026-30914, GHSA-x8qh-7475-c5mp](sftpgo-cve-2026-30914.md)**: SFTPGo (medium severity, 2026-03-13, path normalization auth bypass).
+  SFTPGo normalized paths differently in protocol handlers and virtual filesystem routing, allowing folder permission bypass.
 - **[GHSA-xvw4-g78j-mxv7](skipper-ghsa-xvw4-g78j-mxv7.md)**: Skipper (medium severity, 2026-12-07, cache key from decoded path).
   Skipper's cache() filter keyed on the decoded path, so the backend's answer for /a%2Fb was served to users of /a/b.
 - **[CVE-2026-33732, GHSA-p36q-q72m-gchr](srvx-cve-2026-33732.md)**: srvx (medium severity, 2026-03-26, absolute-form request target).
   An absolute URI with a ? before the first slash makes srvx middleware and routing see different pathnames.
-- **[GHSA-fxx3-grv2-2jq9](static-web-server-ghsa-fxx3-grv2-2jq9.md)**: static-web-server (medium severity, 2026-12-16, rule matched on raw path, file served from normalised path).
+- **[GHSA-fxx3-grv2-2jq9](static-web-server-ghsa-fxx3-grv2-2jq9.md)**: static-web-server (medium severity, 2026-12-16, rule matched on raw path, file served from normalized path).
   static-web-server matched custom header rules on the path as sent, so equivalent paths got the file without the rule's headers.
-- **[GHSA-g9v4-w3mr-5x24](static-web-server-ghsa-g9v4-w3mr-5x24.md)**: static-web-server (medium severity, 2026-12-16, rule matched on raw path, file served from normalised path).
+- **[GHSA-g9v4-w3mr-5x24](static-web-server-ghsa-g9v4-w3mr-5x24.md)**: static-web-server (medium severity, 2026-12-16, rule matched on raw path, file served from normalized path).
   static-web-server matched redirect and rewrite rules on the raw path, so equivalent path forms skipped the rule and got the file.
 - **[CVE-2026-152735, GHSA-m72r-4qhm-4mhr](temporal-ui-server-cve-2026-152735.md)**: Temporal UI Server (medium severity, 2026-12-17, decoded substring exemption versus encoded routing).
   Temporal UI write-disable middleware tests the decoded path for /workflows/ and /query/, so encoded slashes in a segment reach mutating APIs.
 - **[CVE-2026-108899, GHSA-6qcv-qc7g-33wv, GHSA-fg3f-435c-7j44](zoraxy-cve-2026-108899.md)**: Zoraxy (medium severity, 2026-10-12, path-prefix exception matcher auth bypass).
-  Zoraxy's basic-auth path exception matcher evaluated PathPrefix rules wrongly, allowing improper authorisation remotely.
+  Zoraxy's basic-auth path exception matcher evaluated PathPrefix rules wrongly, allowing improper authorization remotely.
 - **[CVE-2026-141536, GHSA-qg8x-qm93-fw27](addressable-cve-2026-141536.md)**: Addressable (Ruby) (low severity, 2026-12-01, control characters in request target).
   Addressable request\_uri returns control characters unencoded, allowing request splitting when written to a request line.
 - **[CVE-2026-121967, GHSA-c6h5-pw77-hjcp, GHSA-373r-678h-hjc6](coder-ai-gateway-cve-2026-121967.md)**: Coder AI Gateway (low severity, 2026-11-04, encoded dot segments past an allowlisted prefix).
   Coder's AI Gateway passthrough router forwarded percent-encoded dot segments, reaching provider endpoints outside the allowlisted prefixes.
 - **[CVE-2026-71178, GHSA-fg6m-pjhc-g6f8](dell-secure-connect-gateway-policy-manager-cve-2026-71178.md)**: Dell Secure Connect Gateway Policy Manager (low severity, 2026-09-23, non-canonical URL path authorization).
   Dell SCG Policy Manager before 5.34.00.16 uses non-canonical URL paths for authorization decisions, allowing unauthorized access.
-- **[CVE-2026-110095, GHSA-xhq7-xmqj-769h](fast-uri-cve-2026-110095.md)**: fast-uri (low severity, 2026-10-23, path normalisation differential).
+- **[CVE-2026-110095, GHSA-xhq7-xmqj-769h](fast-uri-cve-2026-110095.md)**: fast-uri (low severity, 2026-10-23, path normalization differential).
   fast-uri removes dot segments from relative references, changing which resource they resolve to.
 - **[CVE-2026-119130, GHSA-pr9x-c379-2x4g](wasmtime-cve-2026-119130.md)**: Wasmtime (wasmtime-wasi-http) (low severity, 2026-10-29, absolute-form request target).
   Wasmtime wasi-http lets a guest set an absolute URL as the request target, reaching hosts through a forward proxy.
@@ -498,7 +498,7 @@ There are 24 notes, one per path form, each written after checking the branch fo
 - **[CVE-2026-40982, GHSA-6g23-24mc-hx6x](spring-cloud-config-server-cve-2026-40982.md)**: Spring Cloud Config Server (critical severity, 2026-05-07, path traversal).
   Spring Cloud Config Server file-serving endpoints allow directory traversal through a crafted URL.
 - **[CVE-2026-68968, GHSA-j4jc-cq9h-xrhr](apache-airflow-cve-2026-68968.md)**: Apache Airflow (high severity, 2026-08-12, path segment parser differential).
-  Airflow's Backfill API authorised against a caller-supplied Dag id when backfill\_id failed int() but the handler still accepted it.
+  Airflow's Backfill API authorized against a caller-supplied Dag id when backfill\_id failed int() but the handler still accepted it.
 - **[CVE-2026-56091, GHSA-qj64-jj84-w38j](apache-shiro-cve-2026-56091.md)**: Apache Shiro (shiro-guice) (high severity, 2026-06-25, crafted request authentication bypass).
   Apache Shiro shiro-guice in a servlet context lets a specially crafted HTTP request bypass authentication, similar to CVE-2020-1957.
 - **[CVE-2026-59954, GHSA-4w3q-qpfq-v992](apollo-configservice-cve-2026-59954.md)**: Apollo ConfigService (high severity, 2026-07-13, non-canonical identifier in path).
@@ -532,7 +532,7 @@ There are 24 notes, one per path form, each written after checking the branch fo
 - **[CVE-2026-149986, GHSA-rh6c-qmrj-8rcf, GHSA-qvh9-7593-8r84](mailu-cve-2026-149986.md)**: Mailu (nginx configuration) (high severity, 2026-12-10, unanchored nginx regex location).
   Mailu's unanchored nginx location \~ /api matched /internal/... paths containing /api, exposing DKIM private keys.
 - **[CVE-2026-105519, GHSA-h493-m329-h2qp](microsoft-internet-information-services-cve-2026-105519.md)**: Microsoft Internet Information Services (high severity, 2026-12-10, path equivalence).
-  IIS improper resolution of path equivalence allows unauthorised code execution over a network.
+  IIS improper resolution of path equivalence allows unauthorized code execution over a network.
 - **[CVE-2026-85710, GHSA-qh3v-q696-68m4](middleware-if-unless-cve-2026-85710.md)**: middleware-if-unless (high severity, 2026-12-11, route cache key collision).
   middleware-if-unless cached routers by list length, first and last endpoint, so a second unless() list reused the first list and skipped auth.
 - **[CVE-2026-107912, GHSA-4547-585x-4r9w](quarkus-cve-2026-107912.md)**: Quarkus (quarkus-vertx-http management interface) (high severity, 2026-11-05, route pattern mismatch).
@@ -620,11 +620,11 @@ There are 24 notes, one per path form, each written after checking the branch fo
 - **[CVE-2026-114656, GHSA-rq4g-2h45-7vgr](traefik-cve-2026-114656.md)**: Traefik (medium severity, 2026-10-22, negated Host matcher counted as served domain).
   Traefik counts negated Host matchers as served domains, so a !Host() rule makes TLS options fall back to default and skips client-certificate checks.
 - **[CVE-2026-49342, GHSA-pxcc-8665-phx8](yard-cve-2026-49342.md)**: YARD (yard server) (medium severity, 2026-06-26, static file traversal).
-  YARD server static cache reads ../ paths before sanitisation, exposing sibling .html files.
+  YARD server static cache reads ../ paths before sanitization, exposing sibling .html files.
 - **[GHSA-g7r4-m6w7-qqqr](esbuild-ghsa-g7r4-m6w7-qqqr.md)**: esbuild (development server) (low severity, 2026-06-12, static file traversal (Windows backslash)).
   esbuild dev server on Windows reads files outside servedir through backslash paths.
-- **[CVE-2026-55775, GHSA-mwr2-wmgp-crj6](openbao-cve-2026-55775.md)**: OpenBao (low severity, 2026-06-19, path canonicalisation maps to parent).
-  OpenBao canonicalises the namespace path "root" to empty, letting a namespace admin manage the containing namespace itself.
+- **[CVE-2026-55775, GHSA-mwr2-wmgp-crj6](openbao-cve-2026-55775.md)**: OpenBao (low severity, 2026-06-19, path canonicalization maps to parent).
+  OpenBao canonicalizes the namespace path "root" to empty, letting a namespace admin manage the containing namespace itself.
 - **[CVE-2026-25149, GHSA-92j7-wgmg-f32m](qwik-city-cve-2026-25149.md)**: Qwik City (low severity, 2026-02-03, redirect open redirect).
   Qwik City fixTrailingSlash issues a 301 to a protocol-relative URL built from the request path.
 - **[CVE-2026-114370, GHSA-fg56-q742-gmvf](undertow-cve-2026-114370.md)**: Undertow (PathResourceManager) (low severity, 2026-10-21, static file prefix escape).
@@ -632,6 +632,6 @@ There are 24 notes, one per path form, each written after checking the branch fo
 - **[CVE-2026-76183, GHSA-q4fc-3vv4-fh24](apache-tomcat-cve-2026-76183.md)**: Apache Tomcat (unknown severity, 2026-09-23, security constraint bypass (alternate name)).
   Tomcat security constraints for any WebSocket endpoint could be bypassed by an alternate name.
 - **[CVE-2026-81578](papercut-ng-mf-cve-2026-81578.md)**: PaperCut NG/MF (unknown severity, 2026-10-09, route selected by query parameter after page check).
-  watchTowr: PaperCut authorises only the root page of a Tapestry service parameter, so an unauthenticated request reaches admin pages named after it.
+  watchTowr: PaperCut authorizes only the root page of a Tapestry service parameter, so an unauthenticated request reaches admin pages named after it.
 - **[CVE-2026-135802, GHSA-x625-mp64-q79h](symfony-cve-2026-135802.md)**: Symfony (HttpFoundation) (unknown severity, 2026-11-24, base URL host injection).
   A request URI starting with //host makes Symfony getBaseUrl() and generated URLs point at that host.

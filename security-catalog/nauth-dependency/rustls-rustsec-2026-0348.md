@@ -15,7 +15,7 @@ summary: "rustls with the non-default brotli feature (0.23.9 to 0.23.45) let a 5
 # RUSTSEC-2026-0348: Brotli certificate decompression can allocate up to 1 GiB before authentication
 
 ## What happened
-The built-in Brotli certificate decompressor, behind the non-default `brotli` feature, honoured a peer-chosen large history window, so a few bytes could make the process allocate 1 GiB before any authentication. Clients talking to a malicious server, and servers requesting client certificates, were exposed. Fixed in 0.23.46.
+The built-in Brotli certificate decompressor, behind the non-default `brotli` feature, honored a peer-chosen large history window, so a few bytes could make the process allocate 1 GiB before any authentication. Clients talking to a malicious server, and servers requesting client certificates, were exposed. Fixed in 0.23.46.
 
 ## Relevance to nauth
 rustls 0.23.49 is locked and fixed, and nauth's dependency tree does not enable the brotli feature. (Locked version: 0.23.49.)

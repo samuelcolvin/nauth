@@ -7,7 +7,7 @@ severity: medium
 cvss: unknown
 affected: "<= 2.11.7"
 fixed: "2.11.8"
-class: path normalisation / access rule bypass
+class: path normalization / access rule bypass
 relevance: medium
 summary: "try_files resolved /file/./ to the regular file while path matchers saw a directory path, bypassing suffix deny rules"
 ---

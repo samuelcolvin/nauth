@@ -213,7 +213,7 @@ impl Rechecker {
         }
     }
 
-    /// The lock that serialises the asking about this user.
+    /// The lock that serializes the asking about this user.
     fn lock_for(&self, user_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut asking = self.asking.lock().unwrap_or_else(PoisonError::into_inner);
         // mutants-equivalent: `> with >=` keeps the entries of locks that are gone, which only take memory
@@ -354,7 +354,7 @@ impl Rechecker {
         };
         let reading = crate::login::read_person(&self.login, p, method, &renewed);
         let answer = tokio::time::timeout(ASK_TIMEOUT, reading).await.unwrap_or_else(|_| Err(late())).and_then(|v| {
-            let same = v.email_verified && crate::ops::normalise_email(&v.email).is_ok_and(|e| e == user.email);
+            let same = v.email_verified && crate::ops::normalize_email(&v.email).is_ok_and(|e| e == user.email);
             if !same {
                 Err(Failure::Refused("the provider no longer gives the user's address as verified".into()))
             } else if user.signed_up && !crate::login::passes(&self.config, method, &user.email, &v) {

@@ -192,10 +192,10 @@ mod store {
         assert_eq!(store.reads(), 1, "the comparison is a read");
     }
 
-    /// A write in a directory goes on when the request that made it is cancelled, and the cache then has what it
+    /// A write in a directory goes on when the request that made it is canceled, and the cache then has what it
     /// wrote, though the record was read in between.
     #[tokio::test]
-    async fn a_cancelled_write_leaves_no_old_record_in_the_cache() {
+    async fn a_canceled_write_leaves_no_old_record_in_the_cache() {
         let dir = tempfile::tempdir().unwrap();
         let (cached, other) = two(&dir, Duration::from_secs(30));
         for path in ["a.json", "b.json"] {
@@ -528,7 +528,7 @@ mod ops {
     }
 
     #[tokio::test]
-    async fn email_unique_and_normalised() {
+    async fn email_unique_and_normalized() {
         let o = ops();
         let u = o.create_user(new(" Ada@Example.com ")).await.unwrap();
         assert_eq!(u.email, "ada@example.com");
@@ -577,7 +577,7 @@ mod ops {
         }
     }
 
-    /// The email index hashes the normalised address. Lowercasing it again by Unicode rules gave these pairs one
+    /// The email index hashes the normalized address. Lowercasing it again by Unicode rules gave these pairs one
     /// index entry, and the second user took it from the first.
     #[tokio::test]
     async fn addresses_that_differ_outside_ascii_are_separate_users() {
@@ -1032,7 +1032,7 @@ mod sweep {
         assert!(ops.client(&admin.record.client_id).await.unwrap().is_some(), "only registered clients");
     }
 
-    /// `run` first sweeps between 60 and 315 seconds after it starts, and returns when `stop` is cancelled. Of several
+    /// `run` first sweeps between 60 and 315 seconds after it starts, and returns when `stop` is canceled. Of several
     /// instances one sweeps, and none again on the same day. The clock is paused, so the sleeps take no real time.
     #[tokio::test(start_paused = true)]
     async fn run_sweeps_once_a_day_until_stopped() {

@@ -15,7 +15,7 @@ summary: "serde_json 1.0.105 to 1.0.155 built a non-UTF-8 error string for bool 
 # RUSTSEC-2026-0659: Deserializing bool map keys can produce a non-UTF-8 error message
 
 ## What happened
-Deserializing JSON directly into a map with `bool` keys produced an error message that was not valid UTF-8 if a key started with a non-ASCII character, which is undefined behaviour for a Rust `String`. Fixed in 1.0.156.
+Deserializing JSON directly into a map with `bool` keys produced an error message that was not valid UTF-8 if a key started with a non-ASCII character, which is undefined behavior for a Rust `String`. Fixed in 1.0.156.
 
 ## Relevance to nauth
 serde_json 1.0.157 is locked and fixed; nauth has no bool-keyed maps. (Locked version: 1.0.157.)

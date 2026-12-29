@@ -16,11 +16,11 @@ summary: "Access middlewares resolve objects from query parameters while handler
 
 ## What happened
 
-Pangolin's authorisation middlewares looked up the target object from params, body or query and preferred an orgId/niceId pair, whereas handlers read only the path id. Supplying query parameters naming one's own resource made the check pass while the handler acted on any other organisation's resource, including minting access tokens.
+Pangolin's authorization middlewares looked up the target object from params, body or query and preferred an orgId/niceId pair, whereas handlers read only the path id. Supplying query parameters naming one's own resource made the check pass while the handler acted on any other organization's resource, including minting access tokens.
 
 ## Relevance to nauth
 
-nauth has no multi-tenancy; admin routes in src/admin.rs are all-or-nothing for the single admin role. The general lesson, authorise the same identifier the handler acts on, applies to src/admin.rs handlers taking ids from paths.
+nauth has no multi-tenancy; admin routes in src/admin.rs are all-or-nothing for the single admin role. The general lesson, authorize the same identifier the handler acts on, applies to src/admin.rs handlers taking ids from paths.
 
 ## References
 

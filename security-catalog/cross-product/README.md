@@ -22,7 +22,7 @@ Start here to learn how a fault works, then search for the products that had it.
 - **[CVE-2026-49975, CVE-2026-47774, CVE-2026-49160](http2-bomb-hpack-window-stall.md)**: HTTP/2 Bomb (Calif): nginx, Apache httpd, Microsoft IIS/HTTP.sys, Envoy, Cloudflare Pingora (high severity, 2026-06-02, HTTP/2 memory exhaustion DoS (HPACK amplification + flow-control stall)).
   1\-byte HPACK indexed references plus a zero flow-control window pin 70-4000 bytes of server memory per wire byte; cookie crumbs bypass header-count caps
 - **[mcp-dcr-deprecation-2026-07-28, CVE-2026-32235](mcp-dcr-deprecation-and-client-impersonation.md)**: MCP Dynamic Client Registration abuse and deprecation (MCP spec 2026-07-28); Backstage experimental OIDC provider (medium severity, 2026-03-12, Client impersonation / consent phishing / redirect\_uri allowlist bypass).
-  Open DCR lets anyone register a client named like a trusted app with an attacker redirect URI; MCP 2026-07-28 deprecates DCR in favour of CIMD, and Backstage's DCR/CIMD redirect allowlist was bypassable
+  Open DCR lets anyone register a client named like a trusted app with an attacker redirect URI; MCP 2026-07-28 deprecates DCR in favor of CIMD, and Backstage's DCR/CIMD redirect allowlist was bypassable
 - **[draft-ietf-oauth-security-topics-update-03](oauth-security-bcp-update-03.md)**: IETF OAuth WG: Updates to OAuth 2.0 Security BCP (RFC 9700) (unknown severity, 2026-07-06, OAuth protocol attacks (audience injection, COAT, CORF, session fixation, shared consent)).
   Draft BCP update adds audience injection, cross-toolkit account takeover (COAT/CORF), cross-user session fixation that PKCE does not stop, and shared consent in brokered OAuth
 
@@ -30,7 +30,7 @@ Start here to learn how a fault works, then search for the products that had it.
 
 - **[CVE-2026-33870, CVE-2026-42585, CVE-2026-2332, CVE-2026-150577, CVE-2026-96458, CVE-2026-82672, CVE-2026-66338](chunked-te-parsing-differentials-2026.md)**: Chunked / Transfer-Encoding parser differentials: Netty, Jetty, Apache Traffic Server, Eclipse Grizzly, Elixir Mint, libsoup (critical severity, 2026-03-27, HTTP request smuggling (chunked framing differential)).
   A year of funky-chunks follow-ups: CRLF inside quoted chunk extensions, lax TE matching (chunkedX), duplicate TE lines treated as bodyless, permissive chunk-size syntax
-- **[CVE-2026-73420, CVE-2026-134838](unicode-email-normalization-2026.md)**: Unicode email normalisation/matching: NextAuth.js (Auth.js), Weblate (critical severity, 2026-08-13, Account takeover via Unicode normalisation / case folding).
+- **[CVE-2026-73420, CVE-2026-134838](unicode-email-normalization-2026.md)**: Unicode email normalisation/matching: NextAuth.js (Auth.js), Weblate (critical severity, 2026-08-13, Account takeover via Unicode normalization / case folding).
   Validating an email before NFKC let a fullwidth @ redirect magic links; locale-sensitive case folding (dotless i) matched look-alike mailboxes in password reset
 - **[CVE-2026-105298, CVE-2026-59900, CVE-2026-93569, CVE-2026-6790](http2-authority-host-mismatch.md)**: :authority vs Host mismatch: Cloudflare Pingora, Netty codec-http2, Eclipse Jetty (high severity, 2026-07-14, Host confusion / routing and access-control bypass).
   Proxies checked :authority (or the absolute-form target) but forwarded a different client Host header, enabling cache poisoning and host-based access-control bypass

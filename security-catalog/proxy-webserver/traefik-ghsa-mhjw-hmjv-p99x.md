@@ -9,7 +9,7 @@ affected: v2 >= v2.11.0, <= v2.11.57; v3 >= v3.0.0, <= v3.7.13
 fixed: v2.11.58, v3.7.14
 class: race condition
 relevance: low
-summary: "Per-connection NTLM/Kerberos sticky round tripper slot written without synchronisation by concurrent HTTP/2 and HTTP/3 streams"
+summary: "Per-connection NTLM/Kerberos sticky round tripper slot written without synchronization by concurrent HTTP/2 and HTTP/3 streams"
 ---
 
 # GHSA-mhjw-hmjv-p99x: Unsynchronized write to the per-connection sticky round tripper shared by concurrent HTTP/2 streams

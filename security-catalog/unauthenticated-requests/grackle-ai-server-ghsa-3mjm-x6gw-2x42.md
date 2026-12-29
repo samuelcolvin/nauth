@@ -9,13 +9,13 @@ affected: "@grackle-ai/server <= 0.70.3"
 fixed: "0.70.4"
 class: login page framing
 relevance: medium
-summary: "Every response sets only Content-Type, leaving no defence against framing or content sniffing."
+summary: "Every response sets only Content-Type, leaving no defense against framing or content sniffing."
 ---
 
 # GHSA-3mjm-x6gw-2x42: Server sets no Content-Security-Policy, X-Frame-Options or nosniff
 
 ## What happened
-All writeHead calls set only Content-Type. The advisory describes this as missing defence in depth against XSS, clickjacking and sniffing, with a small current attack surface.
+All writeHead calls set only Content-Type. The advisory describes this as missing defense in depth against XSS, clickjacking and sniffing, with a small current attack surface.
 
 Mechanism: Responses without X-Frame-Options, Content-Security-Policy or X-Content-Type-Options.
 

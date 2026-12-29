@@ -18,7 +18,7 @@ summary: "Tornado: StaticFileHandler follows symlinks outside static root (path 
 StaticFileHandler followed symbolic links inside the static root that pointed outside it, letting unauthenticated users read arbitrary files when the static directory contains attacker-influenced symlinks.
 
 ## Relevance to nauth
-Filesystem-level issue in the upstream; nauth's path normalisation does not help since the request path is clean. nauth does not serve files.
+Filesystem-level issue in the upstream; nauth's path normalization does not help since the request path is clean. nauth does not serve files.
 
 ## References
 - https://github.com/advisories/GHSA-c2m8-h5v5-343r

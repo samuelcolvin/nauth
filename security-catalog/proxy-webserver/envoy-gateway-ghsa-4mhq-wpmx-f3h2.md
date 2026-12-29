@@ -18,7 +18,7 @@ summary: "The loopback deny rules for DynamicResolver HTTP routes were case-sens
 Envoy Gateway attached a per-route RBAC filter to dynamic forward proxy routes to deny loopback authority values, but the regex patterns were case-sensitive and did not allow for a trailing DNS dot. Sending LOCALHOST, Localhost or localhost. as the host-rewrite header bypassed the deny list and reached loopback services such as the admin API. The SNI-based path handled these forms correctly.
 
 ## Relevance to nauth
-nauth never chooses a destination from the client's Host; it forwards only to its configured upstream (src/proxy.rs, src/upstream.rs). Its host check in src/server.rs is case-insensitive and rejects a trailing dot. The lesson for nauth is that any host comparison must normalise case and trailing dots consistently with whatever resolves the name.
+nauth never chooses a destination from the client's Host; it forwards only to its configured upstream (src/proxy.rs, src/upstream.rs). Its host check in src/server.rs is case-insensitive and rejects a trailing dot. The lesson for nauth is that any host comparison must normalize case and trailing dots consistently with whatever resolves the name.
 
 ## References
 - https://github.com/envoyproxy/gateway/security/advisories/GHSA-4mhq-wpmx-f3h2

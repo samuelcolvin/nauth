@@ -16,7 +16,7 @@ summary: "A flaw introduced in the Entra Connect Health API was exploited to rea
 # microsoft-entra-connect-health-api-exploitation: Exploited Connect Health API flaw exposed tenant metadata
 
 ## What happened
-Microsoft notified customers that a vulnerability introduced in the Entra Connect Health API on 2026-07-23 and found on 2026-11-09 had been exploited. Unauthorised parties read tenant-level metadata such as administrator and technical contact emails, tenant IDs and domains, licence tier and sync status, plus an expired certificate. Microsoft deployed a server-side fix on 2026-11-19 and said no passwords, tokens or valid keys were exposed.
+Microsoft notified customers that a vulnerability introduced in the Entra Connect Health API on 2026-07-23 and found on 2026-11-09 had been exploited. Unauthorized parties read tenant-level metadata such as administrator and technical contact emails, tenant IDs and domains, license tier and sync status, plus an expired certificate. Microsoft deployed a server-side fix on 2026-11-19 and said no passwords, tokens or valid keys were exposed.
 
 ## Relevance to nauth
 nauth's management plane is the admin API (src/admin.rs) and the CLI. Check they need their own credential, cannot be reached through the proxied path space or by an ordinary user token, and that role checks are enforced per endpoint.

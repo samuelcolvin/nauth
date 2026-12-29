@@ -18,7 +18,7 @@ summary: "Path-scoped middleware bypass on Fastify via an empty route parameter"
 On the Fastify adapter, a request that left a route parameter empty could reach the route handler, with an empty parameter value, without running the Nest middleware bound to that route through MiddlewareConsumer.forRoutes(...). Applications that enforce authentication or authorization in middleware could run the protected handler with those checks skipped.
 
 ## Relevance to nauth
-nauth only authenticates: it gates the whole site (except the `open:` paths of `site.access`) on a valid credential, but any per-route authorisation the app enforces in this framework layer is still exposed to every signed-in user.
+nauth only authenticates: it gates the whole site (except the `open:` paths of `site.access`) on a valid credential, but any per-route authorization the app enforces in this framework layer is still exposed to every signed-in user.
 
 ## References
 - https://github.com/nestjs/nest/security/advisories/GHSA-c987-fv5x-hmpg

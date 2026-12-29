@@ -15,7 +15,7 @@ summary: "ID-JAG grant resolves the user from sub alone, so one trusted IdP can 
 # GHSA-9qr6-8289-9j56: ID-JAG grant resolves the user from sub alone, so one trusted IdP can obtain tokens for another organization's users
 
 ## What happened
-The ID-JAG grant looked up users by sub alone, ignoring which IdP issued the assertion, so one trusted IdP could obtain tokens for another organisation's users.
+The ID-JAG grant looked up users by sub alone, ignoring which IdP issued the assertion, so one trusted IdP could obtain tokens for another organization's users.
 
 ## Relevance to nauth
 nauth implements its own OAuth 2.1 server and OIDC client in Rust (src/oauth.rs, src/login.rs) rather than Authlib, so this is a same-bug-class check rather than an exposure. Same lesson for nauth's Google/GitHub sign-in: identities must be keyed by issuer plus subject, not subject or email alone.

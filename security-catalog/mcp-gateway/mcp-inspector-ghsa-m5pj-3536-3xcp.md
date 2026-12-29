@@ -15,7 +15,7 @@ summary: "The /api/fetch proxy read upstream responses with no size cap."
 # GHSA-m5pj-3536-3xcp: MCP Inspector v2.7.0 — /api/fetch proxy has no size cap on the proxied response body (memory-exhaustion DoS)
 
 ## What happened
-The fetch proxy awaited the whole upstream response as text and re-serialised it, so a large response exhausted memory.
+The fetch proxy awaited the whole upstream response as text and re-serialized it, so a large response exhausted memory.
 
 ## Relevance to nauth
 Check the reads of Google JWKS and token responses in src/login.rs are size-limited.

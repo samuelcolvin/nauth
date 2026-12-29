@@ -18,7 +18,7 @@ summary: "An authorization check in paths.ts could be bypassed."
 An Anthropic bug bounty report found path handling in the Inspector let requests reach functionality the path check should have refused.
 
 ## Relevance to nauth
-General lesson for nauth's path checks in src/path.rs: decide on the normalised path the router uses.
+General lesson for nauth's path checks in src/path.rs: decide on the normalized path the router uses.
 
 ## References
 - https://github.com/modelcontextprotocol/inspector/security/advisories/GHSA-5572-x678-xmv8

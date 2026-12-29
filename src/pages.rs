@@ -172,8 +172,8 @@ impl Pages {
                 css = std::fs::read_to_string(&p).map_err(|e| PagesError(format!("{}: {e}", p.display())))?;
             }
         }
-        if !crate::config::is_css_colour(&config.accent) {
-            return Err(PagesError(format!("pages.accent must be a hex colour like #4f46e5, not {:?}", config.accent)));
+        if !crate::config::is_css_color(&config.accent) {
+            return Err(PagesError(format!("pages.accent must be a hex color like #4f46e5, not {:?}", config.accent)));
         }
         let favicon_href = match (&config.favicon, &favicon) {
             (Some(path), _) if path.starts_with('/') => Some(path.clone()),
@@ -498,7 +498,7 @@ mod tests {
         assert!(!html.contains("Sign in to"), "{html}");
     }
 
-    /// A notice is an alert in the accent colour, unless it reports something that worked.
+    /// A notice is an alert in the accent color, unless it reports something that worked.
     #[test]
     fn notice_kinds() {
         let p = Pages::load(&cfg(), &Paths::default(), None).unwrap();

@@ -7,7 +7,7 @@ severity: medium
 cvss: 5.3 CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N
 affected: static-web-server >= 2.10.0, <= 2.44.3; static-web-server >= 3.0.0-beta.1, <= 3.0.0-beta.4
 fixed: 2.44.4; 3.0.0-beta.5
-class: rule matched on raw path, file served from normalised path
+class: rule matched on raw path, file served from normalized path
 relevance: medium
 summary: "static-web-server matched redirect and rewrite rules on the raw path, so equivalent path forms skipped the rule and got the file."
 ---
@@ -15,7 +15,7 @@ summary: "static-web-server matched redirect and rewrite rules on the raw path, 
 # GHSA-g9v4-w3mr-5x24: Rule matched on raw path, file served from normalised path in static-web-server
 
 ## What happened
-Redirect and rewrite sources are matched against the request path as sent. File resolution uses the decoded, normalised path. A rule that keeps clients away from a file is bypassed with a dot segment, doubled slash, percent-encoded character, encoded slash or trailing slash.
+Redirect and rewrite sources are matched against the request path as sent. File resolution uses the decoded, normalized path. A rule that keeps clients away from a file is bypassed with a dot segment, doubled slash, percent-encoded character, encoded slash or trailing slash.
 
 Path form: /admin/./secret.txt, //admin/secret.txt, /admin/%73ecret.txt, /admin%2Fsecret.txt or /admin/secret.txt/ skips a redirect or rewrite rule for /admin/secret.txt.
 
