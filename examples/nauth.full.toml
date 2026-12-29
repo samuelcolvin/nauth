@@ -20,7 +20,14 @@ listen = "0.0.0.0:8080"
 port = 8080
 # paths that need a sign-in (`auth:`) or not (`open:`): the first match wins, `*` at the end matches any text,
 # and a path that nothing matches needs one; default value `[]`
-access = ["open:/healthz", "auth:/public/drafts*", "open:/public/*"]
+access = [
+  "open:/healthz",
+  "open:/favicon.ico",
+  "open:/robots.txt",
+  "auth:/public/drafts*",
+  "open:/public/*",
+  "open:/docs/*",
+]
 
 # leave the table out to give the upstream on the command line: nauth serve -- uv run server.py
 [upstream]
