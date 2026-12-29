@@ -225,6 +225,7 @@ With no credential, a private path gets a 302 to the sign-in page for a browser 
 (a `GET` with `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`).
 Anything else, such as a `fetch`, an XHR, a stylesheet, an image, a script, an `<iframe>` or a client that is not a
 browser, gets a plain text 401 whose body is `pages.unauthorized_message`.
+nauth's plain text responses have `X-Content-Type-Options: nosniff`, so a browser does not read the text as HTML.
 The 401 has `WWW-Authenticate: Bearer resource_metadata=...`, which starts an MCP client's OAuth flow.
 
 nauth has no rate limits: put them in the load balancer or CDN, which sees the client's address.

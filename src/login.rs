@@ -1150,8 +1150,37 @@ mod tests {
             "/a?b\tc",
             "",
             "javascript:alert(1)",
+            // forms that passed the same check in other products in 2026
+            "///evil.com",
+            "////evil.com",
+            "\\/evil.com",
+            "\\\\evil.com",
+            "/%5Cevil.com/",
+            "/../\\evil.com",
+            "/a/../\\evil.com",
+            "/.//evil.com",
+            "/.;//evil.com",
+            "./x",
+            "/\t/evil.com",
+            "/%09/evil.com",
+            "/\\\tevil.com",
+            "/\r/evil.com",
+            "/%0d%0aSet-Cookie:a=b",
+            "http:evil.com",
+            "http:///evil.com",
+            "/%252Fevil.com/",
+            "/%2F/evil.com",
+            "//evil.com/%2e%2e/x",
+            "https://site@evil.com/",
+            "@evil.com",
+            "https://evil.com\\@site/",
+            " //evil.com",
+            "\t//evil.com",
+            "JaVaScript:alert(1)",
+            "data:text/html,x",
+            "/x\u{7f}",
         ] {
-            assert_eq!(safe_next(Some(bad)), "/", "{bad}");
+            assert_eq!(safe_next(Some(bad)), "/", "{bad:?}");
         }
         assert_eq!(safe_next(None), "/");
         assert_eq!(

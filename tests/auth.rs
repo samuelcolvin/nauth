@@ -274,7 +274,7 @@ async fn only_document_navigations_redirect() {
 #[tokio::test]
 async fn unauthorized_text_from_config() {
     let up = upstream().await;
-    let n = nauth_private(up, "[pages]\nunauthorized_message = \"Sign in at /, then retry\"\n").await;
+    let n = nauth_private(up, "[pages]\nunauthorized_message = \"<b>Sign in</b> at /, then retry\"\n").await;
     let cookie = format!("__Host-nauth={}", "a".repeat(90));
     for r in [
         client().get(n.url("/private")).send().await.unwrap(),
@@ -292,7 +292,10 @@ async fn unauthorized_text_from_config() {
         assert_eq!(r.status(), 401);
         assert!(r.headers()["www-authenticate"].to_str().unwrap().starts_with("Bearer resource_metadata="));
         assert_eq!(r.headers()["content-type"], "text/plain; charset=utf-8");
-        assert_eq!(r.text().await.unwrap(), "Sign in at /, then retry\n");
+        // the text is the operator's and may look like markup, which a browser must not read as HTML
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        assert_eq!(r.text().await.unwrap(), "<b>Sign in</b> at /, then retry\n");
     }
     n.shutdown().await;
 }
