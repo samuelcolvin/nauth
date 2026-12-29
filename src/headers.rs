@@ -2,7 +2,7 @@
 //!
 //! [`to_upstream`] removes hop-by-hop headers, `Authorization`, nauth's cookies and every forwarding or override
 //! header a client could have set, then adds `X-Forwarded-*`, the identity JWT and `traceparent`.
-//! [`Blocked`] holds what the configuration adds to that: the headers of other proxies and frameworks in [`KNOWN`],
+//! [`Blocked`] holds what the configuration adds to that: the headers of other proxies and frameworks in `KNOWN`,
 //! which is a best-effort list, and the names in `upstream.block_headers`.
 //! [`to_client`] removes hop-by-hop headers and any `Set-Cookie` for one of nauth's cookies from the response.
 //! [`split_auth_param`] takes the `auth` parameter out of the query.
