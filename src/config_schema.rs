@@ -1,8 +1,8 @@
 //! `nauth.schema.json`, the JSON Schema of `nauth.toml`: the schemas of the types with a hand-written `Deserialize`,
 //! the generator, and the tests of the file.
 //!
-//! This is the module `config::config_schema`, compiled only for tests. It is a child of [`super`], in a file beside it,
-//! because it needs the private structs of the configuration.
+//! This is the module `config::config_schema`, compiled only for tests. It is a child of [`super`], in a
+//! file beside it, because it needs the private structs of the configuration.
 
 use std::borrow::Cow;
 
