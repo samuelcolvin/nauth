@@ -407,6 +407,7 @@ nauth is the authorization server for its own site.
 MCP clients (tested with Claude Code, Codex, claude.ai and ChatGPT) find it from the 401 and register themselves
 (RFC 7591).
 A registered client is always public, and its tokens never work for the admin API.
+nauth advertises no scopes: its only one, `nauth:links`, is for its admin API.
 Its redirect URIs are `https`, `http` on loopback, or an application's own scheme (`cursor://`, `com.example.app:/`).
 A redirect URI on the site itself is refused, and so is a scheme the browser or the operating system handles, such
 as `javascript:`, `file:`, `smb:` or `mailto:`.

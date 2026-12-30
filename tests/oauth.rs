@@ -1421,3 +1421,31 @@ async fn clients_with_a_key() {
 
     n.shutdown().await;
 }
+
+/// Nothing that an MCP client or the person signing in is shown names a scope of nauth's own. A client asks for every
+/// scope it is told of, and nauth refuses these.
+#[tokio::test]
+async fn nauths_scopes_are_not_shown() {
+    let n = nauth_private(upstream().await, "").await;
+    let s = session(&n, "ada@example.com").await;
+    let client_id = register(&n).await;
+    let (_, challenge) = pkce();
+    let authorize = authorize_url(&n, &client_id, &challenge, "");
+    for url in [
+        n.url("/.well-known/oauth-authorization-server"),
+        n.url("/.well-known/oauth-protected-resource"),
+        n.url("/mcp"),
+        authorize,
+    ] {
+        let r = client().get(&url).header("accept", "*/*");
+        let r = if url.contains("/authorize?") { r.header("cookie", format!("__Host-nauth={s}")) } else { r };
+        let r = r.send().await.unwrap();
+        let (status, headers) = (r.status(), format!("{:?}", r.headers()));
+        let body = r.text().await.unwrap();
+        assert_eq!(status, if url.ends_with("/mcp") { 401 } else { 200 }, "{url}");
+        for text in [headers, body] {
+            assert!(!text.contains("nauth:") && !text.contains("scopes_supported"), "{url}: {text}");
+        }
+    }
+    n.shutdown().await;
+}
