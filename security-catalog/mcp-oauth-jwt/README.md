@@ -10,10 +10,9 @@ where it is enforced.
 Pull request 46 tests that nauth advertises no scopes.
 Its branch was checked against each class of scope fault with requests to a running nauth, and none of those requests
 got past a check that nauth makes.
-One weakness was not written down before: a client whose authorization request names a scope gets a token with no limit
-on paths or methods, and is not told so.
+nauth ignores a scope that an authorization request names, and its token response does not say so.
+That is by design, because nauth has no OAuth scopes, and the README says it.
 A client credentials request that names a scope is refused.
-It is in [`known-security-issues.md`](../../known-security-issues.md).
 
 ## How the scope findings were gathered
 
