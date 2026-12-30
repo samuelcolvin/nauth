@@ -16,8 +16,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::Serialize;
 
+use crate::clock::{now, secs};
 use crate::crypto::{CryptoError, Purpose, Secrets};
-use crate::gateway::model::{SigningKey, SigningKeys, User, now};
+use crate::gateway::model::{SigningKey, SigningKeys, User};
 use crate::store::{Store, StoreError, Version};
 
 #[derive(Debug, thiserror::Error)]
@@ -52,22 +53,17 @@ impl Via {
     }
 }
 
-/// Who a request acts as.
+/// Who a request acts as, and with which credential.
 #[derive(Debug, Clone)]
 pub struct Identity {
-    /// the user, or none for a client-credentials token
-    pub user: Option<User>,
-    /// `nauth-session`, `nauth-token`, `nauth-link` or an OAuth client id
+    pub user: User,
+    /// `nauth-session`, `nauth-token`, `nauth-link` or the `client_id` of an app
     pub client_id: Cow<'static, str>,
     pub via: Via,
+    /// the id of the session, OAuth grant, token or link, as `nauth sessions list` and `nauth tokens list` show it
+    pub credential_id: String,
+    /// a link's JSON
     pub link: Option<serde_json::Value>,
-}
-
-impl Identity {
-    /// The `sub` claim: the user's id, or the client id when there is no user.
-    pub fn sub(&self) -> &str {
-        self.user.as_ref().map_or(&*self.client_id, |u| u.id.as_str())
-    }
 }
 
 /// The JOSE header of the identity JWT.
@@ -87,10 +83,8 @@ struct Claims<'a> {
     exp: i64,
     jti: String,
     client_id: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    email: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    email_verified: Option<bool>,
+    email: &'a str,
+    email_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,7 +136,7 @@ fn generate(secrets: &Secrets) -> Result<SigningKey, IdentityError> {
     let pair = RsaKeyPair::generate(KeySize::Rsa2048).map_err(|e| IdentityError::Key("new".into(), e.to_string()))?;
     let der = pair.as_der().map_err(|e| IdentityError::Key("new".into(), e.to_string()))?;
     let public: PublicKeyComponents<Vec<u8>> = pair.public_key().into();
-    let kid = crate::gateway::keys::random_id()?;
+    let kid = crate::crypto::random_id()?;
     Ok(SigningKey {
         private_sealed: secrets.encrypt(Purpose::SigningKey, &kid, der.as_ref())?,
         kid,
@@ -287,22 +281,22 @@ impl Signer {
             return Err(IdentityError::Key("none".into(), "no active signing key".into()));
         };
         let iat = now();
-        let user = id.user.as_ref();
+        let user = &id.user;
         let claims = Claims {
             iss: &self.issuer,
             aud: &self.issuer,
-            sub: id.sub(),
+            sub: &user.id,
             iat,
-            exp: iat + crate::gateway::model::secs(self.lifetime),
-            jti: crate::gateway::keys::random_id()?,
+            exp: iat + secs(self.lifetime),
+            jti: crate::crypto::random_id()?,
             client_id: &id.client_id,
-            email: user.map(|u| u.email.as_str()),
-            email_verified: user.map(|_| true),
-            name: user.and_then(|u| u.name.as_deref()),
-            given_name: user.and_then(|u| u.given_name.as_deref()),
-            family_name: user.and_then(|u| u.family_name.as_deref()),
-            picture: user.and_then(|u| u.picture.as_deref()),
-            github_orgs: user.filter(|_| self.github_orgs).and_then(|u| u.github_orgs.as_deref()),
+            email: &user.email,
+            email_verified: true,
+            name: user.name.as_deref(),
+            given_name: user.given_name.as_deref(),
+            family_name: user.family_name.as_deref(),
+            picture: user.picture.as_deref(),
+            github_orgs: user.github_orgs.as_deref().filter(|_| self.github_orgs),
             nauth_via: id.via.as_str(),
             nauth_link: id.link.as_ref(),
         };
@@ -336,11 +330,6 @@ impl Signer {
             .collect();
         serde_json::json!({ "keys": keys })
     }
-
-    /// The records of the signing keys currently loaded, newest first.
-    pub async fn records(&self) -> Vec<SigningKey> {
-        self.current().await.keys.iter().map(|k| k.record.clone()).collect()
-    }
 }
 
 /// Adds a new signing key and retires the others: they stop signing at once and leave the JWKS once every JWT
@@ -358,7 +347,7 @@ pub async fn rotate(
     cache: Duration,
 ) -> Result<String, IdentityError> {
     let new = generate(secrets)?;
-    let retire = now() + crate::gateway::model::secs(lifetime) + crate::gateway::model::secs(cache) + 60;
+    let retire = now() + secs(lifetime) + secs(cache) + 60;
     change_keys(store, |records| {
         for old in records.keys.iter_mut().filter(|k| k.retire_after.is_none()) {
             old.retire_after = Some(retire);

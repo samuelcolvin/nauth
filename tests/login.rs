@@ -116,7 +116,7 @@ async fn idp() -> Idp {
         axum::Json(json!({"keys": [jwk(&k.good, "good")]}))
     }
     fn id_token(k: &Keys, person: &Person, nonce: Option<String>) -> String {
-        let now = nauth::gateway::model::now();
+        let now = nauth::clock::now();
         let mut claims = json!({
             "iss": "https://accounts.google.com", "aud": "google-id", "sub": "g-1", "iat": now, "exp": now + 300,
             "email": person.email, "email_verified": person.verified, "name": "Ada Lovelace",
@@ -349,6 +349,18 @@ async fn sign_in(n: &Nauth, idp: &Idp, method: &str, person: Person, next: &str)
 /// Plays the provider's part after `start`, nauth's redirect to the provider, and returns nauth's answer to the
 /// callback.
 async fn provider_leg(n: &Nauth, idp: &Idp, method: &str, person: Person, start: &reqwest::Response) -> Outcome {
+    provider_leg_as(n, idp, method, person, start, &client()).await
+}
+
+/// As [`provider_leg`], with `browser` to send the callback.
+async fn provider_leg_as(
+    n: &Nauth,
+    idp: &Idp,
+    method: &str,
+    person: Person,
+    start: &reqwest::Response,
+    browser: &reqwest::Client,
+) -> Outcome {
     assert_eq!(start.status(), 302);
     let state_cookie = set_cookie(start, "__Host-nauth-signin").unwrap();
     let loc = start.headers()["location"].to_str().unwrap().to_string();
@@ -356,14 +368,14 @@ async fn provider_leg(n: &Nauth, idp: &Idp, method: &str, person: Person, start:
     assert_eq!(q["code_challenge_method"], "S256");
     assert_eq!(q.get("access_type").map(String::as_str), (method == "google").then_some("offline"));
     assert_eq!(q["redirect_uri"], n.url(&format!("/auth/login/{method}/callback")));
-    let code = format!("code-{}", nauth::gateway::keys::random_id().unwrap());
+    let code = format!("code-{}", nauth::crypto::random_id().unwrap());
     idp.state
         .lock()
         .unwrap()
         .codes
         .insert(code.clone(), (person, q.get("nonce").cloned().unwrap_or_default(), q["code_challenge"].clone()));
     let cb = n.url(&format!("/auth/login/{method}/callback?code={code}&state={}", q["state"]));
-    let resp = client().get(cb).header("cookie", format!("__Host-nauth-signin={state_cookie}")).send().await.unwrap();
+    let resp = browser.get(cb).header("cookie", format!("__Host-nauth-signin={state_cookie}")).send().await.unwrap();
     let session = set_cookie(&resp, "__Host-nauth").filter(|s| !s.is_empty());
     Outcome { resp, session }
 }
@@ -412,6 +424,70 @@ async fn google_sign_in_existing_user() {
     let u = n.ops().user(&u.id).await.unwrap().unwrap();
     assert_eq!(u.name.as_deref(), Some("Ada Lovelace"));
     n.shutdown().await;
+}
+
+/// What nauth logs in one test, with each span's attributes when it closes.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A session's record says which provider, browser and address it came from, and a long browser name is cut. The spans
+/// of the sign-in and of the sign-out have the session's id.
+#[tokio::test]
+async fn a_session_records_its_sign_in() {
+    let log = Log::default();
+    let writer = log.clone();
+    // for this thread only, on which the test's runtime also runs nauth
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter("nauth=info")
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .finish(),
+    );
+    let idp = idp().await;
+    let n = site(&idp, "[signup]\nmode = \"open\"\n").await;
+    let too_long = "x".repeat(300);
+    let mut spans = Vec::new();
+    for (method, agent, kept) in [("google", "Firefox/140", "Firefox/140"), ("github", &too_long, &too_long[..200])] {
+        let start = client().get(n.url(&format!("/auth/login/{method}?next=%2F"))).send().await.unwrap();
+        let browser =
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).user_agent(agent).build().unwrap();
+        let session = provider_leg_as(&n, &idp, method, ada(), &start, &browser).await.session.unwrap();
+        let key = nauth::gateway::keys::Key::parse(&session).unwrap();
+        let (_, _, held) = nauth::gateway::credentials::session(&n.ops(), &key, true).await.unwrap().unwrap();
+        let from = held.sign_in.unwrap();
+        assert_eq!(
+            (from.method.as_str(), from.user_agent.as_deref(), from.address.as_deref()),
+            (method, Some(kept), Some("127.0.0.1"))
+        );
+        let r = client()
+            .post(n.url("/auth/logout"))
+            .header("sec-fetch-site", "same-origin")
+            .header("cookie", format!("__Host-nauth={session}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 303);
+        spans.push((format!("/auth/login/{method}/callback"), key.id.clone()));
+        spans.push(("/auth/logout".to_string(), key.id));
+    }
+    n.shutdown().await;
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    for (path, id) in spans {
+        let has = |l: &str| l.contains("close") && l.contains(&path) && l.contains(&format!("session.id=\"{id}\""));
+        assert!(log.lines().any(has), "the span of {path} has no {id}: {log}");
+    }
 }
 
 #[tokio::test]
@@ -478,8 +554,8 @@ async fn claims(n: &Nauth, session: &str) -> Value {
     serde_json::from_slice(&B64.decode(jwt.split('.').nth(1).unwrap()).unwrap()).unwrap()
 }
 
-/// With `login.github.read_orgs = "all"`, a GitHub sign-in asks for `read:org`, reads the person's active memberships, keeps
-/// them on the user and lists them in the identity JWT. A member of an organization in `signup.github_orgs` gets
+/// With `login.github.read_orgs = "all"`, a GitHub sign-in asks for `read:org`, reads the person's active memberships,
+/// keeps them on the user and lists them in the identity JWT. A member of an organization in `signup.github_orgs` gets
 /// a user.
 #[tokio::test]
 async fn github_orgs() {
@@ -819,12 +895,11 @@ async fn logout() {
     n.shutdown().await;
 }
 
-/// With `[paths]` set, nauth answers at the new paths and the default ones go to the upstream.
+/// With `paths.prefix` set, nauth answers under it and the default ones go to the upstream.
 #[tokio::test]
 async fn configured_paths() {
     let idp = idp().await;
-    let paths = "[paths]\nlogin = \"/signin\"\nadmin = \"/api/nauth-admin\"\nlogout = \"/signout\"\n\
-                 static = \"/assets/nauth\"\n";
+    let paths = "[paths]\nprefix = \"/team/sso\"\n";
     let n = site(&idp, paths).await;
     let ops = n.ops();
     ops.create_user(nauth::gateway::manage::NewUser {
@@ -834,33 +909,31 @@ async fn configured_paths() {
     })
     .await
     .unwrap();
-    let token = ops
-        .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "t", ttl: None })
-        .await
-        .unwrap()
-        .key;
+    let token = new_token(&ops, "ada@example.com").await.key;
 
-    let html = client().get(n.url("/signin?next=%2Fdocs")).send().await.unwrap().text().await.unwrap();
-    assert!(html.contains("href=\"/signin/google?next=%2Fdocs\""), "{html}");
-    // the page's files are at the configured path, and the OAuth endpoints are under paths.login
-    assert!(html.contains("href=\"/assets/nauth/nauth.css\""), "{html}");
-    assert_eq!(client().get(n.url("/assets/nauth/nauth.css")).send().await.unwrap().status(), 200);
-    assert_eq!(client().get(n.url("/assets/nauth/theme.css")).send().await.unwrap().status(), 404);
-    assert_eq!(client().get(n.url("/assets/nauth/other.css")).send().await.unwrap().status(), 404);
+    let html = client().get(n.url("/team/sso/login?next=%2Fdocs")).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains("href=\"/team/sso/login/google?next=%2Fdocs\""), "{html}");
+    // the page's files are at the configured path, and the OAuth endpoints are under the sign-in page's
+    assert!(html.contains("href=\"/team/sso/static/nauth.css\""), "{html}");
+    assert_eq!(client().get(n.url("/team/sso/static/nauth.css")).send().await.unwrap().status(), 200);
+    assert_eq!(client().get(n.url("/team/sso/static/theme.css")).send().await.unwrap().status(), 404);
+    assert_eq!(client().get(n.url("/team/sso/static/other.css")).send().await.unwrap().status(), 404);
     let meta: Value =
         client().get(n.url("/.well-known/oauth-authorization-server")).send().await.unwrap().json().await.unwrap();
     assert_eq!(meta["jwks_uri"], n.url("/.well-known/jwks.json"));
-    assert_eq!(meta["authorization_endpoint"], n.url("/signin/oauth/authorize"));
-    assert_eq!(meta["token_endpoint"], n.url("/signin/oauth/token"));
-    assert_eq!(meta["registration_endpoint"], n.url("/signin/oauth/register"));
-    assert_eq!(meta["revocation_endpoint"], n.url("/signin/oauth/revoke"));
-    let r =
-        client().post(n.url("/signin/oauth/register")).json(&json!({"redirect_uris": ["http://127.0.0.1/cb"]})).send();
+    assert_eq!(meta["authorization_endpoint"], n.url("/team/sso/login/oauth/authorize"));
+    assert_eq!(meta["token_endpoint"], n.url("/team/sso/login/oauth/token"));
+    assert_eq!(meta["registration_endpoint"], n.url("/team/sso/login/oauth/register"));
+    assert_eq!(meta["revocation_endpoint"], n.url("/team/sso/login/oauth/revoke"));
+    let r = client()
+        .post(n.url("/team/sso/login/oauth/register"))
+        .json(&json!({"redirect_uris": ["http://127.0.0.1/cb"]}))
+        .send();
     assert_eq!(r.await.unwrap().status(), 201);
-    let start = client().get(n.url("/signin/google")).send().await.unwrap();
+    let start = client().get(n.url("/team/sso/login/google")).send().await.unwrap();
     assert_eq!(start.status(), 302);
     let q = query(start.headers()["location"].to_str().unwrap());
-    assert_eq!(q["redirect_uri"], n.url("/signin/google/callback"));
+    assert_eq!(q["redirect_uri"], n.url("/team/sso/login/google/callback"));
     let r = client()
         .get(n.url("/private"))
         .header("sec-fetch-mode", "navigate")
@@ -868,17 +941,17 @@ async fn configured_paths() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.headers()["location"], "/signin?next=%2Fprivate");
+    assert_eq!(r.headers()["location"], "/team/sso/login?next=%2Fprivate");
     // a path to come back to is never one of nauth's own
-    let r = client().get(n.url("/signin/google?next=%2Fsignout")).send().await.unwrap();
+    let r = client().get(n.url("/team/sso/login/google?next=%2Fteam%2Fsso%2Flogout")).send().await.unwrap();
     assert_eq!(r.status(), 302);
 
-    let r = client().post(n.url("/signout")).header("sec-fetch-site", "same-origin").send().await.unwrap();
+    let r = client().post(n.url("/team/sso/logout")).header("sec-fetch-site", "same-origin").send().await.unwrap();
     assert_eq!(r.status(), 303);
-    assert_eq!(r.headers()["location"], "/signin?signed_out");
-    let r = client().get(n.url("/api/nauth-admin/tokens")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(r.headers()["location"], "/team/sso/login?signed_out");
+    let r = client().get(n.url("/team/sso/admin/tokens")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(r.status(), 401, "a user's token is no admin token");
-    assert!(r.text().await.unwrap().contains("admin API"));
+    assert!(r.text().await.unwrap().contains("an admin's key"));
 
     // the default paths belong to the application now
     for (method, path) in [
@@ -1105,7 +1178,7 @@ fn seal_signin(st: &Value) -> String {
 /// Finishes a sign-in at `method`'s callback with the given state cookie and `state` parameter. The provider
 /// accepts the code, so only nauth's own checks can refuse it.
 async fn finish(n: &Nauth, idp: &Idp, method: &str, st: &Value, state_param: &str) -> reqwest::Response {
-    let code = format!("code-{}", nauth::gateway::keys::random_id().unwrap());
+    let code = format!("code-{}", nauth::crypto::random_id().unwrap());
     let nonce = st["nonce"].as_str().unwrap().to_string();
     let challenge = s256(st["verifier"].as_str().unwrap());
     idp.state.lock().unwrap().codes.insert(code.clone(), (ada(), nonce, challenge));
@@ -1121,7 +1194,7 @@ async fn finish(n: &Nauth, idp: &Idp, method: &str, st: &Value, state_param: &st
 async fn sign_in_state_checks() {
     let idp = idp().await;
     let n = site(&idp, "[signup]\nmode = \"open\"\n").await;
-    let now = nauth::gateway::model::now();
+    let now = nauth::clock::now();
     let st = |method: &str, exp: i64| json!({"method": method, "state": "the-state", "nonce": "n", "verifier": "v", "next": "/", "exp": exp});
     // the state nauth sets lasts ten minutes
     let start = client().get(n.url("/auth/login/google")).send().await.unwrap();
@@ -1403,16 +1476,18 @@ async fn admit(
     method: nauth::gateway::login::Method,
     v: &nauth::gateway::login::Verified,
 ) -> Result<nauth::gateway::model::User, nauth::gateway::login::Refused> {
-    nauth::gateway::login::admit(ops, config, method, v, None).await.map(|admitted| {
-        assert!(admitted.session.is_none());
-        admitted.user
-    })
+    nauth::gateway::login::admit(ops, config, method, v, None, &nauth::gateway::model::SignIn::default()).await.map(
+        |admitted| {
+            assert!(admitted.session.is_none());
+            admitted.user
+        },
+    )
 }
 
 /// How often a sign-in, the requests after it and a sign-out read the store: once, for the address of a new person,
-/// and not at all while the cache has what they need.
+/// and not at all while the cache has what they need. Each writes the user's record once.
 #[tokio::test]
-async fn signing_in_and_out_reads_the_store_as_little_as_possible() {
+async fn signing_in_and_out_uses_the_store_as_little_as_possible() {
     use nauth::gateway::login::{Method, ProviderTokens, Verified};
     use nauth::gateway::model::User;
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n[signup]\nmode = \"open\"\n";
@@ -1422,20 +1497,30 @@ async fn signing_in_and_out_reads_the_store_as_little_as_possible() {
     let ops = nauth::gateway::manage::Ops::new(store.clone(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
     let v = Verified { email: "ada@example.com".into(), email_verified: true, ..Verified::default() };
     let tokens = |access: &str| ProviderTokens { access: Some(access.into()), ..ProviderTokens::default() };
-    for (access, reads) in [("first", 1), ("second", 0)] {
-        let before = store.reads();
-        let admitted =
-            nauth::gateway::login::admit(&ops, &config, Method::Github, &v, Some(&tokens(access))).await.unwrap();
+    // the first sign-in writes the index of the address, and the new user with the session
+    for (access, reads, puts) in [("first", 1, 2), ("second", 0, 1)] {
+        let (before, puts_before) = (store.reads(), store.puts());
+        let admitted = nauth::gateway::login::admit(
+            &ops,
+            &config,
+            Method::Github,
+            &v,
+            Some(&tokens(access)),
+            &nauth::gateway::model::SignIn::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.puts() - puts_before, puts, "{access}");
         let (user, key) = (admitted.user, admitted.session.unwrap());
         let kept = ProviderTokens::open(&ops.secrets, &user.id, Method::Github, &user.providers["github"].sealed);
         assert_eq!(kept.unwrap().access.as_deref(), Some(access));
-        assert!(nauth::gateway::model::now() - user.providers["github"].checked < 60);
+        assert!(nauth::clock::now() - user.providers["github"].checked < 60);
         // the first request finds what the sign-in wrote, in the one record that it needs
-        let found = ops.presented(&key, false).await.unwrap().unwrap();
-        assert_eq!(found.user.unwrap().0, user);
-        assert!(found.cred.expires.is_some_and(|at| at > nauth::gateway::model::now()));
-        assert!(ops.end_presented(&key).await.unwrap().is_some());
-        assert_eq!(store.reads() - before, reads, "{access}");
+        let found = nauth::gateway::credentials::session(&ops, &key, false).await.unwrap().unwrap();
+        assert_eq!(found.0, user);
+        assert!(found.2.expires.is_some_and(|at| at > nauth::clock::now()));
+        assert!(nauth::gateway::credentials::end_session(&ops, &key).await.unwrap().is_some());
+        assert_eq!((store.reads() - before, store.puts() - puts_before), (reads, puts + 1), "{access}");
         let stored = store.get_fresh::<User>(&User::path(&user.id)).await.unwrap().unwrap().0;
         assert_eq!((stored.sessions.len(), stored.providers), (0, user.providers));
         assert_eq!(store.list("cred").await.unwrap().len() + store.list("index").await.unwrap().len(), 0);
@@ -1452,15 +1537,14 @@ async fn only_the_holder_of_a_session_ends_it() {
     );
     let new = nauth::gateway::manage::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() };
     let user = ops.create_user(new).await.unwrap();
-    let cred = nauth::gateway::model::Cred { user_id: Some(user.id), ..Default::default() };
-    let key = ops.issue(Kind::Session, cred, None).await.unwrap();
+    let key = issue(&ops, Kind::Session, &user.id, "", None).await;
     let mut wrong = Key::generate(Kind::Session, &ops.secrets).unwrap();
     // an id with no record, then the session's id with another secret
-    assert!(ops.end_presented(&wrong).await.unwrap().is_none());
+    assert!(nauth::gateway::credentials::end_session(&ops, &wrong).await.unwrap().is_none());
     wrong.id.clone_from(&key.id);
-    assert!(ops.end_presented(&wrong).await.unwrap().is_none());
-    assert!(ops.end_presented(&key).await.unwrap().is_some());
-    assert!(ops.end_presented(&key).await.unwrap().is_none());
+    assert!(nauth::gateway::credentials::end_session(&ops, &wrong).await.unwrap().is_none());
+    assert!(nauth::gateway::credentials::end_session(&ops, &key).await.unwrap().is_some());
+    assert!(nauth::gateway::credentials::end_session(&ops, &key).await.unwrap().is_none());
 }
 
 /// A user that a sign-in created and `signup.mode` no longer admits keeps the link they had: the tokens of a refused
@@ -1480,15 +1564,34 @@ async fn a_refused_sign_in_stores_no_tokens() {
     let v = Verified { email: "ada@example.com".into(), email_verified: true, ..Verified::default() };
     let tokens = |access: &str| ProviderTokens { access: Some(access.into()), ..ProviderTokens::default() };
     let open = config("[signup]\nmode = \"open\"\n");
-    let user = nauth::gateway::login::admit(&ops, &open, Method::Github, &v, Some(&tokens("a"))).await.unwrap().user;
-    let e = nauth::gateway::login::admit(&ops, &config(""), Method::Github, &v, Some(&tokens("b"))).await.unwrap_err();
+    let user = nauth::gateway::login::admit(
+        &ops,
+        &open,
+        Method::Github,
+        &v,
+        Some(&tokens("a")),
+        &nauth::gateway::model::SignIn::default(),
+    )
+    .await
+    .unwrap()
+    .user;
+    let e = nauth::gateway::login::admit(
+        &ops,
+        &config(""),
+        Method::Github,
+        &v,
+        Some(&tokens("b")),
+        &nauth::gateway::model::SignIn::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(e, Refused::NotInvited(_)), "{e:?}");
     assert_eq!(ops.user(&user.id).await.unwrap().unwrap().providers, user.providers);
 }
 
-/// A sign-in that starts from a cached user changes nothing for one whose address was changed elsewhere since.
+/// A sign-in that starts from a cached user does not bring back one who was deleted elsewhere since.
 #[tokio::test]
-async fn user_whose_address_changed_while_cached_is_not_signed_in() {
+async fn user_deleted_while_cached_is_not_signed_in() {
     use nauth::gateway::login::{Method, ProviderTokens, Refused, Verified};
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n";
     let env = nauth::config::Env::from_map(BTreeMap::new());
@@ -1505,18 +1608,21 @@ async fn user_whose_address_changed_while_cached_is_not_signed_in() {
     let new = nauth::gateway::manage::NewUser { email: v.email.clone(), active: true, ..Default::default() };
     let added = other.create_user(new).await.unwrap();
     assert!(serving.user_by_email(&v.email).await.unwrap().is_some());
-    let moved = other.update_user(&added.id, |u| {
-        u.email = "bob@example.com".into();
-        Ok(())
-    });
-    moved.await.unwrap();
+    other.delete_user(&added.id).await.unwrap();
     let tokens = ProviderTokens { access: Some("t".into()), ..ProviderTokens::default() };
     let v = Verified { github_orgs: Some(vec!["pydantic".into()]), name: Some("Ada".into()), ..v };
-    let e = nauth::gateway::login::admit(&serving, &config, Method::Github, &v, Some(&tokens)).await.unwrap_err();
+    let e = nauth::gateway::login::admit(
+        &serving,
+        &config,
+        Method::Github,
+        &v,
+        Some(&tokens),
+        &nauth::gateway::model::SignIn::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(e, Refused::Op(_)), "{e:?}");
-    // nothing that the provider said about the address before went to the user who no longer has it
-    let user = other.user(&added.id).await.unwrap().unwrap();
-    assert_eq!((user.name, user.github_orgs, user.providers.len()), (None, None, 0));
+    assert_eq!(other.store.list("users").await.unwrap(), Vec::<String>::new());
 }
 
 /// The status of a request for a private path with that session cookie.
@@ -1561,18 +1667,8 @@ async fn google_refusal_ends_every_key() {
     let n = site_rechecking(&idp, "", "").await;
     let (ada, _bob) = (add_user(&n, "ada@example.com").await, add_user(&n, "bob@example.com").await);
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
-    let token = n
-        .ops()
-        .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "t", ttl: None })
-        .await
-        .unwrap()
-        .key;
-    let bobs = n
-        .ops()
-        .create_cred("bob@example.com", nauth::gateway::manage::NewCred::Token { name: "t", ttl: None })
-        .await
-        .unwrap()
-        .key;
+    let token = new_token(&n.ops(), "ada@example.com").await.key;
+    let bobs = new_token(&n.ops(), "bob@example.com").await.key;
     let link = n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].clone();
     assert!(!link.refused && !link.sealed.is_empty() && !link.sealed.contains("1//rt-"));
 
@@ -1587,24 +1683,11 @@ async fn google_refusal_ends_every_key() {
     idp.state.lock().unwrap().refresh.clear();
     tokio::time::sleep(AFTER_RECHECK).await;
     assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (401, 401));
-    assert_eq!(
-        n.ops()
-            .list_creds(nauth::gateway::keys::Kind::Token, Some(&ada.id), &nauth::gateway::manage::Listing::default())
-            .await
-            .unwrap()
-            .items
-            .len(),
-        0
-    );
+    assert_eq!(tokens_of(&n.ops(), Some(&ada.id)).await.len(), 0);
     assert_eq!(n.ops().sessions(&ada.id).await.unwrap().len(), 0);
     assert!(n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].refused);
     // the user is still active, and a new token does not get past the refusal
-    let later = n
-        .ops()
-        .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "later", ttl: None })
-        .await
-        .unwrap()
-        .key;
+    let later = new_token(&n.ops(), "ada@example.com").await.key;
     assert_eq!(with_token(&n, &later).await, 401);
     // Bob has no provider to ask
     assert_eq!(with_token(&n, &bobs).await, 200);
@@ -1653,12 +1736,7 @@ async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
     let bob = Person { email: "bob@example.com".into(), ..ada_person() };
     let bobs = sign_in(&n, &idp, "google", bob, "/").await.session.unwrap();
-    let token = n
-        .ops()
-        .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "t", ttl: None })
-        .await
-        .unwrap()
-        .key;
+    let token = new_token(&n.ops(), "ada@example.com").await.key;
     idp.state.lock().unwrap().down = true;
     let before = idp.state.lock().unwrap().token_requests;
     tokio::time::sleep(AFTER_RECHECK).await;
@@ -1672,15 +1750,7 @@ async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (401, 401));
     let user = n.ops().user(&ada.id).await.unwrap().unwrap();
     assert!(!user.providers["google"].refused);
-    assert_eq!(
-        n.ops()
-            .list_creds(nauth::gateway::keys::Kind::Token, Some(&ada.id), &nauth::gateway::manage::Listing::default())
-            .await
-            .unwrap()
-            .items
-            .len(),
-        1
-    );
+    assert_eq!(tokens_of(&n.ops(), Some(&ada.id)).await.len(), 1);
     assert_eq!(n.ops().sessions(&ada.id).await.unwrap().len(), 1);
     // a person who signs out now has no session left that would work again after the outage
     let sign_out = client().post(n.url("/auth/logout")).header("cookie", format!("__Host-nauth={bobs}"));
@@ -1738,7 +1808,7 @@ async fn github_expiring_tokens_are_refreshed() {
         let ops = n.ops();
         async move {
             let id = ops.find_user("ada@example.com").await.unwrap().id;
-            let at = nauth::gateway::model::now();
+            let at = nauth::clock::now();
             ops.update_user_retrying(&id, |u| u.providers.get_mut(provider).unwrap().rotating = Some(at))
                 .await
                 .unwrap();
@@ -1830,7 +1900,7 @@ async fn google_refresh_token_replaced() {
         assert_eq!(with_session(&n, &session).await, 200);
         assert_eq!(idp.state.lock().unwrap().refreshes, used);
     }
-    let at = nauth::gateway::model::now();
+    let at = nauth::clock::now();
     n.ops()
         .update_user_retrying(&ada.id, |u| u.providers.get_mut("google").unwrap().rotating = Some(at))
         .await
@@ -1974,7 +2044,7 @@ async fn a_client_that_disconnects_does_not_stop_the_check() {
     let session = sign_in(&n, &idp, "github", ada, "/").await.session.unwrap();
     // a confirmation is written when the stored one is older than half of the limit
     let user = n.ops().find_user("ada@example.com").await.unwrap();
-    let long_ago = nauth::gateway::model::now() - 2000;
+    let long_ago = nauth::clock::now() - 2000;
     let user = n
         .ops()
         .update_user_retrying(&user.id, |u| u.providers.get_mut("github").unwrap().checked = long_ago)
@@ -2085,14 +2155,16 @@ async fn an_outage_does_not_use_up_a_refresh_token_or_a_code() {
     let client_id = r.json::<Value>().await.unwrap()["client_id"].as_str().unwrap().to_string();
     let verifier = "v".repeat(43);
     let issue = async |kind: Kind| {
-        let cred = nauth::gateway::model::Cred {
-            user_id: Some(ada.id.clone()),
-            client_id: Some(client_id.clone()),
-            redirect_uri: Some("http://127.0.0.1/cb".into()),
-            code_challenge: Some(s256(&verifier)),
-            ..Default::default()
-        };
-        let key = n.ops().issue(kind, cred, Some(std::time::Duration::from_secs(600))).await.unwrap();
+        let ops = n.ops();
+        let key = common::issue(&ops, kind, &ada.id, &client_id, Some(std::time::Duration::from_secs(600))).await;
+        if kind == Kind::Code {
+            let stored = ops.store.get_fresh::<nauth::gateway::model::Grant>(&key.path()).await.unwrap();
+            let (mut grant, version) = stored.unwrap();
+            let code = grant.code.as_mut().unwrap();
+            code.redirect_uri = Some("http://127.0.0.1/cb".into());
+            code.challenge = Some(s256(&verifier));
+            ops.store.update(&key.path(), &grant, version).await.unwrap();
+        }
         key.reveal().as_str().to_string()
     };
     let grant = async |kind: Kind, key: &str| {

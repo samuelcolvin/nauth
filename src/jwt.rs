@@ -1,5 +1,5 @@
-//! Verifying RS256 JWTs: Google's ID tokens, the assertions of OAuth clients that have a key, and nauth's own in the
-//! tests. Only RS256 is accepted.
+//! Verifying RS256 JWTs: Google's ID tokens, those that admins sign, and nauth's own in the tests. Only RS256 is
+//! accepted.
 
 use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use base64::Engine;
@@ -46,7 +46,7 @@ pub fn decode_header(token: &str) -> Result<Header, String> {
     json(parts(token)?[0], "header")
 }
 
-/// The claims, unverified: only for finding the key of the client that a JWT says it is from.
+/// The claims, unverified: only for finding the key of whoever a JWT says it is from.
 pub fn decode_claims(token: &str) -> Result<Value, String> {
     json(parts(token)?[1], "payload")
 }

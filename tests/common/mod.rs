@@ -14,7 +14,16 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::{any, get};
 use futures_util::StreamExt;
-use nauth::config::{Config, Env};
+use nauth::admin::admins::{Access, Admins};
+use nauth::admin::signing::PrivateKey;
+use nauth::clock::now;
+use nauth::config::{Config, Env, Paths};
+use nauth::gateway::credentials;
+use nauth::gateway::keys::{Key, Kind};
+use nauth::gateway::manage::{CreatedToken, Listing, NewToken, Ops, SentIn, TokenInfo, TokenLimits};
+use nauth::gateway::model::{
+    APP_KIND, APP_PREFIX, App, Code, GRANT_KIND, Grant, SignIn, TOKEN_KIND, Token, index_path,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -203,24 +212,138 @@ pub fn status_line(resp: &str) -> &str {
     resp.lines().next().unwrap_or("")
 }
 
-/// The `client_id` of a new admin with this name, and its private key.
-pub async fn admin(n: &Nauth, name: &str) -> (String, nauth::admin::assertion::PrivateKey) {
-    let key = nauth::admin::assertion::PrivateKey::generate().unwrap();
-    let ops = n.ops();
-    let c = ops.create_key_client(nauth::gateway::model::ClientKind::Admin, name, vec![], key.public()).await.unwrap();
-    (c.client_id, key)
+/// A new admin of a running nauth, and the key that it signs its requests with.
+pub struct TestAdmin {
+    pub id: String,
+    pub key: PrivateKey,
+    /// the URL of the admin API
+    pub api: String,
 }
 
-/// A token for the admin API, for the admin or `nauth:links` client with this private key.
-pub async fn token_with_key(n: &Nauth, client_id: &str, key: &nauth::admin::assertion::PrivateKey) -> String {
-    let signed = key.sign(client_id, &n.origin, nauth::gateway::model::now()).unwrap();
-    let form = [
-        ("grant_type", "client_credentials"),
-        ("client_assertion_type", nauth::admin::assertion::TYPE),
-        ("client_assertion", &signed),
-    ];
-    let r = client().post(n.url("/auth/admin/token")).form(&form).send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    let v: serde_json::Value = r.json().await.unwrap();
-    v["access_token"].as_str().unwrap().to_string()
+impl TestAdmin {
+    /// A JWT that nauth accepts for the next minute.
+    pub fn jwt(&self) -> String {
+        self.key.sign(&self.id, &self.api, now()).unwrap()
+    }
+}
+
+/// Creates an admin as `nauth admins add` does.
+pub async fn admin(n: &Nauth, name: &str, access: Access) -> TestAdmin {
+    let key = PrivateKey::generate().unwrap();
+    let id = admins(&n.ops()).add(name, access, key.public()).await.unwrap().id;
+    TestAdmin { id, key, api: n.url("/auth/admin") }
+}
+
+/// The admins in the store of `ops`.
+pub fn admins(ops: &Ops) -> Admins {
+    Admins::new(ops.store.clone(), ops.secrets.clone())
+}
+
+/// Calls the admin API with this JWT, and returns the status and the JSON body, or null when it is not JSON.
+pub async fn call_api(
+    n: &Nauth,
+    jwt: &str,
+    method: reqwest::Method,
+    path: &str,
+    query: &[(&str, &str)],
+    body: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let mut url = url::Url::parse(&n.url(&format!("/auth/admin{path}"))).unwrap();
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    let mut request = client().request(method, url).bearer_auth(jwt);
+    if !body.is_null() {
+        request = request.json(&body);
+    }
+    let r = request.send().await.unwrap();
+    (r.status().as_u16(), serde_json::from_slice(&r.bytes().await.unwrap()).unwrap_or_default())
+}
+
+/// An app that registered itself, as its record.
+pub async fn new_app(ops: &Ops, name: &str) -> App {
+    let client_id = format!("{APP_PREFIX}{}", ops.secrets.new_id(APP_KIND).unwrap());
+    let app = App { client_id, name: name.into(), created: now(), ..App::default() };
+    ops.store.create(&App::path(&app.client_id).unwrap(), &app).await.unwrap();
+    app
+}
+
+/// The configured limits on tokens, by default.
+pub fn limits() -> TokenLimits<'static> {
+    static PATHS: std::sync::LazyLock<Paths> = std::sync::LazyLock::new(Paths::default);
+    TokenLimits { link_max: Duration::from_hours(24), own_paths: &PATHS }
+}
+
+/// A new header token of a user for every path.
+pub async fn new_token(ops: &Ops, user: &str) -> CreatedToken {
+    let new = NewToken { name: Some("test"), ..NewToken::default() };
+    ops.create_token(user, new, &limits()).await.unwrap()
+}
+
+/// A new link of a user to this page.
+pub async fn new_link(ops: &Ops, user: &str, page: &str) -> CreatedToken {
+    ops.create_token(user, NewToken { link: Some(page), ..NewToken::default() }, &limits()).await.unwrap()
+}
+
+/// Every token and link, or those of one user.
+pub async fn tokens_of(ops: &Ops, user: Option<&str>) -> Vec<TokenInfo> {
+    ops.list_tokens(user, &Listing::default()).await.unwrap().items
+}
+
+/// Stores a key of any kind for a user as nauth stores it, with any lifetime, and with no check of the user or the app.
+///
+/// # Arguments
+/// * `app` - the `client_id` of the app that an OAuth key is for
+pub async fn issue(ops: &Ops, kind: Kind, user: &str, app: &str, ttl: Option<Duration>) -> Key {
+    match kind {
+        Kind::Session => {
+            let from = SignIn { method: "google".into(), ..SignIn::default() };
+            let (key, held) = credentials::new_session(ops, user, ttl, from).unwrap();
+            ops.update_user_retrying(user, |u| u.add_session(key.own_id(), held.clone())).await.unwrap();
+            key
+        }
+        Kind::Token | Kind::Link => {
+            let key = Key::generate(kind, &ops.secrets).unwrap();
+            let held = credentials::held(ops, &key, ttl);
+            let token = Token {
+                send: if kind == Kind::Link { SentIn::Url } else { SentIn::Header },
+                hash: held.hash,
+                user_id: user.into(),
+                paths: vec!["/*".into()],
+                name: None,
+                data: None,
+                created_by: None,
+                created: held.created,
+                expires: held.expires,
+            };
+            ops.store.create(&key.path(), &token).await.unwrap();
+            ops.store.create_marker(&index_path(user, TOKEN_KIND, &key.id)).await.unwrap();
+            key
+        }
+        Kind::Code | Kind::Access | Kind::Refresh => {
+            let id = ops.secrets.new_id(GRANT_KIND).unwrap();
+            let key = Key::generate_for(kind, &id, &ops.secrets).unwrap();
+            let held = credentials::held(ops, &key, ttl);
+            let revocations = ops.user(user).await.unwrap().map_or(0, |u| u.revocations);
+            let mut grant = Grant {
+                id,
+                client_id: app.into(),
+                user_id: user.into(),
+                revocations,
+                created: held.created,
+                ..Grant::default()
+            };
+            let own_id = key.own_id().to_string();
+            match kind {
+                Kind::Code => {
+                    grant.code = Some(Code { id: own_id, key: held, redirect_uri: None, challenge: None, used: false });
+                }
+                Kind::Refresh => grant.refresh = Some((own_id, held)),
+                _ => grant.add_access(&own_id, held),
+            }
+            ops.store.create(&Grant::path(&grant.id), &grant).await.unwrap();
+            ops.store.create_marker(&index_path(user, GRANT_KIND, &grant.id)).await.unwrap();
+            key
+        }
+    }
 }

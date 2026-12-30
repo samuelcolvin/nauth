@@ -3,49 +3,37 @@
 mod common;
 
 use common::*;
+use nauth::admin::admins::Access;
 use nauth::gateway::keys::Kind;
-use nauth::gateway::manage::{NewCred, NewUser};
-use nauth::gateway::model::{ClientKind, Cred, ProviderLink};
+use nauth::gateway::manage::NewUser;
+use nauth::gateway::model::ProviderLink;
 use reqwest::Method;
 use serde_json::{Value, json};
 
 const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
 
-/// A token of a new client of this kind, with these scopes.
-async fn token(n: &Nauth, kind: ClientKind, scopes: &[&str]) -> String {
-    let key = nauth::admin::assertion::PrivateKey::generate().unwrap();
-    let c = n
-        .ops()
-        .create_key_client(kind, "c", scopes.iter().map(ToString::to_string).collect(), key.public())
-        .await
-        .unwrap();
-    token_with_key(n, &c.client_id, &key).await
-}
-
-/// Calls the admin API, and returns the status and the JSON body, or null when it is not JSON.
-async fn call(n: &Nauth, token: &str, method: Method, path: &str, query: &[(&str, &str)], body: Value) -> (u16, Value) {
-    let mut url = url::Url::parse(&n.url(&format!("/auth/admin{path}"))).unwrap();
-    if !query.is_empty() {
-        url.query_pairs_mut().extend_pairs(query);
-    }
-    let mut request = client().request(method, url).bearer_auth(token);
-    if !body.is_null() {
-        request = request.json(&body);
-    }
-    let r = request.send().await.unwrap();
-    (r.status().as_u16(), serde_json::from_slice(&r.bytes().await.unwrap()).unwrap_or_default())
+/// Calls the admin API as `admin`, and returns the status and the JSON body, or null when it is not JSON.
+async fn call(
+    n: &Nauth,
+    by: &TestAdmin,
+    method: Method,
+    path: &str,
+    query: &[(&str, &str)],
+    body: Value,
+) -> (u16, Value) {
+    call_api(n, &by.jwt(), method, path, query, body).await
 }
 
 #[tokio::test]
 async fn users() {
     let up = upstream().await;
     let n = nauth_private(up, NO_CACHE).await;
-    let t = token(&n, ClientKind::Admin, &[]).await;
+    let t = admin(&n, "ops", Access::ReadWrite).await;
     // characters that a path or a query could be read differently with
     let email = "a/b+c&d%2f@example.com";
     let (st, made) = call(&n, &t, Method::POST, "/users", &[], json!({"email": email, "name": "Ada"})).await;
     assert_eq!((st, &made["email"], &made["name"], &made["active"]), (201, &json!(email), &json!("Ada"), &json!(true)));
-    assert_eq!(made["signed_up"], false);
+    assert_eq!((&made["signed_up"], &made["created_by"]), (&json!(false), &json!({"id": t.id, "name": "ops"})));
     let id = made["id"].as_str().unwrap().to_string();
     let (st, v) = call(&n, &t, Method::POST, "/users", &[], json!({"email": email})).await;
     assert_eq!((st, v["error"].is_string()), (409, true));
@@ -54,7 +42,7 @@ async fn users() {
         call(&n, &t, Method::POST, "/users", &[], json!({"email": "bob@example.com", "active": false})).await;
     assert_eq!((st, &bob["active"]), (201, &json!(false)));
     // only a sign-in may set these
-    for field in ["signed_up", "providers", "github_orgs", "id"] {
+    for field in ["signed_up", "providers", "github_orgs", "id", "created_by"] {
         let (st, _) = call(&n, &t, Method::POST, "/users", &[], json!({"email": "x@example.com", field: null})).await;
         assert_eq!(st, 422, "{field}");
     }
@@ -75,9 +63,8 @@ async fn users() {
 
     // deactivating ends everything the user holds
     let ops = n.ops();
-    let key = ops.create_cred(&id, NewCred::Token { name: "x", ttl: None }).await.unwrap().key;
-    let cred = Cred { user_id: Some(id.clone()), ..Cred::default() };
-    let session = ops.issue(Kind::Session, cred, None).await.unwrap().reveal().to_string();
+    let key = new_token(&ops, &id).await.key;
+    let session = issue(&ops, Kind::Session, &id, "", None).await.reveal().to_string();
     let with_session = || client().get(n.url("/x")).header("cookie", format!("__Host-nauth={session}")).send();
     assert_eq!(client().get(n.url("/x")).bearer_auth(&key).send().await.unwrap().status(), 200);
     assert_eq!(with_session().await.unwrap().status(), 200);
@@ -101,7 +88,7 @@ async fn users() {
 async fn users_are_shown_without_secrets() {
     let up = upstream().await;
     let n = nauth_private(up, NO_CACHE).await;
-    let t = token(&n, ClientKind::Admin, &[]).await;
+    let t = admin(&n, "ops", Access::ReadWrite).await;
     let ops = n.ops();
     let u = ops
         .create_user_with(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }, |u| {
@@ -111,8 +98,7 @@ async fn users_are_shown_without_secrets() {
         })
         .await
         .unwrap();
-    let cred = Cred { user_id: Some(u.id.clone()), ..Cred::default() };
-    ops.issue(Kind::Session, cred, None).await.unwrap();
+    issue(&ops, Kind::Session, &u.id, "", None).await;
     let hash = ops.find_user(&u.id).await.unwrap().sessions.into_values().next().unwrap().hash;
     let who = [("user", u.id.as_str())];
     for (method, query, body) in [
@@ -130,44 +116,18 @@ async fn users_are_shown_without_secrets() {
 }
 
 #[tokio::test]
-async fn user_endpoints_need_an_admin() {
-    let up = upstream().await;
-    let n = nauth_private(up, NO_CACHE).await;
-    let ops = n.ops();
-    ops.create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
-    let user = ops.create_cred("ada@example.com", NewCred::Token { name: "x", ttl: None }).await.unwrap().key;
-    let links = token(&n, ClientKind::Service, &["nauth:links"]).await;
-    let ada = [("user", "ada@example.com")];
-    for (t, want) in [("", 401), (user.as_str(), 401), (links.as_str(), 403)] {
-        for (method, query, body) in [
-            (Method::GET, &[][..], Value::Null),
-            (Method::POST, &[][..], json!({"email": "eve@example.com"})),
-            (Method::PATCH, &ada[..], json!({"active": false})),
-            (Method::DELETE, &ada[..], Value::Null),
-        ] {
-            assert_eq!(call(&n, t, method.clone(), "/users", query, body).await.0, want, "{method}");
-        }
-    }
-    let users = ops.list_users().await.unwrap();
-    assert!(users.len() == 1 && users[0].active);
-    n.shutdown().await;
-}
-
-#[tokio::test]
 async fn pages() {
     let up = upstream().await;
     let n = nauth_private(up, NO_CACHE).await;
-    let t = token(&n, ClientKind::Admin, &[]).await;
+    let t = admin(&n, "ops", Access::ReadWrite).await;
     let ops = n.ops();
     for i in 0..53 {
         let email = format!("u{i}@example.com");
         ops.create_user(NewUser { email, active: true, ..NewUser::default() }).await.unwrap();
     }
-    for name in ["a", "b", "c"] {
-        ops.create_cred("u0@example.com", NewCred::Token { name, ttl: None }).await.unwrap();
+    for user in ["u0@example.com", "u0@example.com", "u0@example.com", "u1@example.com"] {
+        new_token(&ops, user).await;
     }
-    ops.create_cred("u1@example.com", NewCred::Token { name: "d", ttl: None }).await.unwrap();
-    ops.create_client("svc", vec![]).await.unwrap();
 
     let get = |path: &'static str, query: &'static [(&str, &str)]| call(&n, &t, Method::GET, path, query, Value::Null);
     let len = |v: &Value| v["items"].as_array().unwrap().len();
@@ -186,9 +146,6 @@ async fn pages() {
     let (_, all) = get("/tokens", &[]).await;
     let (_, one) = get("/tokens", &[("user", "u0@example.com"), ("limit", "2")]).await;
     assert_eq!((len(&all), len(&one), &one["pages"]), (4, 2, &json!(2)));
-    assert_eq!(len(&get("/links", &[]).await.1), 0);
-    let (_, clients) = get("/clients", &[]).await;
-    assert_eq!((len(&clients), &clients["items"][0]["name"]), (1, &json!("svc")));
 
     for bad in [
         &[("limit", "0")][..],
@@ -198,10 +155,171 @@ async fn pages() {
         &[("page", "1"), ("after", "x")],
         &[("pages", "2")],
     ] {
-        for path in ["/users", "/tokens", "/links", "/clients"] {
+        for path in ["/users", "/tokens", "/sessions"] {
             assert_eq!(get(path, bad).await.0, 400, "{path} {bad:?}");
         }
     }
-    assert_eq!(get("/clients", &[("user", "u0@example.com")]).await.0, 400);
+    assert_eq!(get("/sessions", &[("user", "u0@example.com"), ("limit", "2")]).await.0, 400);
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn tokens() {
+    let n = nauth_private(upstream().await, NO_CACHE).await;
+    let t = admin(&n, "ops", Access::ReadWrite).await;
+    let ada = NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() };
+    let ada = n.ops().create_user(ada).await.unwrap().id;
+    let post = |body: Value| call(&n, &t, Method::POST, "/tokens", &[], body);
+    let status = async |key: &str, path: &str| {
+        client().get(n.url(path)).bearer_auth(key).send().await.unwrap().status().as_u16()
+    };
+
+    let body = json!({"user": "ada@example.com", "send": "header", "name": "ci", "expires": "30d"});
+    let (st, made) = post(body).await;
+    let (key, token) = (made["key"].as_str().unwrap(), &made["token"]);
+    assert_eq!(st, 201);
+    assert_eq!((&token["paths"], &token["send"], &token["name"]), (&json!(["/*"]), &json!("header"), &json!("ci")));
+    assert_eq!(token["created_by"], json!({"id": t.id, "name": "ops"}));
+    assert_eq!(token["expires"].as_i64().unwrap() - token["created"].as_i64().unwrap(), 30 * 24 * 3600);
+    assert!(made.get("url").is_none(), "{made}");
+    assert_eq!(status(key, "/x").await, 200);
+
+    // one that is for some paths
+    let body = json!({"user": ada, "send": "header", "name": "api", "paths": ["/api/*", "/x"]});
+    let api = post(body).await.1;
+    let api_key = api["key"].as_str().unwrap();
+    for (path, want) in [("/api/a", 200), ("/x", 200), ("/x/a", 401), ("/y", 401)] {
+        assert_eq!(status(api_key, path).await, want, "{path}");
+    }
+
+    // links: one for its page, and one for a directory of which it opens a page
+    let body = json!({"user": ada, "send": "url", "page": "/docs/a.md", "data": {"mode": "view"}});
+    let (st, link) = post(body).await;
+    let url = link["url"].as_str().unwrap();
+    assert_eq!((st, url), (201, format!("{}?auth={}", n.url("/docs/a.md"), link["key"].as_str().unwrap()).as_str()));
+    assert_eq!((&link["token"]["paths"], &link["token"]["data"]), (&json!(["/docs/a.md"]), &json!({"mode": "view"})));
+    assert_eq!(link["token"]["expires"].as_i64().unwrap() - link["token"]["created"].as_i64().unwrap(), 3600);
+    let get = async |url: &str| client().get(url).send().await.unwrap().status().as_u16();
+    assert_eq!((get(url).await, get(&url.replace("a.md", "b.md")).await), (200, 401));
+    let body = json!({"user": ada, "send": "url", "page": "/docs/a.md", "paths": ["/docs/*"], "expires": "10m"});
+    let wide = post(body).await.1;
+    let url = wide["url"].as_str().unwrap();
+    assert_eq!((get(url).await, get(&url.replace("a.md", "b.md")).await), (200, 200));
+
+    for (body, want) in [
+        (json!({"send": "header"}), "a token needs a name"),
+        (json!({"send": "header", "name": "x", "page": "/x"}), "only a link has a page"),
+        (json!({"send": "header", "name": "x", "data": {}}), "only a link has data"),
+        (json!({"send": "header", "name": "x", "paths": []}), "at least one path"),
+        (json!({"send": "header", "name": "x", "paths": ["x"]}), "path \"x\""),
+        (json!({"send": "header", "name": "x", "paths": ["/auth/*"]}), "nauth's own"),
+        (json!({"send": "header", "name": "x", "expires": "soon"}), "soon"),
+        (json!({"send": "url"}), "needs the page"),
+        (json!({"send": "url", "page": "/x", "expires": "8d"}), "must expire within"),
+        (json!({"send": "url", "page": "/../x"}), "page"),
+        (json!({"send": "url", "page": "/auth/login"}), "nauth's own"),
+        (json!({"send": "url", "page": "/x", "paths": ["/y"]}), "not one of its paths"),
+    ] {
+        let mut body = body;
+        body["user"] = json!(ada);
+        let (st, v) = post(body.clone()).await;
+        assert!(st == 400 && v["error"].as_str().unwrap().contains(want), "{body}: {st} {v}");
+    }
+    // how a token is sent is not guessed, and a field that nauth does not know is not dropped
+    for body in [
+        json!({"user": ada, "name": "x"}),
+        json!({"user": ada, "name": "x", "send": "cookie"}),
+        json!({"user": ada, "name": "x", "send": "header", "key": "nauth_token_mine"}),
+        json!({"user": ada, "name": "x", "send": "header", "methods": ["GET"]}),
+    ] {
+        assert_eq!(post(body.clone()).await.0, 422, "{body}");
+    }
+    assert_eq!(post(json!({"user": "bob@example.com", "send": "header", "name": "x"})).await.0, 404);
+
+    let (_, list) = call(&n, &t, Method::GET, "/tokens", &[("user", "ada@example.com")], Value::Null).await;
+    let text = list.to_string();
+    assert_eq!(list["items"].as_array().unwrap().len(), 4, "{text}");
+    assert!(!text.contains("hash") && !text.contains("nauth_token_") && !text.contains("nauth_link_"), "{text}");
+    let path = format!("/tokens/{}", token["id"].as_str().unwrap());
+    let delete = || call(&n, &t, Method::DELETE, &path, &[], Value::Null);
+    assert_eq!((delete().await.0, status(key, "/x").await, delete().await.0), (204, 401, 404));
+    n.shutdown().await;
+}
+
+/// The sessions of one user are a list and those of everyone are pages of users. One session or OAuth grant is ended by
+/// its id, and a token is not ended there.
+#[tokio::test]
+async fn sessions() {
+    let n = nauth_private(upstream().await, NO_CACHE).await;
+    let t = admin(&n, "ops", Access::ReadWrite).await;
+    let ops = n.ops();
+    let app = new_app(&ops, "an app").await.client_id;
+    let mut users = Vec::new();
+    for i in 0..3 {
+        let email = format!("u{i}@example.com");
+        let user = ops.create_user(NewUser { email, active: true, ..NewUser::default() }).await.unwrap();
+        issue(&ops, Kind::Session, &user.id, "", None).await;
+        users.push(user.id);
+    }
+    let session = issue(&ops, Kind::Session, &users[0], "", None).await;
+    let access = issue(&ops, Kind::Access, &users[0], &app, None).await;
+    let get = |query: Vec<(&'static str, String)>| {
+        let (n, t) = (&n, &t);
+        async move {
+            let query: Vec<_> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let (st, v) = call(n, t, Method::GET, "/sessions", &query, Value::Null).await;
+            assert_eq!(st, 200, "{v}");
+            v
+        }
+    };
+    let one = get(vec![("user", users[0].clone())]).await;
+    let one = one.as_array().unwrap();
+    assert_eq!(one.len(), 3);
+    let grant = one.iter().find(|s| s["kind"] == "grant").unwrap();
+    assert_eq!((&grant["app_name"], &grant["client_id"]), (&json!("an app"), &json!(app)));
+    let shown = one.iter().find(|s| s["id"] == json!(session.id)).unwrap();
+    assert_eq!((&shown["method"], &shown["email"]), (&json!("google"), &json!("u0@example.com")));
+
+    let page = get(vec![("limit", "2".into())]).await;
+    assert_eq!((page["items"].as_array().unwrap().len(), &page["pages"]), (4, &json!(2)));
+    let rest = get(vec![("after", page["next"].as_str().unwrap().into())]).await;
+    assert_eq!(rest["items"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["items"][0]["user_id"], json!(users[2]));
+
+    let delete = async |id: &str| call(&n, &t, Method::DELETE, &format!("/sessions/{id}"), &[], Value::Null).await.0;
+    let token = new_token(&ops, &users[0]).await;
+    assert_eq!((delete("x").await, delete(&token.token.id).await, delete(&access.id).await), (404, 404, 404));
+    assert_eq!((delete(&session.id).await, delete(&session.id).await), (204, 404));
+    assert_eq!((delete(access.owner()).await, delete(access.owner()).await), (204, 404));
+    let left = ops.sessions(&users[0]).await.unwrap();
+    assert_eq!((left.len(), left[0].kind), (1, "session"));
+    let query = [("user", users[0].as_str())];
+    let (st, v) = call(&n, &t, Method::DELETE, "/sessions", &query, Value::Null).await;
+    assert_eq!((st, v), (200, json!({"revoked": 1})));
+    // the token is not a session, and still works
+    assert_eq!(client().get(n.url("/x")).bearer_auth(&token.key).send().await.unwrap().status(), 200);
+    n.shutdown().await;
+}
+
+/// The key that `POST /keys/rotate` makes signs the next identity JWT, and the retired one stays in the JWKS.
+#[tokio::test]
+async fn keys() {
+    let n = nauth_private(upstream().await, NO_CACHE).await;
+    let t = admin(&n, "ops", Access::ReadWrite).await;
+    let ada = NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() };
+    n.ops().create_user(ada).await.unwrap();
+    let key = new_token(&n.ops(), "ada@example.com").await.key;
+    let jwks = async || {
+        let v: Value = client().get(n.url("/.well-known/jwks.json")).send().await.unwrap().json().await.unwrap();
+        v["keys"].as_array().unwrap().len()
+    };
+    let before = jwks().await;
+    let (st, rotated) = call(&n, &t, Method::POST, "/keys/rotate", &[], Value::Null).await;
+    assert_eq!((st, jwks().await), (200, before + 1));
+    let echo: Value = client().get(n.url("/x")).bearer_auth(&key).send().await.unwrap().json().await.unwrap();
+    let jwt = echo["headers"]["nauth-jwt-assertion"][0].as_str().unwrap();
+    assert_eq!(nauth::jwt::decode_header(jwt).unwrap().kid.unwrap(), rotated["kid"].as_str().unwrap());
+    let (_, list) = call(&n, &t, Method::GET, "/keys", &[], Value::Null).await;
+    assert_eq!(list[0]["kid"], rotated["kid"]);
     n.shutdown().await;
 }

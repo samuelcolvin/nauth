@@ -241,6 +241,8 @@ pub struct Store {
     writes: Arc<std::sync::Mutex<HashMap<String, Writers>>>,
     /// requests that read the object store (GET and LIST), for tests and diagnostics
     reads: Arc<std::sync::atomic::AtomicU64>,
+    /// objects written to the object store (PUT), for tests and diagnostics
+    puts: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The writes and deletes of one path that are under way.
@@ -365,6 +367,7 @@ impl Store {
             listing: Arc::default(),
             writes: Arc::default(),
             reads: Arc::default(),
+            puts: Arc::default(),
         }
     }
 
@@ -481,6 +484,17 @@ impl Store {
     /// How many requests have read the object store (GET and LIST) through this store and its clones.
     pub fn reads(&self) -> u64 {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many requests have written to the object store (PUT) through this store and its clones, failed ones included.
+    /// Deletes are not counted.
+    pub fn puts(&self) -> u64 {
+        self.puts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts one PUT sent to the backend.
+    fn count_put(&self) {
+        self.puts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Counts one GET or LIST sent to the backend.
@@ -640,9 +654,13 @@ impl Store {
                 if expected.version != Some(crate::crypto::sha256_hex(&current)) {
                     return Err(StoreError::Precondition);
                 }
+                self.count_put();
                 self.inner.put_opts(&location, payload, PutOptions::from(PutMode::Overwrite)).await
             }
-            (_, mode) => self.inner.put_opts(&location, payload, PutOptions::from(mode)).await,
+            (_, mode) => {
+                self.count_put();
+                self.inner.put_opts(&location, payload, PutOptions::from(mode)).await
+            }
         };
         // mutants-equivalent: `&& with ||` also caches markers, which nothing reads
         let version = r.as_ref().ok().filter(|r| !bytes.is_empty() && (r.e_tag.is_some() || r.version.is_some()));
@@ -739,6 +757,15 @@ impl Store {
         Ok(paths)
     }
 
+    /// [`Store::list`] without the paths up to `after`, which the store leaves out itself.
+    pub async fn list_after(&self, prefix: &str, after: &str) -> Result<Vec<String>, StoreError> {
+        self.count_read();
+        let objects = self.inner.list_with_offset(Some(&Path::from(prefix)), &Path::from(after));
+        let mut paths: Vec<String> = objects.map_ok(|m| m.location.to_string()).try_collect().await.map_err(map)?;
+        paths.sort();
+        Ok(paths)
+    }
+
     /// The path of every record under `prefix`, sorted: those that end in `.json`.
     pub async fn list_record_paths(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
         let mut paths = self.list(prefix).await?;
@@ -762,6 +789,21 @@ impl Store {
         futures_util::stream::iter(reads).buffered(READS_AT_ONCE).try_collect().await
     }
 
+    /// The records at `paths` as [`Store::get_all`] gives them, read from the store itself. The cache stays as it is.
+    pub async fn get_all_uncached<T: DeserializeOwned + Send>(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<Option<T>>, StoreError> {
+        let read = async |path: &String| -> Result<Option<T>, StoreError> {
+            Ok(Self::decoded(path, self.fetch(path).await?)?.map(|(record, _)| record))
+        };
+        let mut out = Vec::with_capacity(paths.len());
+        for some in paths.chunks(READS_AT_ONCE) {
+            out.extend(futures_util::future::try_join_all(some.iter().map(&read)).await?);
+        }
+        Ok(out)
+    }
+
     /// Checks that the store enforces conditional writes, which single use and unique emails depend on.
     /// GCS through its S3 API, for one, accepts the headers and ignores them.
     pub async fn probe(&self) -> Result<(), StoreError> {
@@ -782,7 +824,7 @@ impl Store {
 
     /// A new path for the object that a probe writes.
     fn probe_path() -> Result<String, StoreError> {
-        let id = crate::gateway::keys::random_id().map_err(|e| StoreError::Config(e.to_string()))?;
+        let id = crate::crypto::random_id().map_err(|e| StoreError::Config(e.to_string()))?;
         Ok(format!("probe/{id}"))
     }
 

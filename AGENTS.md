@@ -7,6 +7,40 @@ nauth is a reverse proxy that signs people in before they reach one web applicat
 [`README.md`](README.md) is the user documentation: the configuration, the credentials, the HTTP endpoints and the CLI.
 Read it before changing behavior, and update it in the same change.
 
+## Two sides: admin and gateway
+
+**nauth has two sides that share no authentication. Know which one you are changing before you write any code.**
+
+|             | Admin side (`src/admin/`)                     | Gateway side (`src/gateway/`)                     |
+| ----------- | --------------------------------------------- | ------------------------------------------------- |
+| Question    | may this caller control nauth?                | who is this request to the application from?      |
+| Caller      | an **admin**                                  | a **user**, who is a person                       |
+| Endpoints   | `{prefix}/admin/`                             | sign-in, OAuth, and every path of the application |
+| Credentials | admin key, which signs a JWT for each request | session, token, link, OAuth grant                 |
+
+Rules, which no change may break:
+
+- An admin never reaches the application, and a user never reaches the admin API.
+- Each side has its own records and its own check of the caller.
+- Only the gateway has a token endpoint. An admin signs a JWT for each request, and nothing issues an admin a token.
+- The admin API has nothing that lists, creates, changes or removes an admin. Only `nauth admins` does, directly on the
+  object store and with `NAUTH_SECRET`.
+- `src/gateway/` uses nothing of `src/admin/`. `src/admin/` uses only `gateway::manage`, which changes records and
+  never decides whether a caller is allowed.
+- **Duplicate code between the sides rather than share it.** If a function would need to know which side called it, or
+  take either kind of caller, write it twice. Share only code that knows nothing about callers, such as `crypto` and
+  `store`.
+- Do not add a type, flag, scope or enum that covers both kinds of caller.
+- An application that manages its own users is a `read-write` admin. It is not a user.
+- There are no service accounts. Do not add a caller that is neither an admin nor a user. The design for one is in
+  https://github.com/samuelcolvin/nauth/issues/49, to build only when the maintainer asks for it.
+
+Words: an *admin* controls nauth. A *user* is a person who reaches the application. An *app* is OAuth software that acts
+for a user, and is not a caller of its own. Do not use "client" for any of them, except for the OAuth parameters that
+have the word in their name, and do not use "user" for an admin.
+
+`tests/sides.rs` checks these rules. If a change needs one of them relaxed, stop and ask the user first.
+
 ## Security comes first
 
 nauth is the only thing between the internet and an application that trusts every request it receives.
@@ -25,7 +59,7 @@ Risks to consider in every change:
 - nauth and the upstream reading the same path, query, header or cookie differently
 - a client setting a header that only nauth may set: the identity JWT, `X-Forwarded-*`, method and URL overrides
 - a credential of one kind accepted where only another is allowed, such as a link used as a bearer token, or an admin's
-  token used for the application
+  JWT used for the application
 - a key that works for a user whom no sign-in provider confirms any more, or a provider's outage read as a refusal
 - a secret in a log line, a span attribute, an error message, a `Debug` output or a child's environment
 - a redirect to another site, from `next` or an OAuth redirect URI
@@ -87,12 +121,12 @@ A request goes through these steps:
 
 1. `server::handle` applies the concurrency limit, the header size limit and the body idle timeout.
 2. `server::route` checks the path (`path::check`) and the host.
-   A reserved path goes to `endpoints::router`: sign-in (`login`), the OAuth server (`oauth`) and the admin API
-   (`admin`).
+   A path under `paths.prefix` goes to `endpoints::router`, which joins the routers of the two sides: `admin::api`, and
+   `gateway::router` with sign-in (`login`) and the OAuth server (`oauth`).
    With `upstream.behind_proxy`, `route` first refuses a connection that is not from the proxy in front (`front`),
    except for a `GET` of the JWKS from this machine.
-3. Any other path goes to `auth::Auth::proxy`, which takes one credential from the bearer header, the `auth` query
-   parameter or the session cookie, and validates it with `Auth::check`.
+3. Any other path goes to `gateway::auth::Auth::proxy`, which takes one credential from the bearer header, the
+   `auth` query parameter or the session cookie, and validates it with `Auth::check`.
 4. With a valid credential, `identity::Signer` signs a short-lived RS256 JWT that says who the request is from.
 5. `proxy::Proxy::forward` sends the request to the upstream.
    `headers::to_upstream` and `headers::to_client` rewrite the headers in each direction.
@@ -120,32 +154,30 @@ The secret is the last 43, and the key's own id the 32 before it.
 The id of a session begins with the user's id, and that of an OAuth key with the grant's id.
 The store holds an HMAC of the secret, never the secret, and every key in `crypto::Secrets` is derived from
 `NAUTH_SECRET`.
-An access token for the admin API has a kind of its own (`Kind::Admin`), which `auth::Source` accepts from nowhere and
-only `admin::caller` checks.
-Its record names the client, and the client's record says what it may do: an admin everything, and a `nauth:links`
-client only create links.
-`client_auth::authenticate` serves both token endpoints, `{paths.admin}/token` and the OAuth server's, and refuses a
-client at the one that is not its own (`Client::for_admin_api`).
-Keep the two apart: no token, client or endpoint of one may work for the other (`tests/admin_boundary.rs`).
+A token and a link are one record, `model::Token`, whose `send` says whether the key comes in a header or a URL.
+`Token::allows` matches a request against the token's paths as an `open:` entry of `site.access` does.
 An id carries a tag that only this `NAUTH_SECRET` can make, for the kind and the user or grant, so an id nauth did not
 issue is refused without reading the store.
 
-Admins, and service clients made with `--private-key`, have a key pair and no secret.
-`assertion` signs and verifies the JWT that such a client authenticates with, and the client's record holds the public
-key.
+An admin has a key pair and no secret.
+`admin::signing` signs and verifies the JWT of each request, `admin::caller` is the check in front of every route of the
+admin API, and the admin's record holds the public key and `Access`.
+A handler gets the admin as a `Caller`, and `Access::ReadOnly` allows only `GET`: a `GET` handler must change nothing
+and return no secret.
 
 A user's record keeps the provider's tokens from each sign-in, encrypted (`model::ProviderLink`).
 `recheck::Rechecker::confirm` runs in `Auth::confirmed_user`, which every key that names a user passes through, and asks
 the provider about the person again once `lifetimes.recheck` has passed.
 Code that accepts a user's key by another route must call `Auth::confirmed_user` too.
 
-`ops::Ops` holds the operations on users, credentials and clients.
+`gateway::manage::Ops` holds the operations on users, tokens, sessions, grants and signing keys.
 The admin API calls it, so a new operation goes there and not in a handler.
-The CLI calls it only for `admins` and `reset-secret`, which the API must not offer: they take `NAUTH_SECRET`.
-Every other management command is a client of the API (`client`), with the key that `nauth admins add` wrote.
-An admin API handler that changes something calls `admin::log_change`, or `admin::change_error` or
-`admin::log_failure` when it fails, with ids and never an email address.
-The exception is a link that a `nauth:links` client makes.
+`gateway::credentials` finds the record of a key that a request presents, and the admin side does not use it.
+The CLI uses the store itself only for `admins` (`admin::admins`) and `reset-secret` (`reset`), which the API must not
+offer: they take `NAUTH_SECRET`.
+Every other management command is a client of the API (`admin::client`), with the key that `nauth admins add` wrote.
+An admin API handler that changes something calls `log_change`, or `change_error` or `log_failure` when it fails, with
+ids and never an email address.
 
 Configuration is `nauth.toml` for settings and `NAUTH_*` environment variables for secrets (`config`).
 The file can hold the secrets too, which nauth warns about; a variable replaces the file's value.
@@ -169,7 +201,7 @@ Include a regression test with every behavior change.
 - A test that needs a private item stays in a `mod tests` at the end of the module it tests.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
-  eighteen.
+  nineteen.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.

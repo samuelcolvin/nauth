@@ -2,7 +2,8 @@
 //!
 //! `serve` runs the proxy and `check` validates the configuration, the certificate store, the object store,
 //! the sign-in providers' credentials and the upstream.
-//! `admins` and `reset-secret` act on the object store directly through [`crate::gateway::manage::Ops`], without a running server.
+//! `admins` and `reset-secret` act on the object store directly ([`crate::admin::admins::Admins`], [`crate::reset`]),
+//! without a running server.
 //! The other subcommands ([`RemoteCommand`]) call the admin API of a running nauth with an admin's key
 //! ([`crate::admin::client`]), and read neither the configuration nor the store.
 //! A list is printed as a table, or as JSON with `--json`, other records as JSON and confirmations as a line of text.
@@ -19,14 +20,14 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use crate::admin::assertion::PrivateKey;
+use crate::admin::admins::{Access, Admins};
 use crate::admin::client::{Client, KeyFile, NewKeyFile, body};
+use crate::admin::signing::PrivateKey;
 use crate::config::{Config, Env, Overrides, Setting, Upstream};
 use crate::crypto::Secrets;
 use crate::gateway::auth::Auth;
 use crate::gateway::identity::Signer;
 use crate::gateway::manage::Ops;
-use crate::gateway::model::{ClientKind, PublicKey};
 use crate::gateway::proxy::Proxy;
 use crate::outbound::Http;
 use crate::pages::Favicon;
@@ -87,7 +88,7 @@ pub enum Command {
     Admins(AdminsCmd),
     #[command(flatten)]
     Remote(RemoteCommand),
-    /// After losing NAUTH_SECRET: delete every credential, client and signing key, which keeps the users
+    /// After losing NAUTH_SECRET: delete every admin, credential and signing key, which keeps the users
     ResetSecret {
         /// delete and rewrite; without it the command counts what it would delete and changes nothing
         #[arg(long)]
@@ -100,14 +101,10 @@ pub enum Command {
 pub enum RemoteCommand {
     /// Users: who may sign in
     Users(Remote<UsersCmd>),
-    /// Static bearer tokens, each acting as one user
+    /// Tokens and links, each acting as one user on the paths it is for
     Tokens(Remote<TokensCmd>),
-    /// OAuth clients for services, optionally with the nauth:links scope
-    Clients(Remote<ClientsCmd>),
-    /// A user's sessions and OAuth grants
+    /// Sessions, and the OAuth grants of the apps that act for a user
     Sessions(Remote<SessionsCmd>),
-    /// Temporary links: a URL that acts as a user on one path
-    Links(Remote<LinksCmd>),
     /// The keys that sign the identity JWT
     Keys(Remote<KeysCmd>),
 }
@@ -147,76 +144,28 @@ pub struct ListArgs {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ClientsCmd {
-    /// Create a service client and print its id, with its secret once unless --private-key is given
-    Add {
-        /// A name to recognize the client by in the list
-        name: String,
-        /// may create temporary links (for the application itself)
-        #[arg(long)]
-        links: bool,
-        /// Give the client a key pair, not a secret, and write the private key to this new file as PEM
-        #[arg(long, value_name = "PATH")]
-        private_key: Option<PathBuf>,
-    },
-    /// List the service clients and those that registered themselves
-    List(ListArgs),
-    /// Delete a client and revoke its tokens
-    Remove {
-        /// The client's id, as the list shows it
-        client_id: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
 pub enum SessionsCmd {
-    /// List a user's sessions and OAuth grants
+    /// List a user's sessions and OAuth grants, or everyone's, with where each session was made
     List {
-        /// The user's id or email
-        user: String,
+        /// The user's id or email; without it, everyone's
+        user: Option<String>,
+        /// Which page to print, of the sessions of 50 users
+        #[arg(long, value_name = "N", conflicts_with = "user", value_parser = clap::value_parser!(u64).range(1..))]
+        page: Option<u64>,
+        /// Print every user's sessions
+        #[arg(long, conflicts_with_all = ["page", "user"])]
+        all: bool,
         #[command(flatten)]
         format: Format,
     },
-    /// End every session and OAuth grant the user holds
+    /// End every session and OAuth grant of a user, or one of them
+    #[command(group = clap::ArgGroup::new("which").required(true).args(["user", "id"]))]
     Revoke {
         /// The user's id or email
-        user: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum LinksCmd {
-    /// Create a link; its URL is printed once
-    Create {
-        /// The id or email of the user the link acts as
-        user: String,
-        /// The path the link opens, like /reports/q3.pdf
-        path: String,
-        /// how long it works, like 30m; 1h if omitted, and at most lifetimes.link_max
-        #[arg(long)]
-        expires: Option<String>,
-        /// also under the path, not only the path itself
-        #[arg(long)]
-        prefix: bool,
-        /// the methods it works for, instead of GET and HEAD, e.g. --method GET --method POST
-        #[arg(long = "method")]
-        methods: Vec<String>,
-        /// JSON given to the upstream as nauth_link
-        #[arg(long)]
-        data: Option<String>,
-    },
-    /// List the links
-    List {
-        /// only this user's, by id or email
-        #[arg(long)]
         user: Option<String>,
-        #[command(flatten)]
-        list: ListArgs,
-    },
-    /// Revoke a link, which stops working
-    Revoke {
-        /// The link's id, or the whole nauth_link_ key from its URL
-        id: String,
+        /// Only the session or grant with this id, as the list shows it
+        #[arg(long)]
+        id: Option<String>,
     },
 }
 
@@ -259,18 +208,29 @@ pub enum UsersCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum TokensCmd {
-    /// Create a token for a user; the token is printed once
+    /// Create a token for the Authorization header, or with --link a URL. Its secret is printed once
+    #[command(group = clap::ArgGroup::new("what").required(true).multiple(true).args(["name", "link"]))]
     Create {
-        /// the user's id or email
+        /// The id or email of the user it acts as
         user: String,
-        /// A name to recognize the token by in the list
+        /// A name to recognize it by in the list, which only a link may be without
         #[arg(long)]
-        name: String,
-        /// lifetime, like 90d; no expiry if omitted
+        name: Option<String>,
+        /// Create a link to this page, like /reports/q3.pdf: a URL that works for GET and HEAD
+        #[arg(long, value_name = "PAGE")]
+        link: Option<String>,
+        /// A path it works for, like /mcp/* for /mcp and what is under it; may be repeated [default: every path, or
+        /// the link's page]
+        #[arg(long = "path", value_name = "PATTERN")]
+        paths: Vec<String>,
+        /// How long it works, like 90d [default: for ever, or 1h for a link, which lifetimes.link_max limits]
         #[arg(long)]
         expires: Option<String>,
+        /// JSON given to the upstream as nauth_link
+        #[arg(long, requires = "link")]
+        data: Option<String>,
     },
-    /// List the tokens, without their secrets
+    /// List the tokens and links, without their secrets
     List {
         /// only this user's, by id or email
         #[arg(long)]
@@ -278,9 +238,9 @@ pub enum TokensCmd {
         #[command(flatten)]
         list: ListArgs,
     },
-    /// Revoke a token, which stops working
+    /// Revoke a token or a link, which stops working
     Revoke {
-        /// The token's id, or the whole token
+        /// Its id, or the whole key
         id: String,
     },
 }
@@ -291,15 +251,18 @@ pub enum AdminsCmd {
     Add {
         /// The admin's name, which no other admin has
         name: String,
+        /// Let it only list users, tokens, sessions and signing keys; without this it may do everything
+        #[arg(long)]
+        read_only: bool,
         /// Where to write the key, or - for stdout
         #[arg(long, value_name = "PATH", default_value = crate::admin::client::DEFAULT_KEY_FILE)]
         key_file: PathBuf,
     },
     /// List the admins
     List(Format),
-    /// Remove an admin and revoke its tokens
+    /// Remove an admin, whose key stops working. What it created stays
     Remove {
-        /// The admin's name or client id
+        /// The admin's name or id
         name: String,
     },
 }
@@ -397,7 +360,8 @@ const MIN_SIMILARITY: f64 = 0.8;
 fn similar_subcommands(mut e: clap::Error) -> clap::Error {
     if let Some(ContextValue::Strings(mut names)) = e.remove(ContextKind::SuggestedSubcommand) {
         if let Some(ContextValue::String(typed)) = e.get(ContextKind::InvalidSubcommand) {
-            // mutants-equivalent: `> with >=` the threshold is approximate, so a similarity of exactly 0.8 may go either way
+            // mutants-equivalent: `> with >=` the threshold is approximate, so a similarity of exactly 0.8 may go
+            // either way
             names.retain(|name| strsim::jaro(typed, name) > MIN_SIMILARITY);
         }
         names.reverse();
@@ -499,7 +463,7 @@ async fn run_configured(cli: Cli) -> Result<(), CliError> {
         Command::Secret | Command::Remote(_) => Ok(()),
         Command::Admins(c) => admins(&config, c).await,
         Command::ResetSecret { confirm } => {
-            print_json(&ops(&config)?.reset_secret(confirm).await.map_err(other)?);
+            print_json(&crate::reset::reset_secret(&ops(&config)?, confirm).await.map_err(other)?);
             if !confirm {
                 err("nothing was changed; run again with --confirm to delete these and keep the users");
             }
@@ -813,8 +777,8 @@ fn print_list(items: &[Value], columns: &[Column], format: &Format) {
 }
 
 /// The part of `nauth check` for one configured sign-in provider: sends it the client id and secret
-/// ([`crate::gateway::login::check_client`]), and gives the callback URL, which is not tested. An error says whether the
-/// provider refused them or gave no answer to go by.
+/// ([`crate::gateway::login::check_client`]), and gives the callback URL, which is not tested. An error says whether
+/// the provider refused them or gave no answer to go by.
 async fn check_login(
     config: &Config,
     login: &crate::gateway::login::Login,
@@ -884,35 +848,22 @@ async fn check(config: &Config) -> Result<(), CliError> {
     if failed.is_empty() { Ok(()) } else { Err(other(format!("failed: {}", failed.join(", ")))) }
 }
 
-/// Runs a command that calls the admin API: gets an access token, runs the command and revokes the token, also when the
-/// command failed.
+/// Runs a command that calls the admin API of the nauth that its key file names.
 async fn remote(command: RemoteCommand) -> Result<(), CliError> {
+    let open = |key_file: Option<PathBuf>| Client::open(key_file.as_deref()).map_err(other);
     match command {
-        RemoteCommand::Users(r) => connected(r.key_file, async |c| users(c, r.command).await).await,
-        RemoteCommand::Tokens(r) => connected(r.key_file, async |c| tokens(c, r.command).await).await,
-        RemoteCommand::Clients(r) => connected(r.key_file, async |c| clients(c, r.command).await).await,
-        RemoteCommand::Sessions(r) => connected(r.key_file, async |c| sessions(c, r.command).await).await,
-        RemoteCommand::Links(r) => connected(r.key_file, async |c| links(c, r.command).await).await,
-        RemoteCommand::Keys(r) => connected(r.key_file, async |c| keys(c, r.command).await).await,
+        RemoteCommand::Users(r) => users(&open(r.key_file)?, r.command).await,
+        RemoteCommand::Tokens(r) => tokens(&open(r.key_file)?, r.command).await,
+        RemoteCommand::Sessions(r) => sessions(&open(r.key_file)?, r.command).await,
+        RemoteCommand::Keys(r) => keys(&open(r.key_file)?, r.command).await,
     }
-}
-
-/// Runs `command` with a client for the nauth that the key file names.
-async fn connected<F>(key_file: Option<PathBuf>, command: F) -> Result<(), CliError>
-where
-    F: AsyncFnOnce(&Client) -> Result<(), CliError>,
-{
-    let client = Client::connect(key_file.as_deref()).await.map_err(other)?;
-    let result = command(&client).await;
-    client.close().await;
-    result
 }
 
 /// Prints the page of a listing that `args` ask for, or all of it. Says on stderr that there is more, so that stdout is
 /// only the records.
 ///
 /// # Arguments
-/// * `path` - the listing's path under `paths.admin`
+/// * `path` - the listing's path under the admin API's
 /// * `user` - list only what this user holds
 async fn list(
     client: &Client,
@@ -941,15 +892,6 @@ async fn list(
 fn segment(id: &str) -> Result<&str, CliError> {
     let valid = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric());
     if valid { Ok(id) } else { Err(other("that is not an id; the list command shows them")) }
-}
-
-/// Revokes a token or a link, given by its id or the whole key. Only the id is sent.
-async fn revoke(client: &Client, kind: crate::gateway::keys::Kind, id: &str) -> Result<(), CliError> {
-    let id = crate::gateway::keys::Key::parse(id).filter(|k| k.kind == kind).map_or_else(|| id.to_string(), |k| k.id);
-    let path = format!("/{kind}s/{}", segment(&id)?);
-    client.send(Method::DELETE, &path, &[], None).await.map_err(other)?;
-    say(&format!("revoked {id}"));
-    Ok(())
 }
 
 /// `nauth users`: add, list, show, deactivate, activate or remove a user.
@@ -983,46 +925,75 @@ async fn users(client: &Client, c: UsersCmd) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `nauth tokens`: create, list or revoke a bearer token. `revoke` takes the token's id or the whole token.
+/// `nauth tokens`: create, list or revoke a token or a link. `revoke` takes the id or the whole key, and sends only the
+/// id.
 async fn tokens(client: &Client, c: TokensCmd) -> Result<(), CliError> {
-    const COLUMNS: [Column; 5] = [
+    const COLUMNS: [Column; 8] = [
         ("ID", "id", Show::Plain),
+        ("SENT IN", "send", Show::Plain),
         ("NAME", "name", Show::Plain),
         ("USER", "user_id", Show::Plain),
+        ("PATHS", "paths", Show::Plain),
+        ("CREATED BY", "created_by.name", Show::Plain),
         ("CREATED", "created", Show::Time),
         ("EXPIRES", "expires", Show::Time),
     ];
     match c {
-        TokensCmd::Create { user, name, expires } => {
-            let new = body(&[("user", json!(user)), ("name", json!(name)), ("expires", json!(expires))]);
-            print_json(&client.send(Method::POST, "/tokens", &[], Some(&new)).await.map_err(other)?);
+        TokensCmd::Create { user, name, link, paths, expires, data } => {
+            let data: Option<Value> =
+                data.map(|d| serde_json::from_str(&d)).transpose().map_err(|e| other(format!("--data: {e}")))?;
+            let new = body(&[
+                ("user", json!(user)),
+                ("send", json!(if link.is_some() { "url" } else { "header" })),
+                ("name", json!(name)),
+                ("page", json!(link)),
+                ("paths", if paths.is_empty() { Value::Null } else { json!(paths) }),
+                ("expires", json!(expires)),
+                ("data", json!(data)),
+            ]);
+            let mut made = client.send(Method::POST, "/tokens", &[], Some(&new)).await.map_err(other)?;
+            // the URL has the key in it
+            if link.is_some()
+                && let Some(made) = made.as_object_mut()
+            {
+                made.remove("key");
+            }
+            print_json(&made);
         }
         TokensCmd::List { user, list: args } => list(client, "/tokens", user.as_deref(), &COLUMNS, &args).await?,
-        TokensCmd::Revoke { id } => revoke(client, crate::gateway::keys::Kind::Token, &id).await?,
+        TokensCmd::Revoke { id } => {
+            let id = crate::gateway::keys::Key::parse(&id).map_or(id, |key| key.id);
+            client.send(Method::DELETE, &format!("/tokens/{}", segment(&id)?), &[], None).await.map_err(other)?;
+            say(&format!("revoked {id}"));
+        }
     }
     Ok(())
 }
 
-/// `nauth admins`: add, list or remove an admin client.
+/// `nauth admins`: add, list or remove an admin, in the store itself.
 async fn admins(config: &Config, c: AdminsCmd) -> Result<(), CliError> {
-    const COLUMNS: [Column; 3] =
-        [("NAME", "name", Show::Plain), ("CLIENT ID", "client_id", Show::Plain), ("CREATED", "created", Show::Time)];
-    let o = ops(config)?;
+    const COLUMNS: [Column; 4] = [
+        ("NAME", "name", Show::Plain),
+        ("ID", "id", Show::Plain),
+        ("ACCESS", "access", Show::Plain),
+        ("CREATED", "created", Show::Time),
+    ];
+    let Ops { store, secrets } = ops(config)?;
+    let all = Admins::new(store, secrets);
     match c {
-        AdminsCmd::Add { name, key_file } => add_admin(config, &o, &name, &key_file).await?,
+        AdminsCmd::Add { name, read_only, key_file } => {
+            let access = if read_only { Access::ReadOnly } else { Access::ReadWrite };
+            add_admin(config, &all, &name, access, &key_file).await?;
+        }
         AdminsCmd::List(format) => {
-            let clients = o.list_clients().await.map_err(other)?;
-            let admins: Vec<Value> = clients
-                .into_iter()
-                .filter(|c| c.kind == ClientKind::Admin)
-                .map(|c| json!({"name": c.name, "client_id": c.client_id, "created": c.created}))
-                .collect();
-            print_list(&admins, &COLUMNS, &format);
+            let admins = all.list().await.map_err(other)?;
+            let shown =
+                admins.iter().map(|a| json!({"name": a.name, "id": a.id, "access": a.access, "created": a.created}));
+            print_list(&shown.collect::<Vec<_>>(), &COLUMNS, &format);
         }
         AdminsCmd::Remove { name } => {
-            let a = o.find_admin(&name).await.map_err(other)?;
-            o.delete_client(&a.client_id).await.map_err(other)?;
-            say(&format!("removed {}", a.name));
+            let removed = all.remove(&name).await.map_err(other)?;
+            say(&format!("removed {}", removed.name));
         }
     }
     Ok(())
@@ -1030,13 +1001,13 @@ async fn admins(config: &Config, c: AdminsCmd) -> Result<(), CliError> {
 
 /// Creates an admin and writes its key to a new file, or to stdout when `path` is `-`. The file is created first and
 /// deleted if there is no admin for it, and the admin is deleted if its key cannot be written.
-async fn add_admin(config: &Config, o: &Ops, name: &str, path: &Path) -> Result<(), CliError> {
+async fn add_admin(config: &Config, all: &Admins, name: &str, access: Access, path: &Path) -> Result<(), CliError> {
     let url = &config.site.origin;
     crate::admin::client::check_origin(url).map_err(|e| other(format!("{e}; set site.url or give --site-url")))?;
     let private = PrivateKey::generate().map_err(other)?;
     let pem = private.to_pem().map_err(other)?;
     let mut file = if path == Path::new("-") { None } else { Some(NewKeyFile::create(path).map_err(other)?) };
-    let created = match o.create_key_client(ClientKind::Admin, name, vec![], private.public()).await {
+    let created = match all.add(name, access, private.public()).await {
         Ok(created) => created,
         Err(e) => {
             if let Some(file) = file {
@@ -1047,21 +1018,18 @@ async fn add_admin(config: &Config, o: &Ops, name: &str, path: &Path) -> Result<
     };
     let key = KeyFile {
         url: url.clone(),
-        admin_path: config.paths.admin.clone(),
+        admin_path: config.paths.admin(),
         name: created.name,
-        client_id: created.client_id,
+        id: created.id,
         private_key: pem.to_string(),
     };
     let Some(open) = &mut file else {
         print_json(&key);
         return Ok(());
     };
-    if let Err(e) = open.write_key(&key) {
-        let left = o.delete_client(&key.client_id).await.err().map(|e| {
-            format!(
-                "; the admin was created and could not be deleted ({e}): run `nauth admins remove {}`",
-                key.client_id
-            )
+    if let Err(e) = open.write(&key) {
+        let left = all.remove(&key.id).await.err().map(|e| {
+            format!("; the admin was created and could not be deleted ({e}): run `nauth admins remove {}`", key.id)
         });
         if let Some(file) = file {
             file.remove();
@@ -1069,122 +1037,42 @@ async fn add_admin(config: &Config, o: &Ops, name: &str, path: &Path) -> Result<
         return Err(other(format!("{e}{}", left.unwrap_or_default())));
     }
     // the URL may come from a nauth.toml in the working directory
-    say(&format!("wrote the key of {} ({}) for {url} to {}", key.name, key.client_id, path.display()));
+    say(&format!("wrote the key of {} ({}) for {url} to {}", key.name, key.id, path.display()));
     Ok(())
 }
 
-/// Generates a key pair and writes the private key to a new file at `path`. Returns the file and the public key.
-fn new_key_pair(path: &Path) -> Result<(NewKeyFile, PublicKey), CliError> {
-    let private = PrivateKey::generate().map_err(other)?;
-    let pem = private.to_pem().map_err(other)?;
-    let mut file = NewKeyFile::create(path).map_err(other)?;
-    match file.write(&pem) {
-        Ok(()) => Ok((file, private.public())),
-        Err(e) => {
-            file.remove();
-            Err(other(e))
-        }
-    }
-}
-
-/// `nauth clients`: add or remove a service client, or list the service and dynamic clients.
-async fn clients(client: &Client, c: ClientsCmd) -> Result<(), CliError> {
-    const COLUMNS: [Column; 5] = [
-        ("CLIENT ID", "client_id", Show::Plain),
-        ("KIND", "kind", Show::Plain),
-        ("NAME", "name", Show::Plain),
-        ("SCOPES", "scopes", Show::Plain),
-        ("CREATED", "created", Show::Time),
-    ];
-    match c {
-        ClientsCmd::Add { name, links, private_key } => {
-            let scopes = if links { vec![crate::gateway::model::SCOPE_LINKS] } else { vec![] };
-            let mut new = json!({"name": name, "scopes": scopes});
-            // written before the client is created, so there is nothing to undo at the server when that fails
-            let file = private_key.as_deref().map(new_key_pair).transpose()?;
-            if let Some((_, public)) = &file {
-                new["public_key"] = json!(public);
-            }
-            match client.send(Method::POST, "/clients", &[], Some(&new)).await {
-                Ok(created) => print_json(&created),
-                // nothing else has the key of a client that may have been created
-                Err(e) if e.may_have_changed && file.is_some() => {
-                    let path = private_key.unwrap_or_default();
-                    return Err(other(format!(
-                        "{e}; the key is kept in {}, because `nauth clients list` may show that the client was created",
-                        path.display()
-                    )));
-                }
-                Err(e) => {
-                    if let Some((file, _)) = file {
-                        file.remove();
-                    }
-                    return Err(other(e));
-                }
-            }
-        }
-        ClientsCmd::List(args) => list(client, "/clients", None, &COLUMNS, &args).await?,
-        ClientsCmd::Remove { client_id } => {
-            let id =
-                crate::gateway::model::Client::id_part(&client_id).ok_or_else(|| other("that is not a client id"))?;
-            let path = format!("/clients/{}{id}", crate::gateway::model::CLIENT_PREFIX);
-            client.send(Method::DELETE, &path, &[], None).await.map_err(other)?;
-            say(&format!("removed {client_id}"));
-        }
-    }
-    Ok(())
-}
-
-/// `nauth sessions`: list or end a user's sessions and OAuth grants.
+/// `nauth sessions`: list a user's sessions and OAuth grants or everyone's, or end them.
 async fn sessions(client: &Client, c: SessionsCmd) -> Result<(), CliError> {
-    const COLUMNS: [Column; 5] = [
+    // the browser and the app gave their own names, which nobody checked
+    const COLUMNS: [Column; 9] = [
         ("KIND", "kind", Show::Plain),
         ("ID", "id", Show::Plain),
-        ("CLIENT ID", "client_id", Show::Plain),
+        ("EMAIL", "email", Show::Plain),
+        ("SIGNED IN WITH", "method", Show::Plain),
+        ("ADDRESS", "address", Show::Plain),
+        ("BROWSER (UNVERIFIED)", "user_agent", Show::Plain),
+        ("APP (UNVERIFIED)", "app_name", Show::Plain),
         ("CREATED", "created", Show::Time),
         ("EXPIRES", "expires", Show::Time),
     ];
     match c {
-        SessionsCmd::List { user, format } => {
+        SessionsCmd::List { user: Some(user), format, .. } => {
             let list = client.send(Method::GET, "/sessions", &[("user", &user)], None).await.map_err(other)?;
             print_list(list.as_array().map_or(&[][..], Vec::as_slice), &COLUMNS, &format);
         }
-        SessionsCmd::Revoke { user } => {
+        SessionsCmd::List { user: None, page, all, format } => {
+            let args = ListArgs { page: page.unwrap_or(1), all, format };
+            list(client, "/sessions", None, &COLUMNS, &args).await?;
+        }
+        SessionsCmd::Revoke { id: Some(id), .. } => {
+            client.send(Method::DELETE, &format!("/sessions/{}", segment(&id)?), &[], None).await.map_err(other)?;
+            say(&format!("revoked {id}"));
+        }
+        SessionsCmd::Revoke { user, id: None } => {
+            let user = user.unwrap_or_default();
             let ended = client.send(Method::DELETE, "/sessions", &[("user", &user)], None).await.map_err(other)?;
             say(&format!("revoked {}", ended["revoked"]));
         }
-    }
-    Ok(())
-}
-
-/// `nauth links`: create, list or revoke a link. `create` prints the URL, and `revoke` takes the link's id or
-/// its whole key.
-async fn links(client: &Client, c: LinksCmd) -> Result<(), CliError> {
-    const COLUMNS: [Column; 6] = [
-        ("ID", "id", Show::Plain),
-        ("USER", "user_id", Show::Plain),
-        ("PATH", "path", Show::Plain),
-        ("METHODS", "methods", Show::Plain),
-        ("CREATED", "created", Show::Time),
-        ("EXPIRES", "expires", Show::Time),
-    ];
-    match c {
-        LinksCmd::Create { user, path, expires, prefix, methods, data } => {
-            let data: Option<Value> =
-                data.map(|d| serde_json::from_str(&d)).transpose().map_err(|e| other(format!("--data: {e}")))?;
-            let new = body(&[
-                ("user", json!(user)),
-                ("path", json!(path)),
-                ("expires", json!(expires)),
-                ("prefix", json!(prefix)),
-                ("methods", json!(methods)),
-                ("data", json!(data)),
-            ]);
-            let made = client.send(Method::POST, "/links", &[], Some(&new)).await.map_err(other)?;
-            print_json(&json!({"url": made["url"], "link": made["link"]}));
-        }
-        LinksCmd::List { user, list: args } => list(client, "/links", user.as_deref(), &COLUMNS, &args).await?,
-        LinksCmd::Revoke { id } => revoke(client, crate::gateway::keys::Kind::Link, &id).await?,
     }
     Ok(())
 }
@@ -1337,13 +1225,15 @@ async fn launch(
     let login = crate::gateway::login::shared_login(http);
     let recheck = Arc::new(crate::gateway::recheck::Rechecker::new(config.clone(), login.clone()));
     let auth = Arc::new(Auth { ops, signer, recheck: Some(recheck) });
-    let router = crate::endpoints::router(crate::endpoints::Shared {
+    let admin = crate::admin::api::router(crate::admin::api::Shared { ops: auth.ops.clone(), config: config.clone() });
+    let gateway = crate::gateway::router::router(crate::gateway::router::Shared {
         auth: auth.clone(),
         config: config.clone(),
         pages,
         login,
         registrations: Arc::default(),
     });
+    let router = crate::endpoints::router(gateway, admin);
     let app = Arc::new(App::new((*config).clone(), proxy, router, auth));
     tracing::info!(addr = %local, site = %app.config.site.origin, "nauth is listening");
     Ok((app, stop_children, children))
@@ -1546,7 +1436,7 @@ mod tests {
             ("site.listen", "0.0.0.0:8080", false),
             ("otel", crate::config::NOT_SET, false),
             ("limits.registered_clients", "10000", false),
-            ("paths.login", "/in", true),
+            ("paths.prefix", "/in", true),
             ("env.NAUTH_SECRET", crate::config::MASK, true),
         ]
         .map(|(name, value, set)| Setting { name: name.to_string(), value: value.to_string(), set })
@@ -1556,7 +1446,7 @@ mod tests {
 
         // only what is set, in columns as wide as the longest name that is shown
         let plain = setup_text(path, &setup, false, false);
-        let want = "site\n  url           https://a.example\npaths\n  login         /in\nenv\n  NAUTH_SECRET  ***\n";
+        let want = "site\n  url           https://a.example\npaths\n  prefix        /in\nenv\n  NAUTH_SECRET  ***\n";
         assert_eq!(plain, format!("{title}{want}"));
         let colored = setup_text(path, &setup, true, false);
         assert!(colored.contains("\n  \x1b[36murl         \x1b[0m  https://a.example\n"), "{colored:?}");
@@ -1569,7 +1459,7 @@ mod tests {
         let want = "site\n  url                 https://a.example\n  listen              0.0.0.0:8080\n\
                     otel (not set)\n\
                     limits\n  registered_clients  10000\n\
-                    paths\n  login               /in\n\
+                    paths\n  prefix              /in\n\
                     env\n  NAUTH_SECRET        ***\n";
         assert_eq!(plain, format!("{title}{want}"));
         assert!(!plain.contains('\x1b'));

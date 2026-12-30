@@ -8,7 +8,6 @@ mod common;
 use common::*;
 use nauth::gateway::keys::Kind;
 use nauth::gateway::manage::NewUser;
-use nauth::gateway::model::Cred;
 use serde_json::Value;
 
 const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
@@ -21,7 +20,7 @@ async fn user(n: &Nauth, email: &str) -> nauth::gateway::model::User {
 }
 
 async fn token(n: &Nauth, email: &str) -> String {
-    n.ops().create_cred(email, nauth::gateway::manage::NewCred::Token { name: "test", ttl: None }).await.unwrap().key
+    new_token(&n.ops(), email).await.key
 }
 
 async fn get(n: &Nauth, path: &str, bearer: Option<&str>) -> reqwest::Response {
@@ -37,8 +36,7 @@ async fn verify(n: &Nauth, jwt: &str) -> Value {
     let kid = nauth::jwt::decode_header(jwt).unwrap().kid.unwrap();
     let k = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == kid.as_str()).unwrap();
     let expect = nauth::jwt::Expect { issuers: &[&n.origin], audiences: &[&n.origin], leeway: 0 };
-    nauth::jwt::verify(jwt, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, nauth::gateway::model::now())
-        .unwrap()
+    nauth::jwt::verify(jwt, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, nauth::clock::now()).unwrap()
 }
 
 fn jwt_of(echo: &Value) -> Option<String> {
@@ -61,16 +59,8 @@ async fn token_reaches_upstream_as_user() {
     assert_eq!(claims["name"], "Ada");
     assert_eq!(claims["nauth_via"], "token");
     assert_eq!(claims["client_id"], "nauth-token");
-    // the claim is for a link's data only, whatever a token's record holds
-    let cred = nauth::gateway::model::Cred {
-        user_id: Some(u.id),
-        data: Some(serde_json::json!({"a": 1})),
-        ..Default::default()
-    };
-    let t = n.ops().issue(nauth::gateway::keys::Kind::Token, cred, None).await.unwrap();
-    let echo: Value = get(&n, "/private", Some(&t.reveal())).await.json().await.unwrap();
-    let claims = verify(&n, &jwt_of(&echo).unwrap()).await;
-    assert_eq!((claims["nauth_via"].as_str(), claims.get("nauth_link")), (Some("token"), None));
+    // the claims have nothing of the token's record beside its user
+    assert!(claims.get("nauth_link").is_none(), "{claims}");
     n.shutdown().await;
 }
 
@@ -192,7 +182,7 @@ async fn revocation_and_deactivation() {
     let t2 = token(&n, "ada@example.com").await;
     assert_eq!(get(&n, "/private", Some(&t1)).await.status(), 200);
     let id = nauth::gateway::keys::Key::parse(&t1).unwrap().id;
-    assert!(n.ops().revoke(Kind::Token, &id).await.unwrap());
+    assert!(n.ops().revoke_token(&id).await.unwrap());
     assert_eq!(get(&n, "/private", Some(&t1)).await.status(), 401);
     assert_eq!(get(&n, "/private", Some(&t2)).await.status(), 200);
     n.ops()
@@ -310,11 +300,10 @@ async fn expired_token_refused() {
     let up = upstream().await;
     let n = nauth_private(up, NO_CACHE).await;
     let u = user(&n, "ada@example.com").await;
-    let cred = Cred { user_id: Some(u.id), ..Cred::default() };
     // times are whole seconds, and a key expires once the clock reaches `expires`. With a lifetime of 1s the
     // key is already expired when the second changes between issuing it and the first request; with 2s it is
     // good for at least one whole second, and expired after three.
-    let key = n.ops().issue(Kind::Token, cred, Some(std::time::Duration::from_secs(2))).await.unwrap();
+    let key = issue(&n.ops(), Kind::Token, &u.id, "", Some(std::time::Duration::from_secs(2))).await;
     let k = key.reveal().to_string();
     assert_eq!(get(&n, "/private", Some(&k)).await.status(), 200);
     tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
@@ -327,14 +316,12 @@ async fn links_bound_to_path_and_method() {
     let up = upstream().await;
     let n = nauth_private(up, "").await;
     let u = user(&n, "ada@example.com").await;
-    let cred = Cred {
-        user_id: Some(u.id),
-        path: Some("/pages/report.md".into()),
+    let new = nauth::gateway::manage::NewToken {
+        link: Some("/pages/report.md"),
         data: Some(serde_json::json!({"artifact": "r1", "mode": "view"})),
-        ..Cred::default()
+        ..Default::default()
     };
-    let k =
-        n.ops().issue(Kind::Link, cred, Some(std::time::Duration::from_secs(600))).await.unwrap().reveal().to_string();
+    let k = n.ops().create_token(&u.id, new, &limits()).await.unwrap().key;
     let r = get(&n, &format!("/pages/report.md?a=1&auth={k}&b=2"), None).await;
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["referrer-policy"], "no-referrer");
@@ -349,8 +336,11 @@ async fn links_bound_to_path_and_method() {
     assert_eq!(get(&n, &format!("/pages/report.md/x?auth={k}"), None).await.status(), 401);
     let r = client().post(n.url(&format!("/pages/report.md?auth={k}"))).send().await.unwrap();
     assert_eq!(r.status(), 401);
-    // not usable as a bearer token
+    // not usable as a bearer token, and a header token is not usable in a URL
     assert_eq!(get(&n, "/pages/report.md", Some(&k)).await.status(), 401);
+    let token = new_token(&n.ops(), &u.id).await.key;
+    assert_eq!(get(&n, "/pages/report.md", Some(&token)).await.status(), 200);
+    assert_eq!(get(&n, &format!("/pages/report.md?auth={token}"), None).await.status(), 401);
     n.shutdown().await;
 }
 
@@ -402,7 +392,7 @@ async fn store_shared_by_two_instances() {
 
 /// `nauth::gateway::keys`: credential ids and parsing.
 mod keys {
-    use nauth::crypto::Secrets;
+    use nauth::crypto::{ID_LEN, Secrets, random_id};
     use nauth::gateway::keys::*;
 
     fn secrets() -> Secrets {
@@ -477,7 +467,7 @@ mod keys {
             let owner = match kind {
                 Kind::Session => 22,
                 Kind::Access | Kind::Refresh | Kind::Code => ID_LEN,
-                Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => 0,
+                Kind::Token | Kind::Link => 0,
             };
             assert_eq!((k.owner().len(), k.own_id().len(), rest.len()), (owner, ID_LEN, owner + ID_LEN + SECRET_LEN));
             assert!(rest.bytes().all(|b| b.is_ascii_alphanumeric()), "{rest}");
@@ -491,7 +481,7 @@ mod keys {
             let path = match kind {
                 Kind::Session => format!("users/{}.json", session_user(&k.id).unwrap()),
                 Kind::Access | Kind::Refresh | Kind::Code => format!("grants/{}.json", k.owner()),
-                Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => format!("cred/{kind}/{}.json", k.id),
+                Kind::Token | Kind::Link => format!("tokens/{}.json", k.id),
             };
             assert_eq!(p.path(), path);
         }
@@ -845,9 +835,10 @@ mod identity {
     use aws_lc_rs::signature::{KeyPair, RsaKeyPair};
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use nauth::clock::now;
     use nauth::crypto::Secrets;
     use nauth::gateway::identity::*;
-    use nauth::gateway::model::{SigningKey, SigningKeys, User, now};
+    use nauth::gateway::model::{SigningKey, SigningKeys, User};
     use nauth::jwt::decode_header;
     use nauth::store::Store;
 
@@ -865,8 +856,19 @@ mod identity {
             active: true,
             sessions: std::collections::BTreeMap::new(),
             revocations: 0,
+            created_by: None,
             created: 0,
             updated: 0,
+        }
+    }
+
+    fn identity() -> Identity {
+        Identity {
+            user: user(),
+            client_id: "nauth-session".into(),
+            via: Via::Session,
+            credential_id: "s".into(),
+            link: None,
         }
     }
 
@@ -874,14 +876,8 @@ mod identity {
         let kid = nauth::jwt::decode_header(token).unwrap().kid.unwrap();
         let k = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == kid.as_str()).unwrap();
         let expect = nauth::jwt::Expect { issuers: &[iss], audiences: &[iss], leeway: 0 };
-        nauth::jwt::verify(
-            token,
-            k["n"].as_str().unwrap(),
-            k["e"].as_str().unwrap(),
-            &expect,
-            nauth::gateway::model::now(),
-        )
-        .unwrap()
+        nauth::jwt::verify(token, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, nauth::clock::now())
+            .unwrap()
     }
 
     #[tokio::test]
@@ -890,7 +886,7 @@ mod identity {
         let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
         let iss = "https://app.example.com";
         let s = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60)).await.unwrap();
-        let id = Identity { user: Some(user()), client_id: "nauth-session".into(), via: Via::Session, link: None };
+        let id = identity();
         let t = s.sign(&id).await.unwrap();
         let header = decode_header(&t).unwrap();
         assert_eq!(header.typ.as_deref(), Some("at+jwt"));
@@ -930,7 +926,7 @@ mod identity {
         let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
         let minute = Duration::from_secs(60);
         let s = Signer::load(store.clone(), secrets.clone(), "https://a".into(), minute).await.unwrap();
-        let id = Identity { user: None, client_id: "c".into(), via: Via::Oauth, link: None };
+        let id = identity();
         let kid = async || decode_header(&s.sign(&id).await.unwrap()).unwrap().kid.unwrap();
         tokio::time::sleep(ttl).await;
         let (first, reads) = (kid().await, store.reads());
@@ -939,7 +935,6 @@ mod identity {
         let second = rotate(&other, &secrets, minute, ttl).await.unwrap();
         tokio::time::sleep(ttl).await;
         assert_eq!((kid().await, store.reads()), (second.clone(), reads + 1));
-        assert_eq!(s.records().await.first().map(|k| k.kid.clone()), Some(second.clone()));
 
         let change = async |change: &dyn Fn(&mut SigningKey)| {
             let (mut keys, version) = other.get_fresh::<SigningKeys>(SigningKeys::PATH).await.unwrap().unwrap();
@@ -978,7 +973,7 @@ mod identity {
         let minute = Duration::from_secs(60);
         let load = || Signer::load(store.clone(), secrets.clone(), "https://a".into(), minute);
         let (a, b) = tokio::join!(load(), load());
-        let kid = async |s: Signer| s.records().await.remove(0).kid;
+        let kid = async |s: Signer| decode_header(&s.sign(&identity()).await.unwrap()).unwrap().kid;
         assert_eq!(kid(a.unwrap()).await, kid(b.unwrap()).await);
         let (a, b) = tokio::join!(rotate(&store, &secrets, minute, minute), rotate(&store, &secrets, minute, minute));
         let (keys, _) = store.get_fresh::<SigningKeys>(SigningKeys::PATH).await.unwrap().unwrap();
@@ -993,17 +988,6 @@ mod identity {
         store.update(SigningKeys::PATH, &keys, version).await.unwrap();
         assert_eq!(remove_retired(&store).await.unwrap(), 2);
         assert_eq!(remove_retired(&store).await.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn client_credentials_have_no_person() {
-        let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
-        let s =
-            Signer::load(Store::memory(), secrets, "https://a.example".into(), Duration::from_secs(60)).await.unwrap();
-        let id = Identity { user: None, client_id: "nauth_client_x".into(), via: Via::Oauth, link: None };
-        let c = verify(&s.jwks().await, &s.sign(&id).await.unwrap(), "https://a.example");
-        assert_eq!(c["sub"], "nauth_client_x");
-        assert!(c.get("email").is_none());
     }
 
     /// Someone who can write the store cannot get a key of their own into the JWKS.

@@ -308,6 +308,35 @@ proptest! {
         prop_assert!(!nauth_open(&raw), "{raw:?} is open");
     }
 
+    /// A token or a link for some paths works only for a path that every upstream reads as one of them.
+    #[test]
+    fn a_token_works_only_for_its_paths(
+        top in prop::sample::select(&["/public", "/shop", "/admin", ""][..]),
+        rest in pieces(PATH, 8),
+    ) {
+        use nauth::gateway::model::Token;
+        let path = format!("{top}/{rest}");
+        let token = |send: &str, paths: serde_json::Value| -> Token {
+            let record = serde_json::json!({"send": send, "hash": "", "user_id": "u", "paths": paths, "created": 1});
+            serde_json::from_value(record).unwrap()
+        };
+        let get = http::Method::GET;
+        for send in ["header", "url"] {
+            // no path at all, whether the list is empty, absent or not a list of patterns
+            for none in [serde_json::json!([]), serde_json::json!(["public/*"]), serde_json::json!(["*"])] {
+                prop_assert!(!token(send, none).allows(&path, &get));
+            }
+            let some = token(send, serde_json::json!(["/public/*", "/shop/account"]));
+            if nauth::path::check(&path).is_ok() && some.allows(&path, &get) {
+                for (how, seen) in upstream_views(&path) {
+                    let meant = seen == "/public" || seen.starts_with("/public/") || seen == "/shop/account";
+                    prop_assert!(meant, "{path:?} is allowed, but {how} routes it to {seen:?}");
+                }
+            }
+        }
+        prop_assert!(!token("url", serde_json::json!(["/*"])).allows(&path, &http::Method::POST));
+    }
+
     /// A path nauth accepts is UTF-8 once decoded, so no overlong form of `.` or `/` reaches an upstream that
     /// would accept one.
     #[test]
@@ -587,14 +616,14 @@ proptest! {
 
     #[test]
     fn keys_parse_only_their_own_format(
-        s in "nauth_((token|link|admin|secret|x)_[A-Za-z0-9]{73,76}|session_[A-Za-z0-9]{95,98}|(access|refresh|code)_[A-Za-z0-9]{105,108})[A-Za-z0-9_=.-]{0,2}",
+        s in "nauth_((token|link|admin|x)_[A-Za-z0-9]{73,76}|session_[A-Za-z0-9]{95,98}|(access|refresh|code)_[A-Za-z0-9]{105,108})[A-Za-z0-9_=.-]{0,2}",
     ) {
         use nauth::gateway::keys::{Kind, Key};
         // the user's id is in front of a session's own id, and the grant's in front of an OAuth key's
         let owner = |kind| match kind {
             Kind::Session => 22,
             Kind::Access | Kind::Refresh | Kind::Code => 32,
-            Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => 0,
+            Kind::Token | Kind::Link => 0,
         };
         let (kind, rest) = s["nauth_".len()..].split_once('_').unwrap();
         let well_formed = Kind::parse(kind).is_some_and(|kind| rest.len() == owner(kind) + 75)

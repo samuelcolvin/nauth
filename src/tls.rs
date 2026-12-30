@@ -33,7 +33,7 @@ pub fn http_client() -> Result<reqwest::Client, reqwest::Error> {
 ///
 /// # Arguments
 /// * `direct` - ignore the proxy that `HTTP_PROXY` and the like name, which would get a plain `http` request, with the
-///   admin's access token in it
+///   admin's JWT in it
 pub fn admin_client(direct: bool) -> Result<reqwest::Client, reqwest::Error> {
     let builder = builder().timeout(std::time::Duration::from_mins(2));
     if direct { builder.no_proxy() } else { builder }.build()

@@ -2,7 +2,7 @@
 //!
 //! The pages are minijinja templates compiled into the binary. A file of the same name in `pages.dir` replaces
 //! a template or `nauth.css`. The pages load no script, and every page is sent with a CSP that allows none and
-//! no inline style. [`Pages::static_file`] serves the stylesheet under `paths.static`, and the favicon that
+//! no inline style. [`Pages::static_file`] serves the stylesheet under `{prefix}/static`, and the favicon that
 //! [`Favicon::fetch`] got from `pages.favicon` at start. A `pages.favicon` that is a path is only linked.
 
 use std::sync::Arc;
@@ -24,13 +24,13 @@ const BUILT_IN: [(&str, &str); 4] = [
 const CSS: &str = include_str!("pages/nauth.css");
 
 /// No script at all, and styles only from this site's own files (nauth's is the stylesheet under
-/// `paths.static`), never inline; nothing from other origins except images (a logo may be elsewhere).
+/// `{prefix}/static`), never inline; nothing from other origins except images (a logo may be elsewhere).
 /// `form-action` is left out on purpose: browsers apply it to the redirect after the consent form, which goes
 /// to the client.
 const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self' https: data:; \
     base-uri 'none'; frame-ancestors 'none'";
 
-/// Sent with every file under `paths.static`. An SVG favicon opened as a page of its own would otherwise run
+/// Sent with every file under `{prefix}/static`. An SVG favicon opened as a page of its own would otherwise run
 /// its script with the site's origin.
 const FILE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
@@ -39,7 +39,7 @@ const FAVICON_MAX: usize = 1 << 20;
 
 /// The favicon fetched from `pages.favicon`, kept in memory for as long as nauth runs.
 pub struct Favicon {
-    /// the file name under `paths.static`: `favicon.ico`, `favicon.png` or `favicon.svg`
+    /// the file name under `{prefix}/static`: `favicon.ico`, `favicon.png` or `favicon.svg`
     pub name: &'static str,
     content_type: &'static str,
     body: Bytes,
@@ -103,7 +103,7 @@ pub struct Pages {
     /// the `data-theme` attribute of every page; `None` for `auto`, which leaves the choice to the browser
     theme: Option<&'static str>,
     favicon: Option<Favicon>,
-    /// what the pages' `<link rel="icon">` names: the fetched favicon under `paths.static`, or the path
+    /// what the pages' `<link rel="icon">` names: the fetched favicon under `{prefix}/static`, or the path
     favicon_href: Option<String>,
     /// `pages.secured_by`: whether `base.html` ends with the "Secured by nauth" link
     secured_by: bool,
@@ -177,7 +177,7 @@ impl Pages {
         }
         let favicon_href = match (&config.favicon, &favicon) {
             (Some(path), _) if path.starts_with('/') => Some(path.clone()),
-            (_, Some(f)) => Some(format!("{}/{}", paths.static_files, f.name)),
+            (_, Some(f)) => Some(format!("{}/{}", paths.static_files(), f.name)),
             _ => None,
         };
         // render every page once now, so a broken override fails at start, not in front of a person
@@ -187,8 +187,8 @@ impl Pages {
             heading: config.heading.clone(),
             subheading: config.subheading.clone(),
             logo: config.logo.clone(),
-            login_path: paths.login.clone(),
-            static_path: paths.static_files.clone(),
+            login_path: paths.login(),
+            static_path: paths.static_files(),
             oauth_path: paths.oauth(),
             // after the file, so that it replaces the file's own `--accent`
             css: format!("{css}\n:root {{ --accent: {}; }}\n", config.accent).into(),
@@ -260,7 +260,7 @@ impl Pages {
         self.page(status, "error.html", minijinja::context! { title, message, link })
     }
 
-    /// A file under `paths.static`: the stylesheet, or the fetched favicon under the name its type gave it.
+    /// A file under `{prefix}/static`: the stylesheet, or the fetched favicon under the name its type gave it.
     pub fn static_file(&self, name: &str) -> Option<Response<Body>> {
         // cloning the stored bytes copies a pointer, not the text
         let found = match (name, &self.favicon) {
@@ -369,16 +369,16 @@ mod tests {
 
     #[test]
     fn configured_paths() {
-        let paths = Paths { static_files: "/assets/nauth".into(), login: "/signin".into(), ..Paths::default() };
+        let paths = Paths { prefix: "/sso".into() };
         let p = Pages::load(&cfg(), &paths, None).unwrap();
         let ctx = minijinja::context! { client_name => "x", email => "x", redirect_host => "x", request => "x" };
         // a `/` is written as it is, not as `&#x2f;`
         let html = p.render("consent.html", ctx).unwrap();
-        assert!(html.contains("<link rel=\"stylesheet\" href=\"/assets/nauth/nauth.css\">"), "{html}");
+        assert!(html.contains("<link rel=\"stylesheet\" href=\"/sso/static/nauth.css\">"), "{html}");
         assert_eq!(html.matches("rel=\"stylesheet\"").count(), 1, "{html}");
         assert!(!html.contains("&#x2f;"), "{html}");
         assert!(!html.contains("<script"));
-        assert!(html.contains("<form method=\"post\" action=\"/signin/oauth/authorize\">"));
+        assert!(html.contains("<form method=\"post\" action=\"/sso/login/oauth/authorize\">"));
         assert!(!html.contains("/auth/"));
     }
 
@@ -417,7 +417,7 @@ mod tests {
         }
     }
 
-    /// A page links the favicon only when there is one, and only its own name under `paths.static` serves it.
+    /// A page links the favicon only when there is one, and only its own name under `{prefix}/static` serves it.
     #[test]
     fn favicon_link() {
         let none = Pages::load(&cfg(), &Paths::default(), None).unwrap();

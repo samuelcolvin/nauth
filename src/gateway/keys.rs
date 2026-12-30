@@ -1,22 +1,18 @@
 //! The format of every credential nauth issues: `nauth_<kind>_<id><secret>`.
 //!
 //! This module generates a key, parses one a client presents, and gives the store path of its record. The secret is the
-//! last 43 letters and digits, and the id the ones before it, with nothing between. A token's, a link's or an admin
-//! token's id is 32 characters and names the key's own record. A session is kept in its user's record and the codes and
+//! last 43 letters and digits, and the id the ones before it, with nothing between. The id of a token or a link is
+//! 32 characters and names the key's own record. A session is kept in its user's record and the codes and
 //! tokens of an OAuth grant in the grant's, so their ids begin with the owner: the user's id in 22 characters, or the
 //! grant's id in 32. The kind is the only part with its own separator.
 
 use std::fmt;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use zeroize::Zeroizing;
 
 pub use crate::crypto::ID_LEN;
-use crate::crypto::{
-    CryptoError, Secrets, TOKEN_LEN, UUID_TEXT_LEN, random_bytes, random_token, uuid_from_text, uuid_text,
-};
-use crate::gateway::model::{GRANT_KIND, Grant, User};
+use crate::crypto::{CryptoError, Secrets, TOKEN_LEN, UUID_TEXT_LEN, random_token, uuid_from_text, uuid_text};
+use crate::gateway::model::{GRANT_KIND, Grant, Token, User};
 
 /// the letters and digits of [`random_token`]
 pub const SECRET_LEN: usize = TOKEN_LEN;
@@ -30,15 +26,10 @@ pub enum Kind {
     Refresh,
     Code,
     Link,
-    /// an access token for the admin API, which the proxy never accepts
-    Admin,
-    /// an OAuth client secret; the client's record is `clients/<client_id>.json`
-    Secret,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] =
-        [Kind::Session, Kind::Token, Kind::Access, Kind::Refresh, Kind::Code, Kind::Link, Kind::Admin, Kind::Secret];
+    pub const ALL: [Kind; 6] = [Kind::Session, Kind::Token, Kind::Access, Kind::Refresh, Kind::Code, Kind::Link];
 
     /// The kind as written in a key and in store paths, such as `session`.
     pub fn as_str(self) -> &'static str {
@@ -49,8 +40,6 @@ impl Kind {
             Kind::Refresh => "refresh",
             Kind::Code => "code",
             Kind::Link => "link",
-            Kind::Admin => "admin",
-            Kind::Secret => "secret",
         }
     }
 
@@ -65,7 +54,7 @@ impl Kind {
         match self {
             Kind::Session => UUID_TEXT_LEN,
             Kind::Access | Kind::Refresh | Kind::Code => ID_LEN,
-            Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => 0,
+            Kind::Token | Kind::Link => 0,
         }
     }
 
@@ -121,12 +110,6 @@ fn tagged_with(kind: Kind, owner: &str, secret: &str) -> Zeroizing<String> {
 /// text ([`Secrets::verify_secret`]), so each string is one secret.
 fn secret_form(s: &str) -> bool {
     s.len() == SECRET_LEN && s.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
-/// A random id for something never looked up from a request (a JWT id, a key id): 16 bytes,
-/// base64url.
-pub fn random_id() -> Result<String, CryptoError> {
-    Ok(B64.encode(random_bytes::<16>()?))
 }
 
 impl Key {
@@ -213,13 +196,13 @@ pub fn session_user(id: &str) -> Option<String> {
 }
 
 /// The store path of the record that holds a key: the user's for a session, the grant's for an OAuth code or token, and
-/// `cred/<kind>/<id>.json` for the others.
+/// the key's own for a token or a link.
 pub fn record_path(kind: Kind, id: &str) -> String {
     match kind {
         // an id that nauth issued always names a user
         Kind::Session => User::path(&session_user(id).unwrap_or_default()),
         Kind::Access | Kind::Refresh | Kind::Code => Grant::path(id.get(..ID_LEN).unwrap_or_default()),
-        Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => format!("cred/{kind}/{id}.json"),
+        Kind::Token | Kind::Link => Token::path(id),
     }
 }
 

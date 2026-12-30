@@ -112,6 +112,9 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> 
         http.response.status_code = tracing::field::Empty,
         nauth.via = tracing::field::Empty,
         enduser.id = tracing::field::Empty,
+        session.id = tracing::field::Empty,
+        nauth.credential.id = tracing::field::Empty,
+        nauth.admin.id = tracing::field::Empty,
     );
     let incoming_tp = req.headers().get("traceparent").and_then(|v| v.to_str().ok()).map(str::to_string);
     if app.config.incoming_traceparent == IncomingTraceparent::Respect

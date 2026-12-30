@@ -14,10 +14,11 @@ use std::time::{Duration, Instant};
 
 use tracing::Instrument as _;
 
+use crate::clock::{now, secs};
 use crate::config::Config;
 use crate::gateway::login::{Failure, Login, Method, ProviderTokens, Verified};
 use crate::gateway::manage::{OpError, Ops};
-use crate::gateway::model::{ProviderLink, User, now, secs};
+use crate::gateway::model::{ProviderLink, User};
 use crate::store::Version;
 
 /// How long one step of asking a provider may take before the answer counts as none.

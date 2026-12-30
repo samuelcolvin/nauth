@@ -4,13 +4,14 @@
 //! - a request reaches the upstream with no identity JWT only for a path that is public however the upstream
 //!   reads it;
 //! - no credential, header that only a proxy sets, or secret reaches the upstream;
-//! - an identity JWT names the user whose key the client sent, and a link's only for the link's path and methods;
+//! - an identity JWT names the user whose key the client sent, and a link's or a limited token's only for its paths;
 //! - the client gets none of nauth's cookies from the upstream, no response a shared cache would keep for a link,
 //!   and no secret;
 //! - nauth answers no 500, and the request's place in `limits.concurrency` is free afterwards.
 //!
-//! `@T@`, `@S@` and `@L@` in the request are replaced by a valid token, session and link (for `/doc`). A key the
-//! client puts anywhere but where nauth reads credentials is its own data and is forwarded like any.
+//! `@T@`, `@S@` and `@L@` in the request are replaced by a valid token, session and link (for `/doc`), and `@P@` by a
+//! token that is only for `/doc` and `/docs/*`. A key the client puts anywhere but where nauth reads credentials is its
+//! own data and is forwarded like any.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -20,13 +21,12 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use base64::Engine as _;
 use http::{HeaderName, HeaderValue, Response, StatusCode};
-use nauth::gateway::keys::Kind;
-use nauth::gateway::model::Cred;
+use nauth::gateway::manage::{NewToken, TokenLimits};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    NEVER_FORWARDED, has_auth_param, has_nauth_cookie, kept_from_shared_caches, known_blocked, meant_open,
-    sets_nauth_cookie, upstream_views,
+    LIMITED_PATHS, NEVER_FORWARDED, has_auth_param, has_nauth_cookie, in_limited, kept_from_shared_caches,
+    known_blocked, meant_open, sets_nauth_cookie, upstream_views,
 };
 
 const SECRET: &str = "NAUTH_SECRET_a-fuzzing-secret-that-is-long-enough-to-use";
@@ -112,8 +112,9 @@ struct World {
     rt: tokio::runtime::Runtime,
     addr: std::net::SocketAddr,
     up: Arc<Upstream>,
-    /// the markers in the input and the keys that replace them: a token, a session and a link of `user`
-    keys: [(&'static [u8], String); 3],
+    /// the markers in the input and the keys that replace them: a token, a session, a link and a limited token of
+    /// `user`
+    keys: [(&'static [u8], String); 4],
     /// the id of the user the keys belong to
     user: String,
     /// a token of another user, which the client is never given
@@ -155,39 +156,29 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
 
         let store = nauth::store::Store::open(&store, &[], Duration::ZERO).unwrap();
         let ops = nauth::gateway::manage::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
-        let new = |email: &str| nauth::gateway::manage::NewUser { email: email.into(), active: true, ..Default::default() };
+        let new =
+            |email: &str| nauth::gateway::manage::NewUser { email: email.into(), active: true, ..Default::default() };
         let u = ops.create_user(new("ada@example.com")).await.unwrap();
         ops.create_user(new("bob@example.com")).await.unwrap();
-        let hidden = ops
-            .create_cred("bob@example.com", nauth::gateway::manage::NewCred::Token { name: "hidden", ttl: None })
-            .await
-            .unwrap()
-            .key;
-        let token = ops
-            .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "fuzz", ttl: None })
-            .await
-            .unwrap()
-            .key;
-        let cred = Cred { user_id: Some(u.id.clone()), ..Cred::default() };
-        let session = ops.issue(Kind::Session, cred, None).await.unwrap().reveal().to_string();
-        let day = Duration::from_secs(86_400);
-        let link = ops
-            .create_cred(
-                &u.id,
-                nauth::gateway::manage::NewCred::Link(nauth::gateway::manage::NewLink {
-                    path: "/doc",
-                    prefix: false,
-                    methods: vec![],
-                    data: None,
-                    ttl: Some(day),
-                    max: day,
-                    paths: &nauth::config::Paths::default(),
-                }),
-            )
-            .await
-            .unwrap()
-            .key;
-        (addr, [(&b"@T@"[..], token), (&b"@S@"[..], session), (&b"@L@"[..], link)], u.id, hidden)
+        let paths = nauth::config::Paths::default();
+        let limits = TokenLimits { link_max: Duration::from_secs(86_400), own_paths: &paths };
+        let create = async |user: &str, new: NewToken<'_>| ops.create_token(user, new, &limits).await.unwrap().key;
+        let named = || NewToken { name: Some("fuzz"), ..NewToken::default() };
+        let hidden = create("bob@example.com", named()).await;
+        let token = create(&u.id, named()).await;
+        let some = LIMITED_PATHS.map(String::from).to_vec();
+        let limited = create(&u.id, NewToken { paths: Some(some), ..named() }).await;
+        let link = NewToken { link: Some("/doc"), ttl: Some(limits.link_max), ..NewToken::default() };
+        let link = create(&u.id, link).await;
+        let (session, held) = nauth::gateway::credentials::new_session(&ops, &u.id, None, Default::default()).unwrap();
+        ops.update_user_retrying(&u.id, |u| u.add_session(session.own_id(), held.clone())).await.unwrap();
+        let session = session.reveal().to_string();
+        (
+            addr,
+            [(&b"@T@"[..], token), (&b"@S@"[..], session), (&b"@L@"[..], link), (&b"@P@"[..], limited)],
+            u.id,
+            hidden,
+        )
     });
     World { rt, addr, up, keys, user, hidden, _dir: dir }
 });
@@ -428,7 +419,13 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
     let read = ["GET", "HEAD"].contains(&sent.method.as_str());
     let key = |mark: &[u8]| w.keys.iter().find(|(m, _)| *m == mark).map_or("", |(_, k)| k.as_str());
     match via.as_str() {
-        "token" => assert!(contains(input, key(b"@T@").as_bytes()), "a token's identity with no token sent"),
+        "token" if contains(input, key(b"@T@").as_bytes()) => {}
+        "token" => {
+            assert!(contains(input, key(b"@P@").as_bytes()), "a token's identity with no token sent");
+            for (how, seen) in upstream_views(path) {
+                assert!(in_limited(&seen), "a token for {LIMITED_PATHS:?} was used for {target:?}; {how}: {seen:?}");
+            }
+        }
         "session" => {
             assert!(contains(input, key(b"@S@").as_bytes()), "a session's identity with no session sent");
             // a browser on another origin says so in one of these, and may not change anything with the cookie

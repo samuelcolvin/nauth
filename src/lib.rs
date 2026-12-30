@@ -6,6 +6,7 @@
 pub mod access;
 pub mod admin;
 pub mod cli;
+pub mod clock;
 pub mod config;
 pub mod crypto;
 pub mod endpoints;
@@ -16,6 +17,7 @@ pub mod jwt;
 pub mod outbound;
 pub mod pages;
 pub mod path;
+pub mod reset;
 pub mod server;
 pub mod store;
 pub mod table;

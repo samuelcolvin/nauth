@@ -1,20 +1,26 @@
-//! Operations on the records in the store: creating, listing, changing and deleting users, credentials (bearer
-//! tokens, sessions, links) and OAuth clients.
+//! Changing the gateway side's records: users, their tokens and sessions, and the keys that sign the identity JWT.
 //!
-//! The admin API calls these. The CLI calls those for admins and [`Ops::reset_secret`] itself, which the API does not
-//! offer, and reaches the others through the API ([`crate::admin::client`]).
+//! This is the only module of the gateway side that the admin side uses. A function here takes ids and returns records:
+//! none takes a credential, or says whether a caller is allowed to do what it does.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::crypto::{CryptoError, Secrets};
+use crate::access::Pattern;
+use crate::clock::now;
+use crate::config::Paths;
+use crate::crypto::{CryptoError, ID_LEN, Secrets, UUID_TEXT_LEN};
+use crate::gateway::credentials;
+use crate::gateway::identity::IdentityError;
 use crate::gateway::keys::{Key, Kind};
 use crate::gateway::model::{
-    CLIENT_KIND, Client, ClientKind, Code, Cred, EmailIndex, GRANT_KIND, Grant, Held, PublicKey, SigningKeys, User,
-    grant_index_path, index_path, index_prefix, now, secs,
+    APP_KIND, App, EmailIndex, GRANT_KIND, Grant, SignIn, SigningKey, SigningKeys, TOKEN_KIND, TOKENS, Token,
+    index_path, index_prefix,
 };
+pub use crate::gateway::model::{CreatedBy, SentIn, User};
 use crate::store::{Store, StoreError, Version};
 
 #[derive(Debug, thiserror::Error)]
@@ -31,19 +37,6 @@ pub enum OpError {
     Invalid(String),
 }
 
-/// What [`Ops::reset_secret`] kept and deleted, or would delete with `confirm`.
-#[derive(Debug, Default, Serialize, PartialEq, Eq)]
-pub struct SecretReset {
-    /// false when nothing was changed and the numbers say what a run with `confirm` would do
-    pub done: bool,
-    /// the users, which are kept
-    pub users: usize,
-    /// the tokens, links, OAuth grants and sessions that are deleted
-    pub credentials: usize,
-    pub clients: usize,
-    pub signing_keys: usize,
-}
-
 /// Everything an operation needs.
 #[derive(Clone)]
 pub struct Ops {
@@ -51,126 +44,208 @@ pub struct Ops {
     pub secrets: Arc<Secrets>,
 }
 
-/// A key just created: the secret is in `key`, shown once.
-#[derive(Debug, Serialize)]
-pub struct Created<T> {
-    pub key: String,
-    #[serde(flatten)]
-    pub record: T,
-}
-
-/// How long a link works when its creator gives no lifetime, or `lifetimes.link_max` if that is shorter.
+/// How long a link works when the caller does not say, unless `lifetimes.link_max` is less.
 pub const DEFAULT_LINK_TTL: Duration = Duration::from_hours(1);
 
-/// A token or a link to create with [`Ops::create_cred`].
-pub enum NewCred<'a> {
-    /// A bearer token, for every path and method. `name` must not be empty, and with a `ttl` of `None` the token does
-    /// not expire.
-    Token { name: &'a str, ttl: Option<Duration> },
-    /// A key that works as the `auth` query parameter, on one path.
-    Link(NewLink<'a>),
-}
+/// The most bytes of JSON in a token's `paths`, and in its `data`. The record is read for each request that uses it.
+const MOST_JSON: usize = 4096;
 
-/// What a new link allows, and the configured limits it is checked against.
-pub struct NewLink<'a> {
-    /// the path the link is for, which may not be one of nauth's own
-    pub path: &'a str,
-    /// also allow every path under `path`
-    pub prefix: bool,
-    /// the HTTP methods allowed; empty means GET and HEAD
-    pub methods: Vec<String>,
-    /// JSON given to the upstream in the `nauth_link` claim, at most 4 KiB
-    pub data: Option<serde_json::Value>,
-    /// how long the link works: more than zero and at most `max`; `None` is [`DEFAULT_LINK_TTL`]
+/// A token to create. With `link` it is sent in the URL, and without it in the `Authorization` header.
+#[derive(Debug, Clone, Default)]
+pub struct NewToken<'a> {
+    /// the page that a link opens
+    pub link: Option<&'a str>,
+    /// to recognize the token by; only a link may have none
+    pub name: Option<&'a str>,
+    /// the [`Pattern`]s of the paths it works for. `None` is every path, and for a link the page that it opens.
+    pub paths: Option<Vec<String>>,
+    /// how long it works; `None` is for ever, and [`DEFAULT_LINK_TTL`] for a link
     pub ttl: Option<Duration>,
-    /// `lifetimes.link_max`
-    pub max: Duration,
-    /// the configured `[paths]`, used to refuse a reserved `path`
-    pub paths: &'a crate::config::Paths,
+    /// JSON given to the upstream in the `nauth_link` claim, which only a link may have
+    pub data: Option<serde_json::Value>,
+    pub created_by: Option<CreatedBy>,
 }
 
-impl NewLink<'_> {
-    /// The link's record, without its user, and its lifetime. `Invalid` if a field breaks its rule.
-    fn checked(self) -> Result<(Cred, Duration), OpError> {
-        let Self { path, prefix, methods, data, ttl, max, paths } = self;
-        crate::path::check(path).map_err(|e| OpError::Invalid(format!("path {path:?}: {e}")))?;
-        if paths.is_reserved(path) {
-            return Err(OpError::Invalid(format!("{path} is nauth's own")));
+/// What the configuration says about tokens.
+#[derive(Debug, Clone, Copy)]
+pub struct TokenLimits<'a> {
+    /// `lifetimes.link_max`
+    pub link_max: Duration,
+    /// nauth's own paths, which no token is for
+    pub own_paths: &'a Paths,
+}
+
+/// An error for a value that the caller gave.
+fn invalid<T>(why: impl Into<String>) -> Result<T, OpError> {
+    Err(OpError::Invalid(why.into()))
+}
+
+/// Whether `value` takes more than [`MOST_JSON`] bytes as JSON.
+fn too_long(value: &impl Serialize) -> bool {
+    serde_json::to_string(value).is_ok_and(|json| json.len() > MOST_JSON)
+}
+
+/// Parses the paths of a new token. The error names the one that is malformed or that is for one of nauth's own paths.
+fn patterns(paths: &[String], own: &Paths) -> Result<Vec<Pattern>, OpError> {
+    let parsed = paths.iter().map(|text| {
+        let pattern = Pattern::parse(text).map_err(|e| OpError::Invalid(format!("path {text:?}: {e}")))?;
+        // `/*` is allowed although nauth's own paths are under it: nauth answers those before it looks at a token
+        if own.is_reserved(pattern.path()) { invalid(format!("path {text:?} is nauth's own")) } else { Ok(pattern) }
+    });
+    parsed.collect()
+}
+
+impl NewToken<'_> {
+    /// Checks the token and gives its record, without its hash and user, and its lifetime. `Invalid` if a field breaks
+    /// its rule.
+    fn checked(self, limits: &TokenLimits<'_>) -> Result<(Token, Option<Duration>), OpError> {
+        let name = self.name.map(str::trim).filter(|name| !name.is_empty()).map(str::to_string);
+        if self.paths.as_ref().is_some_and(Vec::is_empty) {
+            return invalid("paths must name at least one path; /* is every path");
         }
-        // a request path never holds these, so the link would match nothing and its URL would be misread
-        if path.contains(['?', '#']) {
-            return Err(OpError::Invalid(format!("path {path:?} must be a path, with no query or fragment")));
+        let (send, paths, ttl) = match self.link {
+            None if name.is_none() => return invalid("a token needs a name"),
+            None if self.data.is_some() => return invalid("only a link has data"),
+            None => (SentIn::Header, self.paths.unwrap_or_else(|| vec!["/*".into()]), self.ttl),
+            Some(page) => {
+                crate::path::check(page).map_err(|e| OpError::Invalid(format!("page {page:?}: {e}")))?;
+                if limits.own_paths.is_reserved(page) {
+                    return invalid(format!("{page} is nauth's own"));
+                }
+                // a request path never holds these, so the link's URL would be misread
+                if page.contains(['?', '#']) {
+                    return invalid(format!("page {page:?} must be a path, with no query or fragment"));
+                }
+                // as a pattern, such a page would stand for others too
+                if self.paths.is_none() && page.contains('*') {
+                    return invalid(format!("page {page:?} has a *, so say which paths the link is for"));
+                }
+                let ttl = self.ttl.unwrap_or(DEFAULT_LINK_TTL.min(limits.link_max));
+                if ttl.is_zero() || ttl > limits.link_max {
+                    return invalid(format!("a link must expire within {}s", limits.link_max.as_secs()));
+                }
+                (SentIn::Url, self.paths.unwrap_or_else(|| vec![page.to_string()]), Some(ttl))
+            }
+        };
+        let parsed = patterns(&paths, limits.own_paths)?;
+        if self.link.is_some_and(|page| !parsed.iter().any(|pattern| pattern.matches_as_written(page))) {
+            return invalid("the link's own page is not one of its paths");
         }
-        let ttl = ttl.unwrap_or(DEFAULT_LINK_TTL.min(max));
-        if ttl.is_zero() || ttl > max {
-            return Err(OpError::Invalid(format!("a link must expire within {}s", max.as_secs())));
+        if too_long(&paths) || self.data.as_ref().is_some_and(too_long) {
+            return invalid("a token's paths and a link's data must each be at most 4 KiB of JSON");
         }
-        let methods: Vec<String> = methods.into_iter().map(|m| m.to_ascii_uppercase()).collect();
-        if methods.iter().any(|m| m.is_empty() || !m.bytes().all(|b| b.is_ascii_uppercase())) {
-            return Err(OpError::Invalid("methods must be HTTP method names".into()));
-        }
-        if data.as_ref().is_some_and(|d| d.to_string().len() > 4096) {
-            return Err(OpError::Invalid("a link's data must be at most 4 KiB of JSON".into()));
-        }
-        Ok((Cred { path: Some(path.to_string()), prefix, methods, data, ..Cred::default() }, ttl))
+        let token = Token {
+            send,
+            hash: String::new(),
+            user_id: String::new(),
+            paths,
+            name,
+            data: self.data,
+            created_by: self.created_by,
+            created: 0,
+            expires: None,
+        };
+        Ok((token, ttl))
     }
 }
 
-/// A key that someone presents, as the store has it: [`Ops::presented`].
-pub struct Presented {
-    pub cred: Cred,
-    /// for a key of a grant, [`User::revocations`] when the grant was made: it works while the user's is the same
-    pub revocations: Option<u64>,
-    /// for a session, the user whose record holds it
-    pub user: Option<(User, Version)>,
+/// A token just created. `key` is the only copy of its secret.
+#[derive(Debug, Serialize)]
+pub struct CreatedToken {
+    pub key: String,
+    pub token: TokenInfo,
 }
 
-/// `cred` with what a record holds of a key of `kind`.
-fn with(cred: Cred, kind: Kind, held: Held) -> Cred {
-    Cred { kind: kind.as_str().to_string(), hash: held.hash, created: held.created, expires: held.expires, ..cred }
-}
-
-/// What listing a credential shows: never the hash.
+/// What listing a token or a link shows: never the hash.
 #[derive(Debug, Clone, Serialize)]
-pub struct CredInfo {
-    pub kind: String,
+pub struct TokenInfo {
     pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_id: Option<String>,
+    pub send: SentIn,
+    pub user_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    pub paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<CreatedBy>,
     pub created: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub prefix: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub methods: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<serde_json::Value>,
 }
 
-impl CredInfo {
-    /// Copies the fields of a record that may be listed. `id` is the key's id, which the record does not hold.
-    fn new(id: &str, c: &Cred) -> Self {
+impl TokenInfo {
+    /// The fields of a record that may be listed. `id` is the key's id, which the record does not hold.
+    fn new(id: &str, token: Token) -> Self {
+        let Token { send, hash: _, user_id, paths, name, data, created_by, created, expires } = token;
+        Self { id: id.to_string(), send, user_id, name, paths, data, created_by, created, expires }
+    }
+}
+
+/// What listing the sessions shows of a session, or of an OAuth grant.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionInfo {
+    /// `session` or `grant`
+    pub kind: &'static str,
+    pub id: String,
+    pub user_id: String,
+    pub email: String,
+    pub created: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
+    /// for a session, how and from where it was made
+    #[serde(flatten)]
+    pub sign_in: Option<SignIn>,
+    /// for a grant, the app that has it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// for a grant, the name that the app gave itself, which nobody checked
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+}
+
+impl SessionInfo {
+    /// The sessions in a user's record that have not expired.
+    fn of_user(user: &User) -> Vec<Self> {
+        let owner = uuid::Uuid::parse_str(&user.id).map(crate::crypto::uuid_text).unwrap_or_default();
+        let open = user.sessions.iter().filter(|(_, held)| !held.expired(now()));
+        let info = open.map(|(own_id, held)| Self {
+            kind: Kind::Session.as_str(),
+            id: format!("{owner}{own_id}"),
+            user_id: user.id.clone(),
+            email: user.email.clone(),
+            created: held.created,
+            expires: held.expires,
+            sign_in: held.sign_in.clone(),
+            client_id: None,
+            app_name: None,
+        });
+        info.collect()
+    }
+
+    /// A grant of a user to an app.
+    fn of_grant(user: &User, grant: &Grant, app: &App) -> Self {
         Self {
-            kind: c.kind.clone(),
-            id: id.to_string(),
-            user_id: c.user_id.clone(),
-            client_id: c.client_id.clone(),
-            name: c.name.clone(),
-            created: c.created,
-            expires: c.expires,
-            path: c.path.clone(),
-            prefix: c.prefix,
-            methods: c.methods.clone(),
-            data: c.data.clone(),
+            kind: GRANT_KIND,
+            id: grant.id.clone(),
+            user_id: user.id.clone(),
+            email: user.email.clone(),
+            created: grant.created,
+            expires: grant.expires(),
+            sign_in: None,
+            client_id: Some(app.client_id.clone()),
+            app_name: Some(app.name.clone()),
         }
     }
+}
+
+/// A key that signs the identity JWT, without its private half.
+#[derive(Debug, Clone, Serialize)]
+pub struct SigningKeyInfo {
+    pub kid: String,
+    pub created: i64,
+    /// when it leaves the JWKS; `None` for the one that signs now
+    pub retire_after: Option<i64>,
 }
 
 /// How many records a listing returns when the caller does not say.
@@ -267,6 +342,8 @@ pub struct NewUser {
     pub github_orgs: Option<Vec<String>>,
     pub signed_up: bool,
     pub active: bool,
+    /// the admin that adds the user; `None` when the user signs up
+    pub created_by: Option<CreatedBy>,
 }
 
 impl Ops {
@@ -327,8 +404,8 @@ impl Ops {
         let t = now();
         let id = uuid::Uuid::now_v7().to_string();
         let mut user = User {
-            providers: std::collections::BTreeMap::new(),
-            sessions: std::collections::BTreeMap::new(),
+            providers: BTreeMap::new(),
+            sessions: BTreeMap::new(),
             revocations: 0,
             id,
             email,
@@ -339,6 +416,7 @@ impl Ops {
             github_orgs: new.github_orgs,
             signed_up: new.signed_up,
             active: new.active,
+            created_by: new.created_by,
             created: t,
             updated: t,
         };
@@ -376,7 +454,7 @@ impl Ops {
                 Err(e) => Err(e.into()),
             };
         };
-        // A record with another email is a user whose change of address is in progress: the entry is theirs.
+        // also when their record has another email, which an earlier version of nauth could change
         if self.store.get_fresh::<User>(&User::path(&existing.user_id)).await?.is_some() {
             return Ok(false);
         }
@@ -384,95 +462,6 @@ impl Ops {
             Ok(()) => Ok(true),
             Err(StoreError::Precondition) => Ok(false),
             Err(e) => Err(e.into()),
-        }
-    }
-
-    /// Gives up an email index entry that `user_id` reserved, if it still names them. When the user was deleted
-    /// after reserving it, another user may have taken the entry over, and theirs must stay.
-    ///
-    /// The entry is not deleted, because the store cannot delete only if unchanged. It is pointed at no user, and
-    /// written only if it has not changed since it was read; [`Ops::take_over_index`] gives such an entry to
-    /// the next user who wants the address.
-    async fn release_index(&self, ix_path: &str, user_id: &str) -> Result<(), OpError> {
-        let Some((entry, version)) = self.store.get_fresh::<EmailIndex>(ix_path).await? else { return Ok(()) };
-        if entry.user_id != user_id {
-            return Ok(());
-        }
-        match self.store.update(ix_path, &EmailIndex { user_id: String::new() }, version).await {
-            // changed since it was read: it is someone else's now
-            Ok(()) | Err(StoreError::Precondition) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// Makes a store that was written under a lost `NAUTH_SECRET` usable under this one, keeping the users.
-    /// Deletes what only the old secret could use: every credential, client and signing key, and the provider
-    /// tokens in each user's record, so that every user counts again as one who has not signed in. The rest of a
-    /// user's record and the email index do not depend on the secret. Without `confirm` it counts and changes nothing.
-    /// Refuses with `Conflict` when a signing key, client or credential in the store was made under this secret.
-    pub async fn reset_secret(&self, confirm: bool) -> Result<SecretReset, OpError> {
-        let signing_keys = self.store.get_fresh::<SigningKeys>(SigningKeys::PATH).await?;
-        let signing_keys = signing_keys.map(|(record, _)| record.keys).unwrap_or_default();
-        let clients = self.store.list("clients").await?;
-        let credentials = [self.store.list("cred").await?, self.store.list("grants").await?].concat();
-        let users = self.list_users().await?;
-        let sessions = users.iter().map(|user| user.sessions.len()).sum::<usize>();
-        let current = clients.iter().chain(&credentials).any(|path| self.issued_here(path))
-            || users.iter().any(|user| self.has_session_made_here(user))
-            || signing_keys.iter().any(|key| {
-                self.secrets.decrypt(crate::crypto::Purpose::SigningKey, &key.kid, &key.private_sealed).is_ok()
-            });
-        if current {
-            return Err(OpError::Conflict(
-                "this NAUTH_SECRET made a signing key, client or credential in the store, so there is nothing to reset"
-                    .into(),
-            ));
-        }
-        if confirm {
-            // a run that stopped part way left nothing made under this secret, so the next run is not refused
-            let index = self.store.list("index").await?;
-            self.store.delete_all(&[credentials.clone(), index, clients.clone()].concat()).await?;
-            self.store.delete(SigningKeys::PATH).await?;
-            for user in users.iter().filter(|user| !user.providers.is_empty() || !user.sessions.is_empty()) {
-                self.update_user_retrying(&user.id, |u| {
-                    u.providers.clear();
-                    u.end_sessions();
-                })
-                .await?;
-            }
-        }
-        Ok(SecretReset {
-            done: confirm,
-            users: users.len(),
-            credentials: credentials.len() + sessions,
-            clients: clients.len(),
-            signing_keys: signing_keys.len(),
-        })
-    }
-
-    /// Whether this secret made one of the user's sessions.
-    fn has_session_made_here(&self, user: &User) -> bool {
-        uuid::Uuid::parse_str(&user.id).map(crate::crypto::uuid_text).is_ok_and(|owner| {
-            user.sessions.keys().any(|own_id| Kind::Session.issued(&self.secrets, &format!("{owner}{own_id}")))
-        })
-    }
-
-    /// Whether the record at `path`, a client's or a credential's, has an id that this secret issued.
-    fn issued_here(&self, path: &str) -> bool {
-        let mut parts = path.split('/');
-        let (dir, second, third) = (parts.next(), parts.next().unwrap_or_default(), parts.next());
-        match (dir, third) {
-            (Some("clients"), None) => second
-                .strip_suffix(".json")
-                .and_then(Client::id_part)
-                .is_some_and(|id| self.secrets.id_issued(CLIENT_KIND, id)),
-            (Some("cred"), Some(file)) => {
-                file.strip_suffix(".json").is_some_and(|id| self.secrets.id_issued(second, id))
-            }
-            (Some("grants"), None) => {
-                second.strip_suffix(".json").is_some_and(|id| self.secrets.id_issued(GRANT_KIND, id))
-            }
-            _ => false,
         }
     }
 
@@ -506,62 +495,37 @@ impl Ops {
         Ok(user)
     }
 
-    /// Changes a user, refusing to overwrite a concurrent change. Moving to an email that is taken is a conflict.
-    /// `change` edits the record; a change it makes to `id` is discarded. Making the user inactive ends their sessions
-    /// and grants in the same write, and then deletes their tokens and links.
+    /// Changes a user, refusing to overwrite a concurrent change. `change` edits the record; a change it makes to `id`
+    /// or `email` is discarded. Making the user inactive ends their sessions and grants in the same write, and then
+    /// deletes their tokens.
     pub async fn update_user<F>(&self, id: &str, change: F) -> Result<User, OpError>
     where
         F: FnOnce(&mut User) -> Result<(), OpError>,
     {
         match self.store.get_fresh::<User>(&User::path(id)).await? {
-            Some(read) => self.write_user(id, read, change).await,
+            Some(read) => self.write_user(read, change).await,
             None => Err(OpError::NotFound(format!("user {id}"))),
         }
     }
 
     /// What [`Ops::update_user`] does with the record once it is read.
-    async fn write_user<F>(&self, id: &str, (mut user, version): (User, Version), change: F) -> Result<User, OpError>
+    async fn write_user<F>(&self, (before, version): (User, Version), change: F) -> Result<User, OpError>
     where
         F: FnOnce(&mut User) -> Result<(), OpError>,
     {
-        let path = User::path(id);
-        let before = user.clone();
+        let mut user = before.clone();
         change(&mut user)?;
-        user.id = before.id.clone();
-        user.email = normalize_email(&user.email)?;
+        user.id = before.id;
+        user.email = before.email;
         user.updated = now();
         let ended = before.active && !user.active;
         if ended {
             user.end_sessions();
         }
-        let new_ix = (user.email != before.email).then(|| EmailIndex::path(&crate::crypto::email_index(&user.email)));
-        if let Some(ix) = &new_ix {
-            let entry = EmailIndex { user_id: user.id.clone() };
-            let claimed = match self.store.create(ix, &entry).await {
-                Ok(()) => true,
-                // an entry that names no user is free: a deleted user's, or one released below
-                Err(StoreError::AlreadyExists) => self.take_over_index(ix, &entry).await?,
-                Err(e) => return Err(e.into()),
-            };
-            if !claimed {
-                return Err(OpError::Conflict(format!("a user with email {} already exists", user.email)));
-            }
-        }
-        match self.store.update(&path, &user, version).await {
+        match self.store.update(&User::path(&user.id), &user, version).await {
             Ok(()) => {}
-            Err(StoreError::Precondition) => {
-                // The record was not written, so the entry made above names a user with another address, and
-                // `take_over_index` would keep that address from everyone. After any other error the record may
-                // have been written, and the entry stays.
-                if let Some(ix) = &new_ix {
-                    self.release_index(ix, &user.id).await?;
-                }
-                return Err(OpError::Conflict("the user changed; try again".into()));
-            }
+            Err(StoreError::Precondition) => return Err(OpError::Conflict("the user changed; try again".into())),
             Err(e) => return Err(e.into()),
-        }
-        if new_ix.is_some() {
-            self.store.delete(&EmailIndex::path(&crate::crypto::email_index(&before.email))).await?;
         }
         if ended {
             self.delete_keys(&user.id).await?;
@@ -597,7 +561,7 @@ impl Ops {
     where
         F: Fn(&mut User) + Send + Sync,
     {
-        let written = self.write_user(id, read, |u| {
+        let written = self.write_user(read, |u| {
             change(u);
             Ok(())
         });
@@ -619,171 +583,10 @@ impl Ops {
         Ok(())
     }
 
-    // ---- credentials ----
+    // ---- sessions and grants ----
 
-    /// What a record holds of `key`, which lives for `ttl` from now, or for ever.
-    pub fn held(&self, key: &Key, ttl: Option<Duration>) -> Held {
-        let created = now();
-        Held {
-            hash: self.secrets.hash_secret(key.kind.as_str(), &key.id, key.secret.as_str()),
-            created,
-            expires: ttl.map(|t| created.saturating_add(secs(t))),
-        }
-    }
-
-    /// Creates a key and stores it: a session in its user's record, an OAuth code or token in the record of a new
-    /// grant, and a token, a link or an admin token in a record of its own.
-    ///
-    /// # Arguments
-    /// * `kind` - the kind of key
-    /// * `cred` - who holds the key and what it is for; `kind`, `hash`, `created` and `expires` are set here
-    /// * `ttl` - how long the key is valid, or `None` for a key that does not expire
-    pub async fn issue(&self, kind: Kind, mut cred: Cred, ttl: Option<Duration>) -> Result<Key, OpError> {
-        match kind {
-            Kind::Session => {
-                let id = cred.user_id.unwrap_or_default();
-                let no_user = || OpError::NotFound(format!("user {id}"));
-                let key = Key::for_session(&id, &self.secrets)?.ok_or_else(no_user)?;
-                let read = self.store.get_versioned::<User>(&User::path(&id)).await?.ok_or_else(no_user)?;
-                let held = self.held(&key, ttl);
-                self.update_user_from(&id, read, |u| u.add_session(key.own_id(), held.clone())).await?;
-                Ok(key)
-            }
-            Kind::Code | Kind::Access | Kind::Refresh => self.issue_grant(kind, cred, ttl).await,
-            Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => {
-                let key = Key::generate(kind, &self.secrets)?;
-                let held = self.held(&key, ttl);
-                cred.kind = kind.as_str().to_string();
-                (cred.hash, cred.created, cred.expires) = (held.hash, held.created, held.expires);
-                // The record is written first, so a marker never names a record still to be written, which a listing
-                // would take for one that is gone and remove.
-                self.store.create(&key.path(), &cred).await?;
-                if let Some(user) = &cred.user_id {
-                    self.store.create_marker(&index_path(user, kind, &key.id)).await?;
-                }
-                Ok(key)
-            }
-        }
-    }
-
-    /// Makes a grant that holds one key, with an index marker under its user. It works until the user's grants are
-    /// ended ([`User::revocations`]).
-    async fn issue_grant(&self, kind: Kind, cred: Cred, ttl: Option<Duration>) -> Result<Key, OpError> {
-        let id = self.secrets.new_id(GRANT_KIND)?;
-        let key = Key::generate_for(kind, &id, &self.secrets)?;
-        let held = self.held(&key, ttl);
-        let revocations = match &cred.user_id {
-            Some(user) => self.find_user(user).await?.revocations,
-            None => 0,
-        };
-        let mut grant = Grant {
-            id,
-            client_id: cred.client_id.unwrap_or_default(),
-            user_id: cred.user_id,
-            revocations,
-            created: held.created,
-            resource: cred.resource,
-            ..Grant::default()
-        };
-        let own_id = key.own_id().to_string();
-        match kind {
-            Kind::Code => {
-                let (redirect_uri, challenge) = (cred.redirect_uri, cred.code_challenge);
-                grant.code = Some(Code { id: own_id, key: held, redirect_uri, challenge, used: false });
-            }
-            Kind::Refresh => grant.refresh = Some((own_id, held)),
-            _ => grant.add_access(&own_id, held),
-        }
-        self.store.create(&Grant::path(&grant.id), &grant).await?;
-        if let Some(user) = &grant.user_id {
-            self.store.create_marker(&grant_index_path(user, &grant.id)).await?;
-        }
-        Ok(key)
-    }
-
-    /// The record of a key that someone presents, when nauth issued it, it is still in the store and its secret is
-    /// right. Its expiry, its user and its client are not looked at. An OAuth code or refresh token gives `None`.
-    /// `fresh` reads the store itself, not the cache.
-    pub async fn presented(&self, key: &Key, fresh: bool) -> Result<Option<Presented>, OpError> {
-        if !key.issued(&self.secrets) {
-            return Ok(None);
-        }
-        let (path, own_id) = (key.path(), key.own_id());
-        let read = match key.kind {
-            Kind::Session => {
-                let read = self.holding(&path, own_id, fresh, |u: &User| u.sessions.contains_key(own_id)).await?;
-                read.map(|(user, version)| {
-                    let held = user.sessions.get(own_id).cloned().unwrap_or_default();
-                    let cred = Cred { user_id: Some(user.id.clone()), ..Cred::default() };
-                    Presented { cred: with(cred, key.kind, held), revocations: None, user: Some((user, version)) }
-                })
-            }
-            Kind::Access => {
-                let read = self.holding(&path, own_id, fresh, |g: &Grant| g.access.contains_key(own_id)).await?;
-                read.map(|(mut grant, _)| {
-                    let held = grant.access.remove(own_id).unwrap_or_default();
-                    let cred = Cred { client_id: Some(grant.client_id), user_id: grant.user_id, ..Cred::default() };
-                    Presented { cred: with(cred, key.kind, held), revocations: Some(grant.revocations), user: None }
-                })
-            }
-            Kind::Token | Kind::Link | Kind::Admin => {
-                let read = if fresh {
-                    self.store.get_fresh::<Cred>(&path).await?.map(|(cred, _)| cred)
-                } else {
-                    self.store.get::<Cred>(&path).await?
-                };
-                read.map(|cred| Presented { cred, revocations: None, user: None })
-            }
-            Kind::Code | Kind::Refresh | Kind::Secret => None,
-        };
-        Ok(read.filter(|p| p.cred.kind == key.kind.as_str() && self.is_secret_of(key, &p.cred.hash)))
-    }
-
-    /// The record at `path` if it holds the key `own_id`: from the store itself with `fresh`, else through the cache.
-    async fn holding<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        own_id: &str,
-        fresh: bool,
-        holds: impl Fn(&T) -> bool + Send,
-    ) -> Result<Option<(T, Version)>, StoreError> {
-        if fresh {
-            Ok(self.store.get_fresh::<T>(path).await?.filter(|(record, _)| holds(record)))
-        } else {
-            self.store.get_holding(path, own_id, holds).await
-        }
-    }
-
-    /// Whether `hash` is the stored form of the key's secret.
-    pub fn is_secret_of(&self, key: &Key, hash: &str) -> bool {
-        self.secrets.verify_secret(key.kind.as_str(), &key.id, &key.secret, hash)
-    }
-
-    /// Ends a session, or deletes a token, a link or an admin token. Returns false if `id` was not issued under this
-    /// `NAUTH_SECRET`, or the key is already gone.
-    pub async fn revoke(&self, kind: Kind, id: &str) -> Result<bool, OpError> {
-        if !kind.issued(&self.secrets, id) {
-            return Ok(false);
-        }
-        let path = crate::gateway::keys::record_path(kind, id);
-        match kind {
-            Kind::Session => match self.store.get_fresh::<User>(&path).await? {
-                Some(read) => self.end_session(read, id).await,
-                None => Ok(false),
-            },
-            Kind::Token | Kind::Link | Kind::Admin => {
-                let Some((cred, _)) = self.store.get_fresh::<Cred>(&path).await? else { return Ok(false) };
-                let markers: Vec<String> = cred.user_id.iter().map(|user| index_path(user, kind, id)).collect();
-                self.store.delete_indexed(&path, &markers).await?;
-                Ok(true)
-            }
-            Kind::Access | Kind::Refresh | Kind::Code | Kind::Secret => Ok(false),
-        }
-    }
-
-    /// Removes the session with this key id from its user's record, which was `read`. False when it is not there.
-    async fn end_session(&self, read: (User, Version), id: &str) -> Result<bool, OpError> {
-        let own_id = id.get(crate::crypto::UUID_TEXT_LEN..).unwrap_or_default();
+    /// Removes the session called `own_id` from its user's record, which was `read`. False when it is not there.
+    pub async fn remove_session(&self, read: (User, Version), own_id: &str) -> Result<bool, OpError> {
         let there = read.0.sessions.contains_key(own_id);
         if there {
             let user_id = read.0.id.clone();
@@ -799,32 +602,35 @@ impl Ops {
         Ok(there)
     }
 
-    /// Ends a session that its holder presents, and returns its record. `None` if nauth did not issue the key, its
-    /// secret is wrong, or the session is gone. Whether the user is active is not looked at, so a person whom nauth
-    /// refuses at the moment can still end their session.
-    pub async fn end_presented(&self, key: &Key) -> Result<Option<Cred>, OpError> {
-        match self.presented(key, false).await? {
-            Some(Presented { cred, user: Some(read), .. }) => {
-                self.end_session(read, &key.id).await?;
-                Ok(Some(cred))
-            }
-            _ => Ok(None),
+    /// Ends one session, or one OAuth grant with every token in it, by the id that a listing shows. Returns the kind,
+    /// or `None` if `id` was not issued under this `NAUTH_SECRET`, or is already gone.
+    pub async fn end_one(&self, id: &str) -> Result<Option<&'static str>, OpError> {
+        if id.len() == ID_LEN {
+            return Ok(self.revoke_grant(id).await?.then_some(GRANT_KIND));
         }
+        if !Kind::Session.issued(&self.secrets, id) {
+            return Ok(None);
+        }
+        let path = crate::gateway::keys::record_path(Kind::Session, id);
+        let Some(read) = self.store.get_fresh::<User>(&path).await? else { return Ok(None) };
+        let ended = self.remove_session(read, id.get(UUID_TEXT_LEN..).unwrap_or_default()).await?;
+        Ok(ended.then_some(Kind::Session.as_str()))
     }
 
-    /// The OAuth grants of a user that still work.
-    async fn grants_of(&self, user: &User) -> Result<Vec<Grant>, OpError> {
+    /// Whether a grant still works for its user: they have not ended it, and a key of it can be used.
+    fn is_open(user: &User, grant: &Grant) -> bool {
+        grant.revocations == user.revocations && !grant.expired(now())
+    }
+
+    /// The OAuth grants of a user that still work, each with its app.
+    async fn grants_of(&self, user: &User) -> Result<Vec<(Grant, App)>, OpError> {
         let mut out = Vec::new();
         for marker in self.store.list(&format!("{}/{GRANT_KIND}", index_prefix(&user.id))).await? {
-            let id = marker.rsplit('/').next().unwrap_or_default();
-            match self.store.get_fresh::<Grant>(&Grant::path(id)).await? {
-                Some((grant, _)) => {
-                    let ended = grant.revocations != user.revocations || grant.expired(now());
-                    if !ended && self.client(&grant.client_id).await?.is_some() {
-                        out.push(grant);
-                    }
-                }
-                None => self.store.delete(&marker).await?,
+            if let Some((grant, _)) = self.store.get_fresh::<Grant>(&Grant::path(id_of(&marker))).await?
+                && Self::is_open(user, &grant)
+                && let Some(app) = self.app(&grant.client_id).await?
+            {
+                out.push((grant, app));
             }
         }
         Ok(out)
@@ -832,8 +638,8 @@ impl Ops {
 
     /// Deletes a grant, which ends its code and every token issued from it.
     pub async fn delete_grant(&self, grant: &Grant) -> Result<(), OpError> {
-        let markers: Vec<String> = grant.user_id.iter().map(|user| grant_index_path(user, &grant.id)).collect();
-        Ok(self.store.delete_indexed(&Grant::path(&grant.id), &markers).await?)
+        let marker = index_path(&grant.user_id, GRANT_KIND, &grant.id);
+        Ok(self.store.delete_indexed(&Grant::path(&grant.id), &[marker]).await?)
     }
 
     /// [`Ops::delete_grant`] by id. False if there is no such grant.
@@ -846,16 +652,17 @@ impl Ops {
         Ok(true)
     }
 
-    /// Deletes the records of a user's tokens, links and grants, and returns how many. The caller has ended the
+    /// Deletes the records of a user's tokens and grants, and returns how many. The caller has ended the
     /// grants already, by changing the user's record.
     pub async fn delete_keys(&self, user_id: &str) -> Result<usize, OpError> {
         let markers = self.store.list(&index_prefix(user_id)).await?;
         let record = |marker: &String| {
             let mut parts = marker.rsplit('/');
             let (id, kind) = (parts.next()?, parts.next()?);
-            match Kind::parse(kind) {
-                Some(kind @ (Kind::Token | Kind::Link)) => Some(crate::gateway::keys::record_path(kind, id)),
-                _ => (kind == GRANT_KIND).then(|| Grant::path(id)),
+            match kind {
+                TOKEN_KIND => Some(Token::path(id)),
+                GRANT_KIND => Some(Grant::path(id)),
+                _ => None,
             }
         };
         let records: Vec<String> = markers.iter().filter_map(record).collect();
@@ -865,89 +672,112 @@ impl Ops {
         Ok(records.len())
     }
 
-    // ---- tokens and links ----
+    // ---- tokens ----
 
-    /// Creates a bearer token or a link for a user, given by id or email. The returned `key` is the only copy of the
-    /// secret. Both are refused for a user who is not active: [`Ops::set_active`] deletes what such a user holds.
-    pub async fn create_cred(&self, user: &str, new: NewCred<'_>) -> Result<Created<CredInfo>, OpError> {
-        // not from the cache, in which the user can still be active, or have an email that is now another user's
+    /// Creates a token or a link for a user, given by id or email. Refused for a user who is not active:
+    /// [`Ops::set_active`] deletes what such a user holds.
+    pub async fn create_token(
+        &self,
+        user: &str,
+        new: NewToken<'_>,
+        limits: &TokenLimits<'_>,
+    ) -> Result<CreatedToken, OpError> {
+        // not from the cache, in which the user can still be active
         let user = self.current_user(user).await?;
         if !user.active {
             return Err(OpError::Invalid(format!("{} is not active", user.email)));
         }
-        let (kind, cred, ttl) = match new {
-            NewCred::Token { name, .. } if name.trim().is_empty() => {
-                return Err(OpError::Invalid("a token needs a name".into()));
-            }
-            NewCred::Token { name, ttl } => {
-                (Kind::Token, Cred { name: Some(name.trim().to_string()), ..Cred::default() }, ttl)
-            }
-            NewCred::Link(link) => {
-                let (cred, ttl) = link.checked()?;
-                (Kind::Link, cred, Some(ttl))
-            }
-        };
-        let cred = Cred { user_id: Some(user.id), ..cred };
-        let key = self.issue(kind, cred.clone(), ttl).await?;
-        let rec = self.store.get::<Cred>(&key.path()).await?.unwrap_or(cred);
-        Ok(Created { key: key.reveal().to_string(), record: CredInfo::new(&key.id, &rec) })
+        let (token, ttl) = new.checked(limits)?;
+        let kind = if token.send == SentIn::Url { Kind::Link } else { Kind::Token };
+        let key = Key::generate(kind, &self.secrets)?;
+        let held = credentials::held(self, &key, ttl);
+        let token = Token { hash: held.hash, user_id: user.id, created: held.created, expires: held.expires, ..token };
+        // The record is written first, so that a marker never names a record still to be written.
+        self.store.create(&Token::path(&key.id), &token).await?;
+        self.store.create_marker(&index_path(&token.user_id, TOKEN_KIND, &key.id)).await?;
+        Ok(CreatedToken { key: key.reveal().to_string(), token: TokenInfo::new(&key.id, token) })
     }
 
-    /// Part of the tokens or the links: all of them, or only those of one user (an id or an email). `kind` is
-    /// [`Kind::Token`] or [`Kind::Link`]: keys of the other kinds have no records of their own to list.
-    pub async fn list_creds(
-        &self,
-        kind: Kind,
-        user: Option<&str>,
-        listing: &Listing,
-    ) -> Result<Page<CredInfo>, OpError> {
+    /// Part of the tokens and links: of all of them, or only of those of one user (an id or an email).
+    pub async fn list_tokens(&self, user: Option<&str>, listing: &Listing) -> Result<Page<TokenInfo>, OpError> {
         let paths = match user {
             Some(who) => {
                 let owner = self.find_user(who).await?.id;
-                self.store.list(&format!("{}/{kind}", index_prefix(&owner))).await?
+                self.store.list(&format!("{}/{TOKEN_KIND}", index_prefix(&owner))).await?
             }
-            None => self.store.list_record_paths(&format!("cred/{kind}")).await?,
+            None => self.store.list_record_paths(TOKENS).await?,
         };
         let part = listing.part_of(paths);
-        let records: Vec<String> =
-            part.items.iter().map(|p| crate::gateway::keys::record_path(kind, id_of(p))).collect();
-        let mut out = Vec::with_capacity(records.len());
-        for (path, cred) in part.items.iter().zip(self.store.get_all::<Cred>(&records).await?) {
-            match cred {
-                Some(c) => out.push(CredInfo::new(id_of(path), &c)),
-                // the key went (expired and swept, or revoked half way): tidy the marker
-                // mutants-equivalent: `user.is_some() with true` then `path` is the record's, which is not there
-                None if user.is_some() => self.store.delete(path).await?,
-                None => {}
-            }
-        }
-        Ok(part.with(out))
+        let records: Vec<String> = part.items.iter().map(|p| Token::path(id_of(p))).collect();
+        // a marker whose token is gone is left for the sweep: a listing writes nothing
+        let tokens = part.items.iter().zip(self.store.get_all::<Token>(&records).await?);
+        let tokens = tokens.filter_map(|(path, token)| token.map(|t| TokenInfo::new(id_of(path), t))).collect();
+        Ok(part.with(tokens))
     }
 
-    // ---- sessions and grants ----
+    /// Deletes a token or a link. Returns false if `id` was not issued under this `NAUTH_SECRET`, or it is already
+    /// gone.
+    pub async fn revoke_token(&self, id: &str) -> Result<bool, OpError> {
+        if !(Kind::Token.issued(&self.secrets, id) || Kind::Link.issued(&self.secrets, id)) {
+            return Ok(false);
+        }
+        let path = Token::path(id);
+        let Some((token, _)) = self.store.get_fresh::<Token>(&path).await? else { return Ok(false) };
+        self.store.delete_indexed(&path, &[index_path(&token.user_id, TOKEN_KIND, id)]).await?;
+        Ok(true)
+    }
+
+    // ---- lists of sessions ----
 
     /// A user's sessions and OAuth grants that still work, oldest first.
-    pub async fn sessions(&self, user: &str) -> Result<Vec<CredInfo>, OpError> {
+    pub async fn sessions(&self, user: &str) -> Result<Vec<SessionInfo>, OpError> {
         let user = self.current_user(user).await?;
-        let owner = uuid::Uuid::parse_str(&user.id).map(crate::crypto::uuid_text).unwrap_or_default();
-        let sessions = user.sessions.iter().filter(|(_, held)| !held.expired(now())).map(|(own_id, held)| {
-            let cred = Cred { user_id: Some(user.id.clone()), ..Cred::default() };
-            CredInfo::new(&format!("{owner}{own_id}"), &with(cred, Kind::Session, held.clone()))
-        });
-        let mut out: Vec<CredInfo> = sessions.collect();
-        for grant in self.grants_of(&user).await? {
-            let cred = Cred {
-                kind: GRANT_KIND.into(),
-                created: grant.created,
-                expires: grant.expires(),
-                user_id: grant.user_id,
-                client_id: Some(grant.client_id),
-                ..Cred::default()
-            };
-            out.push(CredInfo::new(&grant.id, &cred));
-        }
-        out.sort_by_key(|c| c.created);
+        let mut out = SessionInfo::of_user(&user);
+        out.extend(self.grants_of(&user).await?.iter().map(|(grant, app)| SessionInfo::of_grant(&user, grant, app)));
+        out.sort_by_key(|s| s.created);
         Ok(out)
+    }
+
+    /// The sessions and OAuth grants of the users that `listing` picks, user by user. A page counts users, not
+    /// sessions, because sessions are in the users' records.
+    ///
+    /// Nothing that it reads is put in the cache, where it could push out the records that requests use. The grants
+    /// are found with one listing of the index from the page's first user on, and not one for each user.
+    pub async fn all_sessions(&self, listing: &Listing) -> Result<Page<SessionInfo>, OpError> {
+        let part = listing.part_of(self.store.list_record_paths("users").await?);
+        let users: Vec<User> = self.store.get_all_uncached(&part.items).await?.into_iter().flatten().collect();
+        let Some(first) = part.items.first().map(|path| id_of(path).to_string()) else {
+            return Ok(part.with(Vec::new()));
+        };
+        let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for marker in self.store.list_after("index", &index_prefix(&first)).await? {
+            let mut parts = marker.split('/').skip(1);
+            if let (Some(user), Some(GRANT_KIND), Some(id)) = (parts.next(), parts.next(), parts.next())
+                && users.iter().any(|u| u.id == user)
+            {
+                grants.entry(user.to_string()).or_default().push(Grant::path(id));
+            }
+        }
+        let mut apps: BTreeMap<String, Option<App>> = BTreeMap::new();
+        let mut out = Vec::new();
+        for user in &users {
+            let mut sessions = SessionInfo::of_user(user);
+            let paths = grants.remove(&user.id).unwrap_or_default();
+            let read = self.store.get_all_uncached::<Grant>(&paths).await?;
+            for grant in read.into_iter().flatten().filter(|grant| Self::is_open(user, grant)) {
+                if !apps.contains_key(&grant.client_id) {
+                    let path: Vec<String> = App::path(&grant.client_id).into_iter().collect();
+                    let app = self.store.get_all_uncached(&path).await?.into_iter().flatten().next();
+                    apps.insert(grant.client_id.clone(), app);
+                }
+                if let Some(Some(app)) = apps.get(&grant.client_id) {
+                    sessions.push(SessionInfo::of_grant(user, &grant, app));
+                }
+            }
+            sessions.sort_by_key(|s| s.created);
+            out.append(&mut sessions);
+        }
+        Ok(part.with(out))
     }
 
     /// Ends a user's sessions and OAuth grants, and returns how many. One write to the user's record ends them all;
@@ -957,169 +787,52 @@ impl Ops {
         let sessions = user.sessions.values().filter(|held| !held.expired(now())).count();
         self.update_user_retrying(&user.id, User::end_sessions).await?;
         let grants = self.grants_of(&user).await?;
-        for grant in &grants {
+        for (grant, _) in &grants {
             self.delete_grant(grant).await?;
         }
         Ok(sessions + grants.len())
     }
 
-    /// [`Ops::find_user`], as the store has the record now. `NotFound` if the user has moved to another email than
-    /// the one given, which the cached record may still have.
+    /// [`Ops::find_user`], as the store has the record now.
     pub async fn current_user(&self, who: &str) -> Result<User, OpError> {
         let id = self.find_user(who).await?.id;
-        let read = self.store.get_fresh::<User>(&User::path(&id)).await?.map(|(user, _)| user);
-        let is_theirs = |u: &User| !who.contains('@') || normalize_email(who).is_ok_and(|email| email == u.email);
-        read.filter(is_theirs).ok_or_else(|| OpError::NotFound(format!("user {who}")))
+        let read = self.store.get_fresh::<User>(&User::path(&id)).await?;
+        read.map(|(user, _)| user).ok_or_else(|| OpError::NotFound(format!("user {who}")))
     }
 
-    // ---- clients ----
+    // ---- apps ----
 
-    /// The client with that id. `None` if there is none, or if the id was not issued under this `NAUTH_SECRET`.
-    pub async fn client(&self, client_id: &str) -> Result<Option<Client>, OpError> {
-        if Client::id_part(client_id).is_some_and(|id| self.secrets.id_issued(CLIENT_KIND, id)) {
-            Ok(self.store.get(&Client::path(client_id)).await?)
-        } else {
-            Ok(None)
+    /// The app with that `client_id`. `None` if there is none, or if this `NAUTH_SECRET` did not issue the id.
+    pub async fn app(&self, client_id: &str) -> Result<Option<App>, OpError> {
+        match App::path(client_id) {
+            Some(path) if App::id_part(client_id).is_some_and(|id| self.secrets.id_issued(APP_KIND, id)) => {
+                Ok(self.store.get(&path).await?)
+            }
+            _ => Ok(None),
         }
     }
 
-    /// Creates a service client with a secret, shown once. `scopes` may hold only `nauth:links`.
-    pub async fn create_client(&self, name: &str, scopes: Vec<String>) -> Result<Created<Client>, OpError> {
-        let secret = Key::generate(Kind::Secret, &self.secrets)?;
-        let mut client = self.new_client(ClientKind::Service, name, scopes)?;
-        client.secret_hash = Some(self.secrets.hash_secret(Kind::Secret.as_str(), &client.client_id, &secret.reveal()));
-        self.store.create(&Client::path(&client.client_id), &client).await?;
-        Ok(Created { key: secret.reveal().to_string(), record: client })
+    // ---- signing keys ----
+
+    /// The keys that sign the identity JWT, newest first.
+    pub async fn signing_keys(&self) -> Result<Vec<SigningKeyInfo>, OpError> {
+        let mut keys = self.store.get::<SigningKeys>(SigningKeys::PATH).await?.unwrap_or_default().keys;
+        keys.sort_by_key(|key| std::cmp::Reverse(key.created));
+        let info =
+            |key: SigningKey| SigningKeyInfo { kid: key.kid, created: key.created, retire_after: key.retire_after };
+        Ok(keys.into_iter().map(info).collect())
     }
 
-    /// Creates an admin or a service client that signs its assertions with the private half of `public_key`. An
-    /// admin's name must not be that of another admin.
-    pub async fn create_key_client(
-        &self,
-        kind: ClientKind,
-        name: &str,
-        scopes: Vec<String>,
-        public_key: PublicKey,
-    ) -> Result<Client, OpError> {
-        if !crate::admin::assertion::acceptable(&public_key) {
-            return Err(OpError::Invalid(
-                "the public key must be RSA of 2048 to 8192 bits with the exponent 65537 (AQAB)".into(),
-            ));
-        }
-        let client = Client { public_key: Some(public_key), ..self.new_client(kind, name, scopes)? };
-        if kind == ClientKind::Admin
-            && self.list_clients().await?.iter().any(|c| c.kind == ClientKind::Admin && c.name == client.name)
-        {
-            return Err(OpError::Conflict(format!("an admin named {name} already exists")));
-        }
-        self.store.create(&Client::path(&client.client_id), &client).await?;
-        Ok(client)
-    }
-
-    /// The record of a new client that has no credential yet, after checking its name and scopes.
-    fn new_client(&self, kind: ClientKind, name: &str, scopes: Vec<String>) -> Result<Client, OpError> {
-        if name.trim().is_empty() {
-            Err(OpError::Invalid("a client needs a name".into()))
-        } else if let Some(s) = scopes.iter().find(|s| *s != crate::gateway::model::SCOPE_LINKS) {
-            Err(OpError::Invalid(format!("unknown scope {s}")))
-        } else {
-            Ok(Client {
-                client_id: format!("{}{}", crate::gateway::model::CLIENT_PREFIX, self.secrets.new_id(CLIENT_KIND)?),
-                kind,
-                name: name.trim().to_string(),
-                redirect_uris: Vec::new(),
-                scopes,
-                secret_hash: None,
-                public_key: None,
-                created: now(),
-                last_token_expires: None,
-            })
-        }
-    }
-
-    /// Whether `secret` is the client's secret. Always false for a client that has none.
-    pub fn client_secret_ok(&self, client: &Client, secret: &str) -> bool {
-        // only something in nauth's own format is checked at all
-        Key::parse(secret).is_some_and(|k| k.kind == Kind::Secret)
-            && client
-                .secret_hash
-                .as_deref()
-                .is_some_and(|h| self.secrets.verify_secret(Kind::Secret.as_str(), &client.client_id, secret, h))
-    }
-
-    /// Every client of every kind, oldest first.
-    pub async fn list_clients(&self) -> Result<Vec<Client>, OpError> {
-        let mut c: Vec<Client> = self.store.list_records("clients").await?;
-        c.sort_by_key(|c| c.created);
-        Ok(c)
-    }
-
-    /// Part of the dynamic and service clients. Admins are left out once they are read, so a page that has more after
-    /// it can hold fewer clients than `listing.limit`.
-    pub async fn page_of_clients(&self, listing: &Listing) -> Result<Page<Client>, OpError> {
-        let part = listing.part_of(self.store.list_record_paths("clients").await?);
-        let clients = self.store.get_all::<Client>(&part.items).await?;
-        Ok(part.with(clients.into_iter().flatten().filter(|c| c.kind != ClientKind::Admin).collect()))
-    }
-
-    /// Deletes a client, which ends every grant made to it: a grant works only while its client exists. The sweep
-    /// deletes the grants' records once they have expired. `NotFound` if there is no such client.
-    pub async fn delete_client(&self, client_id: &str) -> Result<(), OpError> {
-        if self.client(client_id).await?.is_none() {
-            return Err(OpError::NotFound(format!("client {client_id}")));
-        }
-        self.store.delete(&Client::path(client_id)).await?;
-        Ok(())
-    }
-
-    /// The admin client with that name or client id.
-    pub async fn find_admin(&self, name: &str) -> Result<Client, OpError> {
-        self.list_clients()
-            .await?
-            .into_iter()
-            .find(|c| c.kind == ClientKind::Admin && (c.name == name || c.client_id == name))
-            .ok_or_else(|| OpError::NotFound(format!("admin {name}")))
+    /// Adds a signing key and retires the others ([`crate::gateway::identity::rotate`]). Returns the new key's `kid`.
+    /// This instance signs with the new key at once.
+    pub async fn rotate_signing_keys(&self, lifetime: Duration, cache: Duration) -> Result<String, IdentityError> {
+        crate::gateway::identity::rotate(&self.store, &self.secrets, lifetime, cache).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A user reserves an address, is deleted, and another user registers the address before the first one's
-    /// change fails. Releasing the reservation must leave the entry with its new owner.
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
-    async fn releasing_a_reservation_leaves_another_users_entry() {
-        let store = crate::store::Store::memory();
-        let ops = Ops::new(store.clone(), std::sync::Arc::new(Secrets::new(crate::cli::TEST_SECRET).unwrap()));
-        let new = |email: &str| NewUser { email: email.into(), active: true, ..NewUser::default() };
-        let ix = EmailIndex::path(&crate::crypto::email_index("b@example.com"));
-
-        // what `update_user` has done when it is about to write a's record with the new address
-        let a = ops.create_user(new("a@example.com")).await.unwrap();
-        store.create(&ix, &EmailIndex { user_id: a.id.clone() }).await.unwrap();
-        // meanwhile a is deleted, and b registers the address, taking over the entry
-        ops.delete_user(&a.id).await.unwrap();
-        let b = ops.create_user(new("b@example.com")).await.unwrap();
-        // a's write fails, and its reservation is released
-        ops.release_index(&ix, &a.id).await.unwrap();
-        assert_eq!(store.get_fresh::<EmailIndex>(&ix).await.unwrap().unwrap().0.user_id, b.id);
-        assert_eq!(ops.user_by_email("b@example.com").await.unwrap().unwrap().id, b.id);
-        let again = ops.create_user(new("b@example.com")).await;
-        assert!(matches!(again, Err(OpError::Conflict(_))), "{again:?}");
-
-        // a reservation that is still its user's own is released: the address is free and found for nobody
-        let c = ops.create_user(new("c@example.com")).await.unwrap();
-        let ix = EmailIndex::path(&crate::crypto::email_index("d@example.com"));
-        store.create(&ix, &EmailIndex { user_id: c.id.clone() }).await.unwrap();
-        ops.release_index(&ix, &c.id).await.unwrap();
-        assert!(ops.user_by_email("d@example.com").await.unwrap().is_none());
-        let d = ops.create_user(new("d@example.com")).await.unwrap();
-        assert_eq!(ops.user_by_email("d@example.com").await.unwrap().unwrap().id, d.id);
-        // and releasing an entry that is not there is not an error
-        ops.release_index(&EmailIndex::path("none"), &c.id).await.unwrap();
-    }
 
     #[test]
     fn email_characters() {

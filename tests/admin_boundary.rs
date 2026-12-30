@@ -1,140 +1,71 @@
-//! The boundary between the admin API and the application behind nauth: no client, token or endpoint of one works at
-//! the other.
+//! The boundary between the admin side and the gateway side, and between a read-only admin and the rest: no credential
+//! of one works at the other, and a read-only admin changes nothing.
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use common::*;
-use nauth::admin::assertion::{PrivateKey, TYPE};
+use nauth::admin::admins::Access;
+use nauth::admin::caller::{Caller, Gate, protect};
+use nauth::admin::signing::PrivateKey;
+use nauth::clock::now;
 use nauth::gateway::keys::Kind;
-use nauth::gateway::manage::{NewCred, NewUser};
-use nauth::gateway::model::{Client, ClientKind, Cred, now};
+use nauth::gateway::manage::{NewUser, Ops};
 use reqwest::Method;
 use serde_json::{Value, json};
 
 const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
-const OAUTH: &str = "/auth/login/oauth/token";
-const ADMIN: &str = "/auth/admin/token";
 
-/// Every operation of the admin API that needs a token.
-const ROUTES: [(&str, &str); 19] = [
+/// Every operation of the admin API. `{}` is the id of something of the kind that the operation is for.
+const ROUTES: [(&str, &str); 13] = [
     ("GET", "/users"),
     ("POST", "/users"),
-    ("PATCH", "/users?user=x"),
-    ("DELETE", "/users?user=x"),
+    ("PATCH", "/users?user=ada@example.com"),
+    ("DELETE", "/users?user=ada@example.com"),
     ("GET", "/tokens"),
     ("POST", "/tokens"),
-    ("DELETE", "/tokens/x"),
-    ("GET", "/clients"),
-    ("POST", "/clients"),
-    ("DELETE", "/clients/x"),
-    ("GET", "/sessions?user=x"),
-    ("DELETE", "/sessions?user=x"),
-    ("DELETE", "/sessions/grant/x"),
-    ("GET", "/links"),
-    ("POST", "/links"),
-    ("DELETE", "/links/x"),
+    ("DELETE", "/tokens/{}"),
+    ("GET", "/sessions"),
+    ("GET", "/sessions?user=ada@example.com"),
+    ("DELETE", "/sessions?user=ada@example.com"),
+    ("DELETE", "/sessions/{}"),
     ("GET", "/keys"),
     ("POST", "/keys/rotate"),
-    ("DELETE", "/token"),
 ];
 
-async fn status_with(n: &Nauth, path: &str, bearer: &str) -> u16 {
-    client().get(n.url(path)).bearer_auth(bearer).send().await.unwrap().status().as_u16()
+/// A body that the route can parse, so that a refusal is for the caller and not for the body.
+fn body(method: &str, path: &str) -> Value {
+    match (method, path) {
+        ("POST", "/users") => json!({"email": "eve@example.com"}),
+        ("PATCH", _) => json!({"active": false}),
+        ("POST", "/tokens") => json!({"user": "ada@example.com", "send": "header", "name": "x"}),
+        _ => Value::Null,
+    }
 }
 
-/// Posts a form, and returns the status, the `error` and the access token of the answer.
-async fn ask(n: &Nauth, path: &str, form: &[(&str, &str)]) -> (u16, String, String) {
-    let r = client().post(n.url(path)).form(form).send().await.unwrap();
-    let status = r.status().as_u16();
-    let body: Value = r.json().await.unwrap();
-    assert!(body.get("scope").is_none(), "{body}");
-    let text = |name: &str| body[name].as_str().unwrap_or_default().to_string();
-    (status, text("error"), text("access_token"))
-}
-
-/// The form of a client that signs its assertion with `key`, for `audience`.
-fn signed(id: &str, key: &PrivateKey, audience: &str) -> [(&'static str, String); 3] {
-    [
-        ("grant_type", "client_credentials".into()),
-        ("client_assertion_type", TYPE.into()),
-        ("client_assertion", key.sign(id, audience, now()).unwrap()),
-    ]
-}
-
-fn as_str<'a>(form: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
-    form.iter().map(|(name, value)| (*name, value.as_str())).collect()
-}
-
-#[tokio::test]
-async fn each_client_has_one_token_endpoint() {
-    let n = nauth_private(upstream().await, NO_CACHE).await;
-    let ops = n.ops();
-    let key = PrivateKey::generate().unwrap();
-    let client_with = async |kind, name: &str, scopes: &[&str]| {
-        let scopes = scopes.iter().map(ToString::to_string).collect();
-        ops.create_key_client(kind, name, scopes, key.public()).await.unwrap().client_id
-    };
-    let admin = client_with(ClientKind::Admin, "ops", &[]).await;
-    let links = client_with(ClientKind::Service, "links", &["nauth:links"]).await;
-    let service = client_with(ClientKind::Service, "service", &[]).await;
-    for (id, own, other) in [(&admin, ADMIN, OAUTH), (&links, ADMIN, OAUTH), (&service, OAUTH, ADMIN)] {
-        for audience in [n.origin.clone(), format!("{}/", n.origin), n.url(own)] {
-            let form = signed(id, &key, &audience);
-            assert_eq!(ask(&n, own, &as_str(&form)).await.0, 200, "{own} {audience}");
+/// Every file of the store and what is in it, apart from the lock.
+fn snapshot(n: &Nauth) -> BTreeMap<String, Vec<u8>> {
+    fn walk(dir: &std::path::Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.file_name().is_some_and(|name| name != ".lock") {
+                out.insert(path.display().to_string(), std::fs::read(&path).unwrap());
+            }
         }
-        let form = signed(id, &key, &n.origin);
-        let (status, error, token) = ask(&n, other, &as_str(&form)).await;
-        assert_eq!((status, error.as_str(), token.as_str()), (400, "unauthorized_client", ""), "{other}");
-        // an assertion that names one endpoint is for that one only
-        let form = signed(id, &key, &n.url(other));
-        assert_eq!(ask(&n, own, &as_str(&form)).await.0, 401, "{own}");
     }
-
-    let form = signed(&admin, &key, &n.origin);
-    let form = as_str(&form);
-    for (extra, want) in [(("scope", ""), 200), (("scope", "nauth:links"), 400), (("client_id", &service), 401)] {
-        assert_eq!(ask(&n, ADMIN, &[&form[..], &[extra]].concat()).await.0, want, "{extra:?}");
-    }
-    let (status, error, _) = ask(&n, ADMIN, &form[1..]).await;
-    assert_eq!((status, error.as_str()), (400, "invalid_request"));
-    let (status, error, _) = ask(&n, ADMIN, &[&form[1..], &[("grant_type", "refresh_token")]].concat()).await;
-    assert_eq!((status, error.as_str()), (400, "unsupported_grant_type"));
-    // the revocation endpoint is the OAuth server's too
-    assert_eq!(ask(&n, "/auth/login/oauth/revoke", &[&form[..], &[("token", "x")]].concat()).await.0, 400);
-
-    // a client that registered itself, which only names itself, also when a record says it may use the admin API
-    let r = client()
-        .post(n.url("/auth/login/oauth/register"))
-        .json(&json!({"redirect_uris": ["https://client.example/cb"], "scope": "nauth:links", "kind": "admin"}))
-        .send();
-    let public = r.await.unwrap().json::<Value>().await.unwrap()["client_id"].as_str().unwrap().to_string();
-    let form = [("grant_type", "client_credentials"), ("client_id", public.as_str())];
-    assert_eq!(ask(&n, ADMIN, &form).await.0, 400);
-    let path = Client::path(&public);
-    let (record, version) = ops.store.get_fresh::<Client>(&path).await.unwrap().unwrap();
-    assert!(record.kind == ClientKind::Dynamic && !record.for_admin_api());
-    let forged = Client { kind: ClientKind::Admin, ..record };
-    ops.store.update(&path, &forged, version).await.unwrap();
-    assert_eq!(ask(&n, ADMIN, &form).await.0, 400);
-
-    // an admin with a secret, as nauth once made them
-    let old = ops.create_client("old", vec!["nauth:links".into()]).await.unwrap();
-    let id = old.record.client_id.clone();
-    let form = [("grant_type", "client_credentials"), ("client_id", id.as_str()), ("client_secret", old.key.as_str())];
-    assert_eq!(ask(&n, ADMIN, &form).await.0, 200, "a service client");
-    assert_eq!(ask(&n, ADMIN, &form[..2]).await.0, 401, "without its secret");
-    let path = Client::path(&id);
-    let (_, version) = ops.store.get_fresh::<Client>(&path).await.unwrap().unwrap();
-    ops.store.update(&path, &Client { kind: ClientKind::Admin, ..old.record }, version).await.unwrap();
-    assert_eq!(ask(&n, ADMIN, &form).await.0, 401, "an admin");
-    n.shutdown().await;
+    let mut out = BTreeMap::new();
+    walk(&n.dir.path().join("store"), &mut out);
+    out
 }
 
-#[tokio::test]
-async fn no_token_works_on_the_other_side() {
+/// An upstream that counts its requests.
+async fn counting_upstream() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
     let reached = Arc::new(AtomicUsize::new(0));
     let count = reached.clone();
     let app = axum::Router::new().fallback(move || {
@@ -144,97 +75,353 @@ async fn no_token_works_on_the_other_side() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (up, reached)
+}
+
+async fn ada(ops: &Ops) -> String {
+    let new = NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() };
+    ops.create_user(new).await.unwrap().id
+}
+
+/// An admin's JWT gets nothing from the application or the OAuth server, by any way of sending it.
+#[tokio::test]
+async fn an_admin_never_reaches_the_application() {
+    let (up, reached) = counting_upstream().await;
     let n = nauth_private(up, NO_CACHE).await;
     let ops = n.ops();
-    let key = PrivateKey::generate().unwrap();
-    let scopes = vec!["nauth:links".into()];
-    let links = ops.create_key_client(ClientKind::Service, "links", scopes, key.public()).await.unwrap().client_id;
-    let service = ops.create_client("service", vec![]).await.unwrap().record.client_id;
-    let (admin, admin_key) = admin(&n, "ops").await;
-
-    // the admin API's tokens at the application, on a private and on an open path
-    let admin_token = token_with_key(&n, &admin, &admin_key).await;
-    let links_token = token_with_key(&n, &links, &key).await;
-    // a client of the admin API may have a token of the OAuth server from an earlier version
-    let old = async |id: &str| {
-        let cred = Cred { client_id: Some(id.into()), ..Cred::default() };
-        ops.issue(Kind::Access, cred, None).await.unwrap().reveal().to_string()
-    };
-    for token in [&admin_token, &links_token, &old(&admin).await, &old(&links).await] {
+    let app = new_app(&ops, "app").await.client_id;
+    let admin = admin(&n, "ops", Access::ReadWrite).await;
+    // for the admin API, and for what a token of the application would name
+    for audience in [admin.api.clone(), n.origin.clone(), n.url("/auth/login/oauth/token")] {
+        let jwt = admin.key.sign(&admin.id, &audience, now()).unwrap();
         for path in ["/x", "/public/x"] {
-            assert_eq!(status_with(&n, path, token).await, 401, "{path} {}", &token[..14]);
-            let url = format!("{}?auth={token}", n.url(path));
-            assert_eq!(client().get(url).send().await.unwrap().status(), 401, "{path} {}", &token[..14]);
+            let r = client().get(n.url(path)).bearer_auth(&jwt).send().await.unwrap();
+            assert_eq!(r.status(), 401, "{path} {audience}");
+            let r = client().get(format!("{}?auth={jwt}", n.url(path))).send().await.unwrap();
+            assert_eq!(r.status(), 401, "{path} {audience}");
         }
-        let r = client().get(n.url("/x")).header("cookie", format!("__Host-nauth={token}"));
-        assert_eq!(r.send().await.unwrap().status(), 401);
+        let cookie = format!("__Host-nauth={jwt}");
+        assert_eq!(client().get(n.url("/x")).header("cookie", cookie).send().await.unwrap().status(), 401);
+
+        for grant in ["client_credentials", "authorization_code", "refresh_token"] {
+            let assertion = ("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+            for form in [
+                vec![("client_id", admin.id.as_str()), assertion, ("client_assertion", &jwt)],
+                vec![assertion, ("client_assertion", &jwt)],
+                vec![("client_id", &app), assertion, ("client_assertion", &jwt)],
+                vec![("client_id", &admin.id)],
+                vec![("client_id", &admin.id), ("client_secret", &jwt)],
+            ] {
+                let form = [&form[..], &[("grant_type", grant), ("code", &jwt), ("refresh_token", &jwt)]].concat();
+                let r = client().post(n.url("/auth/login/oauth/token")).form(&form).send().await.unwrap();
+                assert_eq!(r.status(), 401, "{grant} {form:?}");
+                assert_eq!(r.json::<Value>().await.unwrap()["error"], "invalid_client");
+            }
+            let form = [("grant_type", grant), ("client_id", &app)];
+            let r = client().post(n.url("/auth/login/oauth/token")).bearer_auth(&jwt).form(&form).send().await.unwrap();
+            assert_eq!(r.status(), 401, "{grant}");
+        }
     }
     assert_eq!(reached.load(Ordering::SeqCst), 0);
+    n.shutdown().await;
+}
 
-    // the application's tokens at the admin API
-    ops.create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
-    let ada = ops.user_by_email("ada@example.com").await.unwrap().unwrap().id;
-    let cred = || Cred { user_id: Some(ada.clone()), client_id: Some(admin.clone()), ..Cred::default() };
-    let made = async |kind| ops.issue(kind, cred(), None).await.unwrap().reveal().to_string();
-    let service = old(&service).await;
-    assert_eq!(status_with(&n, "/x", &service).await, 200);
-    let user = ops.create_cred("ada@example.com", NewCred::Token { name: "x", ttl: None }).await.unwrap().key;
-    let ended = {
-        let cred = Cred { client_id: Some(admin.clone()), ..Cred::default() };
-        ops.issue(Kind::Admin, cred, Some(std::time::Duration::ZERO)).await.unwrap().reveal().to_string()
-    };
-    let without_a_client = ops.issue(Kind::Admin, Cred::default(), None).await.unwrap().reveal().to_string();
-    let refused = [
-        ("no token", String::new()),
-        ("a service client's", service),
-        ("a user's", user),
-        ("a session", made(Kind::Session).await),
-        ("a user's from an admin's client", made(Kind::Access).await),
-        ("an expired one", ended),
-        ("one of no client", without_a_client),
-        ("another secret", format!("{}{}", &admin_token[..admin_token.len() - 43], "A".repeat(43))),
+/// The admin API refuses everything but a JWT that an admin signed for it, on every route, with one answer.
+#[tokio::test]
+async fn only_an_admins_jwt_is_accepted() {
+    let (up, _) = counting_upstream().await;
+    let n = nauth_private(up, NO_CACHE).await;
+    let ops = n.ops();
+    let user = ada(&ops).await;
+    let app = new_app(&ops, "app").await.client_id;
+    let admin = admin(&n, "ops", Access::ReadWrite).await;
+    let removed = common::admin(&n, "removed", Access::ReadWrite).await;
+    let gone = removed.jwt();
+    assert_eq!(call_api(&n, &gone, Method::GET, "/users", &[], Value::Null).await.0, 200);
+    admins(&ops).remove("removed").await.unwrap();
+
+    let sign = |id: &str, audience: &str, at: i64| admin.key.sign(id, audience, at).unwrap();
+    let good = admin.jwt();
+    let (signed, signature) = good.rsplit_once('.').unwrap();
+    let hour = Some(Duration::from_hours(1));
+    let mut refused = vec![
+        ("nothing", String::new()),
+        ("not a JWT", "x".into()),
+        ("a removed admin", gone),
+        ("another key", PrivateKey::generate().unwrap().sign(&admin.id, &admin.api, now()).unwrap()),
+        ("no signature", format!("{signed}.")),
+        ("half a signature", format!("{signed}.{}", &signature[..signature.len() / 2])),
+        ("an expired one", sign(&admin.id, &admin.api, now() - 91)),
+        ("one that lives too long", sign(&admin.id, &admin.api, now() + 40)),
+        ("for the application", sign(&admin.id, &n.origin, now())),
+        ("for another site", sign(&admin.id, "https://other.example/auth/admin", now())),
+        ("of a name", sign("ops", &admin.api, now())),
+        ("of a user", sign(&user, &admin.api, now())),
+        ("of an id never issued", sign(&"A".repeat(32), &admin.api, now())),
+        ("of an id with no record", sign(&ops.secrets.new_id("admin").unwrap(), &admin.api, now())),
+        ("of an app", sign(&app, &admin.api, now())),
+        ("the user's id with an admin's key", sign(&format!("../users/{user}"), &admin.api, now())),
+        ("a header token", new_token(&ops, &user).await.key),
+        ("a link", new_link(&ops, &user, "/x").await.key),
     ];
-    // a body that the route can parse, so a refusal is for the token and not for the body
-    let body = |method: &str, path: &str| match (method, path) {
-        ("POST", "/users") => json!({"email": "eve@example.com"}),
-        ("PATCH", _) => json!({"active": false}),
-        ("POST", "/tokens") => json!({"user": "ada@example.com", "name": "x"}),
-        ("POST", "/clients") => json!({"name": "x"}),
-        ("POST", "/links") => json!({"user": "ada@example.com", "path": "/x"}),
-        _ => Value::Null,
+    // the identity JWT is RS256 too, and signed by nauth itself
+    let identity_signer = nauth::gateway::identity::Signer::load(
+        ops.store.clone(),
+        ops.secrets.clone(),
+        n.origin.clone(),
+        Duration::from_secs(60),
+    );
+    let identity = nauth::gateway::identity::Identity {
+        user: ops.user(&user).await.unwrap().unwrap(),
+        client_id: "nauth-session".into(),
+        via: nauth::gateway::identity::Via::Session,
+        credential_id: String::new(),
+        link: None,
     };
-    let status = async |token: &str, method: &str, path: &str| {
-        let url = n.url(&format!("/auth/admin{path}"));
-        let r = client().request(method.parse::<Method>().unwrap(), url).bearer_auth(token).json(&body(method, path));
-        let r = r.send().await.unwrap();
-        // the answer to an admin can name a user, an error too
-        let kept_out = r.headers().get("cache-control").is_some_and(|v| v == "no-store");
-        assert!(r.status() == 204 || kept_out, "{method} {path}: {}", r.status());
-        r.status().as_u16()
-    };
-    for (why, token) in &refused {
+    refused.push(("the identity JWT", identity_signer.await.unwrap().sign(&identity).await.unwrap()));
+    for kind in [Kind::Session, Kind::Access, Kind::Refresh, Kind::Code] {
+        refused.push((kind.as_str(), issue(&ops, kind, &user, &app, hour).await.reveal().to_string()));
+    }
+    let before = snapshot(&n);
+    for (why, bearer) in &refused {
         for (method, path) in ROUTES {
-            assert_eq!(status(token, method, path).await, 401, "{why}: {method} {path}");
+            let url = n.url(&format!("/auth/admin{path}"));
+            let r = client().request(method.parse().unwrap(), &url).bearer_auth(bearer).json(&body(method, path));
+            let r = r.send().await.unwrap();
+            assert_eq!(r.status(), 401, "{why}: {method} {path}");
+            assert_eq!(r.headers()["cache-control"], "no-store");
+            assert_eq!(r.headers()["www-authenticate"], "Bearer error=\"invalid_token\"");
+            let text = r.text().await.unwrap();
+            assert_eq!(text, r#"{"error":"a JWT signed with an admin's key is required"}"#, "{why}");
         }
     }
-    // a client that may create links does nothing else
-    for (method, path) in ROUTES.iter().filter(|route| !matches!(route, ("POST", "/links") | ("DELETE", "/token"))) {
-        assert_eq!(status(&links_token, method, path).await, 403, "{method} {path}");
-    }
-    let link = json!({"user": "ada@example.com", "path": "/doc"});
-    let r = client().post(n.url("/auth/admin/links")).bearer_auth(&links_token).json(&link).send().await.unwrap();
-    assert_eq!(r.status(), 201);
+    assert!(snapshot(&n) == before, "a refused request changed the store");
 
-    // a token ends itself and no other, and a client's tokens end with the client
-    let second = token_with_key(&n, &admin, &admin_key).await;
-    assert_eq!(status(&admin_token, "DELETE", "/token").await, 204);
-    assert_eq!(status(&admin_token, "GET", "/users").await, 401);
-    assert_eq!(status(&second, "GET", "/users").await, 200);
-    ops.delete_client(&admin).await.unwrap();
-    assert_eq!(status(&second, "GET", "/users").await, 401);
-    // the sweep deletes the expired one
-    let before = ops.store.list("cred/admin").await.unwrap().len();
-    nauth::gateway::sweep::sweep(&ops, now() + 1, 0).await.unwrap();
-    assert_eq!(ops.store.list("cred/admin").await.unwrap().len(), before - 1);
+    // the good JWT, sent in every other way
+    let users = n.url("/auth/admin/users");
+    let get = || client().get(&users);
+    for (why, r) in [
+        ("two headers", get().header("authorization", format!("Bearer {good}")).header("authorization", "Bearer x")),
+        ("basic", get().basic_auth(&admin.id, Some(&good))),
+        ("no scheme", get().header("authorization", &good)),
+        ("a cookie", get().header("cookie", format!("__Host-nauth={good}"))),
+        ("the query", client().get(format!("{users}?auth={good}"))),
+    ] {
+        assert_eq!(r.send().await.unwrap().status(), 401, "{why}");
+    }
+    assert_eq!(get().header("authorization", format!("bearer {good}")).send().await.unwrap().status(), 200);
+    n.shutdown().await;
+}
+
+/// A read-only admin gets every `GET`, and a 403 for every other method, with nothing changed. A read-write admin gets
+/// every route. No `GET` changes the store or shows a secret.
+#[tokio::test]
+async fn a_read_only_admin_only_reads() {
+    let (up, _) = counting_upstream().await;
+    let n = nauth_private(up, NO_CACHE).await;
+    let ops = n.ops();
+    let user = ada(&ops).await;
+    let app = new_app(&ops, "app").await.client_id;
+    let (reader, writer) = (admin(&n, "r", Access::ReadOnly).await, admin(&n, "w", Access::ReadWrite).await);
+    let hour = Some(Duration::from_hours(1));
+    let (token, link) = (new_token(&ops, &user).await, new_link(&ops, &user, "/x").await);
+    let session = issue(&ops, Kind::Session, &user, "", hour).await;
+    let access = issue(&ops, Kind::Access, &user, &app, hour).await;
+    // a marker whose record is gone, which a listing leaves out and does not tidy
+    let gone = new_token(&ops, &user).await.token.id;
+    ops.store.delete(&nauth::gateway::model::Token::path(&gone)).await.unwrap();
+
+    let secrets = [token.key.as_str(), &link.key, &session.reveal(), &access.reveal()].map(|key| {
+        let (id, secret) = key.split_at(key.len() - nauth::gateway::keys::SECRET_LEN);
+        assert!(id.starts_with("nauth_"));
+        secret.to_string()
+    });
+    let hashes: Vec<String> = snapshot(&n)
+        .into_values()
+        .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .flat_map(|record| {
+            let sessions = record["sessions"].as_object().into_iter().flatten().map(|(_, held)| held["hash"].clone());
+            sessions.chain([record["hash"].clone()]).collect::<Vec<_>>()
+        })
+        .filter_map(|hash| hash.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(hashes.len(), 3);
+
+    let before = snapshot(&n);
+    let fill = |path: &str| match path.split('/').nth(1) {
+        Some("tokens") => path.replace("{}", &token.token.id),
+        _ => path.replace("{}", &session.id),
+    };
+    let send = async |jwt: String, method: &str, path: &str| {
+        let url = n.url(&format!("/auth/admin{}", fill(path)));
+        let r = client().request(method.parse().unwrap(), url).bearer_auth(jwt).json(&body(method, path));
+        let r = r.send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    for (method, path) in ROUTES {
+        let (status, text) = send(reader.jwt(), method, path).await;
+        assert_eq!(status, if method == "GET" { 200 } else { 403 }, "{method} {path}: {text}");
+        for secret in secrets.iter().chain(&hashes) {
+            assert!(!text.contains(secret.as_str()), "{method} {path} shows a secret");
+        }
+        assert!(!text.contains("private"), "{method} {path}: {text}");
+        // methods that a route does not have, too
+        for method in ["PUT", "HEAD", "OPTIONS", "PURGE"] {
+            assert_eq!(send(reader.jwt(), method, path).await.0, 403, "{method} {path}");
+        }
+    }
+    assert!(snapshot(&n) == before, "a read-only admin changed the store");
+
+    // the same requests of a read-write admin are made: last what ends the user
+    let mut routes = ROUTES;
+    routes.sort_by_key(|(method, path)| match (*method, path.contains("?user")) {
+        ("DELETE", true) if path.starts_with("/users") => 3,
+        ("DELETE", true) => 2,
+        ("PATCH", _) => 1,
+        _ => 0,
+    });
+    for (method, path) in routes {
+        let (status, text) = send(writer.jwt(), method, path).await;
+        assert!((200..300).contains(&status), "{method} {path}: {status} {text}");
+    }
+    n.shutdown().await;
+}
+
+/// A route that is added later is refused to a read-only admin without its handler running, unless it is a `GET`.
+#[tokio::test]
+async fn a_new_route_is_protected() {
+    use tower::ServiceExt as _;
+    let store = nauth::store::Store::memory();
+    let secrets = Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap());
+    let all = nauth::admin::admins::Admins::new(store.clone(), secrets.clone());
+    let key = PrivateKey::generate().unwrap();
+    let (reader, writer) = (
+        all.add("r", Access::ReadOnly, key.public()).await.unwrap(),
+        all.add("w", Access::ReadWrite, key.public()).await.unwrap(),
+    );
+    let ran = Arc::new(AtomicUsize::new(0));
+    let count = ran.clone();
+    let handler = move |axum::Extension(by): axum::Extension<Caller>| {
+        count.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(by.0.name.clone())
+    };
+    let routes = axum::Router::new().route("/made-up", axum::routing::any(handler));
+    let audience = "https://a.example/auth/admin".to_string();
+    let protected = protect(routes, Gate { store, secrets, audience: audience.clone() });
+    let send = async |id: Option<&str>, method: &str| {
+        let mut r = http::Request::builder().method(method).uri("/made-up");
+        if let Some(id) = id {
+            r = r.header("authorization", format!("Bearer {}", key.sign(id, &audience, now()).unwrap()));
+        }
+        let r = protected.clone().oneshot(r.body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        (r.status().as_u16(), ran.swap(0, Ordering::SeqCst))
+    };
+    for method in ["POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "ANYTHING", "get"] {
+        assert_eq!(send(Some(&reader.id), method).await, (403, 0), "{method}");
+        assert_eq!(send(Some(&writer.id), method).await, (200, 1), "{method}");
+        assert_eq!(send(None, method).await, (401, 0), "{method}");
+    }
+    assert_eq!(send(Some(&reader.id), "GET").await, (200, 1));
+    assert_eq!(send(None, "GET").await, (401, 0));
+}
+
+/// The admin API has nothing for admins and gives no credential for itself.
+#[tokio::test]
+async fn admins_are_not_in_the_api() {
+    let (up, reached) = counting_upstream().await;
+    let n = nauth_private(up, NO_CACHE).await;
+    let admin = admin(&n, "ops", Access::ReadWrite).await;
+    let new = json!({"name": "eve", "access": "read-write", "public_key": admin.key.public()});
+    let before = snapshot(&n);
+    for path in ["", "/", "/admins", "/admin", "/token", "/clients", "/links", "/apps", "/services"] {
+        for path in [path.to_string(), format!("{path}/{}", admin.id)] {
+            for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                let (status, _) = call_api(&n, &admin.jwt(), method.parse().unwrap(), &path, &[], new.clone()).await;
+                assert!(status == 404 || status == 400, "{method} {path}: {status}");
+            }
+        }
+    }
+    assert!(snapshot(&n) == before, "the store changed");
+    // a path under the prefix that nauth does not have never reaches the application, whoever asks
+    ada(&n.ops()).await;
+    let token = new_token(&n.ops(), "ada@example.com").await.key;
+    for path in ["/auth", "/auth/", "/auth/other", "/auth/admin/other", "/auth/login/other"] {
+        assert_eq!(client().get(n.url(path)).bearer_auth(&token).send().await.unwrap().status(), 404, "{path}");
+    }
+    assert_eq!(reached.load(Ordering::SeqCst), 0);
+    n.shutdown().await;
+}
+
+/// The application gets no request without a user, except on an open path, also from a grant of an earlier version that
+/// was a client's own.
+#[tokio::test]
+async fn there_is_no_caller_without_a_user() {
+    let (up, reached) = counting_upstream().await;
+    let n = nauth_private(up, NO_CACHE).await;
+    let ops = n.ops();
+    let app = new_app(&ops, "app").await.client_id;
+    for form in [&[("client_id", app.as_str())][..], &[("client_id", &app), ("scope", "x")], &[]] {
+        let form = [form, &[("grant_type", "client_credentials")]].concat();
+        let r = client().post(n.url("/auth/login/oauth/token")).form(&form).send().await.unwrap();
+        let status = r.status().as_u16();
+        let error = r.json::<Value>().await.unwrap()["error"].as_str().unwrap().to_string();
+        let want = if form.len() == 1 { (401, "invalid_client") } else { (400, "unsupported_grant_type") };
+        assert_eq!((status, error.as_str()), want, "{form:?}");
+    }
+    let nobody = issue(&ops, Kind::Access, "", &app, None).await;
+    // as the earlier version wrote it, with no `user_id`
+    let path = nobody.path();
+    let (mut record, version) = ops.store.get_fresh::<Value>(&path).await.unwrap().unwrap();
+    record.as_object_mut().unwrap().remove("user_id").unwrap();
+    ops.store.update(&path, &record, version).await.unwrap();
+    for path in ["/x", "/public/x"] {
+        let r = client().get(n.url(path)).bearer_auth(&*nobody.reveal()).send().await.unwrap();
+        assert_eq!(r.status(), 401, "{path}");
+    }
+    assert_eq!(client().get(n.url("/x")).send().await.unwrap().status(), 401);
+    assert_eq!(reached.load(Ordering::SeqCst), 0);
+    assert_eq!(client().get(n.url("/public/x")).send().await.unwrap().status(), 200);
+    n.shutdown().await;
+}
+
+/// Deactivating a user ends every kind of credential they have.
+#[tokio::test]
+async fn deactivating_ends_every_credential() {
+    let (up, _) = counting_upstream().await;
+    let n = nauth_private(up, NO_CACHE).await;
+    let ops = n.ops();
+    let user = ada(&ops).await;
+    let app = new_app(&ops, "app").await.client_id;
+    let hour = Some(Duration::from_hours(1));
+    let token = new_token(&ops, &user).await.key;
+    let link = new_link(&ops, &user, "/x").await.key;
+    let session = issue(&ops, Kind::Session, &user, "", hour).await.reveal().to_string();
+    let access = issue(&ops, Kind::Access, &user, &app, hour).await.reveal().to_string();
+    let refresh = issue(&ops, Kind::Refresh, &user, &app, hour).await.reveal().to_string();
+    let statuses = async || {
+        let get = |url: String| client().get(url);
+        let mut out = Vec::new();
+        for r in [
+            get(n.url("/x")).bearer_auth(&token),
+            get(n.url("/x")).bearer_auth(&access),
+            get(format!("{}?auth={link}", n.url("/x"))),
+            get(n.url("/x")).header("cookie", format!("__Host-nauth={session}")),
+        ] {
+            out.push(r.send().await.unwrap().status().as_u16());
+        }
+        out
+    };
+    assert_eq!(statuses().await, [200; 4]);
+    let admin = admin(&n, "ops", Access::ReadWrite).await;
+    let who = [("user", user.as_str())];
+    let off = json!({"active": false});
+    assert_eq!(call_api(&n, &admin.jwt(), Method::PATCH, "/users", &who, off).await.0, 200);
+    assert_eq!(statuses().await, [401; 4]);
+    let on = json!({"active": true});
+    assert_eq!(call_api(&n, &admin.jwt(), Method::PATCH, "/users", &who, on).await.0, 200);
+    assert_eq!(statuses().await, [401; 4], "activating brings nothing back");
+    let form = [("grant_type", "refresh_token"), ("client_id", &app), ("refresh_token", &refresh)];
+    let r = client().post(n.url("/auth/login/oauth/token")).form(&form).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.json::<Value>().await.unwrap()["error"].as_str()), (400, Some("invalid_grant")));
     n.shutdown().await;
 }

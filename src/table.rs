@@ -20,7 +20,8 @@ pub type Column = (&'static str, &'static str, Show);
 /// have is `-`.
 pub fn table(items: &[Value], columns: &[Column]) -> String {
     let headings = columns.iter().map(|(heading, ..)| (*heading).to_string()).collect();
-    let rows = items.iter().map(|item| columns.iter().map(|(_, field, show)| cell(&item[*field], *show)).collect());
+    let rows =
+        items.iter().map(|item| columns.iter().map(|(_, field, show)| cell(field_of(item, field), *show)).collect());
     let lines: Vec<Vec<String>> = std::iter::once(headings).chain(rows).collect();
     let widths: Vec<usize> = (0..columns.len())
         .map(|i| lines.iter().map(|line| line[i].chars().count()).max().unwrap_or_default())
@@ -30,6 +31,11 @@ pub fn table(items: &[Value], columns: &[Column]) -> String {
         padded.join("  ").trim_end().to_string()
     });
     text.collect::<Vec<_>>().join("\n")
+}
+
+/// The field called `name`, where `created_by.name` is a field of the record in `created_by`.
+fn field_of<'a>(item: &'a Value, name: &str) -> &'a Value {
+    name.split('.').fold(item, |value, part| &value[part])
 }
 
 /// One field as text.

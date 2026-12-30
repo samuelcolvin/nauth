@@ -354,11 +354,7 @@ fn reset_secret_command() {
     let store = dir.path().join("nauth-store");
     let tokens = |c: char| {
         with_ops(&store, &secret(c), async |ops| {
-            ops.list_creds(nauth::gateway::keys::Kind::Token, None, &nauth::gateway::manage::Listing::default())
-                .await
-                .unwrap()
-                .items
-                .len()
+            ops.list_tokens(None, &nauth::gateway::manage::Listing::default()).await.unwrap().items.len()
         })
     };
     // makes the store's directory
@@ -367,8 +363,11 @@ fn reset_secret_command() {
         let ada =
             nauth::gateway::manage::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() };
         ops.create_user(ada).await.unwrap();
-        let token = nauth::gateway::manage::NewCred::Token { name: "ci", ttl: None };
-        ops.create_cred("ada@example.com", token).await.unwrap();
+        let paths = nauth::config::Paths::default();
+        let limits =
+            nauth::gateway::manage::TokenLimits { link_max: std::time::Duration::from_hours(1), own_paths: &paths };
+        let token = nauth::gateway::manage::NewToken { name: Some("ci"), ..Default::default() };
+        ops.create_token("ada@example.com", token, &limits).await.unwrap();
     });
     let o = run('a', &["reset-secret", "--confirm"]);
     assert!(!o.status.success() && stderr(&o).contains("there is nothing to reset"), "{}", stderr(&o));
