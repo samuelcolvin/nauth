@@ -11,9 +11,15 @@ nauth keeps its state in S3, GCS, Azure or a directory, and needs no database.
 
 See [docs.md](https://github.com/samuelcolvin/nauth/blob/main/docs.md) for the full documentation.
 
+## Install
+
+```bash
+uv tool install nauth      # or: cargo install nauth
+```
+
 ## Usage
 
-Install nauth with `uv tool install nauth` or `cargo install nauth`, and describe your site in `nauth.toml`:
+Describe your site in `nauth.toml`:
 
 ```toml
 [site]
@@ -56,7 +62,3 @@ TypeScript.
 
 nauth is alpha software: read the
 [known security issues](https://github.com/samuelcolvin/nauth/blob/main/known-security-issues.md) before deploying it.
-
-## License
-
-MIT
