@@ -295,6 +295,24 @@ HTTPS.
 **Potential impact: a request goes around the firewall and rate limits of the site's own Cloudflare account, and the
 application reads a client address that the sender chose.**
 
+## The last address in `X-Forwarded-For` is not always the client's
+
+With `upstream.behind_proxy = "x-forwarded-for"`, nauth sends the application the last address in the header.
+That is the client's only if the proxy in front adds the client's address at the end, and adds nothing after it.
+nauth cannot see which proxies do not:
+
+- Google Cloud's external Application Load Balancer adds the client's address and then its own, so the application gets
+  the load balancer's address for every client.
+- An AWS Application Load Balancer whose `routing.http.xff_header_processing.mode` is `preserve` passes the header on
+  as the client sent it, so the client chooses the address.
+  With `remove` there is no header, and the application gets the load balancer's address.
+  The default, `append`, is right.
+
+nauth's own decisions do not use the address.
+
+**Potential impact: an application that limits, blocks or records by address treats all clients as one, or, behind a
+proxy that adds nothing, takes the client's word for its address.**
+
 ## Headers that only a proxy should set are removed from lists
 
 nauth removes `Forwarded`, every `X-Forwarded-*` header, every header whose name has a character other than a

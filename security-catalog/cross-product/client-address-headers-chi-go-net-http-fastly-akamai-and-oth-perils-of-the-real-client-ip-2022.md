@@ -1,0 +1,26 @@
+---
+id: perils-of-the-real-client-ip-2022
+project: "Client address headers: chi, Go net/http, Fastly, Akamai and others"
+category: cross-product
+published: 2022-03-04
+severity: unknown
+cvss: unknown
+affected: unknown
+fixed: unknown
+class: wrong entry of a forwarded header read
+relevance: high
+summary: "A survey of projects that read the first X-Forwarded-For entry, one line of several, or a header a client can set."
+---
+
+# perils-of-the-real-client-ip-2022: Which address of which header is the client's
+
+## What happened
+The leftmost entry of `X-Forwarded-For` is the client's to choose. Go's `Header.Get` returns only the first of several lines, so the last entry of it can be the client's too. `Fastly-Client-IP` can be set by the client by default, and so can Akamai's `True-Client-IP` in some configurations.
+
+Mechanism: Two `X-Forwarded-For` lines, or the CDN's own header sent by the client.
+
+## Relevance to nauth
+With `behind_proxy = "x-forwarded-for"`, `front::BehindProxy::client` takes the last address of the last `X-Forwarded-For` line, and the application gets that one address. An earlier address or line, `Forwarded` and `X_Forwarded_For` had no effect. This is right for a proxy that adds one address at the end, and wrong for two that are documented otherwise. Google Cloud's Application Load Balancer adds the client's address and then its own, so the application gets the balancer's for every client. An AWS Application Load Balancer in `preserve` mode adds nothing, so the application gets what the client sent. Both are in `known-security-issues.md`. `Front::admits` checks the peer first, so nobody else can send the header. Checked on a running nauth at commit 11a6420.
+
+## References
+- https://adam-p.ca/blog/2022/03/x-forwarded-for/

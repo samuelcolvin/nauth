@@ -220,7 +220,7 @@ sending requests to a running nauth. 267 are rated high, 340 medium and 200 low.
   Headroom's WebSocket server did not validate Origin before forwarding to the upstream with its own API key.
 - **[CVE-2026-140425, GHSA-98mv-wgm6-54f5](hermes-agent-cve-2026-140425.md)**: Hermes Agent (high severity, 2026-12-01, origin check bypass).
   Hermes Agent let pages on any other localhost port read the dashboard session token from GET / and open /api/ws.
-- **[CVE-2026-43634, GHSA-72fg-f46j-5gvp](hestiacp-cve-2026-43634.md)**: HestiaCP (high severity, 2026-05-19, auth skipped by header).
+- **[CVE-2026-43634, GHSA-72fg-f46j-5gvp, CVE-2026-84977](hestiacp-cve-2026-43634.md)**: HestiaCP (high severity, 2026-05-19, auth skipped by header).
   The client address came from CF-Connecting-IP without checking that the request came from Cloudflare.
 - **[CVE-2026-156859, GHSA-5mcf-83vr-85hj](hkuds-nanobot-cve-2026-156859.md)**: HKUDS nanobot (high severity, 2026-12-21, missing header fails open).
   nanobot's /webui/bootstrap handed WebSocket and REST tokens to loopback connections without checking Host or Origin.

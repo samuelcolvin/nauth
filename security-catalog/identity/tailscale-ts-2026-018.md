@@ -18,7 +18,7 @@ summary: "Kubernetes API proxy fell back to client X-Forwarded-For when peer loo
 The Kubernetes API server proxy identified callers by their tailnet source address, but when that lookup failed it used the X-Forwarded-For header from the request. Hosts reached through a subnet route always failed the lookup, so they could name any node in the header and be treated as it, including nodes with cluster-admin rights. The fix uses only the connection source address.
 
 ## Relevance to nauth
-This is the trusting-client-headers class. src/headers.rs removes every incoming X-Forwarded-* and Forwarded header and sets X-Forwarded-For from the socket peer (src/server.rs Peer), and nauth never uses addresses for identity. Looks handled; keep the tests in headers.rs that assert client values are dropped.
+This is the trusting-client-headers class. src/headers.rs removes every incoming X-Forwarded-* and Forwarded header and sets X-Forwarded-For from the socket peer (src/server.rs Peer), and nauth never uses addresses for identity. With `upstream.behind_proxy` (commit 11a6420) the address is the one that the proxy in front gives, and `Front::admits` refuses every other peer. Looks handled; keep the tests in headers.rs that assert client values are dropped.
 
 ## References
 - https://tailscale.com/security-bulletins#ts-2026-018

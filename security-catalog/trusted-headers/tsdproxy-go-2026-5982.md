@@ -1,0 +1,28 @@
+---
+id: GO-2026-5982, GHSA-pqg7-v6wh-3pfp
+project: TsDProxy
+category: trusted-headers
+published: 2026-07-14
+severity: unknown
+cvss: unknown
+affected: unknown
+fixed: unknown
+class: wrong entry of a forwarded header read
+relevance: high
+summary: "The proxy removed its identity headers but not X-Forwarded-For or X-Real-IP, and SetXForwarded appends."
+---
+
+# GO-2026-5982: Go's SetXForwarded appended to the client's value
+
+## What happened
+The handler removed the client's copies of its identity headers and then called `SetXForwarded`, which adds to an `X-Forwarded-For` that is there. The backend received the client's value first, and `X-Real-IP` unchanged.
+
+Mechanism: `X-Forwarded-For` or `X-Real-IP` from a Tailscale user.
+
+## Relevance to nauth
+With `behind_proxy = "x-forwarded-for"`, `front::BehindProxy::client` takes the last address of the last `X-Forwarded-For` line, and the application gets that one address. An earlier address or line, `Forwarded` and `X_Forwarded_For` had no effect. This is right for a proxy that adds one address at the end, and wrong for two that are documented otherwise. Google Cloud's Application Load Balancer adds the client's address and then its own, so the application gets the balancer's for every client. An AWS Application Load Balancer in `preserve` mode adds nothing, so the application gets what the client sent. Both are in `known-security-issues.md`. `Front::admits` checks the peer first, so nobody else can send the header. Checked on a running nauth at commit 11a6420.
+
+## References
+- https://github.com/almeidapaulopt/tsdproxy/security/advisories/GHSA-pqg7-v6wh-3pfp
+- https://github.com/almeidapaulopt/tsdproxy/commit/e8200b7947719e5e7fbbbdb9c34f459a4c285e77
+- https://github.com/almeidapaulopt/tsdproxy
