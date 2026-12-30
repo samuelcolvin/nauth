@@ -9,7 +9,17 @@ description: Add newly published security findings (CVEs, GitHub advisories, Rus
 There are two kinds of update: everything since the last date, or one topic across every product and year, usually
 because nauth is gaining a feature there. Settle the topic and dates before searching.
 
-Work in a worktree under `./worktrees/`, on a new branch.
+**If the user names a branch or pull request, or the current branch is not `main`, that branch is the topic.** Read
+its diff against `origin/main`, list the faults that what it adds could have, and search for those across every product
+and year. Do not gather everything since the last date.
+
+**The result is part of that pull request.** Commit it to the same branch and push it there, with the notes and what
+is added to `known-security-issues.md`. Do not leave it on a branch of its own, open another pull request or ask which
+to do. Work in the checkout that has the branch, or in a worktree on a temporary branch that you fast-forward the
+branch to at the end and then delete.
+
+Only an update that belongs to no branch, such as everything since the last date, gets a new branch from `main`, in a
+worktree under `./worktrees/`, and a pull request of its own.
 
 ## 1. Get the databases
 
@@ -97,5 +107,5 @@ other groups have. Correct the stale notes whose code this branch changed.
 
 In the group's README, say how the findings were gathered and what was not searched, and update the dates in
 `security-catalog/README.md`.
-Commit by path (`git add security-catalog/<name>`), and report: how many were added, what the check of nauth
+Commit by path (`git add security-catalog/<name>`), push to the branch that the update is for, and report: how many were added, what the check of nauth
 found, and which sources are missing.
