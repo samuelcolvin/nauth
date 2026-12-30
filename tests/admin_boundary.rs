@@ -325,6 +325,47 @@ async fn a_new_route_is_protected() {
     assert_eq!(send(None, "GET").await, (401, 0));
 }
 
+/// A change that an admin began is finished when the admin's connection closes: one that stopped half way could leave a
+/// user inactive with tokens that still exist, and nothing in the log.
+#[tokio::test]
+async fn a_change_is_finished_without_its_client() {
+    use tower::ServiceExt as _;
+    let store = nauth::store::Store::memory();
+    let secrets = Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap());
+    let key = PrivateKey::generate().unwrap();
+    let all = nauth::admin::admins::Admins::new(store.clone(), secrets.clone());
+    let id = all.add("w", Access::ReadWrite, key.public()).await.unwrap().id;
+    // the handler says that it has begun, and ends when it is told to
+    let (begun, go_on, ended) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let steps = (begun.clone(), go_on.clone(), ended.clone());
+    let handler = move || {
+        let (begun, go_on, ended) = steps.clone();
+        async move {
+            begun.notify_one();
+            go_on.notified().await;
+            ended.notify_one();
+        }
+    };
+    let routes = axum::Router::new().route("/slow", axum::routing::post(handler));
+    let audience = "https://a.example/auth/admin".to_string();
+    let jwt = key.sign(&id, &audience, now()).unwrap();
+    let request = http::Request::post("/slow").header("authorization", format!("Bearer {jwt}"));
+    let request = request.body(axum::body::Body::empty()).unwrap();
+    let answer = protect(routes, Gate { store, secrets, audience }).oneshot(request);
+    tokio::select! {
+        r = answer => panic!("answered before the change ended: {r:?}"),
+        () = begun.notified() => {}
+    }
+    // the future of the request is dropped now, as the server does when the connection closes
+    go_on.notify_one();
+    let limit = std::time::Duration::from_secs(5);
+    tokio::time::timeout(limit, ended.notified()).await.expect("the change stopped with its client");
+}
+
 /// The admin API has nothing for admins and gives no credential for itself.
 #[tokio::test]
 async fn admins_are_not_in_the_api() {

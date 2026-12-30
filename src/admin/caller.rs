@@ -92,7 +92,6 @@ async fn check(State(gate): State<Gate>, mut req: Request, next: Next) -> Respon
         return error(StatusCode::FORBIDDEN, "this admin is read-only");
     }
     req.extensions_mut().insert(Caller(Arc::new(admin)));
-    // mutants-equivalent: `== with !=` a read answers the same from its own task, and a change is only slower to test
     if req.method() == Method::GET {
         next.run(req).await
     } else {
