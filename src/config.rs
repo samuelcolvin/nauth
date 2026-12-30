@@ -2041,7 +2041,7 @@ pub fn is_css_color(s: &str) -> bool {
 
 #[cfg(test)]
 #[path = "config_schema.rs"]
-mod schema;
+mod config_schema;
 
 #[cfg(test)]
 mod tests {
