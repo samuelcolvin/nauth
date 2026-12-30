@@ -3403,6 +3403,105 @@ url = "memory://"
             }
         }
 
+        /// Every option that a store of some kind accepts, by its names without `aws_`, `google_` or `azure_` before it.
+        /// They are the names that `FromStr` of the key types in object_store 0.14.3 matches: the crate has no list.
+        const STORE_OPTIONS: &[&str] = &[
+            "access_key",
+            "access_key_id",
+            "account_key",
+            "account_name",
+            "allow_http",
+            "allow_invalid_certificates",
+            "application_credentials",
+            "authority_host",
+            "authority_id",
+            "base_url",
+            "bearer_token",
+            "bucket",
+            "bucket_name",
+            "checksum_algorithm",
+            "client_id",
+            "client_secret",
+            "conditional_put",
+            "connect_timeout",
+            "container_authorization_token_file",
+            "container_credentials_full_uri",
+            "container_credentials_relative_uri",
+            "container_name",
+            "copy_if_not_exists",
+            "credential_type",
+            "default_content_type",
+            "default_region",
+            "disable_bulk_delete",
+            "disable_system_certificates",
+            "disable_tagging",
+            "encryption_key",
+            "endpoint",
+            "endpoint_url",
+            "endpoint_url_sts",
+            "fabric_cluster_identifier",
+            "fabric_session_token",
+            "fabric_token_service_url",
+            "fabric_workload_host",
+            "federated_token_file",
+            "http1_only",
+            "http2_keep_alive_interval",
+            "http2_keep_alive_timeout",
+            "http2_keep_alive_while_idle",
+            "http2_max_frame_size",
+            "http2_only",
+            "identity_endpoint",
+            "imdsv1_fallback",
+            "master_key",
+            "metadata_endpoint",
+            "msi_endpoint",
+            "msi_resource_id",
+            "object_id",
+            "pool_idle_timeout",
+            "pool_max_idle_per_host",
+            "proxy_ca_certificate",
+            "proxy_excludes",
+            "proxy_url",
+            "randomize_addresses",
+            "read_timeout",
+            "region",
+            "request_payer",
+            "role_arn",
+            "role_session_name",
+            "s3_express",
+            "sas_key",
+            "sas_token",
+            "secret_access_key",
+            "server_side_encryption",
+            "service_account",
+            "service_account_key",
+            "service_account_path",
+            "session_token",
+            "skip_signature",
+            "sse_bucket_key_enabled",
+            "sse_customer_key_base64",
+            "sse_kms_key_id",
+            "tenant_id",
+            "timeout",
+            "token",
+            "unsigned_payload",
+            "use_azure_cli",
+            "use_dualstack_endpoint",
+            "use_emulator",
+            "use_fabric_endpoint",
+            "user_agent",
+            "virtual_hosted_style_request",
+            "web_identity_token_file",
+        ];
+
+        /// The kinds of store that accept the option, such as `S3, Azure`.
+        fn stores_with(option: &str) -> String {
+            let stores = [("s3://b", "S3"), ("gs://b", "Google Cloud Storage"), ("az://b", "Azure")];
+            let kinds: Vec<&str> =
+                stores.iter().filter(|(url, _)| store_option_known(url, option)).map(|(_, kind)| *kind).collect();
+            kinds.join(", ")
+        }
+
         /// The schema of `nauth.toml`, with only keywords that are in draft 4 of JSON Schema and have the same meaning
         /// in later drafts, because Taplo documents support for draft 4. Nothing is behind a `$ref`, beside which those
         /// drafts ignore a description.
@@ -3411,6 +3510,15 @@ url = "memory://"
             let mut schema = settings.into_generator().into_root_schema_for::<FileConfig>();
             schema.insert("title".into(), "nauth.toml".into());
             schema.insert("description".into(), "The configuration of nauth, an identity-aware reverse proxy.".into());
+            // the struct takes any option, and `store_option_known` then checks its name
+            let store = schema.pointer_mut("/properties/store").unwrap();
+            store["additionalProperties"] = false.into();
+            // most options have a second name with a prefix, which the schema allows without a list of them
+            store["patternProperties"] = json!({"^(aws|google|azure)_[a-z0-9_]+$": {"type": "string"}});
+            for option in STORE_OPTIONS {
+                let description = format!("A setting of these kinds of store: {}.", stores_with(option));
+                store["properties"][*option] = json!({"type": "string", "description": description});
+            }
             RecursiveTransform(|schema: &mut Schema| {
                 // a Rust type such as `uint16`, which is no format of JSON Schema
                 schema.remove("format");
@@ -3482,6 +3590,33 @@ url = "memory://"
         fn schema_accepts_the_examples() {
             assert!(schema_accepts(include_str!("../examples/nauth.toml")));
             assert!(schema_accepts(include_str!("../examples/nauth.full.toml")));
+        }
+
+        /// Every option of `[store]` that the schema lists is one that nauth accepts for some kind of store. The schema
+        /// refuses other names, except those with the prefix of a store.
+        #[test]
+        #[cfg_attr(miri, ignore = "slow, and tests no code of nauth's that miri could fault")]
+        fn schema_lists_the_store_options() {
+            for option in STORE_OPTIONS {
+                assert!(!stores_with(option).is_empty(), "{option}");
+            }
+            for (name, nauth, schema) in [
+                ("region", true, true),
+                ("aws_region", true, true),
+                ("aws_endpoint_url_s3", true, true),
+                ("google_bucket", true, true),
+                ("azure_storage_account_name", true, true),
+                ("aws_regoin", false, true),
+                ("urls", false, false),
+                ("uri", false, false),
+                ("regoin", false, false),
+                ("Region", false, false),
+                ("gcp_bucket", false, false),
+            ] {
+                assert_eq!(!stores_with(name).is_empty(), nauth, "nauth: {name}");
+                assert_eq!(schema_accepts(&format!("store.{name} = \"x\"")), schema, "schema: {name}");
+            }
+            assert!(!schema_accepts("store.aws_region = 1"));
         }
 
         /// The schema refuses an entry of `site.access` with no `open:` or `auth:`, or whose path has the wrong form, and

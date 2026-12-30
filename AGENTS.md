@@ -135,6 +135,8 @@ The TOML structs refuse unknown keys.
 The tests generate it from the TOML structs, with the docstring of each field as the description, so write those
 docstrings for a person who is editing `nauth.toml`.
 Run `make schema` after changing the structs: a test fails when the schema is out of date.
+After updating `object_store`, add its new options to `STORE_OPTIONS` in `config::tests::schema`: no test finds a missing
+one.
 A type with a hand-written `Deserialize` needs a schema in `config::tests::schema`, which must not refuse anything
 that nauth accepts.
 The file is optional: every setting has a default, and `--site-url` and `--store` replace `site.url` and `store.url`.
@@ -148,7 +150,7 @@ Include a regression test with every behavior change.
 - A test that needs a private item stays in a `mod tests` at the end of the module it tests.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
-  sixteen.
+  seventeen.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.

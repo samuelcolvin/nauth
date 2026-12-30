@@ -409,13 +409,360 @@
       "type": "object"
     },
     "store": {
-      "additionalProperties": {
-        "type": "string"
-      },
+      "additionalProperties": false,
       "description": "The object store that holds nauth's state.",
+      "patternProperties": {
+        "^(aws|google|azure)_[a-z0-9_]+$": {
+          "type": "string"
+        }
+      },
       "properties": {
+        "access_key": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "access_key_id": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "account_key": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "account_name": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "allow_http": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "allow_invalid_certificates": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "application_credentials": {
+          "description": "A setting of these kinds of store: Google Cloud Storage.",
+          "type": "string"
+        },
+        "authority_host": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "authority_id": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "base_url": {
+          "description": "A setting of these kinds of store: Google Cloud Storage.",
+          "type": "string"
+        },
+        "bearer_token": {
+          "description": "A setting of these kinds of store: Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "bucket": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage.",
+          "type": "string"
+        },
+        "bucket_name": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage.",
+          "type": "string"
+        },
+        "checksum_algorithm": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "client_id": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "client_secret": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "conditional_put": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "connect_timeout": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "container_authorization_token_file": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "container_credentials_full_uri": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "container_credentials_relative_uri": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "container_name": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "copy_if_not_exists": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "credential_type": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "default_content_type": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "default_region": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "disable_bulk_delete": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage.",
+          "type": "string"
+        },
+        "disable_system_certificates": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "disable_tagging": {
+          "description": "A setting of these kinds of store: S3, Azure.",
+          "type": "string"
+        },
+        "encryption_key": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "endpoint": {
+          "description": "A setting of these kinds of store: S3, Azure.",
+          "type": "string"
+        },
+        "endpoint_url": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "endpoint_url_sts": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "fabric_cluster_identifier": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "fabric_session_token": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "fabric_token_service_url": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "fabric_workload_host": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "federated_token_file": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "http1_only": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "http2_keep_alive_interval": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "http2_keep_alive_timeout": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "http2_keep_alive_while_idle": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "http2_max_frame_size": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "http2_only": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "identity_endpoint": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "imdsv1_fallback": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "master_key": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "metadata_endpoint": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "msi_endpoint": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "msi_resource_id": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "object_id": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "pool_idle_timeout": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "pool_max_idle_per_host": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "proxy_ca_certificate": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "proxy_excludes": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "proxy_url": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "randomize_addresses": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "read_timeout": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "region": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "request_payer": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "role_arn": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "role_session_name": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "s3_express": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "sas_key": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "sas_token": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "secret_access_key": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "server_side_encryption": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "service_account": {
+          "description": "A setting of these kinds of store: Google Cloud Storage.",
+          "type": "string"
+        },
+        "service_account_key": {
+          "description": "A setting of these kinds of store: Google Cloud Storage.",
+          "type": "string"
+        },
+        "service_account_path": {
+          "description": "A setting of these kinds of store: Google Cloud Storage.",
+          "type": "string"
+        },
+        "session_token": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "skip_signature": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "sse_bucket_key_enabled": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "sse_customer_key_base64": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "sse_kms_key_id": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "tenant_id": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "timeout": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "token": {
+          "description": "A setting of these kinds of store: S3, Azure.",
+          "type": "string"
+        },
+        "unsigned_payload": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
         "url": {
           "description": "The store: `s3://bucket/prefix`, `gs://...`, `az://...` or `file:///directory`. Default: `file://nauth-store`.",
+          "type": "string"
+        },
+        "use_azure_cli": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "use_dualstack_endpoint": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "use_emulator": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "use_fabric_endpoint": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "user_agent": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "virtual_hosted_style_request": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "web_identity_token_file": {
+          "description": "A setting of these kinds of store: S3.",
           "type": "string"
         }
       },
