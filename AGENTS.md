@@ -93,7 +93,7 @@ make all             # lint and test
 make help            # list every recipe; `make` alone does the same
 
 cargo nextest run -E 'test(mcp_client_flow)'        # tests whose name contains the text
-cargo nextest run --test oauth                      # one integration test file
+cargo nextest run -E 'test(/^oauth::/)'              # one integration test file, here tests/oauth.rs
 cargo nextest run --lib path::                      # the unit tests of one module
 
 make miri            # the unit tests under miri; needs nightly with the miri component
@@ -202,6 +202,9 @@ Include a regression test with every behavior change.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
   twenty-five.
+- The files in `tests/` are modules of one binary, `tests/main.rs`, so that a change to `src` compiles and links the
+  tests once.
+  Add a `mod` line there for a new file; a test fails without it.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.

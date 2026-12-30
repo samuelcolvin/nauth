@@ -1,7 +1,7 @@
 //! `upstream.behind_proxy`: which connections nauth answers, whose address the upstream gets, and reading
 //! Cloudflare's ranges at the start.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::path::Path;

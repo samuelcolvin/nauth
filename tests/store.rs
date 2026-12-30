@@ -4,10 +4,8 @@
 //! They are here and not in the modules they test because they call aws-lc and need a tokio runtime, neither of
 //! which miri can run, and `make miri` runs only the tests in `src`.
 
-mod common;
-
 /// `nauth::store`: conditional writes and the read cache.
-mod store {
+mod records {
     use std::time::Duration;
 
     use nauth::store::*;

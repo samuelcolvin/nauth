@@ -1,6 +1,6 @@
 //! The proxy with no authentication. Paths, headers, streaming, WebSockets, subprocesses, limits.
 
-mod common;
+use crate::common;
 
 use std::time::{Duration, Instant};
 

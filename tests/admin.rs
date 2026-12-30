@@ -1,6 +1,6 @@
 //! The admin API's user endpoints and the pages of its listings, against a running nauth.
 
-mod common;
+use crate::common;
 
 use common::*;
 use nauth::admin::admins::Access;

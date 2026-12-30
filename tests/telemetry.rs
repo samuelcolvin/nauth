@@ -1,6 +1,6 @@
 //! The spans of starting and stopping nauth and its upstream, and the level below which nothing is exported.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, Read as _, Write as _};

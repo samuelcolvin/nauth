@@ -1,7 +1,7 @@
 //! Security checklist: secrets never appear in what nauth logs. One test in its own binary, because it owns the
 //! global log subscriber.
 
-mod common;
+use crate::common;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
