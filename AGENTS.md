@@ -205,6 +205,7 @@ Include a regression test with every behavior change.
 - The files in `tests/` are modules of one binary, `tests/main.rs`, so that a change to `src` compiles and links the
   tests once.
   Add a `mod` line there for a new file; a test fails without it.
+  Run them with nextest and not `cargo test`: several install a global tracing subscriber, so each needs its own process.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.

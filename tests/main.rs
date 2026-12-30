@@ -1,5 +1,8 @@
 //! Every integration test, in one binary: `Cargo.toml` turns off the binary for each file, because each one is compiled
 //! and linked again for every mutant. A new file in `tests/` needs a `mod` line here, or its tests do not run.
+//!
+//! Run them with nextest, which gives each test its own process. Several tests install a global tracing subscriber, so
+//! they fail when `cargo test` runs them all in one process.
 
 mod common;
 
