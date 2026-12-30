@@ -264,6 +264,7 @@ impl Client {
     pub fn for_admin_api(&self) -> bool {
         self.kind == ClientKind::Admin || !self.scopes.is_empty()
     }
+
     /// The id part of a `client_id`, if it has the right shape.
     pub fn id_part(client_id: &str) -> Option<&str> {
         client_id.strip_prefix(CLIENT_PREFIX).filter(|id| crate::keys::valid_id(id))

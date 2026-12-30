@@ -432,8 +432,10 @@ nauth has no OAuth scopes: its metadata lists none, and its tokens hold none.
 An admin manages nauth over HTTP, with the `nauth` command line or with their own requests to the admin API.
 An admin is a client with a key, and not a user: nobody becomes one by signing in.
 Admins have a token endpoint and a kind of token of their own.
-Nothing that an OAuth client or the application gets from nauth works for the admin API, and an admin's token does not
-work for the application.
+A session, a static token, a link or an OAuth access token does not work for the admin API, and a token for the admin
+API does not work for the application.
+The only other clients of the admin API are [service clients made with `--links`](#service-clients), which can create
+links and nothing else.
 
 Create the first one where nauth's configuration, `NAUTH_SECRET` and store are:
 
