@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use clap::error::{ContextKind, ContextValue};
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
@@ -277,7 +278,7 @@ fn other(e: impl std::fmt::Display) -> CliError {
 /// Parses the arguments, runs the command on a new multi-threaded tokio runtime and returns the exit code.
 /// An error is printed to stderr with [`error_text`].
 pub fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|e| similar_subcommands(e).exit());
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -292,6 +293,27 @@ pub fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// The Jaro similarity to an unknown subcommand above which a subcommand is suggested. clap's own threshold is 0.7 and
+/// cannot be set; it suggests `users` and `secret` for `server`. At 0.85, `ls` would no longer suggest `list`.
+const MIN_SIMILARITY: f64 = 0.8;
+
+/// Removes the subcommands that clap suggests for an unknown one and that are not above [`MIN_SIMILARITY`], and puts
+/// the most similar first, where clap puts it last. Any other error is returned as it is.
+fn similar_subcommands(mut e: clap::Error) -> clap::Error {
+    if let Some(ContextValue::Strings(mut names)) = e.remove(ContextKind::SuggestedSubcommand) {
+        if let Some(ContextValue::String(typed)) = e.get(ContextKind::InvalidSubcommand) {
+            // mutants-equivalent: `> with >=` the threshold is approximate, so a similarity of exactly 0.8 may go either way
+            names.retain(|name| strsim::jaro(typed, name) > MIN_SIMILARITY);
+        }
+        names.reverse();
+        // clap prints an empty tip for an empty list
+        if !names.is_empty() {
+            e.insert(ContextKind::SuggestedSubcommand, ContextValue::Strings(names));
+        }
+    }
+    e
 }
 
 /// An error as the CLI prints it: `ERROR: <message>` with a blank line before it and after it, so that it stands

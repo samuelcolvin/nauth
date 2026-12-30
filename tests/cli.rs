@@ -25,6 +25,32 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
+/// An unknown subcommand is answered with the subcommands similar to it, the most similar first, and with no tip when
+/// there are none.
+#[test]
+fn unknown_subcommand_suggestions() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, tip) in [
+        (&["server"][..], Some("tip: a similar subcommand exists: 'serve'\n")),
+        (&["sevre"], Some("tip: some similar subcommands exist: 'serve', 'secret'\n")),
+        (&["users", "lst"], Some("tip: a similar subcommand exists: 'list'\n")),
+        // 0.83, just above the threshold
+        (&["users", "ls"], Some("tip: a similar subcommand exists: 'list'\n")),
+        // clap suggests `help`, at 0.72
+        (&["users", "del"], None),
+        (&["zzz"], None),
+    ] {
+        let o = nauth(dir.path(), args);
+        let text = stderr(&o);
+        assert_eq!(o.status.code(), Some(2), "{text}");
+        assert!(text.contains("unrecognized subcommand"), "{text}");
+        match tip {
+            Some(tip) => assert!(text.contains(tip), "{args:?}: {text}"),
+            None => assert!(!text.contains("tip:"), "{args:?}: {text}"),
+        }
+    }
+}
+
 /// With no system certificates `check` says so and exits 1 without trying the parts after it, which would panic when
 /// they build an HTTPS client.
 #[test]

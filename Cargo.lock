@@ -1239,6 +1239,7 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "strsim",
  "tempfile",
  "thiserror",
  "tokio",
