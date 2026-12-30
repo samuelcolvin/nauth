@@ -37,12 +37,18 @@ command = ["uv", "run", "server.py"]
 processes = 1
 # in place of `command`, which nauth refuses beside it: an application that is already running; unset by default
 url = "http://127.0.0.1:9000"
+# the proxy in front of nauth, whose header has the client's address: "cloudflare" or "x-forwarded-for". Requests that
+# do not come from it get a 403; unset by default
+behind_proxy = "cloudflare"
+# the addresses and ranges that proxy connects from, which "x-forwarded-for" needs; by default, with "cloudflare", the
+# ranges that Cloudflare publishes, which nauth reads when it starts
+proxy_addresses = ["10.0.0.0/8"]
 # remove the request headers of other proxies, platforms and frameworks that nauth knows of, which is a best-effort
 # list and not a complete one; default value `true`
 block_known_headers = true
 # headers of that list to forward all the same, because the proxy in front of nauth sets them: a whole name or
 # `'<prefix>*'`; default value `[]`
-allow_headers = ["cf-connecting-ip", "cf-access-*"]
+allow_headers = ["cf-ipcountry", "cf-access-*"]
 # more request headers to remove before forwarding: a whole name or `'<prefix>*'`; default value `[]`
 block_headers = ["x-tenant-id", "x-acme-*"]
 

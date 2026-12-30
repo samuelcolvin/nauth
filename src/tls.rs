@@ -22,7 +22,7 @@ pub fn check_system_store() -> Result<String, String> {
     }
 }
 
-/// The HTTP client for Google, GitHub and `pages.favicon`. [`crate::outbound::Http`] wraps it, which adds the spans.
+/// The HTTP client for Google, GitHub, `pages.favicon` and Cloudflare's list of addresses. [`crate::outbound::Http`] wraps it, which adds the spans.
 pub fn http_client() -> Result<reqwest::Client, reqwest::Error> {
     builder().timeout(std::time::Duration::from_secs(15)).build()
 }

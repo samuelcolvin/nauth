@@ -83,7 +83,7 @@ impl PermitSlot {
     }
 }
 
-/// The peer address, for `X-Forwarded-For`.
+/// The address of the connection.
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub SocketAddr);
 
@@ -148,10 +148,25 @@ fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Bo
     }
 }
 
-/// Checks the path and the host, then sends a reserved path to nauth's router and any other path to
+/// Whether the request may be answered: any request without `upstream.behind_proxy`, and with it one that the proxy in
+/// front of nauth sent. The JWKS is also for this machine, where the application that nauth runs fetches it from the
+/// address nauth listens on, which is loopback unless `site.listen` names another.
+fn from_the_proxy<B>(config: &Config, req: &Request<B>, peer: SocketAddr) -> bool {
+    let ip = peer.ip().to_canonical();
+    let local = ip.is_loopback() || ip == config.listen.ip().to_canonical();
+    let jwks = req.method() == Method::GET && req.uri().path() == crate::path::JWKS;
+    config.front.as_ref().is_none_or(|front| front.admits(ip) || (local && jwks))
+}
+
+/// Refuses a request that did not come through the proxy in front of nauth, checks the path and the host, then sends a reserved path to nauth's router and any other path to
 /// [`crate::auth::Auth::proxy`]. The JWKS is served whatever the host, because a subprocess fetches it from
 /// nauth's loopback address.
 async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response<Body> {
+    if !from_the_proxy(&app.config, &req, peer) {
+        // the address is in the trace and not in the answer, which a misconfigured proxy would pass to its clients
+        tracing::warn!(peer = %peer.ip(), "refused a request that is not from upstream.proxy_addresses");
+        return plain(StatusCode::FORBIDDEN, "forbidden: this server is reached through its proxy");
+    }
     // a client sends CONNECT with the server's address as the target, so the upstream would get no path at all,
     // whatever path was checked here. nauth has no tunnel to offer, on any version of HTTP.
     //
@@ -188,7 +203,7 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
 /// `traceparent`.
 ///
 /// # Arguments
-/// * `peer` - the client's address, sent as `X-Forwarded-For`
+/// * `peer` - the address of the connection, sent as `X-Forwarded-For` unless `upstream.behind_proxy` gives another
 /// * `path_and_query` - the target to send, with any `auth` parameter already removed
 /// * `jwt` - the identity JWT, or `None` for an anonymous request to an open path
 /// * `recheck` - called every minute while the response is open; the response ends when it returns false
@@ -374,6 +389,38 @@ mod tests {
 
     fn poll(body: &mut Held) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         http_body::Body::poll_frame(Pin::new(body), &mut Context::from_waker(std::task::Waker::noop()))
+    }
+
+    /// Only the proxy is answered, except that this machine can read the JWKS, from loopback or from the address nauth
+    /// listens on.
+    #[test]
+    fn who_is_answered() {
+        let config = |front: &str| {
+            let text = format!(
+                "[site]\nurl = \"https://a.example\"\nlisten = \"10.0.0.5:80\"\n\
+                 [upstream]\n{front}\n[store]\nurl = \"memory://\"\n"
+            );
+            Config::parse(&text, std::path::Path::new("nauth.toml"), &crate::config::Env::default()).unwrap()
+        };
+        let behind = config("behind_proxy = \"x-forwarded-for\"\nproxy_addresses = [\"192.0.2.0/24\"]");
+        let (get, post) = (Method::GET, Method::POST);
+        for (ip, method, path, answered) in [
+            ("192.0.2.7", &post, "/x", true),
+            ("::ffff:192.0.2.7", &get, "/x", true),
+            ("127.0.0.1", &get, crate::path::JWKS, true),
+            ("::1", &get, crate::path::JWKS, true),
+            ("::ffff:127.0.0.1", &get, crate::path::JWKS, true),
+            ("10.0.0.5", &get, crate::path::JWKS, true),
+            ("10.0.0.6", &get, crate::path::JWKS, false),
+            ("127.0.0.1", &post, crate::path::JWKS, false),
+            ("127.0.0.1", &get, "/x", false),
+            ("10.0.0.5", &get, "/x", false),
+        ] {
+            let req = Request::builder().method(method).uri(path).body(()).unwrap();
+            let peer = SocketAddr::new(ip.parse().unwrap(), 1);
+            assert_eq!(from_the_proxy(&behind, &req, peer), answered, "{method} {path} from {ip}");
+            assert!(from_the_proxy(&config(""), &req, peer), "{method} {path} from {ip} with no setting");
+        }
     }
 
     #[test]

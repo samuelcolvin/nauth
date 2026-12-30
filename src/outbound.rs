@@ -1,5 +1,5 @@
 //! Spans for the HTTP requests nauth sends to other services: Google, GitHub, a cloud object store with the service
-//! that gives nauth its credentials, and the server of `pages.favicon`.
+//! that gives nauth its credentials, the server of `pages.favicon`, and Cloudflare for the list of its addresses.
 //! A request to the upstream has no span here, and neither have the exports of the spans themselves.
 //!
 //! [`Http`] sends a request with `reqwest`, and [`Connector`] gives `object_store` a client that does the same.

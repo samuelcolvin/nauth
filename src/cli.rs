@@ -517,7 +517,7 @@ pub fn ops(config: &Config) -> Result<Ops, CliError> {
     Ok(Ops::new(store, secrets))
 }
 
-/// The client for Google, GitHub and `pages.favicon`.
+/// The client for Google, GitHub, `pages.favicon` and Cloudflare's list of addresses.
 fn http_client(config: &Config) -> Result<Http, CliError> {
     Ok(Http::new(crate::tls::http_client().map_err(other)?, config.record_http_bodies))
 }
@@ -1269,7 +1269,7 @@ pub async fn run_server(
 /// when they have all stopped.
 type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<usize>>);
 
-/// Opens the store, loads the signing keys, starts the upstream's processes and builds the app.
+/// Opens the store, reads the addresses of the proxy in front of nauth, loads the signing keys, starts the upstream's processes and builds the app.
 async fn launch(
     mut config: Config,
     local: std::net::SocketAddr,
@@ -1290,6 +1290,10 @@ async fn launch(
     )
     .map_err(other)?;
     store.probe().await.map_err(other)?;
+    let http = http_client(&config)?;
+    if let Some(front) = &mut config.front {
+        front.load(&http).await.map_err(other)?;
+    }
     let signer = Arc::new(
         Signer::load(store.clone(), secrets.clone(), config.site.origin.clone(), config.lifetimes.identity_jwt)
             .await
@@ -1313,9 +1317,14 @@ async fn launch(
             (u, Some(done))
         }
     };
-    let proxy = Proxy::new(upstreams, config.limits.upstream_timeout, config.websockets, config.blocked.clone());
+    let proxy = Proxy::new(
+        upstreams,
+        config.limits.upstream_timeout,
+        config.websockets,
+        config.front.as_ref().map(|f| f.kind),
+        config.blocked.clone(),
+    );
     let config = Arc::new(config);
-    let http = http_client(&config)?;
     // a favicon that cannot be fetched is a warning: nauth still starts, and its pages have no favicon.
     // A path is the upstream's to serve, so nothing is fetched for it.
     let favicon = match config.pages.favicon.as_ref().filter(|f| !f.starts_with('/')) {

@@ -282,6 +282,19 @@ Listing only what is open has no such gap, because a path that no entry matches 
 **Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under an
 `open:` prefix reaches a private path.**
 
+## Anyone's Cloudflare account can reach a nauth that is behind Cloudflare
+
+With `upstream.behind_proxy = "cloudflare"` nauth answers only connections from Cloudflare's addresses, which all of
+Cloudflare's customers share.
+Someone can point their own Cloudflare zone, or a Worker, at the server.
+A Worker can send any `CF-Connecting-IP`, and nauth passes that address to the application.
+nauth's sign-in and its check of `Host` still apply.
+nauth does not verify the client certificate of Cloudflare's Authenticated Origin Pulls, because it does not serve
+HTTPS.
+
+**Potential impact: a request goes around the firewall and rate limits of the site's own Cloudflare account, and the
+application reads a client address that the sender chose.**
+
 ## Headers that only a proxy should set are removed from lists
 
 nauth removes `Forwarded`, every `X-Forwarded-*` header, every header whose name has a character other than a
@@ -312,7 +325,8 @@ credential.**
 ## Recorded bodies can hold secrets
 
 `otel.record_http_bodies` records JSON and form bodies of nauth's requests to other services, and of their responses:
-Google, GitHub, the store, the service that gives nauth its store credentials, and the server of `pages.favicon`.
+Google, GitHub, the store, the service that gives nauth its store credentials, the server of `pages.favicon`, and
+Cloudflare for the list of its addresses.
 It is off by default, and does not record the bodies of requests to the application.
 nauth masks a JSON or form field only when its name matches the list in `outbound::sensitive`, so a secret in a field
 with another name is recorded.

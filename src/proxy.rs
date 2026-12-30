@@ -19,6 +19,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio_util::sync::CancellationToken;
 
+use crate::front::BehindProxy;
 use crate::headers::{self, Blocked, Forwarding};
 use crate::upstream::Upstreams;
 
@@ -35,6 +36,8 @@ pub struct Proxy {
     timeout: Duration,
     /// `upstream.websockets`: whether a WebSocket upgrade is passed on
     websockets: bool,
+    /// `upstream.behind_proxy`: whose header has the client's address
+    behind: Option<BehindProxy>,
     /// the request headers that the configuration removes
     blocked: Arc<Blocked>,
 }
@@ -67,13 +70,20 @@ impl Proxy {
     /// # Arguments
     /// * `timeout` - bounds the wait for the upstream's response headers, not for the body
     /// * `websockets` - whether a WebSocket upgrade is passed on; without it one gets a 403
+    /// * `behind` - the proxy whose header has the client's address, if there is one in front of nauth
     /// * `blocked` - the request headers that the configuration removes
-    pub fn new(upstreams: Arc<Upstreams>, timeout: Duration, websockets: bool, blocked: Blocked) -> Self {
+    pub fn new(
+        upstreams: Arc<Upstreams>,
+        timeout: Duration,
+        websockets: bool,
+        behind: Option<BehindProxy>,
+        blocked: Blocked,
+    ) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
         let client = Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector);
-        Self { client, upstreams, timeout, websockets, blocked: Arc::new(blocked) }
+        Self { client, upstreams, timeout, websockets, behind, blocked: Arc::new(blocked) }
     }
 
     /// The targets this proxy forwards to.
@@ -108,6 +118,7 @@ impl Proxy {
             proto: out.proto,
             host: out.host,
             peer: out.peer,
+            behind: self.behind,
             jwt: out.jwt.as_deref(),
             traceparent: out.traceparent.as_deref(),
             websocket,

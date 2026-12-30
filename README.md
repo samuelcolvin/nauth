@@ -51,8 +51,8 @@ nauth serve -- http://127.0.0.1:9000         # an application that is already ru
 Everything after `--` is the upstream, and it is a URL when it starts with `http://` or `https://`.
 It replaces `url` or `command` under `[upstream]` in the file, which can then be left out, and `--processes` replaces
 `upstream.processes`.
-`upstream.websockets`, `upstream.block_known_headers`, `upstream.allow_headers` and `upstream.block_headers` are read
-from the file either way.
+The other settings of `[upstream]`, such as `upstream.websockets` and `upstream.behind_proxy`, are read from the file
+either way.
 
 The address to bind can be given there too, with `--listen 127.0.0.1:9000` or `--port 9000` (before the `--`).
 `--port`, like `site.port` in the file, binds that port on every address, `0.0.0.0`.
@@ -177,7 +177,8 @@ name starts with that text, in any letter case.
 A `*` is allowed only at the end, and not alone.
 
 - `allow_headers = ["cf-connecting-ip", "cf-visitor", "cf-access-*"]` forwards those headers of the list above.
-  Use it when nauth runs behind the proxy or platform that sets them, such as Cloudflare.
+  Use it when nauth runs behind the proxy or platform that sets them.
+  For the client's address, use [`behind_proxy`](#behind-another-proxy).
   That proxy must replace the header on every request, and no client may reach nauth except through it: otherwise
   the application reads what a client sent.
   nauth refuses an entry that is not in the list above or within one of its families, so `x-real-ip` and
@@ -190,8 +191,68 @@ A `*` is allowed only at the end, and not alone.
   `traceparent`, which it sets itself after removing the client's.
 
 It then sets `X-Forwarded-Proto` and `X-Forwarded-Host` from `site.url`, `X-Forwarded-For` to the connection's
-address, and `traceparent`.
+address or the one that [the proxy in front of nauth](#behind-another-proxy) gives, and `traceparent`.
 The upstream cannot set a cookie named `__Host-nauth*`, nor one with no name whose value starts with that.
+
+### Behind another proxy
+
+Behind a CDN or a load balancer every connection comes from that proxy, so `X-Forwarded-For` would have the proxy's
+address for every client.
+`behind_proxy` under `[upstream]` names the header that has the client's address, and is off by default:
+
+```toml
+[upstream]
+behind_proxy = "cloudflare"
+```
+
+```toml
+[upstream]
+behind_proxy = "x-forwarded-for"
+proxy_addresses = ["10.0.0.0/8"]       # where the load balancer connects from: addresses and ranges
+```
+
+- `"cloudflare"` takes the address from `CF-Connecting-IP`, and forwards `CF-Connecting-IP` and `CF-Visitor`, which
+  Cloudflare sets on every request.
+  The other headers of Cloudflare are still removed, because they depend on a setting there.
+  Once `CF-IPCountry` is turned on in Cloudflare, for example, `allow_headers = ["cf-ipcountry"]` forwards it.
+- `"x-forwarded-for"` takes the last address in `X-Forwarded-For`, which is the one that the proxy in front of nauth
+  added.
+  The client can send the ones before it.
+  With two proxies in front, the last address is that of the first proxy.
+
+The application gets that one address in `X-Forwarded-For`.
+If the header is missing or its value is not an address, or `CF-Connecting-IP` is there twice, the application gets the
+address of the connection, and no `CF-Connecting-IP`.
+
+With `behind_proxy` nauth answers only the proxy.
+A connection from an address that is not in `proxy_addresses` gets a 403 on every path, so nobody can send these headers
+to nauth directly, or go around the proxy's firewall and rate limits.
+The refused address is in nauth's trace.
+Two kinds of request that do not come through the proxy are refused too:
+
+- a health check that connects to nauth directly, unless its address is in `proxy_addresses`;
+- a request from the application to nauth's own endpoints on loopback: send it to `site.url`, or add `127.0.0.1` to
+  `proxy_addresses`.
+  The JWKS is the exception, which this machine can always fetch.
+
+With `"cloudflare"` and no `proxy_addresses`, `serve` reads the ranges from
+[`cloudflare.com/ips-v4`](https://www.cloudflare.com/ips-v4) and [`ips-v6`](https://www.cloudflare.com/ips-v6) when it
+starts, and exits with an error if it cannot.
+nauth reads them only then: if Cloudflare adds a range, requests from it get a 403 until nauth is restarted.
+`nauth check` does not read them.
+Set `proxy_addresses`, which replaces Cloudflare's ranges, if the connection is not from Cloudflare itself:
+
+- with Cloudflare Tunnel it is from `cloudflared`, on your own machine or network;
+- with a load balancer between Cloudflare and nauth it is from the load balancer.
+  Let the load balancer accept only Cloudflare's addresses, or a client can send it any `CF-Connecting-IP`.
+
+**The check shows that a request came through Cloudflare, and not that it came through your account.**
+Anyone can point their own Cloudflare zone at your server, which goes around your firewall rules, and a Worker of
+theirs can send any `CF-Connecting-IP`.
+nauth's sign-in still applies to those requests.
+To close this, use Cloudflare Tunnel, or a proxy in front of nauth that verifies a client certificate of your own
+([Authenticated Origin Pulls](https://developers.cloudflare.com/ssl/origin-configuration/authenticated-origin-pull/)).
+Until then do not use the address to decide who may do what.
 
 ## Credentials
 
@@ -638,7 +699,9 @@ access = ["open:/public/*", "open:/healthz"] # what needs no sign-in; see below
 command = ["uv", "run", "server.py"]   # or: url = "http://127.0.0.1:9000"
 processes = 2
 websockets = true                      # pass WebSocket upgrades to the application; off by default
-# allow_headers = ["cf-connecting-ip", "cf-access-*"] # forward these of the other proxies' headers nauth removes; see above
+# behind_proxy = "cloudflare"          # take the client's address from this proxy, and answer no other; see above
+# proxy_addresses = ["10.0.0.0/8"]     # where that proxy connects from; by default the ranges Cloudflare publishes
+# allow_headers = ["cf-access-*"] # forward these of the other proxies' headers nauth removes; see above
 # block_known_headers = false          # forward all of them
 # block_headers = ["x-tenant-id", "x-acme-*"] # more request headers to remove; a * at the end is a prefix
 
@@ -880,8 +943,8 @@ The token is `NAUTH_LOGFIRE_TOKEN`, or `logfire_token` in `[otel]`.
 default nauth ignores the header and starts a trace.
 `nauth serve` and `nauth check` export traces.
 nauth opens a span for each request it handles, and for each HTTP request it sends to another service: Google, GitHub,
-an `s3://`, `gs://` or `az://` store with the service that gives nauth its credentials, and the server of
-`pages.favicon`.
+an `s3://`, `gs://` or `az://` store with the service that gives nauth its credentials, the server of
+`pages.favicon`, and Cloudflare for the list of its addresses.
 A request to the application has no span of its own.
 Its `traceparent` header names the span of the request that nauth received.
 The span of a request to another service records the method, server, path and response status.

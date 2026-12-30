@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 use http::{HeaderMap, HeaderValue, header};
 use nauth::access::Access;
+use nauth::front::BehindProxy;
 use nauth::headers::{Blocked, COOKIE_NAME, Forwarding, split_auth_param, to_client, to_upstream};
 use percent_encoding::percent_decode_str;
 use proptest::prelude::*;
@@ -137,6 +138,7 @@ fn forwarding() -> Forwarding<'static> {
         proto: "https",
         host: "app.example.com",
         peer: SocketAddr::from(([127, 0, 0, 1], 1)),
+        behind: None,
         jwt: None,
         traceparent: None,
         websocket: false,
@@ -450,6 +452,56 @@ proptest! {
         for entry in [always.to_string(), format!("{always}*"), always.to_uppercase()] {
             prop_assert!(Blocked::parse(true, std::slice::from_ref(&entry), &[]).is_err(), "{} was accepted", entry);
         }
+    }
+
+    /// Behind a proxy that appends to `X-Forwarded-For`, the upstream gets the address that proxy added and nothing
+    /// that the client sent, whether the proxy adds to the client's header or sends another.
+    #[test]
+    fn x_forwarded_for_is_what_the_proxy_added(
+        client in prop::collection::vec("[0-9a-f.:, \\[\\]]{0,24}", 0..4),
+        added in any::<std::net::IpAddr>(),
+        joined in any::<bool>(),
+    ) {
+        let mut values = client;
+        match values.last_mut() {
+            Some(last) if joined => *last = format!("{last}, {added}"),
+            _ => values.push(added.to_string()),
+        }
+        let mut h = HeaderMap::new();
+        for v in &values {
+            h.append("x-forwarded-for", HeaderValue::from_str(v).unwrap());
+        }
+        to_upstream(&mut h, &Forwarding { behind: Some(BehindProxy::XForwardedFor), ..forwarding() });
+        let sent: Vec<_> = h.get_all("x-forwarded-for").iter().collect();
+        let added = added.to_string();
+        prop_assert_eq!(sent, [added.as_str()], "{:?}", values);
+    }
+
+    /// Behind Cloudflare the upstream reads one client address from `X-Forwarded-For` and `CF-Connecting-IP`: the
+    /// latter is forwarded only when it is one address, and otherwise the former is the connection's.
+    #[test]
+    fn cloudflare_client_address(
+        values in prop::collection::vec(
+            prop_oneof![any::<std::net::IpAddr>().prop_map(|ip| ip.to_string()), "[0-9a-f.:, ]{0,16}"],
+            0..3,
+        ),
+        forwarded in "[0-9.:, ]{0,16}",
+    ) {
+        let blocked = Blocked::parse(true, &nauth::front::CLOUDFLARE_HEADERS.map(str::to_string), &[]).unwrap();
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", HeaderValue::from_str(&forwarded).unwrap());
+        for v in &values {
+            h.append("cf-connecting-ip", HeaderValue::from_str(v).unwrap());
+        }
+        to_upstream(&mut h, &Forwarding { behind: Some(BehindProxy::Cloudflare), blocked: &blocked, ..forwarding() });
+        let one = match values.as_slice() {
+            [one] => one.trim().parse::<std::net::IpAddr>().ok(),
+            _ => None,
+        };
+        let sent: Vec<_> = h.get_all("x-forwarded-for").iter().collect();
+        let want = one.unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()).to_string();
+        prop_assert_eq!(sent, [want.as_str()], "{:?}", values);
+        prop_assert_eq!(h.get_all("cf-connecting-ip").iter().count(), usize::from(one.is_some()), "{:?}", values);
     }
 
     /// The upstream cannot set a cookie the browser would store under nauth's name.
