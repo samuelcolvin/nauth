@@ -802,8 +802,9 @@ async fn tokens_record_resource_and_client_last_use() {
     let now = nauth::clock::now();
     assert!((now + thirty_days - 5..=now + thirty_days).contains(&last().await));
 
-    // both tokens carry the resource the client asked for
+    // both tokens carry the resource the client asked for, and the time when the person allowed the client
     for k in [&v["access_token"], &v["refresh_token"]] {
+        assert!((now - 60..=now).contains(&grant_of(&n, k).await.0.created));
         assert_eq!(grant_of(&n, k).await.0.resource.as_deref(), Some(n.url("/mcp").as_str()));
     }
     let refresh = v["refresh_token"].as_str().unwrap().to_string();

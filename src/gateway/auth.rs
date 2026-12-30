@@ -397,10 +397,10 @@ mod tests {
         let get = Method::GET;
 
         let before = store.reads();
-        for kind in [Kind::Token, Kind::Session, Kind::Link] {
+        for kind in [Kind::Token, Kind::Access, Kind::Session, Kind::Link] {
             let forged = Key::generate(kind, &other).unwrap();
             let source = match kind {
-                Kind::Token => Source::Bearer,
+                Kind::Token | Kind::Access => Source::Bearer,
                 Kind::Session => Source::Cookie,
                 _ => Source::Query,
             };

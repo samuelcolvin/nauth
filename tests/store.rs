@@ -1035,7 +1035,15 @@ mod ops {
         new_token(&o, &u.id).await;
         o.delete_user(&u.id).await.unwrap();
         assert!(tokens_of(&o, None).await.is_empty());
-        o.create_user(new("a@example.com")).await.unwrap();
+        assert_eq!(o.store.list("emails").await.unwrap(), Vec::<String>::new());
+        let again = o.create_user(new("a@example.com")).await.unwrap();
+        // an entry that names another user is not this user's to delete, or a third could take the address
+        let path = nauth::gateway::model::EmailIndex::path(&nauth::crypto::email_index("a@example.com"));
+        let (_, version) = o.store.get_fresh::<nauth::gateway::model::EmailIndex>(&path).await.unwrap().unwrap();
+        let entry = nauth::gateway::model::EmailIndex { user_id: "another".into() };
+        o.store.update(&path, &entry, version).await.unwrap();
+        o.delete_user(&again.id).await.unwrap();
+        assert_eq!(o.store.list("emails").await.unwrap(), [path]);
     }
 
     #[tokio::test]

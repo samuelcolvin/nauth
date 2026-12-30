@@ -1322,8 +1322,7 @@ impl Paths {
     fn parse(file: PathsFile) -> Result<Self, ConfigError> {
         let Some(p) = file.prefix else { return Ok(Self::default()) };
         // letters, digits and `-._~` only: nothing a router pattern or a URL reads specially
-        let plain = p.len() > 1
-            && p.starts_with('/')
+        let plain = p.starts_with('/')
             && !p.ends_with('/')
             && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
             && crate::path::check(&p).is_ok();
