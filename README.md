@@ -32,9 +32,11 @@ command = ["uv", "run", "server.py"]   # or: url = "http://127.0.0.1:9000"
 client_id = "..."                      # an OAuth app that you register with GitHub
 ```
 
-Put the secrets in `.env.nauth` beside it, and keep that file out of version control:
+Put the secrets in `.env.nauth` beside it, which only you should be able to read, and keep that file out of version
+control:
 
 ```bash
+touch .env.nauth && chmod 600 .env.nauth
 echo "NAUTH_SECRET=$(nauth secret)" >> .env.nauth
 echo "NAUTH_GITHUB_CLIENT_SECRET=..." >> .env.nauth
 ```
@@ -52,7 +54,8 @@ In another terminal, add the people who may sign in:
 nauth users add ada@example.com
 ```
 
-nauth starts your application with the port to listen on in `PORT`.
+With `command`, nauth starts your application and gives it the port to listen on in `PORT`.
+With `url`, start the application yourself.
 Each request from a signed-in person has a `Nauth-Jwt-Assertion` header, a JWT with their id and email address, which
 your application
 [must verify](https://github.com/samuelcolvin/nauth/blob/main/docs.md#what-the-application-receives).

@@ -111,7 +111,8 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 - `github_orgs` is there only with `read_orgs` set to `"all"` or `"public"` in `[login.github]`, for a user who has
   signed in with GitHub since: the names, in lower case, of the organizations nauth read at their last GitHub
   sign-in.
-- The JWT lasts 60 seconds. On an open path (`site.access`) with no credential the header is absent.
+- The JWT lasts for `lifetimes.identity_jwt`, 60 seconds by default.
+- On an open path (`site.access`) with no credential the header is absent.
 
 The application must verify the JWT: RS256 only, the key from `https://<site>/.well-known/jwks.json` matching the
 header's `kid`, `iss` and `aud` equal to the site URL, and `exp` in the future.
@@ -138,8 +139,8 @@ The path and method headers are `X-Original-URL`, `X-Rewrite-URL`, `X-Original-U
 `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override`.
 A `_method` parameter in a query or form is the application's to refuse.
 
-nauth also removes headers that an application may trust because another proxy, a platform or its own framework
-sets them.
+By default nauth also removes headers that an application may trust because another proxy, a platform or its own
+framework sets them.
 They say who the person is according to another authenticating proxy (`Remote-User`, `X-Auth-Request-Email`,
 `Cf-Access-Jwt-Assertion`), carry a client certificate, give the client's address, scheme or location as a platform
 saw it, or are read by a framework in place of the request's own path or to skip its middleware (`X-Astro-Path`,
@@ -238,7 +239,7 @@ The application gets that one address in `X-Forwarded-For`.
 It gets the address of the connection instead if the header is missing or its value is not an address, if
 `CF-Connecting-IP` is there twice, or if, with `"gcp-application-lb"`, the last line of the header does not end with two
 addresses.
-With `"cloudflare"` nauth then also removes `CF-Connecting-IP`.
+In these cases, with `"cloudflare"`, nauth also removes `CF-Connecting-IP`.
 
 With `behind_proxy` nauth answers only the proxy.
 A connection from any address but those in `proxy_addresses`, or Cloudflare's ranges when that is not set, gets a 403.
@@ -975,7 +976,8 @@ The store's settings are keys of `[store]` beside `url`.
 Each has the name of its `NAUTH_STORE_*` variable without the prefix, in lower case.
 nauth refuses a key that the kind of store in `url` does not read, and a directory store reads none.
 
-No `NAUTH_*` variable reaches a process nauth runs.
+nauth passes none of its own `NAUTH_*` variables to a process it runs.
+It sets `NAUTH_JWKS_URL` and `NAUTH_ISSUER` for the process, which are not secret.
 
 ### Traces
 
