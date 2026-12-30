@@ -218,6 +218,7 @@ struct SiteFile {
     /// Paths that need a sign-in (`auth:/private/*`) or not (`open:/public/*`). The first match decides, a `*` at the
     /// end matches any text, and a path that nothing matches needs a sign-in.
     #[serde(default)]
+    #[cfg_attr(test, schemars(inner(regex(pattern = r"^(open|auth):/[^*?#;\\]*\*?$"))))]
     access: Vec<String>,
 }
 
@@ -3481,6 +3482,41 @@ url = "memory://"
         fn schema_accepts_the_examples() {
             assert!(schema_accepts(include_str!("../examples/nauth.toml")));
             assert!(schema_accepts(include_str!("../examples/nauth.full.toml")));
+        }
+
+        /// The schema refuses an entry of `site.access` with no `open:` or `auth:`, or whose path has the wrong form, and
+        /// accepts every entry that nauth does. It does not check percent-encodings or dot segments.
+        #[test]
+        #[cfg_attr(miri, ignore = "slow, and tests no code of nauth's that miri could fault")]
+        fn schema_checks_access_entries() {
+            for (entry, nauth, schema) in [
+                ("open:/public/*", true, true),
+                ("auth:/private", true, true),
+                ("open:/", true, true),
+                ("open:/*", true, true),
+                ("open:/docs*", true, true),
+                ("open:/a:b/%20c/é d", true, true),
+                ("/favicon.svg", false, false),
+                ("", false, false),
+                ("open:", false, false),
+                ("open:*", false, false),
+                ("open:favicon.svg", false, false),
+                ("open: /a", false, false),
+                (" open:/a", false, false),
+                ("Open:/a", false, false),
+                ("public:/a", false, false),
+                ("open:/*/a", false, false),
+                ("open:/a**", false, false),
+                ("open:/a?x=1", false, false),
+                ("open:/a#b", false, false),
+                ("open:/a;b", false, false),
+                (r"open:/a\b", false, false),
+                ("open:/a/../b", false, true),
+                ("open:/%zz", false, true),
+            ] {
+                assert_eq!(Access::parse(&[entry.into()], |_| false).is_ok(), nauth, "nauth: {entry:?}");
+                assert_eq!(schema_accepts(&format!("site.access = ['{entry}']")), schema, "schema: {entry:?}");
+            }
         }
 
         /// The schema and the structs accept and refuse the same files.

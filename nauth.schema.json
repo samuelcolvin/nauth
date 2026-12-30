@@ -386,6 +386,7 @@
           "default": [],
           "description": "Paths that need a sign-in (`auth:/private/*`) or not (`open:/public/*`). The first match decides, a `*` at the\nend matches any text, and a path that nothing matches needs a sign-in.",
           "items": {
+            "pattern": "^(open|auth):/[^*?#;\\\\]*\\*?$",
             "type": "string"
           },
           "type": "array"
