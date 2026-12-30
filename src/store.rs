@@ -782,7 +782,7 @@ impl Store {
 
     /// A new path for the object that a probe writes.
     fn probe_path() -> Result<String, StoreError> {
-        let id = crate::keys::random_id().map_err(|e| StoreError::Config(e.to_string()))?;
+        let id = crate::gateway::keys::random_id().map_err(|e| StoreError::Config(e.to_string()))?;
         Ok(format!("probe/{id}"))
     }
 

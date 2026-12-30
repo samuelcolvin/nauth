@@ -2,7 +2,7 @@
 //! tokens, sessions, links) and OAuth clients.
 //!
 //! The admin API calls these. The CLI calls those for admins and [`Ops::reset_secret`] itself, which the API does not
-//! offer, and reaches the others through the API ([`crate::client`]).
+//! offer, and reaches the others through the API ([`crate::admin::client`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,8 +10,8 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::crypto::{CryptoError, Secrets};
-use crate::keys::{Key, Kind};
-use crate::model::{
+use crate::gateway::keys::{Key, Kind};
+use crate::gateway::model::{
     CLIENT_KIND, Client, ClientKind, Code, Cred, EmailIndex, GRANT_KIND, Grant, Held, PublicKey, SigningKeys, User,
     grant_index_path, index_path, index_prefix, now, secs,
 };
@@ -765,7 +765,7 @@ impl Ops {
         if !kind.issued(&self.secrets, id) {
             return Ok(false);
         }
-        let path = crate::keys::record_path(kind, id);
+        let path = crate::gateway::keys::record_path(kind, id);
         match kind {
             Kind::Session => match self.store.get_fresh::<User>(&path).await? {
                 Some(read) => self.end_session(read, id).await,
@@ -854,7 +854,7 @@ impl Ops {
             let mut parts = marker.rsplit('/');
             let (id, kind) = (parts.next()?, parts.next()?);
             match Kind::parse(kind) {
-                Some(kind @ (Kind::Token | Kind::Link)) => Some(crate::keys::record_path(kind, id)),
+                Some(kind @ (Kind::Token | Kind::Link)) => Some(crate::gateway::keys::record_path(kind, id)),
                 _ => (kind == GRANT_KIND).then(|| Grant::path(id)),
             }
         };
@@ -909,7 +909,8 @@ impl Ops {
             None => self.store.list_record_paths(&format!("cred/{kind}")).await?,
         };
         let part = listing.part_of(paths);
-        let records: Vec<String> = part.items.iter().map(|p| crate::keys::record_path(kind, id_of(p))).collect();
+        let records: Vec<String> =
+            part.items.iter().map(|p| crate::gateway::keys::record_path(kind, id_of(p))).collect();
         let mut out = Vec::with_capacity(records.len());
         for (path, cred) in part.items.iter().zip(self.store.get_all::<Cred>(&records).await?) {
             match cred {
@@ -1000,7 +1001,7 @@ impl Ops {
         scopes: Vec<String>,
         public_key: PublicKey,
     ) -> Result<Client, OpError> {
-        if !crate::assertion::acceptable(&public_key) {
+        if !crate::admin::assertion::acceptable(&public_key) {
             return Err(OpError::Invalid(
                 "the public key must be RSA of 2048 to 8192 bits with the exponent 65537 (AQAB)".into(),
             ));
@@ -1019,11 +1020,11 @@ impl Ops {
     fn new_client(&self, kind: ClientKind, name: &str, scopes: Vec<String>) -> Result<Client, OpError> {
         if name.trim().is_empty() {
             Err(OpError::Invalid("a client needs a name".into()))
-        } else if let Some(s) = scopes.iter().find(|s| *s != crate::model::SCOPE_LINKS) {
+        } else if let Some(s) = scopes.iter().find(|s| *s != crate::gateway::model::SCOPE_LINKS) {
             Err(OpError::Invalid(format!("unknown scope {s}")))
         } else {
             Ok(Client {
-                client_id: format!("{}{}", crate::model::CLIENT_PREFIX, self.secrets.new_id(CLIENT_KIND)?),
+                client_id: format!("{}{}", crate::gateway::model::CLIENT_PREFIX, self.secrets.new_id(CLIENT_KIND)?),
                 kind,
                 name: name.trim().to_string(),
                 redirect_uris: Vec::new(),

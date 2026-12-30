@@ -11,8 +11,8 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::response::IntoResponse as _;
 use common::*;
-use nauth::assertion::PrivateKey;
-use nauth::ops::{Listing, NewCred, NewUser};
+use nauth::admin::assertion::PrivateKey;
+use nauth::gateway::manage::{Listing, NewCred, NewUser};
 use serde_json::{Value, json};
 
 const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
@@ -188,8 +188,8 @@ async fn commands() {
     let secret = svc["client_secret"].as_str().unwrap();
     refused(&remote(dir, &["clients", "remove", secret]).await, "not a client id");
 
-    let cred = nauth::model::Cred { user_id: Some(id.into()), ..Default::default() };
-    ops.issue(nauth::keys::Kind::Session, cred, None).await.unwrap();
+    let cred = nauth::gateway::model::Cred { user_id: Some(id.into()), ..Default::default() };
+    ops.issue(nauth::gateway::keys::Kind::Session, cred, None).await.unwrap();
     assert_eq!(printed(&remote(dir, &["sessions", "list", email, "--json"]).await)[0]["kind"], "session");
     assert!(said(&remote(dir, &["sessions", "list", email]).await).contains("session  "));
     assert_eq!(said(&remote(dir, &["sessions", "revoke", email]).await), "revoked 1");
@@ -355,8 +355,8 @@ fn write_key(dir: &Path, url: &str, admin_path: &str) {
 async fn a_secret_is_not_sent_in_a_url() {
     let (seen, dir) = fake(|_| StatusCode::NO_CONTENT.into_response()).await;
     let secrets = nauth::crypto::Secrets::new(SECRET).unwrap();
-    let key = |kind| nauth::keys::Key::generate(kind, &secrets).unwrap();
-    let (token, link) = (key(nauth::keys::Kind::Token), key(nauth::keys::Kind::Link));
+    let key = |kind| nauth::gateway::keys::Key::generate(kind, &secrets).unwrap();
+    let (token, link) = (key(nauth::gateway::keys::Kind::Token), key(nauth::gateway::keys::Kind::Link));
     assert!(remote(dir.path(), &["tokens", "revoke", &token.reveal()]).await.status.success());
     assert!(remote(dir.path(), &["links", "revoke", &link.reveal()]).await.status.success());
     let sent = std::mem::take(&mut *seen.lock().unwrap());
@@ -503,7 +503,7 @@ async fn a_revocation_reaches_the_cache() {
     assert_eq!(status().await, 200);
     assert!(remote(dir.path(), &["tokens", "revoke", &key]).await.status.success());
     assert_eq!(status().await, 401);
-    let left = ops.list_creds(nauth::keys::Kind::Token, None, &Listing::default()).await.unwrap();
+    let left = ops.list_creds(nauth::gateway::keys::Kind::Token, None, &Listing::default()).await.unwrap();
     assert!(left.items.is_empty());
     n.shutdown().await;
 }

@@ -4,7 +4,7 @@
 //! Requests and responses are JSON. [`token`] gives an admin, or a client with the `nauth:links` scope, an access token
 //! of a kind that only this API accepts ([`Kind::Admin`]), and the other endpoints require one. The client's record
 //! says what it may do: an admin everything, and a `nauth:links` client only create links. Each handler calls
-//! [`crate::ops::Ops`]. The `nauth` command line is a client of this API ([`crate::client`]). Each change that an admin
+//! [`crate::gateway::manage::Ops`]. The `nauth` command line is a client of this API ([`crate::admin::client`]). Each change that an admin
 //! makes is recorded in the traces. It runs as a task of its own ([`authenticate`]), so a client that disconnects does
 //! not stop it half way.
 
@@ -16,11 +16,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::Instrument as _;
 
-use crate::client_auth::{self, Endpoint, json_response, oauth_error};
 use crate::endpoints::Shared;
-use crate::keys::{Key, Kind};
-use crate::model::{Client, ClientKind, Cred, PublicKey, SCOPE_LINKS, User, now, secs};
-use crate::ops::{Listing, NewCred, NewUser, OpError, PAGE_SIZE, Start};
+use crate::gateway::client_auth::{self, Endpoint, json_response, oauth_error};
+use crate::gateway::keys::{Key, Kind};
+use crate::gateway::manage::{Listing, NewCred, NewUser, OpError, PAGE_SIZE, Start};
+use crate::gateway::model::{Client, ClientKind, Cred, PublicKey, SCOPE_LINKS, User, now, secs};
 
 type R = Response<Body>;
 
@@ -83,9 +83,9 @@ impl Caller {
 }
 
 /// The client whose admin token is in the `Authorization` header. `None` is no token or an invalid one, whatever the
-/// reason. This is the only check of an admin token: [`crate::auth::Auth`] accepts none.
+/// reason. This is the only check of an admin token: [`crate::gateway::auth::Auth`] accepts none.
 async fn holder(s: &Shared, headers: &HeaderMap) -> Option<Caller> {
-    let key = crate::auth::bearer(headers).and_then(Key::parse).filter(|key| key.kind == Kind::Admin)?;
+    let key = crate::gateway::auth::bearer(headers).and_then(Key::parse).filter(|key| key.kind == Kind::Admin)?;
     let ops = &s.auth.ops;
     let read = async {
         let cred = ops.presented(&key, false).await?.map(|p| p.cred).filter(|cred| !cred.expired(now()));
@@ -545,7 +545,7 @@ pub async fn revoke_session(State(s): State<Shared>, h: HeaderMap, Path((kind, i
     let by = admin!(s, h);
     match kind.as_str() {
         "session" => revoked(&by, "revoke session", &id, s.auth.ops.revoke(Kind::Session, &id).await),
-        crate::model::GRANT_KIND => revoked(&by, "revoke grant", &id, s.auth.ops.revoke_grant(&id).await),
+        crate::gateway::model::GRANT_KIND => revoked(&by, "revoke grant", &id, s.auth.ops.revoke_grant(&id).await),
         _ => error(StatusCode::NOT_FOUND, "no such kind"),
     }
 }
@@ -560,7 +560,7 @@ pub struct NewLink {
     prefix: bool,
     #[serde(default)]
     methods: Vec<String>,
-    /// [`crate::ops::DEFAULT_LINK_TTL`] if absent
+    /// [`crate::gateway::manage::DEFAULT_LINK_TTL`] if absent
     expires: Option<String>,
     data: Option<Value>,
 }
@@ -577,7 +577,7 @@ pub async fn create_link(State(s): State<Shared>, h: HeaderMap, axum::Json(b): a
         Ok(ttl) => ttl,
         Err(r) => return r,
     };
-    let new = NewCred::Link(crate::ops::NewLink {
+    let new = NewCred::Link(crate::gateway::manage::NewLink {
         path: &b.path,
         prefix: b.prefix,
         methods: b.methods,
@@ -632,7 +632,7 @@ pub async fn list_keys(State(s): State<Shared>, h: HeaderMap) -> R {
 pub async fn rotate_keys(State(s): State<Shared>, h: HeaderMap) -> R {
     let by = admin!(s, h);
     let l = &s.config.lifetimes;
-    match crate::identity::rotate(&s.auth.ops.store, &s.auth.ops.secrets, l.identity_jwt, l.cache).await {
+    match crate::gateway::identity::rotate(&s.auth.ops.store, &s.auth.ops.secrets, l.identity_jwt, l.cache).await {
         Ok(kid) => {
             log_change(&by, "rotate keys", &kid, None);
             ok(json!({"kid": kid}))

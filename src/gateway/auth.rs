@@ -12,12 +12,12 @@ use std::sync::Arc;
 use axum::body::Body;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 
+use crate::gateway::identity::{Identity, Signer, Via};
+use crate::gateway::keys::{Key, Kind};
+use crate::gateway::manage::{Ops, Presented};
+use crate::gateway::model::{Cred, User, now};
+use crate::gateway::recheck::Inactive;
 use crate::headers;
-use crate::identity::{Identity, Signer, Via};
-use crate::keys::{Key, Kind};
-use crate::model::{Cred, User, now};
-use crate::ops::{Ops, Presented};
-use crate::recheck::Inactive;
 use crate::server::{App, plain};
 
 /// Where a key was presented. Each place accepts only some kinds, so a link cannot be used as a bearer token,
@@ -31,7 +31,7 @@ pub enum Source {
 
 impl Source {
     /// Whether a key of `kind` is accepted from this place: tokens and access tokens as a bearer, links in the query,
-    /// sessions in the cookie. A token for the admin API is accepted from none: [`crate::admin`] checks it.
+    /// sessions in the cookie. A token for the admin API is accepted from none: [`crate::admin::api`] checks it.
     fn accepts(self, kind: Kind) -> bool {
         match self {
             Source::Bearer => matches!(kind, Kind::Token | Kind::Access),
@@ -45,7 +45,7 @@ pub struct Auth {
     pub ops: Ops,
     pub signer: Arc<Signer>,
     /// asks a user's sign-in providers about them again; `None` where nothing signs in, as in the CLI
-    pub recheck: Option<Arc<crate::recheck::Rechecker>>,
+    pub recheck: Option<Arc<crate::gateway::recheck::Rechecker>>,
 }
 
 /// The `Bearer` credential in `Authorization`, if that is the scheme used.
@@ -155,7 +155,7 @@ impl Auth {
     }
 
     /// The user with that id, if the record exists, is active, and a provider they signed in with still confirms
-    /// them ([`crate::recheck::Rechecker::confirm`]); otherwise whether that is final. A store error is logged and
+    /// them ([`crate::gateway::recheck::Rechecker::confirm`]); otherwise whether that is final. A store error is logged and
     /// gives [`Inactive::Unknown`].
     /// `fresh` reads the store itself, not the cache.
     pub async fn confirmed_user(&self, id: &str, fresh: bool) -> Result<User, Inactive> {
@@ -278,7 +278,7 @@ impl Auth {
         };
         let auth = self.clone();
         let (p, m) = (path.to_string(), req.method().clone());
-        let recheck: crate::proxy::Recheck = Arc::new(move || {
+        let recheck: crate::gateway::proxy::Recheck = Arc::new(move || {
             let (auth, key, p, m) = (auth.clone(), key.clone(), p.clone(), m.clone());
             Box::pin(async move { auth.check(&key, source, &p, &m).await.is_some() })
         });
@@ -327,7 +327,8 @@ pub fn is_navigation<B>(req: &Request<B>) -> bool {
 /// Whether a browser says the request came from a page on another origin. A request with neither `Sec-Fetch-Site`
 /// nor `Origin` was not made by a web page, so another site cannot have sent it.
 fn from_another_origin(h: &HeaderMap, origin: &str) -> bool {
-    (h.contains_key("sec-fetch-site") || h.contains_key(header::ORIGIN)) && !crate::login::same_origin(h, origin)
+    (h.contains_key("sec-fetch-site") || h.contains_key(header::ORIGIN))
+        && !crate::gateway::login::same_origin(h, origin)
 }
 
 /// A 302 to the login page, with `next` (a path and query) percent-encoded into its `next` parameter.
@@ -387,8 +388,11 @@ mod tests {
             assert!(auth.check(&forged.reveal(), source, "/", &get).await.is_none());
             assert!(!auth.ops.revoke(kind, &forged.id).await.unwrap());
         }
-        let forged_client =
-            format!("{}{}", crate::model::CLIENT_PREFIX, other.new_id(crate::model::CLIENT_KIND).unwrap());
+        let forged_client = format!(
+            "{}{}",
+            crate::gateway::model::CLIENT_PREFIX,
+            other.new_id(crate::gateway::model::CLIENT_KIND).unwrap()
+        );
         assert!(auth.ops.client(&forged_client).await.unwrap().is_none());
         assert_eq!(store.reads(), before, "nothing read for ids another secret made");
 

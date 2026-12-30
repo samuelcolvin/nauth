@@ -550,7 +550,7 @@ proptest! {
             let name = pair.split('=').next().unwrap_or("").replace('+', " ");
             percent_decode_str(&name).decode_utf8_lossy() == "signed_out"
         });
-        let notice = nauth::login::notice(Some(&q));
+        let notice = nauth::gateway::login::notice(Some(&q));
         prop_assert_eq!(notice.is_some(), named, "{:?}", q);
         prop_assert!(notice.is_none_or(|text| text == "You have signed out."), "{:?}", q);
     }
@@ -558,7 +558,7 @@ proptest! {
     /// A `next` nauth accepts stays on the site when a browser resolves it.
     #[test]
     fn next_stays_on_the_site(n in pieces(&["/", "\\", ".", "..", "%2f", "%5c", "evil.com", ":", "@", "?", "#", "%09", "a"], 8)) {
-        let kept = nauth::login::safe_next(Some(&n), &nauth::config::Paths::default());
+        let kept = nauth::gateway::login::safe_next(Some(&n), &nauth::config::Paths::default());
         let u = url::Url::parse("https://app.example.com/x/").unwrap().join(kept).unwrap();
         prop_assert_eq!(u.origin(), url::Url::parse("https://app.example.com").unwrap().origin(), "{:?}", n);
     }
@@ -566,7 +566,7 @@ proptest! {
     /// A redirect URI nauth accepts can never run script or read files in the browser.
     #[test]
     fn redirect_uris_are_inert(u in pieces(&["https", "http", "javascript", "data", "file", "JavaScript", ":", "//", "/", ".", "localhost", "127.0.0.1", "[::1]", "evil.com", "@", "#", "%", "\t", " ", "a"], 8)) {
-        if nauth::oauth::redirect_uri_ok(&u) {
+        if nauth::gateway::oauth::redirect_uri_ok(&u) {
             let parsed = url::Url::parse(&u).unwrap();
             prop_assert!(!["javascript", "data", "file", "blob", "about", "vbscript"].contains(&parsed.scheme()), "{u:?}");
             prop_assert!(parsed.fragment().is_none());
@@ -579,7 +579,7 @@ proptest! {
     /// A resource nauth accepts is on the site.
     #[test]
     fn resources_are_on_the_site(r in pieces(&["https://", "http://", "app.example.com", "APP.EXAMPLE.COM", "evil.com", ":443", ":8443", "/", "@", "#", ".", "%2e", "\\"], 6)) {
-        if nauth::oauth::resource_ok("https://app.example.com", &r) {
+        if nauth::gateway::oauth::resource_ok("https://app.example.com", &r) {
             let u = url::Url::parse(&r).unwrap();
             prop_assert_eq!(u.origin(), url::Url::parse("https://app.example.com").unwrap().origin(), "{:?}", r);
         }
@@ -589,7 +589,7 @@ proptest! {
     fn keys_parse_only_their_own_format(
         s in "nauth_((token|link|admin|secret|x)_[A-Za-z0-9]{73,76}|session_[A-Za-z0-9]{95,98}|(access|refresh|code)_[A-Za-z0-9]{105,108})[A-Za-z0-9_=.-]{0,2}",
     ) {
-        use nauth::keys::{Kind, Key};
+        use nauth::gateway::keys::{Kind, Key};
         // the user's id is in front of a session's own id, and the grant's in front of an OAuth key's
         let owner = |kind| match kind {
             Kind::Session => 22,
@@ -600,7 +600,7 @@ proptest! {
         let well_formed = Kind::parse(kind).is_some_and(|kind| rest.len() == owner(kind) + 75)
             && rest.bytes().all(|b| b.is_ascii_alphanumeric());
         prop_assert_eq!(Key::parse(&s).is_some(), well_formed);
-        if let Some(k) = nauth::keys::Key::parse(&s) {
+        if let Some(k) = nauth::gateway::keys::Key::parse(&s) {
             let shown = k.reveal();
             prop_assert_eq!(shown.as_str(), s.as_str());
             // the id and the secret are letters and digits of fixed length, so the split has one reading
@@ -619,8 +619,8 @@ proptest! {
 
     #[test]
     fn email_normalization_is_stable(e in "[ a-zA-Z0-9.@İß<\"-]{1,20}") {
-        if let Ok(n) = nauth::ops::normalize_email(&e) {
-            prop_assert_eq!(nauth::ops::normalize_email(&n).unwrap(), n);
+        if let Ok(n) = nauth::gateway::manage::normalize_email(&e) {
+            prop_assert_eq!(nauth::gateway::manage::normalize_email(&n).unwrap(), n);
         }
     }
 }

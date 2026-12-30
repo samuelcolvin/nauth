@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::assertion::{self, PrivateKey};
+use crate::admin::assertion::{self, PrivateKey};
 use crate::outbound::Http;
 use crate::table::printable;
 
@@ -222,7 +222,8 @@ impl Client {
     /// site that the key file does, so if that is another server, the real one refuses it.
     async fn request_token(&self) -> Result<(StatusCode, Value), ClientError> {
         let url = format!("{}{}/token", self.key.url, self.key.admin_path);
-        let signed = self.private.sign(&self.key.client_id, &self.key.url, crate::model::now()).map_err(fail)?;
+        let signed =
+            self.private.sign(&self.key.client_id, &self.key.url, crate::gateway::model::now()).map_err(fail)?;
         let form = [
             ("grant_type", "client_credentials"),
             ("client_assertion_type", assertion::TYPE),

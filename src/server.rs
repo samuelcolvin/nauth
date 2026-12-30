@@ -3,7 +3,7 @@
 //! [`accept`] accepts HTTP/1 and HTTP/2 connections until shutdown, then [`drain`] waits up to [`DRAIN`] for
 //! requests in flight. [`handle`] applies the concurrency limit, the header size limit and the body idle timeout,
 //! and checks the path and the host. A reserved path then goes to nauth's own router, and any other path to
-//! [`crate::auth::Auth::proxy`].
+//! [`crate::gateway::auth::Auth::proxy`].
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -28,7 +28,7 @@ use tower::ServiceExt as _;
 use tracing::Instrument as _;
 
 use crate::config::{Config, IncomingTraceparent};
-use crate::proxy::{Outgoing, Proxy};
+use crate::gateway::proxy::{Outgoing, Proxy};
 
 /// How long in-flight requests get to finish after SIGTERM.
 pub const DRAIN: Duration = Duration::from_secs(30);
@@ -38,13 +38,13 @@ pub struct App {
     pub proxy: Proxy,
     /// nauth's own endpoints: the paths in `[paths]` and the two discovery documents
     pub router: axum::Router,
-    pub auth: Arc<crate::auth::Auth>,
+    pub auth: Arc<crate::gateway::auth::Auth>,
     limit: Arc<Semaphore>,
 }
 
 impl App {
     /// Builds the app. `limits.concurrency` in `config` sets how many requests may be in flight at once.
-    pub fn new(config: Config, proxy: Proxy, router: axum::Router, auth: Arc<crate::auth::Auth>) -> Self {
+    pub fn new(config: Config, proxy: Proxy, router: axum::Router, auth: Arc<crate::gateway::auth::Auth>) -> Self {
         let limit = Arc::new(Semaphore::new(config.limits.concurrency));
         Self { config, proxy, router, auth, limit }
     }
@@ -159,8 +159,8 @@ fn from_the_proxy<B>(config: &Config, req: &Request<B>, peer: SocketAddr) -> boo
 }
 
 /// Refuses a request that did not come through the proxy in front of nauth, and checks the path and the host. Then
-/// sends a reserved path to nauth's router and any other path to [`crate::auth::Auth::proxy`]. The JWKS is served
-/// whatever the host, because a subprocess fetches it from nauth's loopback address.
+/// sends a reserved path to nauth's router and any other path to [`crate::gateway::auth::Auth::proxy`]. The JWKS is
+/// served whatever the host, because a subprocess fetches it from nauth's loopback address.
 async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response<Body> {
     if !from_the_proxy(&app.config, &req, peer) {
         // the address is in the trace and not in the answer, which a misconfigured proxy would pass to its clients
@@ -213,7 +213,7 @@ pub async fn forward(
     peer: SocketAddr,
     path_and_query: &str,
     jwt: Option<String>,
-    recheck: Option<crate::proxy::Recheck>,
+    recheck: Option<crate::gateway::proxy::Recheck>,
 ) -> Response<Body> {
     let site = &app.config.site;
     let traceparent = crate::telemetry::traceparent(&tracing::Span::current());

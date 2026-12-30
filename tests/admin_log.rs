@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use nauth::keys::Kind;
-use nauth::model::Cred;
-use nauth::ops::{Created, Listing, NewCred};
+use nauth::gateway::keys::Kind;
+use nauth::gateway::manage::{Created, Listing, NewCred};
+use nauth::gateway::model::Cred;
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -36,7 +36,7 @@ async fn each_change_is_logged_once() {
     let up = upstream().await;
     let n = nauth_private(up, "[lifetimes]\ncache = \"0s\"\n").await;
     let ops = n.ops();
-    let token = async |c: &Created<nauth::model::Client>| {
+    let token = async |c: &Created<nauth::gateway::model::Client>| {
         let r = client()
             .post(n.url("/auth/admin/token"))
             .basic_auth(&c.record.client_id, Some(&c.key))
@@ -164,7 +164,7 @@ async fn each_change_is_logged_once() {
     // a change that the store stops part way: a directory in place of the token's record cannot be deleted as a file
     let made = ops.create_cred(&ada, NewCred::Token { name: "ci", ttl: None }).await.unwrap();
     secrets.push(made.key.clone());
-    let record = store.join(nauth::keys::record_path(Kind::Token, &made.record.id));
+    let record = store.join(nauth::gateway::keys::record_path(Kind::Token, &made.record.id));
     std::fs::remove_file(&record).unwrap();
     std::fs::create_dir_all(record.join("x")).unwrap();
     let by_email = "/users?user=ada@example.com";
@@ -219,6 +219,9 @@ async fn each_change_is_logged_once() {
 
     assert!(!everything.contains("ada@") && !everything.contains("auth="), "{everything}");
     for key in &secrets {
-        assert!(!everything.contains(&key[key.len() - nauth::keys::SECRET_LEN..]), "a key's secret was logged");
+        assert!(
+            !everything.contains(&key[key.len() - nauth::gateway::keys::SECRET_LEN..]),
+            "a key's secret was logged"
+        );
     }
 }

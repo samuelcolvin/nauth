@@ -20,8 +20,8 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use base64::Engine as _;
 use http::{HeaderName, HeaderValue, Response, StatusCode};
-use nauth::keys::Kind;
-use nauth::model::Cred;
+use nauth::gateway::keys::Kind;
+use nauth::gateway::model::Cred;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
@@ -154,17 +154,17 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
         assert!(free(addr, 500).await, "nauth did not start");
 
         let store = nauth::store::Store::open(&store, &[], Duration::ZERO).unwrap();
-        let ops = nauth::ops::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
-        let new = |email: &str| nauth::ops::NewUser { email: email.into(), active: true, ..Default::default() };
+        let ops = nauth::gateway::manage::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+        let new = |email: &str| nauth::gateway::manage::NewUser { email: email.into(), active: true, ..Default::default() };
         let u = ops.create_user(new("ada@example.com")).await.unwrap();
         ops.create_user(new("bob@example.com")).await.unwrap();
         let hidden = ops
-            .create_cred("bob@example.com", nauth::ops::NewCred::Token { name: "hidden", ttl: None })
+            .create_cred("bob@example.com", nauth::gateway::manage::NewCred::Token { name: "hidden", ttl: None })
             .await
             .unwrap()
             .key;
         let token = ops
-            .create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "fuzz", ttl: None })
+            .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "fuzz", ttl: None })
             .await
             .unwrap()
             .key;
@@ -174,7 +174,7 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
         let link = ops
             .create_cred(
                 &u.id,
-                nauth::ops::NewCred::Link(nauth::ops::NewLink {
+                nauth::gateway::manage::NewCred::Link(nauth::gateway::manage::NewLink {
                     path: "/doc",
                     prefix: false,
                     methods: vec![],
@@ -346,7 +346,7 @@ pub fn check(request: &[u8], reply: &[u8]) {
     if !seen.is_empty() {
         for value in reply.values("set-cookie") {
             // nauth's own Set-Cookie, which clears a stale session, is the one line it may send for its cookie
-            if sets_nauth_cookie(value) && value != nauth::auth::CLEAR_COOKIE.as_bytes() {
+            if sets_nauth_cookie(value) && value != nauth::gateway::auth::CLEAR_COOKIE.as_bytes() {
                 assert!(!has_line(&out, "set-cookie", value), "the upstream set nauth's cookie: {value:?}");
             }
         }
@@ -367,7 +367,7 @@ pub fn check(request: &[u8], reply: &[u8]) {
         if via.as_deref() == Some("link") {
             assert!(kept_out, "a shared cache may keep a link's response:\n{}", text(head));
         }
-        if has_line(head, "set-cookie", nauth::auth::CLEAR_COOKIE.as_bytes()) {
+        if has_line(head, "set-cookie", nauth::gateway::auth::CLEAR_COOKIE.as_bytes()) {
             assert!(has_line(head, "cache-control", b"no-store"), "clearing the cookie may be cached:\n{}", text(head));
         }
     }

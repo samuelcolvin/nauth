@@ -17,7 +17,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::Serialize;
 
 use crate::crypto::{CryptoError, Purpose, Secrets};
-use crate::model::{SigningKey, SigningKeys, User, now};
+use crate::gateway::model::{SigningKey, SigningKeys, User, now};
 use crate::store::{Store, StoreError, Version};
 
 #[derive(Debug, thiserror::Error)]
@@ -142,7 +142,7 @@ fn generate(secrets: &Secrets) -> Result<SigningKey, IdentityError> {
     let pair = RsaKeyPair::generate(KeySize::Rsa2048).map_err(|e| IdentityError::Key("new".into(), e.to_string()))?;
     let der = pair.as_der().map_err(|e| IdentityError::Key("new".into(), e.to_string()))?;
     let public: PublicKeyComponents<Vec<u8>> = pair.public_key().into();
-    let kid = crate::keys::random_id()?;
+    let kid = crate::gateway::keys::random_id()?;
     Ok(SigningKey {
         private_sealed: secrets.encrypt(Purpose::SigningKey, &kid, der.as_ref())?,
         kid,
@@ -187,7 +187,8 @@ fn any_active(records: &SigningKeys) -> bool {
     records.keys.iter().any(|k| k.retire_after.is_none())
 }
 
-/// Changes the record of the signing keys, as the store has it, when `change` returns true, and returns the record. `change` runs again when another writer changed the record in between, up to three times.
+/// Changes the record of the signing keys, as the store has it, when `change` returns true, and returns the record.
+/// `change` runs again when another writer changed the record in between, up to three times.
 async fn change_keys(store: &Store, change: impl Fn(&mut SigningKeys) -> bool) -> Result<SigningKeys, StoreError> {
     for _ in 0..3 {
         let read = store.get_fresh::<SigningKeys>(SigningKeys::PATH).await?;
@@ -292,8 +293,8 @@ impl Signer {
             aud: &self.issuer,
             sub: id.sub(),
             iat,
-            exp: iat + crate::model::secs(self.lifetime),
-            jti: crate::keys::random_id()?,
+            exp: iat + crate::gateway::model::secs(self.lifetime),
+            jti: crate::gateway::keys::random_id()?,
             client_id: &id.client_id,
             email: user.map(|u| u.email.as_str()),
             email_verified: user.map(|_| true),
@@ -357,7 +358,7 @@ pub async fn rotate(
     cache: Duration,
 ) -> Result<String, IdentityError> {
     let new = generate(secrets)?;
-    let retire = now() + crate::model::secs(lifetime) + crate::model::secs(cache) + 60;
+    let retire = now() + crate::gateway::model::secs(lifetime) + crate::gateway::model::secs(cache) + 60;
     change_keys(store, |records| {
         for old in records.keys.iter_mut().filter(|k| k.retire_after.is_none()) {
             old.retire_after = Some(retire);

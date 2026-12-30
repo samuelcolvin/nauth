@@ -18,9 +18,9 @@ use tokio::sync::RwLock;
 use crate::config::{Config, Provider, ReadOrgs, SignupMode};
 use crate::crypto::{Purpose, pkce_challenge, random_token};
 use crate::endpoints::Shared;
-use crate::keys::{Key, Kind};
-use crate::model::{Held, ProviderLink, User, now, secs};
-use crate::ops::{NewUser, OpError, Ops};
+use crate::gateway::keys::{Key, Kind};
+use crate::gateway::manage::{NewUser, OpError, Ops};
+use crate::gateway::model::{Held, ProviderLink, User, now, secs};
 use crate::outbound::Http;
 use crate::store::Version;
 
@@ -218,7 +218,7 @@ pub async fn admit(
     if !v.email_verified {
         return Err(Refused::Unverified(method.name()));
     }
-    let email = crate::ops::normalize_email(&v.email)?;
+    let email = crate::gateway::manage::normalize_email(&v.email)?;
     let passes = passes(config, method, &email, v);
     if let Some(read) = ops.user_by_email_versioned(&email).await? {
         return readmit(ops, config, method, v, passes, tokens, read).await;
@@ -489,7 +489,7 @@ pub async fn page(
 ) -> Response<Body> {
     let next = safe_next(q.next.as_deref(), &s.config.paths);
     if let Some(k) = crate::headers::session_cookie(&headers)
-        && s.auth.check(&k, crate::auth::Source::Cookie, "/", &http::Method::GET).await.is_some()
+        && s.auth.check(&k, crate::gateway::auth::Source::Cookie, "/", &http::Method::GET).await.is_some()
     {
         redirect(next)
     } else {
@@ -1090,7 +1090,7 @@ pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Bod
     let mut r = redirect(&format!("{}?{SIGNED_OUT}", s.config.paths.login));
     // 303, so that the browser follows the POST with a GET
     *r.status_mut() = StatusCode::SEE_OTHER;
-    r.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static(crate::auth::CLEAR_COOKIE));
+    r.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static(crate::gateway::auth::CLEAR_COOKIE));
     r
 }
 

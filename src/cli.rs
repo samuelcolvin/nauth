@@ -2,9 +2,9 @@
 //!
 //! `serve` runs the proxy and `check` validates the configuration, the certificate store, the object store,
 //! the sign-in providers' credentials and the upstream.
-//! `admins` and `reset-secret` act on the object store directly through [`crate::ops::Ops`], without a running server.
+//! `admins` and `reset-secret` act on the object store directly through [`crate::gateway::manage::Ops`], without a running server.
 //! The other subcommands ([`RemoteCommand`]) call the admin API of a running nauth with an admin's key
-//! ([`crate::client`]), and read neither the configuration nor the store.
+//! ([`crate::admin::client`]), and read neither the configuration nor the store.
 //! A list is printed as a table, or as JSON with `--json`, other records as JSON and confirmations as a line of text.
 //! An error goes to stderr and the exit code is 1.
 
@@ -19,17 +19,17 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use crate::assertion::PrivateKey;
-use crate::auth::Auth;
-use crate::client::{Client, KeyFile, NewKeyFile, body};
+use crate::admin::assertion::PrivateKey;
+use crate::admin::client::{Client, KeyFile, NewKeyFile, body};
 use crate::config::{Config, Env, Overrides, Setting, Upstream};
 use crate::crypto::Secrets;
-use crate::identity::Signer;
-use crate::model::{ClientKind, PublicKey};
-use crate::ops::Ops;
+use crate::gateway::auth::Auth;
+use crate::gateway::identity::Signer;
+use crate::gateway::manage::Ops;
+use crate::gateway::model::{ClientKind, PublicKey};
+use crate::gateway::proxy::Proxy;
 use crate::outbound::Http;
 use crate::pages::Favicon;
-use crate::proxy::Proxy;
 use crate::server::App;
 use crate::store::Store;
 use crate::table::{Column, Show, printable, printable_lines, table};
@@ -292,7 +292,7 @@ pub enum AdminsCmd {
         /// The admin's name, which no other admin has
         name: String,
         /// Where to write the key, or - for stdout
-        #[arg(long, value_name = "PATH", default_value = crate::client::DEFAULT_KEY_FILE)]
+        #[arg(long, value_name = "PATH", default_value = crate::admin::client::DEFAULT_KEY_FILE)]
         key_file: PathBuf,
     },
     /// List the admins
@@ -813,17 +813,17 @@ fn print_list(items: &[Value], columns: &[Column], format: &Format) {
 }
 
 /// The part of `nauth check` for one configured sign-in provider: sends it the client id and secret
-/// ([`crate::login::check_client`]), and gives the callback URL, which is not tested. An error says whether the
+/// ([`crate::gateway::login::check_client`]), and gives the callback URL, which is not tested. An error says whether the
 /// provider refused them or gave no answer to go by.
 async fn check_login(
     config: &Config,
-    login: &crate::login::Login,
+    login: &crate::gateway::login::Login,
     provider: &crate::config::Provider,
-    method: crate::login::Method,
+    method: crate::gateway::login::Method,
 ) -> Found {
-    use crate::login::Failure;
-    let callback = crate::login::callback_url(config, method);
-    crate::login::check_client(login, provider, method, &callback).await.map_err(|e| {
+    use crate::gateway::login::Failure;
+    let callback = crate::gateway::login::callback_url(config, method);
+    crate::gateway::login::check_client(login, provider, method, &callback).await.map_err(|e| {
         other(match e {
             Failure::Refused(why) => format!("the client id or secret was refused: {why}"),
             Failure::Unknown(why) => format!("the client id and secret could not be checked: {why}"),
@@ -843,7 +843,7 @@ async fn check_favicon(http: &Http, url: &str) -> Found {
 /// and the upstream. A part that fails does not stop the ones after it, and the error names every part that failed.
 /// An empty certificate store does stop them, because building an HTTPS client then panics.
 async fn check(config: &Config) -> Result<(), CliError> {
-    use crate::login::{Login, Method};
+    use crate::gateway::login::{Login, Method};
     // without the secret there is nothing to try
     config.secret()?;
     let color = color_on(&std::io::stdout());
@@ -872,7 +872,7 @@ async fn check(config: &Config) -> Result<(), CliError> {
     let http = http_client(config)?;
     let login = Login::new(http.clone());
     for method in [Method::Google, Method::Github] {
-        if let Some(provider) = crate::login::provider(config, method) {
+        if let Some(provider) = crate::gateway::login::provider(config, method) {
             report(&format!("login.{}", method.slug()), check_login(config, &login, provider, method).await);
         }
     }
@@ -944,8 +944,8 @@ fn segment(id: &str) -> Result<&str, CliError> {
 }
 
 /// Revokes a token or a link, given by its id or the whole key. Only the id is sent.
-async fn revoke(client: &Client, kind: crate::keys::Kind, id: &str) -> Result<(), CliError> {
-    let id = crate::keys::Key::parse(id).filter(|k| k.kind == kind).map_or_else(|| id.to_string(), |k| k.id);
+async fn revoke(client: &Client, kind: crate::gateway::keys::Kind, id: &str) -> Result<(), CliError> {
+    let id = crate::gateway::keys::Key::parse(id).filter(|k| k.kind == kind).map_or_else(|| id.to_string(), |k| k.id);
     let path = format!("/{kind}s/{}", segment(&id)?);
     client.send(Method::DELETE, &path, &[], None).await.map_err(other)?;
     say(&format!("revoked {id}"));
@@ -998,7 +998,7 @@ async fn tokens(client: &Client, c: TokensCmd) -> Result<(), CliError> {
             print_json(&client.send(Method::POST, "/tokens", &[], Some(&new)).await.map_err(other)?);
         }
         TokensCmd::List { user, list: args } => list(client, "/tokens", user.as_deref(), &COLUMNS, &args).await?,
-        TokensCmd::Revoke { id } => revoke(client, crate::keys::Kind::Token, &id).await?,
+        TokensCmd::Revoke { id } => revoke(client, crate::gateway::keys::Kind::Token, &id).await?,
     }
     Ok(())
 }
@@ -1032,7 +1032,7 @@ async fn admins(config: &Config, c: AdminsCmd) -> Result<(), CliError> {
 /// deleted if there is no admin for it, and the admin is deleted if its key cannot be written.
 async fn add_admin(config: &Config, o: &Ops, name: &str, path: &Path) -> Result<(), CliError> {
     let url = &config.site.origin;
-    crate::client::check_origin(url).map_err(|e| other(format!("{e}; set site.url or give --site-url")))?;
+    crate::admin::client::check_origin(url).map_err(|e| other(format!("{e}; set site.url or give --site-url")))?;
     let private = PrivateKey::generate().map_err(other)?;
     let pem = private.to_pem().map_err(other)?;
     let mut file = if path == Path::new("-") { None } else { Some(NewKeyFile::create(path).map_err(other)?) };
@@ -1098,7 +1098,7 @@ async fn clients(client: &Client, c: ClientsCmd) -> Result<(), CliError> {
     ];
     match c {
         ClientsCmd::Add { name, links, private_key } => {
-            let scopes = if links { vec![crate::model::SCOPE_LINKS] } else { vec![] };
+            let scopes = if links { vec![crate::gateway::model::SCOPE_LINKS] } else { vec![] };
             let mut new = json!({"name": name, "scopes": scopes});
             // written before the client is created, so there is nothing to undo at the server when that fails
             let file = private_key.as_deref().map(new_key_pair).transpose()?;
@@ -1125,8 +1125,9 @@ async fn clients(client: &Client, c: ClientsCmd) -> Result<(), CliError> {
         }
         ClientsCmd::List(args) => list(client, "/clients", None, &COLUMNS, &args).await?,
         ClientsCmd::Remove { client_id } => {
-            let id = crate::model::Client::id_part(&client_id).ok_or_else(|| other("that is not a client id"))?;
-            let path = format!("/clients/{}{id}", crate::model::CLIENT_PREFIX);
+            let id =
+                crate::gateway::model::Client::id_part(&client_id).ok_or_else(|| other("that is not a client id"))?;
+            let path = format!("/clients/{}{id}", crate::gateway::model::CLIENT_PREFIX);
             client.send(Method::DELETE, &path, &[], None).await.map_err(other)?;
             say(&format!("removed {client_id}"));
         }
@@ -1183,7 +1184,7 @@ async fn links(client: &Client, c: LinksCmd) -> Result<(), CliError> {
             print_json(&json!({"url": made["url"], "link": made["link"]}));
         }
         LinksCmd::List { user, list: args } => list(client, "/links", user.as_deref(), &COLUMNS, &args).await?,
-        LinksCmd::Revoke { id } => revoke(client, crate::keys::Kind::Link, &id).await?,
+        LinksCmd::Revoke { id } => revoke(client, crate::gateway::keys::Kind::Link, &id).await?,
     }
     Ok(())
 }
@@ -1302,7 +1303,7 @@ async fn launch(
             .with_github_orgs(config.github.as_ref().is_some_and(|p| p.read_orgs != crate::config::ReadOrgs::Off)),
     );
     let ops = Ops::new(store, secrets);
-    tokio::spawn(crate::sweep::run(ops.clone(), stop.clone()));
+    tokio::spawn(crate::gateway::sweep::run(ops.clone(), stop.clone()));
     let stop_children = CancellationToken::new();
     let (upstreams, children) = match &upstream {
         Upstream::Url(u) => {
@@ -1333,8 +1334,8 @@ async fn launch(
         None => None,
     };
     let pages = crate::pages::Pages::load(&config.pages, &config.paths, favicon).map_err(other)?;
-    let login = crate::login::shared_login(http);
-    let recheck = Arc::new(crate::recheck::Rechecker::new(config.clone(), login.clone()));
+    let login = crate::gateway::login::shared_login(http);
+    let recheck = Arc::new(crate::gateway::recheck::Rechecker::new(config.clone(), login.clone()));
     let auth = Arc::new(Auth { ops, signer, recheck: Some(recheck) });
     let router = crate::endpoints::router(crate::endpoints::Shared {
         auth: auth.clone(),

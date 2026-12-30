@@ -3,9 +3,9 @@
 mod common;
 
 use common::*;
-use nauth::keys::Kind;
-use nauth::model::{ClientKind, Cred, ProviderLink};
-use nauth::ops::{NewCred, NewUser};
+use nauth::gateway::keys::Kind;
+use nauth::gateway::manage::{NewCred, NewUser};
+use nauth::gateway::model::{ClientKind, Cred, ProviderLink};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -13,7 +13,7 @@ const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
 
 /// A token of a new client of this kind, with these scopes.
 async fn token(n: &Nauth, kind: ClientKind, scopes: &[&str]) -> String {
-    let key = nauth::assertion::PrivateKey::generate().unwrap();
+    let key = nauth::admin::assertion::PrivateKey::generate().unwrap();
     let c = n
         .ops()
         .create_key_client(kind, "c", scopes.iter().map(ToString::to_string).collect(), key.public())

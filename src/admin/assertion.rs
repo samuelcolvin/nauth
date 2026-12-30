@@ -12,8 +12,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64};
 use serde_json::json;
 use zeroize::Zeroizing;
 
+use crate::gateway::model::PublicKey;
 use crate::jwt::Expect;
-use crate::model::PublicKey;
 
 /// The only `client_assertion_type`.
 pub const TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
@@ -85,7 +85,7 @@ impl PrivateKey {
         let header = json!({"alg": "RS256", "typ": "JWT"});
         let claims = json!({
             "iss": client_id, "sub": client_id, "aud": audience, "iat": at, "exp": at + LIFETIME,
-            "jti": crate::keys::random_id().map_err(|e| e.to_string())?,
+            "jti": crate::gateway::keys::random_id().map_err(|e| e.to_string())?,
         });
         let input = format!("{}.{}", B64.encode(header.to_string()), B64.encode(claims.to_string()));
         let mut signature = vec![0; self.0.public_modulus_len()];

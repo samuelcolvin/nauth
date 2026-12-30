@@ -18,10 +18,10 @@ fn nauth(dir: &Path, args: &[&str]) -> Output {
 }
 
 /// Runs `work` with the operations on the store in `dir`, which was written under this `NAUTH_SECRET`.
-fn with_ops<T>(dir: &Path, secret: &str, work: impl AsyncFnOnce(nauth::ops::Ops) -> T) -> T {
+fn with_ops<T>(dir: &Path, secret: &str, work: impl AsyncFnOnce(nauth::gateway::manage::Ops) -> T) -> T {
     let store = nauth::store::Store::open(&format!("file://{}", dir.display()), &[], std::time::Duration::ZERO);
     let secrets = std::sync::Arc::new(nauth::crypto::Secrets::new(secret).unwrap());
-    let ops = nauth::ops::Ops::new(store.unwrap(), secrets);
+    let ops = nauth::gateway::manage::Ops::new(store.unwrap(), secrets);
     tokio::runtime::Runtime::new().unwrap().block_on(work(ops))
 }
 
@@ -354,15 +354,20 @@ fn reset_secret_command() {
     let store = dir.path().join("nauth-store");
     let tokens = |c: char| {
         with_ops(&store, &secret(c), async |ops| {
-            ops.list_creds(nauth::keys::Kind::Token, None, &nauth::ops::Listing::default()).await.unwrap().items.len()
+            ops.list_creds(nauth::gateway::keys::Kind::Token, None, &nauth::gateway::manage::Listing::default())
+                .await
+                .unwrap()
+                .items
+                .len()
         })
     };
     // makes the store's directory
     assert!(run('a', &["admins", "list"]).status.success());
     with_ops(&store, &secret('a'), async |ops| {
-        let ada = nauth::ops::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() };
+        let ada =
+            nauth::gateway::manage::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() };
         ops.create_user(ada).await.unwrap();
-        let token = nauth::ops::NewCred::Token { name: "ci", ttl: None };
+        let token = nauth::gateway::manage::NewCred::Token { name: "ci", ttl: None };
         ops.create_cred("ada@example.com", token).await.unwrap();
     });
     let o = run('a', &["reset-secret", "--confirm"]);

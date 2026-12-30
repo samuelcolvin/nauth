@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
-use nauth::assertion::{PrivateKey, TYPE};
-use nauth::keys::Kind;
-use nauth::model::{Client, ClientKind, Cred, now};
-use nauth::ops::{NewCred, NewUser};
+use nauth::admin::assertion::{PrivateKey, TYPE};
+use nauth::gateway::keys::Kind;
+use nauth::gateway::manage::{NewCred, NewUser};
+use nauth::gateway::model::{Client, ClientKind, Cred, now};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -234,7 +234,7 @@ async fn no_token_works_on_the_other_side() {
     assert_eq!(status(&second, "GET", "/users").await, 401);
     // the sweep deletes the expired one
     let before = ops.store.list("cred/admin").await.unwrap().len();
-    nauth::sweep::sweep(&ops, now() + 1, 0).await.unwrap();
+    nauth::gateway::sweep::sweep(&ops, now() + 1, 0).await.unwrap();
     assert_eq!(ops.store.list("cred/admin").await.unwrap().len(), before - 1);
     n.shutdown().await;
 }

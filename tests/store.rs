@@ -4,15 +4,15 @@
 //! which miri can run, and `make miri` runs only the tests in `src`.
 
 /// The public half of a new key, for a client that has one.
-fn public_key() -> nauth::model::PublicKey {
-    nauth::assertion::PrivateKey::generate().unwrap().public()
+fn public_key() -> nauth::gateway::model::PublicKey {
+    nauth::admin::assertion::PrivateKey::generate().unwrap().public()
 }
 
 /// `nauth::store`: conditional writes and the read cache.
 mod store {
     use std::time::Duration;
 
-    use nauth::model::Cred;
+    use nauth::gateway::model::Cred;
     use nauth::store::*;
 
     fn cred(kind: &str) -> Cred {
@@ -358,15 +358,15 @@ mod store {
     }
 }
 
-/// `nauth::ops`: users, credentials and clients.
+/// `nauth::gateway::manage`: users, credentials and clients.
 mod ops {
     use std::sync::Arc;
     use std::time::Duration;
 
     use nauth::crypto::Secrets;
-    use nauth::keys::{Key, Kind};
-    use nauth::model::{ClientKind, Cred};
-    use nauth::ops::*;
+    use nauth::gateway::keys::{Key, Kind};
+    use nauth::gateway::manage::*;
+    use nauth::gateway::model::{ClientKind, Cred};
     use nauth::store::Store;
 
     fn ops() -> Ops {
@@ -390,9 +390,10 @@ mod ops {
         old.create_cred("ada@example.com", NewCred::Token { name: "ci", ttl: None }).await.unwrap();
         old.create_key_client(ClientKind::Admin, "root", vec![], crate::public_key()).await.unwrap();
         let minute = Duration::from_secs(60);
-        nauth::identity::rotate(&old.store, &old.secrets, minute, minute).await.unwrap();
+        nauth::gateway::identity::rotate(&old.store, &old.secrets, minute, minute).await.unwrap();
         // tokens of a sign-in, which only the old secret opens
-        let link = nauth::model::ProviderLink { sealed: "sealed".into(), checked: 1, refused: true, rotating: None };
+        let link =
+            nauth::gateway::model::ProviderLink { sealed: "sealed".into(), checked: 1, refused: true, rotating: None };
         let linked = link.clone();
         old.update_user(&ada.id, move |u| {
             u.providers.insert("google".into(), linked);
@@ -423,7 +424,7 @@ mod ops {
             assert_eq!(o.store.list(prefix).await.unwrap(), Vec::<String>::new(), "{prefix}");
         }
         assert_eq!(o.store.list("emails").await.unwrap().len(), 2);
-        assert!(o.store.get_fresh::<nauth::model::SigningKeys>("signing-keys.json").await.unwrap().is_none());
+        assert!(o.store.get_fresh::<nauth::gateway::model::SigningKeys>("signing-keys.json").await.unwrap().is_none());
         assert!(o.user(&ada.id).await.unwrap().unwrap().sessions.is_empty());
         assert!(old.presented(&session, true).await.unwrap().is_none());
         // the users are as they were
@@ -499,7 +500,7 @@ mod ops {
         assert!(o.reset_secret(true).await.is_err());
         assert_eq!(other(&o).reset_secret(false).await.unwrap().clients, 1);
         let o = ops();
-        nauth::identity::rotate(&o.store, &o.secrets, minute, minute).await.unwrap();
+        nauth::gateway::identity::rotate(&o.store, &o.secrets, minute, minute).await.unwrap();
         assert!(o.reset_secret(true).await.is_err());
         assert_eq!(other(&o).reset_secret(false).await.unwrap().signing_keys, 1);
         let o = ops();
@@ -517,7 +518,7 @@ mod ops {
         let o = ops();
         let id = o.create_user(new("ada@example.com")).await.unwrap().id;
         o.update_user_retrying(&id, |u| {
-            u.providers.insert("google".into(), nauth::model::ProviderLink::default());
+            u.providers.insert("google".into(), nauth::gateway::model::ProviderLink::default());
         })
         .await
         .unwrap();
@@ -602,7 +603,7 @@ mod ops {
         let o = ops();
         let gone = o.create_user(new("ada@example.com")).await.unwrap();
         // a deletion that stopped after the record: the index entry is left
-        o.store.delete(&nauth::model::User::path(&gone.id)).await.unwrap();
+        o.store.delete(&nauth::gateway::model::User::path(&gone.id)).await.unwrap();
         assert!(o.user_by_email("ada@example.com").await.unwrap().is_none());
         let again = o.create_user(new("ada@example.com")).await.unwrap();
         assert_ne!(again.id, gone.id);
@@ -615,12 +616,12 @@ mod ops {
     async fn index_entry_of_a_user_changing_address_is_kept() {
         let o = ops();
         let ada = o.create_user(new("ada@example.com")).await.unwrap();
-        let entry = nauth::model::EmailIndex { user_id: ada.id.clone() };
-        let index = nauth::model::EmailIndex::path(&nauth::crypto::email_index("new@example.com"));
+        let entry = nauth::gateway::model::EmailIndex { user_id: ada.id.clone() };
+        let index = nauth::gateway::model::EmailIndex::path(&nauth::crypto::email_index("new@example.com"));
         o.store.create(&index, &entry).await.unwrap();
         assert!(matches!(o.create_user(new("new@example.com")).await, Err(OpError::Conflict(_))));
         assert_eq!(o.list_users().await.unwrap().len(), 1, "the refused user's record was removed");
-        let kept = o.store.get_fresh::<nauth::model::EmailIndex>(&index).await.unwrap().unwrap().0;
+        let kept = o.store.get_fresh::<nauth::gateway::model::EmailIndex>(&index).await.unwrap().unwrap().0;
         assert_eq!(kept.user_id, ada.id);
     }
 
@@ -661,17 +662,17 @@ mod ops {
         let client = o.create_client("svc", vec![]).await.unwrap().record.client_id;
         let cred = || Cred { user_id: Some(u.id.clone()), client_id: Some(client.clone()), ..Cred::default() };
         let hour = Some(Duration::from_hours(1));
-        let start = nauth::model::now();
+        let start = nauth::gateway::model::now();
         // a grant issued after others were ended has the user's present number, so it works
         o.issue(Kind::Refresh, cred(), hour).await.unwrap();
-        o.update_user_retrying(&u.id, nauth::model::User::end_sessions).await.unwrap();
+        o.update_user_retrying(&u.id, nauth::gateway::model::User::end_sessions).await.unwrap();
         assert!(o.sessions(&u.id).await.unwrap().is_empty(), "ended");
         o.issue(Kind::Refresh, cred(), Some(Duration::ZERO)).await.unwrap();
         assert!(o.sessions(&u.id).await.unwrap().is_empty(), "expired");
         o.issue(Kind::Session, cred(), hour).await.unwrap();
         o.issue(Kind::Refresh, cred(), hour).await.unwrap();
         let listed = o.sessions(&u.id).await.unwrap();
-        let end = nauth::model::now();
+        let end = nauth::gateway::model::now();
         let mut kinds: Vec<&str> = listed.iter().map(|c| c.kind.as_str()).collect();
         kinds.sort_unstable();
         assert_eq!(kinds, ["grant", "session"]);
@@ -689,7 +690,7 @@ mod ops {
         let k = o.issue(Kind::Token, Cred::default(), Some(Duration::from_secs(u64::MAX))).await.unwrap();
         let rec = o.store.get_fresh::<Cred>(&k.path()).await.unwrap().unwrap().0;
         assert_eq!(rec.expires, Some(i64::MAX));
-        assert!(!rec.expired(nauth::model::now()));
+        assert!(!rec.expired(nauth::gateway::model::now()));
     }
 
     /// A link created with no lifetime works for an hour, or for `lifetimes.link_max` when that is shorter.
@@ -719,7 +720,7 @@ mod ops {
             o.create_user(new(&emails[i])).await.unwrap();
         }
         let page = |limit, page| Listing { limit, start: Start::Page(page) };
-        let of = |p: &Page<nauth::model::User>| p.items.iter().map(|u| u.email.clone()).collect::<Vec<_>>();
+        let of = |p: &Page<nauth::gateway::model::User>| p.items.iter().map(|u| u.email.clone()).collect::<Vec<_>>();
         for (number, from, to, more) in [(1, 0, 3, true), (2, 3, 6, true), (3, 6, 7, false), (4, 7, 7, false)] {
             let before = o.store.reads();
             let p = o.page_of_users(&page(3, number)).await.unwrap();
@@ -754,10 +755,10 @@ mod ops {
         for name in ["gone", "kept"] {
             ids.push(o.create_cred("a@b.com", NewCred::Token { name, ttl: None }).await.unwrap().record.id);
         }
-        o.store.delete(&nauth::keys::record_path(Kind::Token, &ids[0])).await.unwrap();
+        o.store.delete(&nauth::gateway::keys::record_path(Kind::Token, &ids[0])).await.unwrap();
         let listed = o.list_creds(Kind::Token, Some(&u.id), &Listing::default()).await.unwrap().items;
         assert_eq!(listed.iter().map(|c| &c.id).collect::<Vec<_>>(), [&ids[1]]);
-        let kept = nauth::model::index_path(&u.id, Kind::Token, &ids[1]);
+        let kept = nauth::gateway::model::index_path(&u.id, Kind::Token, &ids[1]);
         assert_eq!(o.store.list("index").await.unwrap(), [kept]);
     }
 
@@ -767,7 +768,7 @@ mod ops {
         let o = ops();
         o.create_key_client(ClientKind::Admin, "ops", vec![], crate::public_key()).await.unwrap();
         let svc = o.create_client("svc", vec![]).await.unwrap().record.client_id;
-        let ids = |p: Page<nauth::model::Client>| p.items.into_iter().map(|c| c.client_id).collect::<Vec<_>>();
+        let ids = |p: Page<nauth::gateway::model::Client>| p.items.into_iter().map(|c| c.client_id).collect::<Vec<_>>();
         assert_eq!(ids(o.page_of_clients(&Listing::default()).await.unwrap()), [svc]);
         o.store.create("clients/x.json", &"not a client").await.unwrap();
         assert!(o.page_of_clients(&Listing::default()).await.is_err());
@@ -1005,7 +1006,7 @@ mod ops {
         assert!(svc.key.starts_with("nauth_secret_"));
         assert!(o.client_secret_ok(&svc.record, &svc.key));
         assert!(!o.client_secret_ok(&svc.record, "nauth_secret_x.y"));
-        let weak = nauth::model::PublicKey { e: "AQ".into(), ..crate::public_key() };
+        let weak = nauth::gateway::model::PublicKey { e: "AQ".into(), ..crate::public_key() };
         assert!(matches!(o.create_key_client(ClientKind::Service, "x", vec![], weak).await, Err(OpError::Invalid(_))));
         assert!(matches!(
             o.create_key_client(ClientKind::Admin, "ops", vec![], crate::public_key()).await,
@@ -1094,25 +1095,29 @@ mod ops {
     }
 }
 
-/// `nauth::sweep`: the periodic sweep.
+/// `nauth::gateway::sweep`: the periodic sweep.
 mod sweep {
     use std::time::Duration;
 
-    use nauth::keys::Kind;
-    use nauth::model::{Client, ClientKind, Cred, now};
-    use nauth::ops::Ops;
+    use nauth::gateway::keys::Kind;
+    use nauth::gateway::manage::Ops;
+    use nauth::gateway::model::{Client, ClientKind, Cred, now};
     use std::sync::Arc;
 
     use nauth::crypto::Secrets;
-    use nauth::model::index_prefix;
+    use nauth::gateway::model::index_prefix;
+    use nauth::gateway::sweep::*;
     use nauth::store::Store;
-    use nauth::sweep::*;
 
     #[tokio::test]
     async fn removes_only_what_has_expired() {
         let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
         let u = ops
-            .create_user(nauth::ops::NewUser { email: "a@b.com".into(), active: true, ..Default::default() })
+            .create_user(nauth::gateway::manage::NewUser {
+                email: "a@b.com".into(),
+                active: true,
+                ..Default::default()
+            })
             .await
             .unwrap();
         let short = Cred { user_id: Some(u.id.clone()), ..Cred::default() };
@@ -1159,7 +1164,7 @@ mod sweep {
         let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
         let t = now();
         let mk = |id: &str, last: Option<i64>| Client {
-            client_id: format!("{}{id}", nauth::model::CLIENT_PREFIX),
+            client_id: format!("{}{id}", nauth::gateway::model::CLIENT_PREFIX),
             kind: ClientKind::Dynamic,
             name: "x".into(),
             redirect_uris: vec![],
@@ -1170,8 +1175,8 @@ mod sweep {
             last_token_expires: last,
         };
         let ids = [
-            ops.secrets.new_id(nauth::model::CLIENT_KIND).unwrap(),
-            ops.secrets.new_id(nauth::model::CLIENT_KIND).unwrap(),
+            ops.secrets.new_id(nauth::gateway::model::CLIENT_KIND).unwrap(),
+            ops.secrets.new_id(nauth::gateway::model::CLIENT_KIND).unwrap(),
         ];
         let never = mk(&ids[0], None);
         let used = mk(&ids[1], Some(t + 3600));

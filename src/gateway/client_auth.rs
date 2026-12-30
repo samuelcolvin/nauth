@@ -1,6 +1,6 @@
 //! How a client proves who it is at a token endpoint, with a secret or with a signed assertion.
 //!
-//! The OAuth server ([`crate::oauth`]) and the admin API ([`crate::admin`]) each have a token endpoint, for different
+//! The OAuth server ([`crate::gateway::oauth`]) and the admin API ([`crate::admin::api`]) each have a token endpoint, for different
 //! clients: [`authenticate`] refuses a client at the endpoint that is not its own. The JSON responses and the form
 //! parser that both endpoints use are here too.
 
@@ -12,9 +12,9 @@ use base64::Engine;
 use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use serde_json::{Value, json};
 
-use crate::assertion;
+use crate::admin::assertion;
 use crate::endpoints::Shared;
-use crate::model::{Client, ClientKind, now};
+use crate::gateway::model::{Client, ClientKind, now};
 
 /// How a client may authenticate at the token and revocation endpoints. Only the method it was created with works.
 pub const AUTH_METHODS: [&str; 4] = ["none", "client_secret_basic", "client_secret_post", "private_key_jwt"];

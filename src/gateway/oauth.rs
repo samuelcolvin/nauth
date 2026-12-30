@@ -5,7 +5,7 @@
 //! refresh token. All of them are kept in one record, the [`Grant`]: exchanging one is a conditional write to it, so a
 //! code or a refresh token works once, and presenting a used one deletes the grant with every token in it.
 //! A service client has a secret or a key and uses the client credentials grant. An admin, and a client that may only
-//! create links, get their tokens from the admin API instead ([`crate::admin::token`]).
+//! create links, get their tokens from the admin API instead ([`crate::admin::api::token`]).
 //! The discovery metadata (RFC 8414, RFC 9728) and revocation (RFC 7009) are here too.
 
 use std::collections::BTreeMap;
@@ -19,13 +19,15 @@ use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::auth::Source;
-use crate::client_auth::{AUTH_METHODS, Caller, Endpoint, authenticate, json_response, oauth_error, parse_form};
 use crate::crypto::{Purpose, pkce_challenge};
 use crate::endpoints::Shared;
-use crate::keys::{Key, Kind};
-use crate::model::{Client, ClientKind, Cred, Grant, now, secs};
-use crate::recheck::Inactive;
+use crate::gateway::auth::Source;
+use crate::gateway::client_auth::{
+    AUTH_METHODS, Caller, Endpoint, authenticate, json_response, oauth_error, parse_form,
+};
+use crate::gateway::keys::{Key, Kind};
+use crate::gateway::model::{Client, ClientKind, Cred, Grant, now, secs};
+use crate::gateway::recheck::Inactive;
 use crate::store::{StoreError, Version};
 
 /// How long an authorization code lives.
@@ -255,10 +257,10 @@ pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
             return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
         }
     }
-    let Ok(id) = s.auth.ops.secrets.new_id(crate::model::CLIENT_KIND) else {
+    let Ok(id) = s.auth.ops.secrets.new_id(crate::gateway::model::CLIENT_KIND) else {
         return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
     };
-    let client_id = format!("{}{id}", crate::model::CLIENT_PREFIX);
+    let client_id = format!("{}{id}", crate::gateway::model::CLIENT_PREFIX);
     // only the name and redirect URIs are kept: never a secret, a scope, or URLs nobody checks (logo_uri, client_uri)
     let created = now();
     let client = Client {
@@ -352,7 +354,11 @@ fn redirect_error(s: &Shared, redirect_uri: &str, state: Option<&str>, error: &s
 
 /// Who is signed in in this browser: the user and the session's id. `fresh` reads the session and the user from
 /// the store itself, not the cache.
-async fn signed_in(s: &Shared, headers: &HeaderMap, fresh: bool) -> Option<(crate::identity::Identity, String)> {
+async fn signed_in(
+    s: &Shared,
+    headers: &HeaderMap,
+    fresh: bool,
+) -> Option<(crate::gateway::identity::Identity, String)> {
     let k = crate::headers::session_cookie(headers)?;
     let id = if fresh {
         s.auth.check_fresh(&k, Source::Cookie, "/", &http::Method::GET).await?
@@ -374,7 +380,7 @@ pub async fn authorize(
 ) -> Response<Body> {
     // The application's pages have this page's origin, so a script in one of them could fetch this page, read
     // the form and submit it. A script cannot make its `fetch` look like a page load.
-    if !crate::login::page_load(&headers) {
+    if !crate::gateway::login::page_load(&headers) {
         return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", "This page must be opened in the browser.");
     }
     let page_error = |msg: &str| s.pages.error(StatusCode::BAD_REQUEST, "Cannot continue", msg);
@@ -471,7 +477,9 @@ pub async fn decide(
     axum::Form(f): axum::Form<Decision>,
 ) -> Response<Body> {
     // `page_load` refuses a script on the application's pages, which is same-origin: see `authorize`
-    if !crate::login::same_origin(&headers, &s.config.site.origin) || !crate::login::page_load(&headers) {
+    if !crate::gateway::login::same_origin(&headers, &s.config.site.origin)
+        || !crate::gateway::login::page_load(&headers)
+    {
         return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", "This must come from this site's own page.");
     }
     let Some(req) = s
@@ -777,7 +785,7 @@ pub async fn revoke(State(s): State<Shared>, headers: HeaderMap, body: Bytes) ->
 
 /// Ends a token of `client` whose id nauth issued: a refresh token with its whole grant, an access token by itself. A
 /// client can end only its own tokens; any other is ignored.
-async fn end_token(s: &Shared, client: &Client, key: &Key) -> Result<(), crate::ops::OpError> {
+async fn end_token(s: &Shared, client: &Client, key: &Key) -> Result<(), crate::gateway::manage::OpError> {
     let ops = &s.auth.ops;
     for _ in 0..3 {
         let Some((mut grant, version)) = ops.store.get_fresh::<Grant>(&key.path()).await? else { return Ok(()) };

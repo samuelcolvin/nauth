@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
-use nauth::keys::Kind;
-use nauth::model::Cred;
-use nauth::ops::NewUser;
+use nauth::gateway::keys::Kind;
+use nauth::gateway::manage::NewUser;
+use nauth::gateway::model::Cred;
 use serde_json::{Value, json};
 
 const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
@@ -628,8 +628,12 @@ async fn admin_api() {
     // no token, a user's token, a links token: refused
     assert_eq!(client().get(n.url("/auth/admin/tokens")).send().await.unwrap().status(), 401);
     n.ops().create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
-    let user_token =
-        n.ops().create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "x", ttl: None }).await.unwrap().key;
+    let user_token = n
+        .ops()
+        .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "x", ttl: None })
+        .await
+        .unwrap()
+        .key;
     assert_eq!(status_with(&n, "/auth/admin/tokens", &user_token).await, 401);
 
     // tokens
@@ -798,8 +802,8 @@ async fn token_endpoint_client_authentication() {
     let refresh = refresh_token_for(&n, &public).await;
 
     // a refresh token with the right id and a wrong secret is not one
-    let (id, _) = refresh.split_at(refresh.len() - nauth::keys::SECRET_LEN);
-    let wrong = format!("{id}{}", "B".repeat(nauth::keys::SECRET_LEN));
+    let (id, _) = refresh.split_at(refresh.len() - nauth::gateway::keys::SECRET_LEN);
+    let wrong = format!("{id}{}", "B".repeat(nauth::gateway::keys::SECRET_LEN));
     let (status, v) =
         token(&n, &[("grant_type", "refresh_token"), ("client_id", &public), ("refresh_token", &wrong)]).await;
     assert_eq!((status, v["error"].as_str()), (400, Some("invalid_grant")));
@@ -847,14 +851,15 @@ async fn consent_request_expires() {
     let r = client().get(authorize_url(&n, &client_id, &challenge, "")).header("cookie", &cookie).send().await.unwrap();
     let sealed = hidden_request(&r.text().await.unwrap());
     let mut req: Value =
-        serde_json::from_slice(&secrets.decrypt(purpose, nauth::oauth::CONSENT_CONTEXT, &sealed).unwrap()).unwrap();
-    let now = nauth::model::now();
+        serde_json::from_slice(&secrets.decrypt(purpose, nauth::gateway::oauth::CONSENT_CONTEXT, &sealed).unwrap())
+            .unwrap();
+    let now = nauth::gateway::model::now();
     let exp = req["exp"].as_i64().unwrap();
     assert!((now + 595..=now + 605).contains(&exp), "{exp}");
 
     // the same request, expired, is refused before anything else is looked at
     req["exp"] = json!(now - 1);
-    let expired = secrets.encrypt(purpose, nauth::oauth::CONSENT_CONTEXT, req.to_string().as_bytes()).unwrap();
+    let expired = secrets.encrypt(purpose, nauth::gateway::oauth::CONSENT_CONTEXT, req.to_string().as_bytes()).unwrap();
     let r = client()
         .post(n.url("/auth/login/oauth/authorize"))
         .header("cookie", &cookie)
@@ -876,19 +881,23 @@ async fn authorize_only_for_registered_clients_and_real_challenges() {
     let cookie = format!("__Host-nauth={s}");
     let (_, challenge) = pkce();
     // a service client is never authorized through a browser, even with a redirect URI on its record
-    let id = format!("{}{}", nauth::model::CLIENT_PREFIX, n.ops().secrets.new_id(nauth::model::CLIENT_KIND).unwrap());
-    let service = nauth::model::Client {
+    let id = format!(
+        "{}{}",
+        nauth::gateway::model::CLIENT_PREFIX,
+        n.ops().secrets.new_id(nauth::gateway::model::CLIENT_KIND).unwrap()
+    );
+    let service = nauth::gateway::model::Client {
         client_id: id.clone(),
-        kind: nauth::model::ClientKind::Service,
+        kind: nauth::gateway::model::ClientKind::Service,
         name: "svc".into(),
         redirect_uris: vec![REDIRECT.into()],
         scopes: vec![],
         secret_hash: None,
         public_key: None,
-        created: nauth::model::now(),
+        created: nauth::gateway::model::now(),
         last_token_expires: None,
     };
-    n.ops().store.create(&nauth::model::Client::path(&id), &service).await.unwrap();
+    n.ops().store.create(&nauth::gateway::model::Client::path(&id), &service).await.unwrap();
     let r = client().get(authorize_url(&n, &id, &challenge, "")).header("cookie", &cookie).send().await.unwrap();
     assert_eq!(r.status(), 400);
     assert!(r.headers().get("location").is_none());
@@ -976,12 +985,12 @@ async fn tokens_record_resource_and_client_last_use() {
     let n = nauth_private(up, NO_CACHE).await;
     let ops = n.ops();
     let public = register(&n).await;
-    let path = nauth::model::Client::path(&public);
+    let path = nauth::gateway::model::Client::path(&public);
     let set_last = |last: i64| {
         let ops = n.ops();
         let path = path.clone();
         async move {
-            let (mut c, v) = ops.store.get_fresh::<nauth::model::Client>(&path).await.unwrap().unwrap();
+            let (mut c, v) = ops.store.get_fresh::<nauth::gateway::model::Client>(&path).await.unwrap().unwrap();
             c.last_token_expires = Some(last);
             ops.store.update(&path, &c, v).await.unwrap();
         }
@@ -990,7 +999,7 @@ async fn tokens_record_resource_and_client_last_use() {
     let thirty_days = 30 * 24 * 3600;
 
     // a later expiry already recorded is kept; an earlier one is moved on
-    let far = nauth::model::now() + 100 * 24 * 3600;
+    let far = nauth::gateway::model::now() + 100 * 24 * 3600;
     set_last(far).await;
     let refresh = refresh_token_for(&n, &public).await;
     assert_eq!(last().await, far);
@@ -998,7 +1007,7 @@ async fn tokens_record_resource_and_client_last_use() {
     let (status, v) =
         token(&n, &[("grant_type", "refresh_token"), ("client_id", &public), ("refresh_token", &refresh)]).await;
     assert_eq!(status, 200);
-    let now = nauth::model::now();
+    let now = nauth::gateway::model::now();
     assert!((now + thirty_days - 5..=now + thirty_days).contains(&last().await));
 
     // both tokens carry the resource the client asked for
@@ -1008,7 +1017,7 @@ async fn tokens_record_resource_and_client_last_use() {
     let refresh = v["refresh_token"].as_str().unwrap().to_string();
 
     // a record less than a day behind is not written again
-    let recent = nauth::model::now() + thirty_days - 23 * 3600;
+    let recent = nauth::gateway::model::now() + thirty_days - 23 * 3600;
     set_last(recent).await;
     let (status, _) =
         token(&n, &[("grant_type", "refresh_token"), ("client_id", &public), ("refresh_token", &refresh)]).await;
@@ -1023,13 +1032,13 @@ async fn tokens_record_resource_and_client_last_use() {
 }
 
 /// The grant that a code, an access token or a refresh token is of, as the store has it, and its path.
-async fn grant_of(n: &Nauth, key: &Value) -> (nauth::model::Grant, String) {
-    let path = nauth::keys::Key::parse(key.as_str().unwrap()).unwrap().path();
+async fn grant_of(n: &Nauth, key: &Value) -> (nauth::gateway::model::Grant, String) {
+    let path = nauth::gateway::keys::Key::parse(key.as_str().unwrap()).unwrap().path();
     (n.ops().store.get_fresh(&path).await.unwrap().unwrap().0, path)
 }
 
 /// The form of a client credentials request.
-fn client_credentials(c: &nauth::ops::Created<nauth::model::Client>) -> [(&'static str, &str); 3] {
+fn client_credentials(c: &nauth::gateway::manage::Created<nauth::gateway::model::Client>) -> [(&'static str, &str); 3] {
     [("grant_type", "client_credentials"), ("client_id", &c.record.client_id), ("client_secret", &c.key)]
 }
 
@@ -1070,9 +1079,10 @@ async fn a_refresh_token_issued_elsewhere_works_at_once() {
     let client_id = register(&n).await;
     let old = refresh_token_for(&n, &client_id).await;
     let ops = n.ops();
-    let old_key = nauth::keys::Key::parse(&old).unwrap();
-    let new = nauth::keys::Key::generate_for(Kind::Refresh, old_key.owner(), &ops.secrets).unwrap();
-    let (mut grant, version) = ops.store.get_fresh::<nauth::model::Grant>(&old_key.path()).await.unwrap().unwrap();
+    let old_key = nauth::gateway::keys::Key::parse(&old).unwrap();
+    let new = nauth::gateway::keys::Key::generate_for(Kind::Refresh, old_key.owner(), &ops.secrets).unwrap();
+    let (mut grant, version) =
+        ops.store.get_fresh::<nauth::gateway::model::Grant>(&old_key.path()).await.unwrap().unwrap();
     let hour = std::time::Duration::from_hours(1);
     grant.refresh = Some((new.own_id().to_string(), ops.held(&new, Some(hour))));
     ops.store.update(&old_key.path(), &grant, version).await.unwrap();
@@ -1083,7 +1093,11 @@ async fn a_refresh_token_issued_elsewhere_works_at_once() {
     assert_eq!(status, 200, "{v}");
     assert_eq!(status_with(&n, "/x", v["access_token"].as_str().unwrap()).await, 200);
     // the id of the used one with another secret is no refresh token, at either endpoint
-    let wrong = format!("{}{}", &old[..old.len() - nauth::keys::SECRET_LEN], "B".repeat(nauth::keys::SECRET_LEN));
+    let wrong = format!(
+        "{}{}",
+        &old[..old.len() - nauth::gateway::keys::SECRET_LEN],
+        "B".repeat(nauth::gateway::keys::SECRET_LEN)
+    );
     let (status, unknown) = refresh(&wrong).await;
     assert_eq!((status, &unknown["error_description"]), (400, &json!("unknown refresh token")));
     let form = [("client_id", client_id.as_str()), ("token", wrong.as_str())];
@@ -1109,13 +1123,13 @@ async fn an_exchange_reads_the_user_from_the_store() {
     let code = code_for(&n, &client_id, &challenge, &s).await;
     let ops = n.ops();
     let id = ops.find_user("ada@example.com").await.unwrap().id;
-    ops.update_user_retrying(&id, nauth::model::User::end_sessions).await.unwrap();
+    ops.update_user_retrying(&id, nauth::gateway::model::User::end_sessions).await.unwrap();
     let r = client().get(n.url("/x")).header("cookie", format!("__Host-nauth={s}")).send().await.unwrap();
     assert_eq!(r.status(), 200, "the user is in the cache");
     let refreshed =
         token(&n, &[("grant_type", "refresh_token"), ("client_id", &client_id), ("refresh_token", &refresh)]).await;
     // the first exchange put the user as they are now in the cache, so the code gets another instance's change
-    ops.update_user_retrying(&id, nauth::model::User::end_sessions).await.unwrap();
+    ops.update_user_retrying(&id, nauth::gateway::model::User::end_sessions).await.unwrap();
     for (status, v) in [refreshed, exchange(&n, &client_id, &code, &verifier).await] {
         assert_eq!((status, &v["error_description"]), (400, &json!("the user can no longer sign in")));
     }
@@ -1145,7 +1159,7 @@ async fn an_expired_refresh_token_is_refused() {
     let client_id = register(&n).await;
     let refresh = json!(refresh_token_for(&n, &client_id).await);
     let (mut grant, path) = grant_of(&n, &refresh).await;
-    grant.refresh.as_mut().unwrap().1.expires = Some(nauth::model::now());
+    grant.refresh.as_mut().unwrap().1.expires = Some(nauth::gateway::model::now());
     let (_, version) = n.ops().store.get_fresh::<Value>(&path).await.unwrap().unwrap();
     n.ops().store.update(&path, &grant, version).await.unwrap();
     let form =
@@ -1175,8 +1189,8 @@ async fn revoking_an_access_token_and_a_grant() {
     };
     // the right id with a wrong secret revokes nothing
     for key in [access, v["refresh_token"].as_str().unwrap()] {
-        let (id, _) = key.split_at(key.len() - nauth::keys::SECRET_LEN);
-        let wrong = format!("{id}{}", "B".repeat(nauth::keys::SECRET_LEN));
+        let (id, _) = key.split_at(key.len() - nauth::gateway::keys::SECRET_LEN);
+        let wrong = format!("{id}{}", "B".repeat(nauth::gateway::keys::SECRET_LEN));
         assert_eq!(revoke(&[("client_id", &client_id), ("token", &wrong)]).await, 200);
         assert_eq!(status_with(&n, "/x", access).await, 200);
     }
@@ -1228,7 +1242,7 @@ async fn link_responses_stay_out_of_shared_caches() {
         .ops()
         .create_cred(
             "ada@example.com",
-            nauth::ops::NewCred::Link(nauth::ops::NewLink {
+            nauth::gateway::manage::NewCred::Link(nauth::gateway::manage::NewLink {
                 path: "/cacheable",
                 prefix: false,
                 methods: vec![],
@@ -1276,8 +1290,12 @@ async fn admin_api_reads_no_body_without_a_token() {
         assert_eq!(post(path).send().await.unwrap().status(), 401, "{path}");
     }
     n.ops().create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
-    let user_token =
-        n.ops().create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "x", ttl: None }).await.unwrap().key;
+    let user_token = n
+        .ops()
+        .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "x", ttl: None })
+        .await
+        .unwrap()
+        .key;
     assert_eq!(post("/auth/admin/tokens").bearer_auth(&user_token).send().await.unwrap().status(), 401);
     // with an admin's token the body is read, and refused for what it is
     let t = admin_token(&n).await;
@@ -1351,8 +1369,8 @@ async fn largest_registration_fits_the_body_limit() {
 /// A client with a key proves who it is with an assertion, at the token and the revocation endpoint, and in no other way.
 #[tokio::test]
 async fn clients_with_a_key() {
-    use nauth::assertion::{PrivateKey, TYPE};
-    use nauth::model::{ClientKind, now};
+    use nauth::admin::assertion::{PrivateKey, TYPE};
+    use nauth::gateway::model::{ClientKind, now};
     let n = nauth_private(upstream().await, NO_CACHE).await;
     let ops = n.ops();
     let key = PrivateKey::generate().unwrap();

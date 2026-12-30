@@ -16,7 +16,7 @@ pub use crate::crypto::ID_LEN;
 use crate::crypto::{
     CryptoError, Secrets, TOKEN_LEN, UUID_TEXT_LEN, random_bytes, random_token, uuid_from_text, uuid_text,
 };
-use crate::model::{GRANT_KIND, Grant, User};
+use crate::gateway::model::{GRANT_KIND, Grant, User};
 
 /// the letters and digits of [`random_token`]
 pub const SECRET_LEN: usize = TOKEN_LEN;

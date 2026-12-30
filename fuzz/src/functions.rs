@@ -183,13 +183,13 @@ fn path_as_sent(raw: &str) {
         }
     }
     // a link for /doc covers only what every upstream reads as /doc, or as under it with a prefix
-    let exact = nauth::model::Cred { path: Some("/doc".into()), ..Default::default() };
-    let under = nauth::model::Cred { prefix: true, ..exact.clone() };
+    let exact = nauth::gateway::model::Cred { path: Some("/doc".into()), ..Default::default() };
+    let under = nauth::gateway::model::Cred { prefix: true, ..exact.clone() };
     for (how, seen) in upstream_views(raw) {
-        if nauth::auth::covers(&exact, raw, &http::Method::GET) {
+        if nauth::gateway::auth::covers(&exact, raw, &http::Method::GET) {
             assert_eq!(seen, "/doc", "a link for /doc covers {raw:?}, which {how} routes elsewhere");
         }
-        if nauth::auth::covers(&under, raw, &http::Method::GET) {
+        if nauth::gateway::auth::covers(&under, raw, &http::Method::GET) {
             assert!(seen == "/doc" || seen.starts_with("/doc/"), "a link under /doc covers {raw:?}; {how}: {seen:?}");
         }
     }
@@ -210,11 +210,11 @@ pub fn query(s: &str) {
 fn urls(s: &str) {
     let site = url::Url::parse(SITE).unwrap();
 
-    let next = nauth::login::safe_next(Some(s), &nauth::config::Paths::default());
+    let next = nauth::gateway::login::safe_next(Some(s), &nauth::config::Paths::default());
     let went = site.join("/x/").unwrap().join(&next).unwrap();
     assert_eq!(went.origin(), site.origin(), "{s:?} -> {next:?}");
 
-    if nauth::oauth::redirect_uri_ok(s) {
+    if nauth::gateway::oauth::redirect_uri_ok(s) {
         let u = url::Url::parse(s).unwrap();
         let handled = ["javascript", "data", "file", "blob", "about", "vbscript", "view-source", "smb", "mailto"];
         assert!(!handled.contains(&u.scheme()), "{s:?}");
@@ -230,29 +230,29 @@ fn urls(s: &str) {
         }
     }
 
-    if nauth::oauth::resource_ok(SITE, s) {
+    if nauth::gateway::oauth::resource_ok(SITE, s) {
         assert_eq!(url::Url::parse(s).unwrap().origin(), site.origin(), "{s:?}");
     }
 }
 
 /// Values nauth decodes from clients: keys, sealed state, JWTs and email addresses.
 fn decode(s: &str) {
-    if let Some(k) = nauth::keys::Key::parse(s) {
+    if let Some(k) = nauth::gateway::keys::Key::parse(s) {
         assert_eq!(k.reveal().as_str(), s);
         // the owner and the key's own id name objects in the store
-        assert!(nauth::keys::valid_id(k.own_id()));
+        assert!(nauth::gateway::keys::valid_id(k.own_id()));
         assert!(k.owner().bytes().all(|b| b.is_ascii_alphanumeric()), "{s:?}");
         // the fuzzer does not have the secret, so it cannot make an id nauth issued
         assert!(!k.issued(&SECRETS), "{s:?} passes as an id nauth issued");
     }
     assert!(SECRETS.decrypt(Purpose::SignInState, "ctx", s).is_err(), "{s:?} decrypted");
-    if let Ok(e) = nauth::ops::normalize_email(s) {
-        assert_eq!(nauth::ops::normalize_email(&e).ok().as_deref(), Some(e.as_str()), "{s:?}");
+    if let Ok(e) = nauth::gateway::manage::normalize_email(s) {
+        assert_eq!(nauth::gateway::manage::normalize_email(&e).ok().as_deref(), Some(e.as_str()), "{s:?}");
         assert_eq!(e, e.to_ascii_lowercase());
     }
     // no input verifies as a JWT: the key is not one anything was signed with
     let _ = nauth::jwt::decode_header(s);
-    let _ = nauth::assertion::claimed_client(s);
+    let _ = nauth::admin::assertion::claimed_client(s);
     let expect = nauth::jwt::Expect { issuers: &["https://i"], audiences: &["a"], leeway: 0 };
     assert!(nauth::jwt::verify(s, "AQAB", "AQAB", &expect, 0).is_err(), "{s:?} verified");
 }

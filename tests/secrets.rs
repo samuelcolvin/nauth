@@ -7,9 +7,9 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use nauth::keys::{Key, Kind};
-use nauth::model::Cred;
-use nauth::ops::NewUser;
+use nauth::gateway::keys::{Key, Kind};
+use nauth::gateway::manage::NewUser;
+use nauth::gateway::model::Cred;
 
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -41,12 +41,15 @@ async fn keys_never_logged() {
     let ops = n.ops();
     let u =
         ops.create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
-    let token =
-        ops.create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "t", ttl: None }).await.unwrap().key;
+    let token = ops
+        .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "t", ttl: None })
+        .await
+        .unwrap()
+        .key;
     let link = ops
         .create_cred(
             &u.id,
-            nauth::ops::NewCred::Link(nauth::ops::NewLink {
+            nauth::gateway::manage::NewCred::Link(nauth::gateway::manage::NewLink {
                 path: "/doc",
                 prefix: false,
                 methods: vec![],
@@ -85,7 +88,7 @@ async fn keys_never_logged() {
         assert!(logs.contains(&format!("url.path={path} ")), "no span of {path} was captured: {logs}");
     }
     for k in [&token, &link, &session, &bad] {
-        let secret = &k[k.len() - nauth::keys::SECRET_LEN..];
+        let secret = &k[k.len() - nauth::gateway::keys::SECRET_LEN..];
         assert!(!logs.contains(secret), "a key's secret was logged");
     }
     assert!(!logs.contains("auth=nauth_link_"), "a link URL was logged");

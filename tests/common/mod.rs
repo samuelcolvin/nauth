@@ -98,10 +98,13 @@ impl Nauth {
     }
 
     /// The operations on this nauth's store, as the CLI does them (no cache).
-    pub fn ops(&self) -> nauth::ops::Ops {
+    pub fn ops(&self) -> nauth::gateway::manage::Ops {
         let url = format!("file://{}", self.dir.path().join("store").display());
         let store = nauth::store::Store::open(&url, &[], Duration::ZERO).unwrap();
-        nauth::ops::Ops::new(store, std::sync::Arc::new(nauth::crypto::Secrets::new(&self.env_secret).unwrap()))
+        nauth::gateway::manage::Ops::new(
+            store,
+            std::sync::Arc::new(nauth::crypto::Secrets::new(&self.env_secret).unwrap()),
+        )
     }
 
     /// Cancels the server and waits up to 40 seconds for it to stop, which covers the 30 second drain.
@@ -201,19 +204,19 @@ pub fn status_line(resp: &str) -> &str {
 }
 
 /// The `client_id` of a new admin with this name, and its private key.
-pub async fn admin(n: &Nauth, name: &str) -> (String, nauth::assertion::PrivateKey) {
-    let key = nauth::assertion::PrivateKey::generate().unwrap();
+pub async fn admin(n: &Nauth, name: &str) -> (String, nauth::admin::assertion::PrivateKey) {
+    let key = nauth::admin::assertion::PrivateKey::generate().unwrap();
     let ops = n.ops();
-    let c = ops.create_key_client(nauth::model::ClientKind::Admin, name, vec![], key.public()).await.unwrap();
+    let c = ops.create_key_client(nauth::gateway::model::ClientKind::Admin, name, vec![], key.public()).await.unwrap();
     (c.client_id, key)
 }
 
 /// A token for the admin API, for the admin or `nauth:links` client with this private key.
-pub async fn token_with_key(n: &Nauth, client_id: &str, key: &nauth::assertion::PrivateKey) -> String {
-    let signed = key.sign(client_id, &n.origin, nauth::model::now()).unwrap();
+pub async fn token_with_key(n: &Nauth, client_id: &str, key: &nauth::admin::assertion::PrivateKey) -> String {
+    let signed = key.sign(client_id, &n.origin, nauth::gateway::model::now()).unwrap();
     let form = [
         ("grant_type", "client_credentials"),
-        ("client_assertion_type", nauth::assertion::TYPE),
+        ("client_assertion_type", nauth::admin::assertion::TYPE),
         ("client_assertion", &signed),
     ];
     let r = client().post(n.url("/auth/admin/token")).form(&form).send().await.unwrap();

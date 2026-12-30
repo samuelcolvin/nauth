@@ -47,7 +47,7 @@ pub struct User {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderLink>,
     pub active: bool,
-    /// the user's sessions, by the part of the key's id that is the session's own ([`crate::keys::Key::own_id`])
+    /// the user's sessions, by the part of the key's id that is the session's own ([`crate::gateway::keys::Key::own_id`])
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sessions: BTreeMap<String, Held>,
     /// how many times every session and OAuth grant of the user was ended. A grant works while it holds this number.
@@ -240,7 +240,7 @@ pub struct Client {
     /// HMAC of the secret; dynamic clients have none, and nor do clients with a `public_key`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_hash: Option<String>,
-    /// verifies the client's assertions ([`crate::assertion`]); every admin has one
+    /// verifies the client's assertions ([`crate::admin::assertion`]); every admin has one
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<PublicKey>,
     pub created: i64,
@@ -267,7 +267,7 @@ impl Client {
 
     /// The id part of a `client_id`, if it has the right shape.
     pub fn id_part(client_id: &str) -> Option<&str> {
-        client_id.strip_prefix(CLIENT_PREFIX).filter(|id| crate::keys::valid_id(id))
+        client_id.strip_prefix(CLIENT_PREFIX).filter(|id| crate::gateway::keys::valid_id(id))
     }
 }
 
@@ -312,7 +312,7 @@ impl Cred {
 }
 
 /// `index/<owner>/<kind>/<id>`: an empty marker per token and link, so a user's can be listed and revoked.
-pub fn index_path(owner: &str, kind: crate::keys::Kind, id: &str) -> String {
+pub fn index_path(owner: &str, kind: crate::gateway::keys::Kind, id: &str) -> String {
     format!("index/{owner}/{}/{id}", kind.as_str())
 }
 

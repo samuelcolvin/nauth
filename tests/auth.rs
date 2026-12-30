@@ -6,14 +6,14 @@
 mod common;
 
 use common::*;
-use nauth::keys::Kind;
-use nauth::model::Cred;
-use nauth::ops::NewUser;
+use nauth::gateway::keys::Kind;
+use nauth::gateway::manage::NewUser;
+use nauth::gateway::model::Cred;
 use serde_json::Value;
 
 const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
 
-async fn user(n: &Nauth, email: &str) -> nauth::model::User {
+async fn user(n: &Nauth, email: &str) -> nauth::gateway::model::User {
     n.ops()
         .create_user(NewUser { email: email.into(), name: Some("Ada".into()), active: true, ..NewUser::default() })
         .await
@@ -21,7 +21,7 @@ async fn user(n: &Nauth, email: &str) -> nauth::model::User {
 }
 
 async fn token(n: &Nauth, email: &str) -> String {
-    n.ops().create_cred(email, nauth::ops::NewCred::Token { name: "test", ttl: None }).await.unwrap().key
+    n.ops().create_cred(email, nauth::gateway::manage::NewCred::Token { name: "test", ttl: None }).await.unwrap().key
 }
 
 async fn get(n: &Nauth, path: &str, bearer: Option<&str>) -> reqwest::Response {
@@ -37,7 +37,8 @@ async fn verify(n: &Nauth, jwt: &str) -> Value {
     let kid = nauth::jwt::decode_header(jwt).unwrap().kid.unwrap();
     let k = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == kid.as_str()).unwrap();
     let expect = nauth::jwt::Expect { issuers: &[&n.origin], audiences: &[&n.origin], leeway: 0 };
-    nauth::jwt::verify(jwt, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, nauth::model::now()).unwrap()
+    nauth::jwt::verify(jwt, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, nauth::gateway::model::now())
+        .unwrap()
 }
 
 fn jwt_of(echo: &Value) -> Option<String> {
@@ -61,9 +62,12 @@ async fn token_reaches_upstream_as_user() {
     assert_eq!(claims["nauth_via"], "token");
     assert_eq!(claims["client_id"], "nauth-token");
     // the claim is for a link's data only, whatever a token's record holds
-    let cred =
-        nauth::model::Cred { user_id: Some(u.id), data: Some(serde_json::json!({"a": 1})), ..Default::default() };
-    let t = n.ops().issue(nauth::keys::Kind::Token, cred, None).await.unwrap();
+    let cred = nauth::gateway::model::Cred {
+        user_id: Some(u.id),
+        data: Some(serde_json::json!({"a": 1})),
+        ..Default::default()
+    };
+    let t = n.ops().issue(nauth::gateway::keys::Kind::Token, cred, None).await.unwrap();
     let echo: Value = get(&n, "/private", Some(&t.reveal())).await.json().await.unwrap();
     let claims = verify(&n, &jwt_of(&echo).unwrap()).await;
     assert_eq!((claims["nauth_via"].as_str(), claims.get("nauth_link")), (Some("token"), None));
@@ -141,17 +145,18 @@ async fn bad_credentials_refused_everywhere() {
     let n = nauth_private(up, "").await;
     user(&n, "ada@example.com").await;
     let good = token(&n, "ada@example.com").await;
-    let (id, secret) = good.strip_prefix("nauth_token_").unwrap().split_at(nauth::keys::ID_LEN);
+    let (id, secret) = good.strip_prefix("nauth_token_").unwrap().split_at(nauth::gateway::keys::ID_LEN);
     let mut flipped = secret.to_string();
     let last = if flipped.ends_with('A') { "Q" } else { "A" };
     flipped.replace_range(flipped.len() - 1.., last);
     let wrong_secret = format!("nauth_token_{id}{}", "B".repeat(42) + "A");
     // issued by this secret but never stored, and one this secret did not issue
-    let unknown = nauth::keys::Key::generate(Kind::Token, &n.ops().secrets).unwrap().reveal().to_string();
-    let forged = nauth::keys::Key::generate(Kind::Token, &nauth::crypto::Secrets::new(&"x".repeat(40)).unwrap())
-        .unwrap()
-        .reveal()
-        .to_string();
+    let unknown = nauth::gateway::keys::Key::generate(Kind::Token, &n.ops().secrets).unwrap().reveal().to_string();
+    let forged =
+        nauth::gateway::keys::Key::generate(Kind::Token, &nauth::crypto::Secrets::new(&"x".repeat(40)).unwrap())
+            .unwrap()
+            .reveal()
+            .to_string();
     let as_session = format!("nauth_session_{id}{secret}");
     for bad in ["garbage", "nauth_token_x.y", &wrong_secret, &unknown, &forged, &as_session, &format!("{good}x")] {
         for path in ["/private", "/public/x"] {
@@ -186,7 +191,7 @@ async fn revocation_and_deactivation() {
     let t1 = token(&n, "ada@example.com").await;
     let t2 = token(&n, "ada@example.com").await;
     assert_eq!(get(&n, "/private", Some(&t1)).await.status(), 200);
-    let id = nauth::keys::Key::parse(&t1).unwrap().id;
+    let id = nauth::gateway::keys::Key::parse(&t1).unwrap().id;
     assert!(n.ops().revoke(Kind::Token, &id).await.unwrap());
     assert_eq!(get(&n, "/private", Some(&t1)).await.status(), 401);
     assert_eq!(get(&n, "/private", Some(&t2)).await.status(), 200);
@@ -210,11 +215,11 @@ async fn user_made_inactive_elsewhere_refused() {
     let t = token(&n, "ada@example.com").await;
     assert_eq!(get(&n, "/private", Some(&t)).await.status(), 200);
     let ops = n.ops();
-    let path = nauth::model::User::path(&u.id);
-    let (stored, version) = ops.store.get_fresh::<nauth::model::User>(&path).await.unwrap().unwrap();
-    ops.store.update(&path, &nauth::model::User { active: false, ..stored }, version).await.unwrap();
+    let path = nauth::gateway::model::User::path(&u.id);
+    let (stored, version) = ops.store.get_fresh::<nauth::gateway::model::User>(&path).await.unwrap().unwrap();
+    ops.store.update(&path, &nauth::gateway::model::User { active: false, ..stored }, version).await.unwrap();
     assert_eq!(get(&n, "/private", Some(&t)).await.status(), 401);
-    ops.store.delete(&nauth::model::User::path(&u.id)).await.unwrap();
+    ops.store.delete(&nauth::gateway::model::User::path(&u.id)).await.unwrap();
     assert_eq!(get(&n, "/private", Some(&t)).await.status(), 401);
     n.shutdown().await;
 }
@@ -353,7 +358,7 @@ async fn links_bound_to_path_and_method() {
 async fn stale_session_cookie_is_cleared_not_fatal() {
     let up = upstream().await;
     let n = nauth_private(up, "").await;
-    let unknown = nauth::keys::Key::generate(Kind::Session, &n.ops().secrets).unwrap().reveal().to_string();
+    let unknown = nauth::gateway::keys::Key::generate(Kind::Session, &n.ops().secrets).unwrap().reveal().to_string();
     let r = client().get(n.url("/public/x")).header("cookie", format!("__Host-nauth={unknown}")).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert!(r.headers()["set-cookie"].to_str().unwrap().starts_with("__Host-nauth=; Max-Age=0"));
@@ -383,7 +388,7 @@ async fn store_shared_by_two_instances() {
     let n = nauth_private(up, "").await;
     let jwks1: Value = client().get(n.url("/.well-known/jwks.json")).send().await.unwrap().json().await.unwrap();
     let ops = n.ops();
-    let signer = nauth::identity::Signer::load(
+    let signer = nauth::gateway::identity::Signer::load(
         ops.store.clone(),
         ops.secrets.clone(),
         n.origin.clone(),
@@ -395,10 +400,10 @@ async fn store_shared_by_two_instances() {
     n.shutdown().await;
 }
 
-/// `nauth::keys`: credential ids and parsing.
+/// `nauth::gateway::keys`: credential ids and parsing.
 mod keys {
     use nauth::crypto::Secrets;
-    use nauth::keys::*;
+    use nauth::gateway::keys::*;
 
     fn secrets() -> Secrets {
         Secrets::new(nauth::cli::TEST_SECRET).unwrap()
@@ -564,16 +569,16 @@ mod keys {
     }
 }
 
-/// `nauth::auth`, without a server.
+/// `nauth::gateway::auth`, without a server.
 mod holder {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use nauth::auth::Auth;
     use nauth::crypto::Secrets;
-    use nauth::model::User;
-    use nauth::ops::{NewUser, Ops};
-    use nauth::recheck::Inactive;
+    use nauth::gateway::auth::Auth;
+    use nauth::gateway::manage::{NewUser, Ops};
+    use nauth::gateway::model::User;
+    use nauth::gateway::recheck::Inactive;
     use nauth::store::Store;
 
     /// A grant works while its number of revocations is the user's. When it has a higher number than the cached user,
@@ -588,7 +593,8 @@ mod holder {
         };
         let (ops, other) = (open(Duration::from_secs(30)), open(Duration::ZERO));
         let minute = Duration::from_secs(60);
-        let signer = nauth::identity::Signer::load(ops.store.clone(), secrets.clone(), "https://a".into(), minute);
+        let signer =
+            nauth::gateway::identity::Signer::load(ops.store.clone(), secrets.clone(), "https://a".into(), minute);
         let auth = Auth { ops: ops.clone(), signer: Arc::new(signer.await.unwrap()), recheck: None };
         let new = NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() };
         let id = other.create_user(new).await.unwrap().id;
@@ -745,7 +751,7 @@ mod crypto {
     fn email_index_hashes_the_address_as_given() {
         // the caller normalizes: two addresses that normalize differently must not share an index entry
         let s = nauth::crypto::email_index;
-        let norm = |e: &str| nauth::ops::normalize_email(e).unwrap();
+        let norm = |e: &str| nauth::gateway::manage::normalize_email(e).unwrap();
         assert_eq!(s(&norm("Ada@Example.com ")), s("ada@example.com"));
         assert_ne!(s(&norm("\u{c9}ric@x.com")), s(&norm("\u{e9}ric@x.com")));
         assert_ne!(s(&norm("\u{212a}ate@x.com")), s(&norm("kate@x.com")));
@@ -830,7 +836,7 @@ mod jwt {
     }
 }
 
-/// `nauth::identity`: the identity JWT and signing key rotation.
+/// `nauth::gateway::identity`: the identity JWT and signing key rotation.
 mod identity {
     use std::sync::Arc;
     use std::time::Duration;
@@ -840,9 +846,9 @@ mod identity {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
     use nauth::crypto::Secrets;
-    use nauth::identity::*;
+    use nauth::gateway::identity::*;
+    use nauth::gateway::model::{SigningKey, SigningKeys, User, now};
     use nauth::jwt::decode_header;
-    use nauth::model::{SigningKey, SigningKeys, User, now};
     use nauth::store::Store;
 
     fn user() -> User {
@@ -868,8 +874,14 @@ mod identity {
         let kid = nauth::jwt::decode_header(token).unwrap().kid.unwrap();
         let k = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == kid.as_str()).unwrap();
         let expect = nauth::jwt::Expect { issuers: &[iss], audiences: &[iss], leeway: 0 };
-        nauth::jwt::verify(token, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, nauth::model::now())
-            .unwrap()
+        nauth::jwt::verify(
+            token,
+            k["n"].as_str().unwrap(),
+            k["e"].as_str().unwrap(),
+            &expect,
+            nauth::gateway::model::now(),
+        )
+        .unwrap()
     }
 
     #[tokio::test]

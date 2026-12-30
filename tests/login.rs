@@ -116,7 +116,7 @@ async fn idp() -> Idp {
         axum::Json(json!({"keys": [jwk(&k.good, "good")]}))
     }
     fn id_token(k: &Keys, person: &Person, nonce: Option<String>) -> String {
-        let now = nauth::model::now();
+        let now = nauth::gateway::model::now();
         let mut claims = json!({
             "iss": "https://accounts.google.com", "aud": "google-id", "sub": "g-1", "iat": now, "exp": now + 300,
             "email": person.email, "email_verified": person.verified, "name": "Ada Lovelace",
@@ -356,7 +356,7 @@ async fn provider_leg(n: &Nauth, idp: &Idp, method: &str, person: Person, start:
     assert_eq!(q["code_challenge_method"], "S256");
     assert_eq!(q.get("access_type").map(String::as_str), (method == "google").then_some("offline"));
     assert_eq!(q["redirect_uri"], n.url(&format!("/auth/login/{method}/callback")));
-    let code = format!("code-{}", nauth::keys::random_id().unwrap());
+    let code = format!("code-{}", nauth::gateway::keys::random_id().unwrap());
     idp.state
         .lock()
         .unwrap()
@@ -378,7 +378,11 @@ async fn google_sign_in_existing_user() {
     let n = site(&idp, "").await;
     let u = n
         .ops()
-        .create_user(nauth::ops::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() })
+        .create_user(nauth::gateway::manage::NewUser {
+            email: "ada@example.com".into(),
+            active: true,
+            ..Default::default()
+        })
         .await
         .unwrap();
     let o = sign_in(&n, &idp, "google", ada(), "%2Fdocs%3Fa%3D1").await;
@@ -450,7 +454,7 @@ async fn domains_mode() {
     assert!(sign_in(&n, &idp, "google", ada(), "/").await.session.is_some());
     assert_eq!(n.ops().list_users().await.unwrap().len(), 1);
     // a user an admin added is asked for no rule, with either provider
-    let invited = nauth::ops::NewUser { email: "dan@other.org".into(), active: true, ..Default::default() };
+    let invited = nauth::gateway::manage::NewUser { email: "dan@other.org".into(), active: true, ..Default::default() };
     assert!(!n.ops().create_user(invited).await.unwrap().signed_up);
     let dan = || Person { email: "dan@other.org".into(), verified: true, ..Person::default() };
     assert!(sign_in(&n, &idp, "github", dan(), "/").await.session.is_some());
@@ -531,7 +535,8 @@ async fn github_orgs() {
     assert_eq!(sign_in(&n, &idp, "google", google, "/").await.resp.status(), 403);
     assert_eq!(orgs("ada@example.com").await, Some(vec!["zed".to_string()]));
     // a user an admin added signs in as a member of nothing, and their organizations are still recorded
-    let invited = nauth::ops::NewUser { email: "dan@example.com".into(), active: true, ..Default::default() };
+    let invited =
+        nauth::gateway::manage::NewUser { email: "dan@example.com".into(), active: true, ..Default::default() };
     n.ops().create_user(invited).await.unwrap();
     let o = sign_in(&n, &idp, "github", member("dan@example.com", &[]), "/").await;
     assert_eq!(claims(&n, &o.session.expect("an invited user")).await["github_orgs"], json!([]));
@@ -673,7 +678,7 @@ async fn github_orgs_off() {
     assert_eq!(n.ops().find_user("ada@example.com").await.unwrap().github_orgs, None);
     assert!(claims(&n, &session).await.get("github_orgs").is_none());
 
-    let new = nauth::ops::NewUser {
+    let new = nauth::gateway::manage::NewUser {
         email: "bob@example.com".into(),
         github_orgs: Some(vec!["pydantic".into()]),
         active: true,
@@ -707,7 +712,11 @@ async fn deactivated_user_refused() {
     let idp = idp().await;
     let n = site(&idp, "[signup]\nmode = \"open\"\n").await;
     n.ops()
-        .create_user(nauth::ops::NewUser { email: "ada@example.com".into(), active: false, ..Default::default() })
+        .create_user(nauth::gateway::manage::NewUser {
+            email: "ada@example.com".into(),
+            active: false,
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert_eq!(sign_in(&n, &idp, "google", ada(), "/").await.resp.status(), 403);
@@ -818,11 +827,18 @@ async fn configured_paths() {
                  static = \"/assets/nauth\"\n";
     let n = site(&idp, paths).await;
     let ops = n.ops();
-    ops.create_user(nauth::ops::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() })
+    ops.create_user(nauth::gateway::manage::NewUser {
+        email: "ada@example.com".into(),
+        active: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let token = ops
+        .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "t", ttl: None })
         .await
-        .unwrap();
-    let token =
-        ops.create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "t", ttl: None }).await.unwrap().key;
+        .unwrap()
+        .key;
 
     let html = client().get(n.url("/signin?next=%2Fdocs")).send().await.unwrap().text().await.unwrap();
     assert!(html.contains("href=\"/signin/google?next=%2Fdocs\""), "{html}");
@@ -1059,7 +1075,11 @@ async fn login_page() {
 
     // already signed in: straight on
     n.ops()
-        .create_user(nauth::ops::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() })
+        .create_user(nauth::gateway::manage::NewUser {
+            email: "ada@example.com".into(),
+            active: true,
+            ..Default::default()
+        })
         .await
         .unwrap();
     let session = sign_in(&n, &idp, "google", ada(), "/").await.session.unwrap();
@@ -1078,14 +1098,14 @@ async fn login_page() {
 fn seal_signin(st: &Value) -> String {
     let secrets = nauth::crypto::Secrets::new(SECRET).unwrap();
     secrets
-        .encrypt(nauth::crypto::Purpose::SignInState, nauth::login::SIGNIN_COOKIE, st.to_string().as_bytes())
+        .encrypt(nauth::crypto::Purpose::SignInState, nauth::gateway::login::SIGNIN_COOKIE, st.to_string().as_bytes())
         .unwrap()
 }
 
 /// Finishes a sign-in at `method`'s callback with the given state cookie and `state` parameter. The provider
 /// accepts the code, so only nauth's own checks can refuse it.
 async fn finish(n: &Nauth, idp: &Idp, method: &str, st: &Value, state_param: &str) -> reqwest::Response {
-    let code = format!("code-{}", nauth::keys::random_id().unwrap());
+    let code = format!("code-{}", nauth::gateway::keys::random_id().unwrap());
     let nonce = st["nonce"].as_str().unwrap().to_string();
     let challenge = s256(st["verifier"].as_str().unwrap());
     idp.state.lock().unwrap().codes.insert(code.clone(), (ada(), nonce, challenge));
@@ -1101,14 +1121,14 @@ async fn finish(n: &Nauth, idp: &Idp, method: &str, st: &Value, state_param: &st
 async fn sign_in_state_checks() {
     let idp = idp().await;
     let n = site(&idp, "[signup]\nmode = \"open\"\n").await;
-    let now = nauth::model::now();
+    let now = nauth::gateway::model::now();
     let st = |method: &str, exp: i64| json!({"method": method, "state": "the-state", "nonce": "n", "verifier": "v", "next": "/", "exp": exp});
     // the state nauth sets lasts ten minutes
     let start = client().get(n.url("/auth/login/google")).send().await.unwrap();
     let sealed = set_cookie(&start, "__Host-nauth-signin").unwrap();
     let secrets = nauth::crypto::Secrets::new(SECRET).unwrap();
     let opened: Value = serde_json::from_slice(
-        &secrets.decrypt(nauth::crypto::Purpose::SignInState, nauth::login::SIGNIN_COOKIE, &sealed).unwrap(),
+        &secrets.decrypt(nauth::crypto::Purpose::SignInState, nauth::gateway::login::SIGNIN_COOKIE, &sealed).unwrap(),
     )
     .unwrap();
     let exp = opened["exp"].as_i64().unwrap();
@@ -1148,7 +1168,7 @@ async fn google_keys_refetched_at_most_once_a_minute() {
 async fn sign_in_fills_in_only_what_is_missing() {
     let idp = idp().await;
     let n = site(&idp, "").await;
-    let new = |email: &str, name: Option<&str>, picture: Option<&str>| nauth::ops::NewUser {
+    let new = |email: &str, name: Option<&str>, picture: Option<&str>| nauth::gateway::manage::NewUser {
         email: email.into(),
         name: name.map(Into::into),
         picture: picture.map(Into::into),
@@ -1178,7 +1198,7 @@ async fn sign_in_fills_in_only_what_is_missing() {
 /// mode changes who of them may sign in. A user an admin added is never asked.
 #[tokio::test]
 async fn signed_up_user_must_pass_the_current_rule() {
-    use nauth::login::{Method, Refused, Verified};
+    use nauth::gateway::login::{Method, Refused, Verified};
     let config = |signup: &str| {
         let text = format!("[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n{signup}");
         let env = nauth::config::Env::from_map(BTreeMap::from([("NAUTH_GOOGLE_CLIENT_SECRET".into(), "s".into())]));
@@ -1187,8 +1207,10 @@ async fn signed_up_user_must_pass_the_current_rule() {
     let open = config("[signup]\nmode = \"open\"\n");
     let invite = config("");
     let domains = config("[signup]\nmode = \"organizations\"\ndomains = [\"example.com\"]\n");
-    let ops =
-        nauth::ops::Ops::new(nauth::store::Store::memory(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+    let ops = nauth::gateway::manage::Ops::new(
+        nauth::store::Store::memory(),
+        Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()),
+    );
     let person = |email: &str, hd: Option<&str>| Verified {
         email: email.into(),
         email_verified: true,
@@ -1199,10 +1221,10 @@ async fn signed_up_user_must_pass_the_current_rule() {
     for v in [&ada, &bob] {
         assert!(admit(&ops, &open, Method::Google, v).await.unwrap().signed_up);
     }
-    let added = nauth::ops::NewUser { email: "carl@gmail.com".into(), active: true, ..Default::default() };
+    let added = nauth::gateway::manage::NewUser { email: "carl@gmail.com".into(), active: true, ..Default::default() };
     ops.create_user(added).await.unwrap();
     let carl = person("carl@gmail.com", None);
-    let admitted = |r: Result<nauth::model::User, Refused>| match r {
+    let admitted = |r: Result<nauth::gateway::model::User, Refused>| match r {
         Ok(_) => true,
         Err(Refused::NotInvited(_)) => false,
         Err(e) => panic!("{e:?}"),
@@ -1224,12 +1246,14 @@ async fn signed_up_user_must_pass_the_current_rule() {
 /// Google sign-in, which reads none. A sign-in that reads other organizations replaces the list.
 #[tokio::test]
 async fn unchanged_organizations_are_not_written_again() {
-    use nauth::login::{Method, Verified};
+    use nauth::gateway::login::{Method, Verified};
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n[signup]\nmode = \"open\"\n";
     let env = nauth::config::Env::from_map(BTreeMap::new());
     let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
-    let ops =
-        nauth::ops::Ops::new(nauth::store::Store::memory(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+    let ops = nauth::gateway::manage::Ops::new(
+        nauth::store::Store::memory(),
+        Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()),
+    );
     let with = |orgs: Option<&[&str]>| Verified {
         email: "ada@example.com".into(),
         email_verified: true,
@@ -1241,9 +1265,9 @@ async fn unchanged_organizations_are_not_written_again() {
     // once more, so that the cache holds the user and the index entry
     admit(&ops, &config, Method::Github, &same).await.unwrap();
     // each write gives the record another version
-    let path = nauth::model::User::path(&ops.user_by_email("ada@example.com").await.unwrap().unwrap().id);
+    let path = nauth::gateway::model::User::path(&ops.user_by_email("ada@example.com").await.unwrap().unwrap().id);
     let version = async || {
-        let (_, version) = ops.store.get_fresh::<nauth::model::User>(&path).await.unwrap().unwrap();
+        let (_, version) = ops.store.get_fresh::<nauth::gateway::model::User>(&path).await.unwrap().unwrap();
         format!("{version:?}")
     };
     let unchanged = version().await;
@@ -1264,7 +1288,7 @@ async fn unchanged_organizations_are_not_written_again() {
 /// only when creating them is refused, and an inactive one must still be refused there.
 #[tokio::test]
 async fn user_found_after_a_refused_creation_must_be_active() {
-    use nauth::login::{Method, Refused, Verified};
+    use nauth::gateway::login::{Method, Refused, Verified};
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n[signup]\nmode = \"open\"\n";
     let env = nauth::config::Env::from_map(BTreeMap::new());
     let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
@@ -1275,11 +1299,11 @@ async fn user_found_after_a_refused_creation_must_be_active() {
         // two stores on one directory, as two instances have: each has its own cache
         let ops = |cache: u64| {
             let store = nauth::store::Store::open(&url, &[], std::time::Duration::from_secs(cache)).unwrap();
-            nauth::ops::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()))
+            nauth::gateway::manage::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()))
         };
         let (serving, other) = (ops(30), ops(0));
         assert!(serving.user_by_email(&v.email).await.unwrap().is_none());
-        let new = nauth::ops::NewUser { email: v.email.clone(), active, ..Default::default() };
+        let new = nauth::gateway::manage::NewUser { email: v.email.clone(), active, ..Default::default() };
         let added = other.create_user(new).await.unwrap();
         match admit(&serving, &config, Method::Github, &v).await {
             Ok(user) => assert!(active && user.id == added.id, "{user:?}"),
@@ -1293,7 +1317,7 @@ async fn user_found_after_a_refused_creation_must_be_active() {
 /// when their name is filled in, which reads the record from the store, and must be refused there.
 #[tokio::test]
 async fn user_deactivated_while_cached_is_refused_when_their_name_is_filled_in() {
-    use nauth::login::{Method, Refused, Verified};
+    use nauth::gateway::login::{Method, Refused, Verified};
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n";
     let env = nauth::config::Env::from_map(BTreeMap::new());
     let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
@@ -1309,10 +1333,10 @@ async fn user_deactivated_while_cached_is_refused_when_their_name_is_filled_in()
         // two stores on one directory, as two instances have: each has its own cache
         let ops = |cache: u64| {
             let store = nauth::store::Store::open(&url, &[], std::time::Duration::from_secs(cache)).unwrap();
-            nauth::ops::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()))
+            nauth::gateway::manage::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()))
         };
         let (serving, other) = (ops(30), ops(0));
-        let new = nauth::ops::NewUser { email: v.email.clone(), active: true, ..Default::default() };
+        let new = nauth::gateway::manage::NewUser { email: v.email.clone(), active: true, ..Default::default() };
         let added = other.create_user(new).await.unwrap();
         // the serving instance caches the user, active and with no name
         assert!(serving.user_by_email(&v.email).await.unwrap().is_some_and(|u| u.active && u.name.is_none()));
@@ -1336,14 +1360,14 @@ async fn user_deactivated_while_cached_is_refused_when_their_name_is_filled_in()
 /// A sign-in with nothing to fill in does not write the user record, so `updated` stays the time of the last change.
 #[tokio::test]
 async fn sign_in_with_nothing_to_fill_in_does_not_write_the_user() {
-    use nauth::login::{Method, Verified};
-    use nauth::model::User;
+    use nauth::gateway::login::{Method, Verified};
+    use nauth::gateway::model::User;
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n";
     let env = nauth::config::Env::from_map(BTreeMap::new());
     let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
     let store = nauth::store::Store::memory();
-    let ops = nauth::ops::Ops::new(store.clone(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
-    let new = nauth::ops::NewUser {
+    let ops = nauth::gateway::manage::Ops::new(store.clone(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+    let new = nauth::gateway::manage::NewUser {
         email: "ada@example.com".into(),
         name: Some("Countess".into()),
         picture: Some("https://a.example/mine.png".into()),
@@ -1372,14 +1396,14 @@ async fn site_rechecking(idp: &Idp, config: &str, github: &str) -> Nauth {
     site_full(idp, &format!("[lifetimes]\nrecheck = \"1s\"\nrecheck_limit = \"3s\"\n{config}"), "", github).await
 }
 
-/// What a sign-in with no provider tokens does with the person: [`nauth::login::admit`] without the link.
+/// What a sign-in with no provider tokens does with the person: [`nauth::gateway::login::admit`] without the link.
 async fn admit(
-    ops: &nauth::ops::Ops,
+    ops: &nauth::gateway::manage::Ops,
     config: &nauth::config::Config,
-    method: nauth::login::Method,
-    v: &nauth::login::Verified,
-) -> Result<nauth::model::User, nauth::login::Refused> {
-    nauth::login::admit(ops, config, method, v, None).await.map(|admitted| {
+    method: nauth::gateway::login::Method,
+    v: &nauth::gateway::login::Verified,
+) -> Result<nauth::gateway::model::User, nauth::gateway::login::Refused> {
+    nauth::gateway::login::admit(ops, config, method, v, None).await.map(|admitted| {
         assert!(admitted.session.is_none());
         admitted.user
     })
@@ -1389,26 +1413,27 @@ async fn admit(
 /// and not at all while the cache has what they need.
 #[tokio::test]
 async fn signing_in_and_out_reads_the_store_as_little_as_possible() {
-    use nauth::login::{Method, ProviderTokens, Verified};
-    use nauth::model::User;
+    use nauth::gateway::login::{Method, ProviderTokens, Verified};
+    use nauth::gateway::model::User;
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n[signup]\nmode = \"open\"\n";
     let env = nauth::config::Env::from_map(BTreeMap::new());
     let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
     let store = nauth::store::Store::memory();
-    let ops = nauth::ops::Ops::new(store.clone(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+    let ops = nauth::gateway::manage::Ops::new(store.clone(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
     let v = Verified { email: "ada@example.com".into(), email_verified: true, ..Verified::default() };
     let tokens = |access: &str| ProviderTokens { access: Some(access.into()), ..ProviderTokens::default() };
     for (access, reads) in [("first", 1), ("second", 0)] {
         let before = store.reads();
-        let admitted = nauth::login::admit(&ops, &config, Method::Github, &v, Some(&tokens(access))).await.unwrap();
+        let admitted =
+            nauth::gateway::login::admit(&ops, &config, Method::Github, &v, Some(&tokens(access))).await.unwrap();
         let (user, key) = (admitted.user, admitted.session.unwrap());
         let kept = ProviderTokens::open(&ops.secrets, &user.id, Method::Github, &user.providers["github"].sealed);
         assert_eq!(kept.unwrap().access.as_deref(), Some(access));
-        assert!(nauth::model::now() - user.providers["github"].checked < 60);
+        assert!(nauth::gateway::model::now() - user.providers["github"].checked < 60);
         // the first request finds what the sign-in wrote, in the one record that it needs
         let found = ops.presented(&key, false).await.unwrap().unwrap();
         assert_eq!(found.user.unwrap().0, user);
-        assert!(found.cred.expires.is_some_and(|at| at > nauth::model::now()));
+        assert!(found.cred.expires.is_some_and(|at| at > nauth::gateway::model::now()));
         assert!(ops.end_presented(&key).await.unwrap().is_some());
         assert_eq!(store.reads() - before, reads, "{access}");
         let stored = store.get_fresh::<User>(&User::path(&user.id)).await.unwrap().unwrap().0;
@@ -1420,12 +1445,14 @@ async fn signing_in_and_out_reads_the_store_as_little_as_possible() {
 /// A session ends only for a caller that presents its secret.
 #[tokio::test]
 async fn only_the_holder_of_a_session_ends_it() {
-    use nauth::keys::{Key, Kind};
-    let ops =
-        nauth::ops::Ops::new(nauth::store::Store::memory(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
-    let new = nauth::ops::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() };
+    use nauth::gateway::keys::{Key, Kind};
+    let ops = nauth::gateway::manage::Ops::new(
+        nauth::store::Store::memory(),
+        Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()),
+    );
+    let new = nauth::gateway::manage::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() };
     let user = ops.create_user(new).await.unwrap();
-    let cred = nauth::model::Cred { user_id: Some(user.id), ..Default::default() };
+    let cred = nauth::gateway::model::Cred { user_id: Some(user.id), ..Default::default() };
     let key = ops.issue(Kind::Session, cred, None).await.unwrap();
     let mut wrong = Key::generate(Kind::Session, &ops.secrets).unwrap();
     // an id with no record, then the session's id with another secret
@@ -1440,19 +1467,21 @@ async fn only_the_holder_of_a_session_ends_it() {
 /// sign-in are not stored.
 #[tokio::test]
 async fn a_refused_sign_in_stores_no_tokens() {
-    use nauth::login::{Method, ProviderTokens, Refused, Verified};
+    use nauth::gateway::login::{Method, ProviderTokens, Refused, Verified};
     let config = |signup: &str| {
         let text = format!("[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n{signup}");
         let env = nauth::config::Env::from_map(BTreeMap::new());
         nauth::config::Config::parse(&text, std::path::Path::new("nauth.toml"), &env).unwrap()
     };
-    let ops =
-        nauth::ops::Ops::new(nauth::store::Store::memory(), Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
+    let ops = nauth::gateway::manage::Ops::new(
+        nauth::store::Store::memory(),
+        Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()),
+    );
     let v = Verified { email: "ada@example.com".into(), email_verified: true, ..Verified::default() };
     let tokens = |access: &str| ProviderTokens { access: Some(access.into()), ..ProviderTokens::default() };
     let open = config("[signup]\nmode = \"open\"\n");
-    let user = nauth::login::admit(&ops, &open, Method::Github, &v, Some(&tokens("a"))).await.unwrap().user;
-    let e = nauth::login::admit(&ops, &config(""), Method::Github, &v, Some(&tokens("b"))).await.unwrap_err();
+    let user = nauth::gateway::login::admit(&ops, &open, Method::Github, &v, Some(&tokens("a"))).await.unwrap().user;
+    let e = nauth::gateway::login::admit(&ops, &config(""), Method::Github, &v, Some(&tokens("b"))).await.unwrap_err();
     assert!(matches!(e, Refused::NotInvited(_)), "{e:?}");
     assert_eq!(ops.user(&user.id).await.unwrap().unwrap().providers, user.providers);
 }
@@ -1460,7 +1489,7 @@ async fn a_refused_sign_in_stores_no_tokens() {
 /// A sign-in that starts from a cached user changes nothing for one whose address was changed elsewhere since.
 #[tokio::test]
 async fn user_whose_address_changed_while_cached_is_not_signed_in() {
-    use nauth::login::{Method, ProviderTokens, Refused, Verified};
+    use nauth::gateway::login::{Method, ProviderTokens, Refused, Verified};
     let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n";
     let env = nauth::config::Env::from_map(BTreeMap::new());
     let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
@@ -1469,11 +1498,11 @@ async fn user_whose_address_changed_while_cached_is_not_signed_in() {
     // two stores on one directory, as two instances have: each has its own cache
     let ops = |cache: u64| {
         let store = nauth::store::Store::open(&url, &[], std::time::Duration::from_secs(cache)).unwrap();
-        nauth::ops::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()))
+        nauth::gateway::manage::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()))
     };
     let (serving, other) = (ops(30), ops(0));
     let v = Verified { email: "ada@example.com".into(), email_verified: true, ..Verified::default() };
-    let new = nauth::ops::NewUser { email: v.email.clone(), active: true, ..Default::default() };
+    let new = nauth::gateway::manage::NewUser { email: v.email.clone(), active: true, ..Default::default() };
     let added = other.create_user(new).await.unwrap();
     assert!(serving.user_by_email(&v.email).await.unwrap().is_some());
     let moved = other.update_user(&added.id, |u| {
@@ -1483,7 +1512,7 @@ async fn user_whose_address_changed_while_cached_is_not_signed_in() {
     moved.await.unwrap();
     let tokens = ProviderTokens { access: Some("t".into()), ..ProviderTokens::default() };
     let v = Verified { github_orgs: Some(vec!["pydantic".into()]), name: Some("Ada".into()), ..v };
-    let e = nauth::login::admit(&serving, &config, Method::Github, &v, Some(&tokens)).await.unwrap_err();
+    let e = nauth::gateway::login::admit(&serving, &config, Method::Github, &v, Some(&tokens)).await.unwrap_err();
     assert!(matches!(e, Refused::Op(_)), "{e:?}");
     // nothing that the provider said about the address before went to the user who no longer has it
     let user = other.user(&added.id).await.unwrap().unwrap();
@@ -1507,8 +1536,11 @@ async fn with_token(n: &Nauth, token: &str) -> u16 {
     client().get(n.url("/x")).bearer_auth(token).send().await.unwrap().status().as_u16()
 }
 
-async fn add_user(n: &Nauth, email: &str) -> nauth::model::User {
-    n.ops().create_user(nauth::ops::NewUser { email: email.into(), active: true, ..Default::default() }).await.unwrap()
+async fn add_user(n: &Nauth, email: &str) -> nauth::gateway::model::User {
+    n.ops()
+        .create_user(nauth::gateway::manage::NewUser { email: email.into(), active: true, ..Default::default() })
+        .await
+        .unwrap()
 }
 
 const AFTER_RECHECK: std::time::Duration = std::time::Duration::from_millis(1200);
@@ -1529,10 +1561,18 @@ async fn google_refusal_ends_every_key() {
     let n = site_rechecking(&idp, "", "").await;
     let (ada, _bob) = (add_user(&n, "ada@example.com").await, add_user(&n, "bob@example.com").await);
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
-    let token =
-        n.ops().create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "t", ttl: None }).await.unwrap().key;
-    let bobs =
-        n.ops().create_cred("bob@example.com", nauth::ops::NewCred::Token { name: "t", ttl: None }).await.unwrap().key;
+    let token = n
+        .ops()
+        .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "t", ttl: None })
+        .await
+        .unwrap()
+        .key;
+    let bobs = n
+        .ops()
+        .create_cred("bob@example.com", nauth::gateway::manage::NewCred::Token { name: "t", ttl: None })
+        .await
+        .unwrap()
+        .key;
     let link = n.ops().user(&ada.id).await.unwrap().unwrap().providers["google"].clone();
     assert!(!link.refused && !link.sealed.is_empty() && !link.sealed.contains("1//rt-"));
 
@@ -1549,7 +1589,7 @@ async fn google_refusal_ends_every_key() {
     assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (401, 401));
     assert_eq!(
         n.ops()
-            .list_creds(nauth::keys::Kind::Token, Some(&ada.id), &nauth::ops::Listing::default())
+            .list_creds(nauth::gateway::keys::Kind::Token, Some(&ada.id), &nauth::gateway::manage::Listing::default())
             .await
             .unwrap()
             .items
@@ -1561,7 +1601,7 @@ async fn google_refusal_ends_every_key() {
     // the user is still active, and a new token does not get past the refusal
     let later = n
         .ops()
-        .create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "later", ttl: None })
+        .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "later", ttl: None })
         .await
         .unwrap()
         .key;
@@ -1613,8 +1653,12 @@ async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
     let bob = Person { email: "bob@example.com".into(), ..ada_person() };
     let bobs = sign_in(&n, &idp, "google", bob, "/").await.session.unwrap();
-    let token =
-        n.ops().create_cred("ada@example.com", nauth::ops::NewCred::Token { name: "t", ttl: None }).await.unwrap().key;
+    let token = n
+        .ops()
+        .create_cred("ada@example.com", nauth::gateway::manage::NewCred::Token { name: "t", ttl: None })
+        .await
+        .unwrap()
+        .key;
     idp.state.lock().unwrap().down = true;
     let before = idp.state.lock().unwrap().token_requests;
     tokio::time::sleep(AFTER_RECHECK).await;
@@ -1630,7 +1674,7 @@ async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     assert!(!user.providers["google"].refused);
     assert_eq!(
         n.ops()
-            .list_creds(nauth::keys::Kind::Token, Some(&ada.id), &nauth::ops::Listing::default())
+            .list_creds(nauth::gateway::keys::Kind::Token, Some(&ada.id), &nauth::gateway::manage::Listing::default())
             .await
             .unwrap()
             .items
@@ -1694,7 +1738,7 @@ async fn github_expiring_tokens_are_refreshed() {
         let ops = n.ops();
         async move {
             let id = ops.find_user("ada@example.com").await.unwrap().id;
-            let at = nauth::model::now();
+            let at = nauth::gateway::model::now();
             ops.update_user_retrying(&id, |u| u.providers.get_mut(provider).unwrap().rotating = Some(at))
                 .await
                 .unwrap();
@@ -1786,7 +1830,7 @@ async fn google_refresh_token_replaced() {
         assert_eq!(with_session(&n, &session).await, 200);
         assert_eq!(idp.state.lock().unwrap().refreshes, used);
     }
-    let at = nauth::model::now();
+    let at = nauth::gateway::model::now();
     n.ops()
         .update_user_retrying(&ada.id, |u| u.providers.get_mut("google").unwrap().rotating = Some(at))
         .await
@@ -1852,7 +1896,7 @@ async fn a_confirmation_is_not_written_while_the_stored_one_is_young() {
     let n = site_full(&idp, "[lifetimes]\nrecheck = \"5s\"\nrecheck_limit = \"1h\"\n", "", "").await;
     let ada = add_user(&n, "ada@example.com").await;
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
-    let path = nauth::model::User::path(&ada.id);
+    let path = nauth::gateway::model::User::path(&ada.id);
     let ops = n.ops();
     let stored = async || ops.store.get_fresh::<Value>(&path).await.unwrap().unwrap().0;
     let before = stored().await;
@@ -1930,7 +1974,7 @@ async fn a_client_that_disconnects_does_not_stop_the_check() {
     let session = sign_in(&n, &idp, "github", ada, "/").await.session.unwrap();
     // a confirmation is written when the stored one is older than half of the limit
     let user = n.ops().find_user("ada@example.com").await.unwrap();
-    let long_ago = nauth::model::now() - 2000;
+    let long_ago = nauth::gateway::model::now() - 2000;
     let user = n
         .ops()
         .update_user_retrying(&user.id, |u| u.providers.get_mut("github").unwrap().checked = long_ago)
@@ -1953,8 +1997,9 @@ async fn a_client_that_disconnects_does_not_stop_the_check() {
     assert!(left.unwrap_err().is_timeout());
     let stored = async || {
         let id = n.ops().find_user("ada@example.com").await.unwrap().id;
-        let path = nauth::model::User::path(&id);
-        n.ops().store.get_fresh::<nauth::model::User>(&path).await.unwrap().unwrap().0.providers["github"].clone()
+        let path = nauth::gateway::model::User::path(&id);
+        n.ops().store.get_fresh::<nauth::gateway::model::User>(&path).await.unwrap().unwrap().0.providers["github"]
+            .clone()
     };
     // GitHub has issued the new tokens and has not yet said who the person is
     tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
@@ -2030,7 +2075,7 @@ async fn requests_that_wait_for_a_refusal_are_refused() {
 /// before still ends its grant, and a refused person gets `invalid_grant`.
 #[tokio::test]
 async fn an_outage_does_not_use_up_a_refresh_token_or_a_code() {
-    use nauth::keys::Kind;
+    use nauth::gateway::keys::Kind;
     let idp = idp().await;
     let n = site_rechecking(&idp, "", "").await;
     let ada = add_user(&n, "ada@example.com").await;
@@ -2040,7 +2085,7 @@ async fn an_outage_does_not_use_up_a_refresh_token_or_a_code() {
     let client_id = r.json::<Value>().await.unwrap()["client_id"].as_str().unwrap().to_string();
     let verifier = "v".repeat(43);
     let issue = async |kind: Kind| {
-        let cred = nauth::model::Cred {
+        let cred = nauth::gateway::model::Cred {
             user_id: Some(ada.id.clone()),
             client_id: Some(client_id.clone()),
             redirect_uri: Some("http://127.0.0.1/cb".into()),
