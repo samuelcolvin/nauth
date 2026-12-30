@@ -574,10 +574,11 @@ and [Tombi](https://tombi-toml.github.io/tombi/docs/json-schema) read that comme
 The comment can also give a path relative to the file, such as `#:schema ./nauth.schema.json`.
 The URL is the schema of the `main` branch, which can have settings that your version of nauth does not.
 
-In `[store]` the schema accepts the options of every kind of store, whichever kind `store.url` names, and any name that
-starts with `aws_`, `google_` or `azure_`.
-It does not cover rules between settings, the longest duration a setting allows, or the `NAUTH_*` variables.
-`nauth check` tests all of these.
+In `[store]` the schema accepts the options of every kind of store, whichever kind `store.url` names, and any other
+name of lower-case letters, digits and underscores that starts with `aws_`, `google_` or `azure_`.
+It does not cover rules between settings or the longest duration a setting allows.
+`nauth check` tests all of these, and the values of the `NAUTH_*` variables that nauth reads.
+It ignores a variable whose name nauth does not know, such as `NAUTH_STORE_REGOIN`.
 
 ### Open and private paths
 
