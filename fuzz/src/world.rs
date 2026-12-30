@@ -182,6 +182,7 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
                     ttl: Some(day),
                     max: day,
                     paths: &nauth::config::Paths::default(),
+                    client_id: None,
                 }),
             )
             .await
