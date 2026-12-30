@@ -6,8 +6,8 @@ test_tool = "nextest"
 # otherwise write for the library and the six test binaries
 profile = "mutants"
 timeout_multiplier = 3.0
-# one test that fails is enough to catch a mutant: do not wait for the tests that are still running
-additional_cargo_test_args = ["--max-fail=1:immediate"]
+# `[profile.mutants]` in .config/nextest.toml: the quick tests first, and stop at the first test that fails
+additional_cargo_test_args = ["--profile=mutants"]
 exclude_globs = ["src/main.rs", "src/cli.rs", "src/telemetry.rs"]
 # logging only: changing a log call changes nothing a test can see
 exclude_re = ["tracing::", "impl (std::)?(fmt::)?Debug", "impl (std::)?(fmt::)?Display"]

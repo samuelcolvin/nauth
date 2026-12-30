@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use tracing::Instrument as _;
 
-use crate::clock::{now, secs};
+use crate::clock::{now, secs, within};
 use crate::config::Config;
 use crate::gateway::login::{Failure, Login, Method, ProviderTokens, Verified};
 use crate::gateway::manage::{OpError, Ops};
@@ -141,7 +141,6 @@ impl Rechecker {
     fn remember(&self, user_id: &str, slug: &str, sealed: &str, at: i64) {
         let (recheck, limit) = self.spans();
         let mut confirmed = self.confirmed.lock().unwrap_or_else(PoisonError::into_inner);
-        // mutants-equivalent: `< with <=` differs only for a confirmation exactly that old, which counts for nothing
         confirmed.retain(|_, (_, checked)| at.saturating_sub(*checked) < recheck.max(limit));
         confirmed.insert((user_id.to_string(), slug.to_string()), (sealed.to_string(), at));
     }
@@ -170,9 +169,7 @@ impl Rechecker {
             Standing::NoLinks | Standing::Confirmed => Ok(user),
             Standing::Refused => Err(Inactive::Ended),
             // These two save the lock and a read of the store; `ask_all` gives the same answers.
-            // mutants-equivalent: `self.attempted_lately(&user.id) with false` ask_all gives the same answer
             Standing::Due if self.attempted_lately(&user.id) => Ok(user),
-            // mutants-equivalent: `self.attempted_lately(&user.id) with false` ask_all gives the same answer
             Standing::Overdue if self.attempted_lately(&user.id) => Err(Inactive::Unknown),
             Standing::Due | Standing::Overdue => {
                 let asking = self.lock_for(&user.id).lock_owned().await;
@@ -196,8 +193,7 @@ impl Rechecker {
     /// Whether an attempt for this user confirmed nothing less than the retry time ago.
     fn attempted_lately(&self, user_id: &str) -> bool {
         let retry = self.retry();
-        // mutants-equivalent: `< with <=` differs only for an attempt exactly the retry time ago
-        self.attempted.lock().is_ok_and(|a| a.get(user_id).is_some_and(|at| at.elapsed() < retry))
+        self.attempted.lock().is_ok_and(|a| a.get(user_id).is_some_and(|at| within(*at, retry)))
     }
 
     /// Remembers, or forgets, that an attempt for this user confirmed nothing.
@@ -205,8 +201,7 @@ impl Rechecker {
         let retry = self.retry();
         if let Ok(mut attempted) = self.attempted.lock() {
             if failed {
-                // mutants-equivalent: `< with <=` differs only for an attempt exactly the retry time ago
-                attempted.retain(|_, at| at.elapsed() < retry);
+                attempted.retain(|_, at| within(*at, retry));
                 attempted.insert(user_id.to_string(), Instant::now());
             } else {
                 attempted.remove(user_id);
@@ -217,7 +212,6 @@ impl Rechecker {
     /// The lock that serializes the asking about this user.
     fn lock_for(&self, user_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut asking = self.asking.lock().unwrap_or_else(PoisonError::into_inner);
-        // mutants-equivalent: `> with >=` keeps the entries of locks that are gone, which only take memory
         asking.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = asking.get(user_id).and_then(Weak::upgrade) {
             lock
@@ -411,8 +405,6 @@ async fn apply(
     let id = read.0.id.clone();
     // replacing the tokens wrote the record, so `read` is no longer the current one
     let rewritten =
-        // mutants-equivalent: `|| with &&` a wrong answer costs one more request to the store
-        // mutants-equivalent: `!= with ==` a wrong answer costs one more request to the store
         changes.iter().any(|c| c.claimed || read.0.providers.get(c.slug).is_some_and(|link| link.sealed != c.read));
     let write = move |u: &mut User| {
         for change in &changes {
@@ -452,6 +444,23 @@ async fn apply(
 mod tests {
     use super::*;
 
+    fn rechecker() -> Rechecker {
+        let text = "[site]\nurl = \"https://app.example.com\"\n[store]\nurl = \"memory://\"\n";
+        let config = Config::parse(text, std::path::Path::new("nauth.toml"), &crate::config::Env::default()).unwrap();
+        let http = crate::outbound::Http::new(reqwest::Client::new(), false);
+        Rechecker::new(Arc::new(config), Arc::new(Login::new(http)))
+    }
+
+    fn ops() -> Ops {
+        let secrets = Arc::new(crate::crypto::Secrets::new(crate::cli::TEST_SECRET).unwrap());
+        Ops::new(crate::store::Store::memory(), secrets)
+    }
+
+    fn user(id: &str, providers: BTreeMap<String, ProviderLink>) -> User {
+        let record = serde_json::json!({"id": id, "email": "", "active": true, "created": 0, "updated": 0});
+        User { providers, ..serde_json::from_value(record).unwrap() }
+    }
+
     fn links(of: &[(i64, bool)]) -> BTreeMap<String, ProviderLink> {
         of.iter()
             .enumerate()
@@ -485,22 +494,84 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which the HTTP client uses")]
     fn confirmations_are_remembered() {
-        let text = "[site]\nurl = \"https://app.example.com\"\n[store]\nurl = \"memory://\"\n";
-        let config = Config::parse(text, std::path::Path::new("nauth.toml"), &crate::config::Env::default()).unwrap();
-        let http = crate::outbound::Http::new(reqwest::Client::new(), false);
-        let rechecker = Rechecker::new(Arc::new(config), Arc::new(Login::new(http)));
+        let rechecker = rechecker();
         rechecker.remember("ada", "google", "tokens", 1000);
         rechecker.remember("bob", "google", "tokens", 1010);
         let checked = |id: &str, sealed: &str| {
             let link = ProviderLink { sealed: sealed.into(), checked: 5, ..ProviderLink::default() };
             let providers = BTreeMap::from([("google".to_string(), link)]);
-            let record = serde_json::json!({"id": id, "email": "", "active": true, "created": 0, "updated": 0});
-            let mut user = User { providers, ..serde_json::from_value(record).unwrap() };
+            let mut user = user(id, providers);
             rechecker.recall(&mut user);
             user.providers["google"].checked
         };
         assert_eq!([checked("ada", "tokens"), checked("bob", "tokens")], [1000, 1010]);
         assert_eq!([checked("ada", "newer tokens"), checked("eve", "tokens")], [5, 5]);
+        // one is forgotten when it is as old as the longer of the two times, after which it would count for nothing
+        let (recheck, limit) = rechecker.spans();
+        rechecker.remember("eve", "google", "tokens", 1000 + recheck.max(limit));
+        assert_eq!([checked("ada", "tokens"), checked("bob", "tokens")], [5, 1010]);
+    }
+
+    /// The locks of users whom nobody is asking about are dropped, so that they do not fill the memory.
+    #[test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which the HTTP client uses")]
+    fn unused_locks_are_dropped() {
+        let rechecker = rechecker();
+        let held = rechecker.lock_for("ada");
+        assert!(Arc::ptr_eq(&held, &rechecker.lock_for("ada")));
+        drop(rechecker.lock_for("bob"));
+        drop(rechecker.lock_for("eve"));
+        let asking = rechecker.asking.lock().unwrap();
+        let mut users: Vec<&String> = asking.keys().collect();
+        users.sort();
+        assert_eq!(users, ["ada", "eve"]);
+    }
+
+    /// After an attempt that confirmed nothing, a user's requests read nothing from the store until the next attempt:
+    /// they pass until `recheck_limit`, and are refused after it.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which the HTTP client uses")]
+    async fn requests_after_a_failed_attempt_read_nothing() {
+        let (rechecker, ops) = (Arc::new(rechecker()), ops());
+        let (recheck, limit) = rechecker.spans();
+        rechecker.note_attempt("ada", true);
+        for (age, passes) in [(recheck, true), (limit, false)] {
+            let link = ProviderLink { checked: now() - age, ..ProviderLink::default() };
+            let found = rechecker.confirm(&ops, user("ada", BTreeMap::from([("google".into(), link)]))).await;
+            assert_eq!(found.is_ok(), passes, "confirmed {age} s ago");
+            assert!(passes || matches!(found, Err(Inactive::Unknown)));
+        }
+        assert_eq!(ops.store.reads(), 0);
+    }
+
+    /// The answer is written with one request, also when replacing the tokens has written the record since it was read.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    async fn an_answer_is_one_write() {
+        for replaced in [false, true] {
+            let ops = ops();
+            let link = ProviderLink { sealed: "old".into(), ..ProviderLink::default() };
+            let path = User::path("ada");
+            ops.store.create(&path, &user("ada", BTreeMap::from([("google".into(), link)]))).await.unwrap();
+            let read = ops.store.get_fresh::<User>(&path).await.unwrap().unwrap();
+            let sealed = if replaced { "new" } else { "old" };
+            if replaced {
+                let change = |u: &mut User| u.providers.get_mut("google").unwrap().sealed = sealed.into();
+                ops.update_user_retrying("ada", change).await.unwrap();
+            }
+            let confirmed = Change {
+                slug: "google",
+                read: sealed.into(),
+                confirmed: true,
+                refused: false,
+                claimed: false,
+                github_orgs: None,
+            };
+            let before = ops.store.puts();
+            let after = apply(&ops, read, vec![confirmed], 1000, 0).await.unwrap();
+            assert_eq!((after.providers["google"].checked, after.providers["google"].sealed.as_str()), (1000, sealed));
+            assert_eq!(ops.store.puts() - before, 1, "replaced: {replaced}");
+        }
     }
 
     /// A link is claimed by the first caller that holds its current tokens, and again only five minutes later.

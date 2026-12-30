@@ -360,8 +360,6 @@ const MIN_SIMILARITY: f64 = 0.8;
 fn similar_subcommands(mut e: clap::Error) -> clap::Error {
     if let Some(ContextValue::Strings(mut names)) = e.remove(ContextKind::SuggestedSubcommand) {
         if let Some(ContextValue::String(typed)) = e.get(ContextKind::InvalidSubcommand) {
-            // mutants-equivalent: `> with >=` the threshold is approximate, so a similarity of exactly 0.8 may go
-            // either way
             names.retain(|name| strsim::jaro(typed, name) > MIN_SIMILARITY);
         }
         names.reverse();

@@ -207,6 +207,32 @@ pub async fn raw(addr: SocketAddr, request: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Sends raw bytes and returns the first response, without waiting for nauth to close the connection as [`raw`] does.
+/// A `101` ends with its headers, and any other response with the body that they describe.
+pub async fn raw_response(addr: SocketAddr, request: &[u8]) -> String {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(request).await.unwrap();
+    let mut out = Vec::new();
+    let read = async { while !is_whole_response(&out) && s.read_buf(&mut out).await.unwrap() > 0 {} };
+    tokio::time::timeout(Duration::from_secs(5), read).await.expect("no whole response in 5 s");
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether these bytes hold the headers of a response and all of its body.
+fn is_whole_response(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+        let header = |name: &str| head.lines().find_map(|l| l.strip_prefix(name)).map(str::trim);
+        if status_line(head).contains(" 101 ") {
+            true
+        } else if header("transfer-encoding:") == Some("chunked") {
+            body.ends_with("0\r\n\r\n")
+        } else {
+            header("content-length:").is_some_and(|n| body.len() >= n.parse().unwrap())
+        }
+    })
+}
+
 /// The first line of a raw HTTP response, such as `HTTP/1.1 400 Bad Request`.
 pub fn status_line(resp: &str) -> &str {
     resp.lines().next().unwrap_or("")

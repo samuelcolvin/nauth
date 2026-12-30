@@ -1,0 +1,17 @@
+# Settings for `cargo nextest`. `cargo nextest run` uses its default profile, which this file leaves as it is.
+
+# What cargo-mutants runs, see .cargo/mutants.toml. A mutant is caught by the first test that fails, so the order
+# decides how long that takes. nextest would otherwise go through the test binaries by name, and the quick tests of
+# `store` would come after a minute of `login`, `proxy` and `properties`. Every test still runs until one fails.
+[profile.mutants]
+fail-fast = { max-fail = 1, terminate = "immediate" }
+
+# most of these tests take milliseconds
+[[profile.mutants.overrides]]
+filter = 'kind(lib) | binary(admin) | binary(store) | binary(oauth) | binary(access) | binary(cli)'
+priority = 50
+
+# tests that wait for a timeout, a process or the cache to get old, or that try many inputs
+[[profile.mutants.overrides]]
+filter = 'binary(login) | binary(proxy) | binary(properties) | binary(telemetry)'
+priority = -50
