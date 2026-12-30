@@ -111,7 +111,8 @@ pub enum RemoteCommand {
     Keys(Remote<KeysCmd>),
 }
 
-/// A command for the admin API, and the key to call it with.
+// A command for the admin API, and the key to call it with.
+// Not a doc comment: clap would show it as the description of a command that has none of its own.
 #[derive(Debug, clap::Args)]
 pub struct Remote<C: Subcommand> {
     /// The admin key that `nauth admins add` wrote [default: nauth_key.json in the working directory]
@@ -121,7 +122,8 @@ pub struct Remote<C: Subcommand> {
     pub command: C,
 }
 
-/// How a list command prints.
+// How a list command prints.
+// Not a doc comment: clap would show it as the description of a command that has none of its own.
 #[derive(Debug, Default, clap::Args)]
 pub struct Format {
     /// Print indented JSON, not a table
@@ -129,7 +131,8 @@ pub struct Format {
     pub json: bool,
 }
 
-/// Which records a list command prints, and how.
+// Which records a list command prints, and how.
+// Not a doc comment: clap would show it as the description of a command that has none of its own.
 #[derive(Debug, clap::Args)]
 pub struct ListArgs {
     /// Which page to print, of 50 records
@@ -146,6 +149,7 @@ pub struct ListArgs {
 pub enum ClientsCmd {
     /// Create a service client; its id and secret are printed once
     Add {
+        /// A name to recognize the client by in the list
         name: String,
         /// may create temporary links (for the application itself)
         #[arg(long)]
@@ -154,25 +158,35 @@ pub enum ClientsCmd {
     /// List the service clients and those that registered themselves
     List(ListArgs),
     /// Delete a client and revoke its tokens
-    Remove { client_id: String },
+    Remove {
+        /// The client's id, as the list shows it
+        client_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum SessionsCmd {
+    /// List a user's sessions and OAuth grants
     List {
+        /// The user's id or email
         user: String,
         #[command(flatten)]
         format: Format,
     },
     /// End every session and OAuth grant the user holds
-    Revoke { user: String },
+    Revoke {
+        /// The user's id or email
+        user: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum LinksCmd {
     /// Create a link; its URL is printed once
     Create {
+        /// The id or email of the user the link acts as
         user: String,
+        /// The path the link opens, like /reports/q3.pdf
         path: String,
         /// how long it works, like 30m; 1h if omitted, and at most lifetimes.link_max
         #[arg(long)]
@@ -187,6 +201,7 @@ pub enum LinksCmd {
         #[arg(long)]
         data: Option<String>,
     },
+    /// List the links
     List {
         /// only this user's, by id or email
         #[arg(long)]
@@ -194,7 +209,9 @@ pub enum LinksCmd {
         #[command(flatten)]
         list: ListArgs,
     },
+    /// Revoke a link, which stops working
     Revoke {
+        /// The link's id, or the whole nauth_link_ key from its URL
         id: String,
     },
 }
@@ -203,9 +220,12 @@ pub enum LinksCmd {
 pub enum UsersCmd {
     /// Add a user, active unless --inactive
     Add {
+        /// The address the user signs in with
         email: String,
+        /// The user's full name; without it, the name their provider gives when they sign in
         #[arg(long)]
         name: Option<String>,
+        /// Add the user without letting them sign in, until `nauth users activate`
         #[arg(long)]
         inactive: bool,
     },
@@ -213,17 +233,22 @@ pub enum UsersCmd {
     List(ListArgs),
     /// Show a user, by id or email
     Show {
+        /// The user's id or email
         user: String,
     },
     /// Stop a user signing in, and revoke everything they hold
     Deactivate {
+        /// The user's id or email
         user: String,
     },
+    /// Let an inactive user sign in; the credentials that deactivating revoked stay revoked
     Activate {
+        /// The user's id or email
         user: String,
     },
     /// Delete a user and everything they hold
     Remove {
+        /// The user's id or email
         user: String,
     },
 }
@@ -234,12 +259,14 @@ pub enum TokensCmd {
     Create {
         /// the user's id or email
         user: String,
+        /// A name to recognize the token by in the list
         #[arg(long)]
         name: String,
         /// lifetime, like 90d; no expiry if omitted
         #[arg(long)]
         expires: Option<String>,
     },
+    /// List the tokens, without their secrets
     List {
         /// only this user's, by id or email
         #[arg(long)]
@@ -247,7 +274,9 @@ pub enum TokensCmd {
         #[command(flatten)]
         list: ListArgs,
     },
+    /// Revoke a token, which stops working
     Revoke {
+        /// The token's id, or the whole token
         id: String,
     },
 }
@@ -256,20 +285,24 @@ pub enum TokensCmd {
 pub enum AdminsCmd {
     /// Create an admin, and write the key that the other commands use to a new file
     Add {
+        /// The admin's name, which no other admin has
         name: String,
         /// Where to write the key, or - for stdout
         #[arg(long, value_name = "PATH", default_value = crate::client::DEFAULT_KEY_FILE)]
         key_file: PathBuf,
     },
+    /// List the admins
     List(Format),
     /// Remove an admin and revoke its tokens
     Remove {
+        /// The admin's name or client id
         name: String,
     },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum KeysCmd {
+    /// List the signing keys, and when each old one retires
     List(Format),
     /// Sign with a new key; the old one leaves the JWKS once its JWTs have expired
     Rotate,

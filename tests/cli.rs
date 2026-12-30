@@ -59,6 +59,20 @@ fn unknown_subcommand_suggestions() {
     }
 }
 
+/// Every subcommand and every argument has help text.
+#[test]
+fn every_command_and_argument_is_documented() {
+    fn undocumented(command: &clap::Command, path: &str) -> Vec<String> {
+        let args =
+            command.get_arguments().filter(|a| a.get_help().is_none()).map(|a| format!("{path} <{}>", a.get_id()));
+        let about = command.get_about().is_none().then(|| path.to_owned());
+        let nested = command.get_subcommands().flat_map(|c| undocumented(c, &format!("{path} {}", c.get_name())));
+        about.into_iter().chain(args).chain(nested).collect()
+    }
+    let missing = undocumented(&<nauth::cli::Cli as clap::CommandFactory>::command(), "nauth");
+    assert!(missing.is_empty(), "no help text for:\n{}", missing.join("\n"));
+}
+
 /// With no system certificates `check` says so and exits 1 without trying the parts after it, which would panic when
 /// they build an HTTPS client.
 #[test]
