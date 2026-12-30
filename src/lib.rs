@@ -5,6 +5,7 @@
 
 pub mod access;
 pub mod admin;
+pub mod assertion;
 pub mod auth;
 pub mod cli;
 pub mod client;

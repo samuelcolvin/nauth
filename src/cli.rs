@@ -19,19 +19,20 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use crate::assertion::PrivateKey;
 use crate::auth::Auth;
 use crate::client::{Client, KeyFile, NewKeyFile, body};
 use crate::config::{Config, Env, Overrides, Setting, Upstream};
 use crate::crypto::Secrets;
 use crate::identity::Signer;
-use crate::model::ClientKind;
+use crate::model::{ClientKind, PublicKey};
 use crate::ops::Ops;
 use crate::outbound::Http;
 use crate::pages::Favicon;
 use crate::proxy::Proxy;
 use crate::server::App;
 use crate::store::Store;
-use crate::table::{Column, Show, printable, table};
+use crate::table::{Column, Show, printable, printable_lines, table};
 use crate::upstream::{ChildEnv, Upstreams};
 
 #[derive(Debug, Parser)]
@@ -147,13 +148,16 @@ pub struct ListArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ClientsCmd {
-    /// Create a service client; its id and secret are printed once
+    /// Create a service client and print its id, with its secret once unless --private-key is given
     Add {
         /// A name to recognize the client by in the list
         name: String,
         /// may create temporary links (for the application itself)
         #[arg(long)]
         links: bool,
+        /// Give the client a key pair, not a secret, and write the private key to this new file as PEM
+        #[arg(long, value_name = "PATH")]
+        private_key: Option<PathBuf>,
     },
     /// List the service clients and those that registered themselves
     List(ListArgs),
@@ -315,6 +319,12 @@ pub fn out(line: &str) {
     out_unmasked(&crate::config::redact(line));
 }
 
+/// Writes one line to stdout as [`out`] does, without the characters that a terminal acts on ([`printable`]): for text
+/// with a name or an id that this process did not make.
+fn say(line: &str) {
+    out(&printable(line));
+}
+
 /// Writes a line to stderr, with any `NAUTH_SECRET` in it masked ([`crate::config::redact`]).
 pub fn err(line: &str) {
     err_unmasked(&crate::config::redact(line));
@@ -415,6 +425,7 @@ fn check_flags(matches: &ArgMatches, command: &Command) -> Result<(), CliError> 
 /// An error as the CLI prints it: `ERROR: <message>` with a blank line before it and after it, so that it stands
 /// apart from the setup above it. With `color` it is red, and `ERROR:` is bold.
 pub fn error_text(message: &str, color: bool) -> String {
+    let message = printable_lines(message);
     if color { format!("\n\x1b[1;31mERROR:\x1b[0;31m {message}\x1b[0m\n") } else { format!("\nERROR: {message}\n") }
 }
 
@@ -937,7 +948,7 @@ async fn revoke(client: &Client, kind: crate::keys::Kind, id: &str) -> Result<()
     let id = crate::keys::Key::parse(id).filter(|k| k.kind == kind).map_or_else(|| id.to_string(), |k| k.id);
     let path = format!("/{kind}s/{}", segment(&id)?);
     client.send(Method::DELETE, &path, &[], None).await.map_err(other)?;
-    out(&format!("revoked {id}"));
+    say(&format!("revoked {id}"));
     Ok(())
 }
 
@@ -966,7 +977,7 @@ async fn users(client: &Client, c: UsersCmd) -> Result<(), CliError> {
         UsersCmd::Activate { user } => print_json(&change(&user, true).await?),
         UsersCmd::Remove { user } => {
             client.send(Method::DELETE, "/users", &[("user", &user)], None).await.map_err(other)?;
-            out(&format!("removed {user}"));
+            say(&format!("removed {user}"));
         }
     }
     Ok(())
@@ -1011,7 +1022,7 @@ async fn admins(config: &Config, c: AdminsCmd) -> Result<(), CliError> {
         AdminsCmd::Remove { name } => {
             let a = o.find_admin(&name).await.map_err(other)?;
             o.delete_client(&a.client_id).await.map_err(other)?;
-            out(&format!("removed {}", a.name));
+            say(&format!("removed {}", a.name));
         }
     }
     Ok(())
@@ -1022,8 +1033,11 @@ async fn admins(config: &Config, c: AdminsCmd) -> Result<(), CliError> {
 async fn add_admin(config: &Config, o: &Ops, name: &str, path: &Path) -> Result<(), CliError> {
     let url = &config.site.origin;
     crate::client::check_origin(url).map_err(|e| other(format!("{e}; set site.url or give --site-url")))?;
+    let private = PrivateKey::generate().map_err(other)?;
+    let pem = private.to_pem().map_err(other)?;
     let mut file = if path == Path::new("-") { None } else { Some(NewKeyFile::create(path).map_err(other)?) };
-    let created = match o.create_client(ClientKind::Admin, name, vec![crate::model::SCOPE_ADMIN.to_string()]).await {
+    let scopes = vec![crate::model::SCOPE_ADMIN.to_string()];
+    let created = match o.create_key_client(ClientKind::Admin, name, scopes, private.public()).await {
         Ok(created) => created,
         Err(e) => {
             if let Some(file) = file {
@@ -1036,15 +1050,15 @@ async fn add_admin(config: &Config, o: &Ops, name: &str, path: &Path) -> Result<
         url: url.clone(),
         oauth_path: config.paths.oauth(),
         admin_path: config.paths.admin.clone(),
-        name: created.record.name,
-        client_id: created.record.client_id,
-        client_secret: created.key,
+        name: created.name,
+        client_id: created.client_id,
+        private_key: pem.to_string(),
     };
     let Some(open) = &mut file else {
         print_json(&key);
         return Ok(());
     };
-    if let Err(e) = open.write(&key) {
+    if let Err(e) = open.write_key(&key) {
         let left = o.delete_client(&key.client_id).await.err().map(|e| {
             format!(
                 "; the admin was created and could not be deleted ({e}): run `nauth admins remove {}`",
@@ -1056,9 +1070,23 @@ async fn add_admin(config: &Config, o: &Ops, name: &str, path: &Path) -> Result<
         }
         return Err(other(format!("{e}{}", left.unwrap_or_default())));
     }
-    let (name, path) = (printable(&key.name), printable(&path.display().to_string()));
-    out(&format!("wrote the key of {name} ({}) to {path}", key.client_id));
+    // the URL may come from a nauth.toml in the working directory
+    say(&format!("wrote the key of {} ({}) for {url} to {}", key.name, key.client_id, path.display()));
     Ok(())
+}
+
+/// Generates a key pair and writes the private key to a new file at `path`. Returns the file and the public key.
+fn new_key_pair(path: &Path) -> Result<(NewKeyFile, PublicKey), CliError> {
+    let private = PrivateKey::generate().map_err(other)?;
+    let pem = private.to_pem().map_err(other)?;
+    let mut file = NewKeyFile::create(path).map_err(other)?;
+    match file.write(&pem) {
+        Ok(()) => Ok((file, private.public())),
+        Err(e) => {
+            file.remove();
+            Err(other(e))
+        }
+    }
 }
 
 /// `nauth clients`: add or remove a service client, or list the service and dynamic clients.
@@ -1071,17 +1099,30 @@ async fn clients(client: &Client, c: ClientsCmd) -> Result<(), CliError> {
         ("CREATED", "created", Show::Time),
     ];
     match c {
-        ClientsCmd::Add { name, links } => {
+        ClientsCmd::Add { name, links, private_key } => {
             let scopes = if links { vec![crate::model::SCOPE_LINKS] } else { vec![] };
-            let new = json!({"name": name, "scopes": scopes});
-            print_json(&client.send(Method::POST, "/clients", &[], Some(&new)).await.map_err(other)?);
+            let mut new = json!({"name": name, "scopes": scopes});
+            // written before the client is created, so there is nothing to undo at the server when that fails
+            let file = private_key.map(|path| new_key_pair(&path)).transpose()?;
+            if let Some((_, public)) = &file {
+                new["public_key"] = json!(public);
+            }
+            match client.send(Method::POST, "/clients", &[], Some(&new)).await {
+                Ok(created) => print_json(&created),
+                Err(e) => {
+                    if let Some((file, _)) = file {
+                        file.remove();
+                    }
+                    return Err(other(e));
+                }
+            }
         }
         ClientsCmd::List(args) => list(client, "/clients", None, &COLUMNS, &args).await?,
         ClientsCmd::Remove { client_id } => {
             let id = crate::model::Client::id_part(&client_id).ok_or_else(|| other("that is not a client id"))?;
             let path = format!("/clients/{}{id}", crate::model::CLIENT_PREFIX);
             client.send(Method::DELETE, &path, &[], None).await.map_err(other)?;
-            out(&format!("removed {client_id}"));
+            say(&format!("removed {client_id}"));
         }
     }
     Ok(())
@@ -1103,7 +1144,7 @@ async fn sessions(client: &Client, c: SessionsCmd) -> Result<(), CliError> {
         }
         SessionsCmd::Revoke { user } => {
             let ended = client.send(Method::DELETE, "/sessions", &[("user", &user)], None).await.map_err(other)?;
-            out(&format!("revoked {}", ended["revoked"]));
+            say(&format!("revoked {}", ended["revoked"]));
         }
     }
     Ok(())
@@ -1152,7 +1193,7 @@ async fn keys(client: &Client, c: KeysCmd) -> Result<(), CliError> {
         }
         KeysCmd::Rotate => {
             let new = client.send(Method::POST, "/keys/rotate", &[], None).await.map_err(other)?;
-            out(&format!("now signing with {}", new["kid"].as_str().unwrap_or_default()));
+            say(&format!("now signing with {}", new["kid"].as_str().unwrap_or_default()));
         }
     }
     Ok(())

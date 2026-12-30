@@ -13,15 +13,9 @@ const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
 
 /// An access token of a new client with this scope.
 async fn token(n: &Nauth, kind: ClientKind, scope: &str) -> String {
-    let c = n.ops().create_client(kind, scope, vec![scope.into()]).await.unwrap();
-    let r = client()
-        .post(n.url("/auth/login/oauth/token"))
-        .basic_auth(&c.record.client_id, Some(&c.key))
-        .form(&[("grant_type", "client_credentials")])
-        .send()
-        .await
-        .unwrap();
-    r.json::<Value>().await.unwrap()["access_token"].as_str().unwrap().to_string()
+    let key = nauth::assertion::PrivateKey::generate().unwrap();
+    let c = n.ops().create_key_client(kind, scope, vec![scope.into()], key.public()).await.unwrap();
+    token_with_key(n, &c.client_id, &key).await
 }
 
 /// Calls the admin API, and returns the status and the JSON body, or null when it is not JSON.
@@ -169,7 +163,7 @@ async fn pages() {
         ops.create_cred("u0@example.com", NewCred::Token { name, ttl: None }).await.unwrap();
     }
     ops.create_cred("u1@example.com", NewCred::Token { name: "d", ttl: None }).await.unwrap();
-    ops.create_client(ClientKind::Service, "svc", vec![]).await.unwrap();
+    ops.create_client("svc", vec![]).await.unwrap();
 
     let get = |path: &'static str, query: &'static [(&str, &str)]| call(&n, &t, Method::GET, path, query, Value::Null);
     let len = |v: &Value| v["items"].as_array().unwrap().len();

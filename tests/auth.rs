@@ -36,7 +36,7 @@ async fn verify(n: &Nauth, jwt: &str) -> Value {
     let jwks: Value = client().get(n.url("/.well-known/jwks.json")).send().await.unwrap().json().await.unwrap();
     let kid = nauth::jwt::decode_header(jwt).unwrap().kid.unwrap();
     let k = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == kid.as_str()).unwrap();
-    let expect = nauth::jwt::Expect { issuers: &[&n.origin], audience: &n.origin, leeway: 0 };
+    let expect = nauth::jwt::Expect { issuers: &[&n.origin], audiences: &[&n.origin], leeway: 0 };
     nauth::jwt::verify(jwt, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, nauth::model::now()).unwrap()
 }
 
@@ -788,7 +788,7 @@ mod jwt {
         let (n, e) = (B64.encode(&p.n), B64.encode(&p.e));
         let header = json!({"alg": "RS256", "kid": "k1"});
         let good = json!({"iss": "https://i", "aud": "app", "sub": "s", "exp": NOW + 10});
-        let expect = Expect { issuers: &["https://i", "i"], audience: "app", leeway: 60 };
+        let expect = Expect { issuers: &["https://i", "i"], audiences: &["app"], leeway: 60 };
         let check = |h: &Value, c: &Value| verify(&sign(&k, h, c), &n, &e, &expect, NOW);
 
         assert_eq!(check(&header, &good).unwrap()["sub"], "s");
@@ -867,7 +867,7 @@ mod identity {
     fn verify(jwks: &serde_json::Value, token: &str, iss: &str) -> serde_json::Value {
         let kid = nauth::jwt::decode_header(token).unwrap().kid.unwrap();
         let k = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == kid.as_str()).unwrap();
-        let expect = nauth::jwt::Expect { issuers: &[iss], audience: iss, leeway: 0 };
+        let expect = nauth::jwt::Expect { issuers: &[iss], audiences: &[iss], leeway: 0 };
         nauth::jwt::verify(token, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, nauth::model::now())
             .unwrap()
     }

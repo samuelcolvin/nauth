@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::crypto::{CryptoError, Secrets};
 use crate::keys::{Key, Kind};
 use crate::model::{
-    CLIENT_KIND, Client, ClientKind, Code, Cred, EmailIndex, GRANT_KIND, Grant, Held, SigningKeys, User,
+    CLIENT_KIND, Client, ClientKind, Code, Cred, EmailIndex, GRANT_KIND, Grant, Held, PublicKey, SigningKeys, User,
     grant_index_path, index_path, index_prefix, now, secs,
 };
 use crate::store::{Store, StoreError, Version};
@@ -991,45 +991,61 @@ impl Ops {
         }
     }
 
-    /// Creates a confidential client with a secret, shown once. `scopes` may hold only `nauth:admin` and
-    /// `nauth:links`, and an admin's name must not be that of another admin.
-    pub async fn create_client(
+    /// Creates a service client with a secret, shown once. `scopes` may hold only `nauth:admin` and `nauth:links`.
+    pub async fn create_client(&self, name: &str, scopes: Vec<String>) -> Result<Created<Client>, OpError> {
+        let secret = Key::generate(Kind::Secret, &self.secrets)?;
+        let mut client = self.new_client(ClientKind::Service, name, scopes)?;
+        client.secret_hash = Some(self.secrets.hash_secret(Kind::Secret.as_str(), &client.client_id, &secret.reveal()));
+        self.store.create(&Client::path(&client.client_id), &client).await?;
+        Ok(Created { key: secret.reveal().to_string(), record: client })
+    }
+
+    /// Creates an admin or a service client that signs its assertions with the private half of `public_key`. An
+    /// admin's name must not be that of another admin.
+    pub async fn create_key_client(
         &self,
         kind: ClientKind,
         name: &str,
         scopes: Vec<String>,
-    ) -> Result<Created<Client>, OpError> {
-        if name.trim().is_empty() {
-            return Err(OpError::Invalid("a client needs a name".into()));
+        public_key: PublicKey,
+    ) -> Result<Client, OpError> {
+        if !crate::assertion::acceptable(&public_key) {
+            return Err(OpError::Invalid(
+                "the public key must be RSA of 2048 to 8192 bits with the exponent 65537 (AQAB)".into(),
+            ));
         }
-        for s in &scopes {
-            if !crate::model::SCOPES.contains(&s.as_str()) {
-                return Err(OpError::Invalid(format!("unknown scope {s}")));
-            }
-        }
+        let client = Client { public_key: Some(public_key), ..self.new_client(kind, name, scopes)? };
         if kind == ClientKind::Admin
-            && self.list_clients().await?.iter().any(|c| c.kind == ClientKind::Admin && c.name == name.trim())
+            && self.list_clients().await?.iter().any(|c| c.kind == ClientKind::Admin && c.name == client.name)
         {
             return Err(OpError::Conflict(format!("an admin named {name} already exists")));
         }
-        let id = self.secrets.new_id(CLIENT_KIND)?;
-        let client_id = format!("{}{id}", crate::model::CLIENT_PREFIX);
-        let secret = Key::generate(Kind::Secret, &self.secrets)?;
-        let client = Client {
-            secret_hash: Some(self.secrets.hash_secret(Kind::Secret.as_str(), &client_id, &secret.reveal())),
-            client_id: client_id.clone(),
-            kind,
-            name: name.trim().to_string(),
-            redirect_uris: Vec::new(),
-            scopes,
-            created: now(),
-            last_token_expires: None,
-        };
-        self.store.create(&Client::path(&client_id), &client).await?;
-        Ok(Created { key: secret.reveal().to_string(), record: client })
+        self.store.create(&Client::path(&client.client_id), &client).await?;
+        Ok(client)
     }
 
-    /// Whether `secret` is the client's secret. Always false for a dynamic client, which has none.
+    /// The record of a new client that has no credential yet, after checking its name and scopes.
+    fn new_client(&self, kind: ClientKind, name: &str, scopes: Vec<String>) -> Result<Client, OpError> {
+        if name.trim().is_empty() {
+            Err(OpError::Invalid("a client needs a name".into()))
+        } else if let Some(s) = scopes.iter().find(|s| !crate::model::SCOPES.contains(&s.as_str())) {
+            Err(OpError::Invalid(format!("unknown scope {s}")))
+        } else {
+            Ok(Client {
+                client_id: format!("{}{}", crate::model::CLIENT_PREFIX, self.secrets.new_id(CLIENT_KIND)?),
+                kind,
+                name: name.trim().to_string(),
+                redirect_uris: Vec::new(),
+                scopes,
+                secret_hash: None,
+                public_key: None,
+                created: now(),
+                last_token_expires: None,
+            })
+        }
+    }
+
+    /// Whether `secret` is the client's secret. Always false for a client that has none.
     pub fn client_secret_ok(&self, client: &Client, secret: &str) -> bool {
         // only something in nauth's own format is checked at all
         Key::parse(secret).is_some_and(|k| k.kind == Kind::Secret)

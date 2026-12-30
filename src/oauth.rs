@@ -18,6 +18,7 @@ use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::assertion;
 use crate::auth::Source;
 use crate::crypto::{Purpose, pkce_challenge};
 use crate::endpoints::Shared;
@@ -85,6 +86,9 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response<B
 
 // ---- discovery ----
 
+/// How a client may authenticate at the token and revocation endpoints. Only the method it was created with works.
+const AUTH_METHODS: [&str; 4] = ["none", "client_secret_basic", "client_secret_post", "private_key_jwt"];
+
 /// The authorization server metadata (RFC 8414) for a site at `origin` with its endpoints at `paths`.
 pub fn authorization_server_metadata(origin: &str, paths: &crate::config::Paths) -> Value {
     let (oauth, jwks) = (paths.oauth(), crate::path::JWKS);
@@ -99,8 +103,10 @@ pub fn authorization_server_metadata(origin: &str, paths: &crate::config::Paths)
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
-        "revocation_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
+        "token_endpoint_auth_methods_supported": AUTH_METHODS,
+        "token_endpoint_auth_signing_alg_values_supported": ["RS256"],
+        "revocation_endpoint_auth_methods_supported": AUTH_METHODS,
+        "revocation_endpoint_auth_signing_alg_values_supported": ["RS256"],
         "authorization_response_iss_parameter_supported": true,
         "scopes_supported": crate::model::SCOPES,
     })
@@ -277,6 +283,7 @@ pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
         redirect_uris: uris.clone(),
         scopes: Vec::new(),
         secret_hash: None,
+        public_key: None,
         created,
         last_token_expires: None,
     };
@@ -567,16 +574,28 @@ fn basic(headers: &HeaderMap) -> Option<(String, String)> {
     Some((dec(id)?, dec(secret)?))
 }
 
-/// Finds the client. A confidential client must present its secret; a public one only names itself.
-/// The id and secret come from `Authorization: Basic` or from the form. The error is a 401 `invalid_client`
-/// response.
+/// Finds the client. A client with a secret must present it, one with a key must sign an assertion, and a public one
+/// only names itself. The id and secret come from `Authorization: Basic` or from the form, and the assertion from the form.
+/// A request that has both a secret and an assertion is refused. The error is a 401 `invalid_client` response.
 async fn caller(s: &Shared, headers: &HeaderMap, form: &BTreeMap<String, String>) -> Result<Caller, Response<Body>> {
     let invalid = || {
         let mut r = oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "client authentication failed");
         r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"nauth\""));
         r
     };
-    let (client_id, secret) = match (basic(headers), form.get("client_id")) {
+    let basic = basic(headers);
+    let assertion = match (form.get("client_assertion_type"), form.get("client_assertion")) {
+        (None, None) => None,
+        (Some(kind), Some(jwt))
+            if kind == assertion::TYPE && basic.is_none() && !form.contains_key("client_secret") =>
+        {
+            Some(jwt)
+        }
+        _ => return Err(invalid()),
+    };
+    // the form may leave out the client's id when it has an assertion (RFC 7521 section 4.2)
+    let signed_id = assertion.and_then(|jwt| assertion::claimed_client(jwt));
+    let (client_id, secret) = match (basic, form.get("client_id").or(signed_id.as_ref())) {
         (Some((id, secret)), body_id) => {
             if body_id.is_some_and(|b| *b != id) {
                 return Err(invalid());
@@ -588,6 +607,21 @@ async fn caller(s: &Shared, headers: &HeaderMap, form: &BTreeMap<String, String>
     };
     let Ok(Some(client)) = s.auth.ops.client(&client_id).await else { return Err(invalid()) };
     let authenticated = match (&client.secret_hash, secret) {
+        _ if client.public_key.is_some() || assertion.is_some() => {
+            let (origin, paths) = (&s.config.site.origin, &s.config.paths);
+            // the issuer, also as a URL library writes it, or the token endpoint, which older clients name
+            let audiences = [origin.as_str(), &format!("{origin}/"), &format!("{origin}{}/token", paths.oauth())];
+            let signed = client.public_key.as_ref().zip(assertion).is_some_and(|(key, jwt)| {
+                // the id in the form, if any, is then the one that is signed
+                assertion::verify(jwt, &client.client_id, key, &audiences, now())
+            });
+            if !signed {
+                return Err(invalid());
+            }
+            true
+        }
+        // an admin's record from before admins had keys
+        (Some(_), _) if client.kind == ClientKind::Admin => return Err(invalid()),
         (Some(_), Some(sec)) => {
             if !s.auth.ops.client_secret_ok(&client, &sec) {
                 return Err(invalid());
@@ -806,7 +840,7 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
                 return oauth_error(
                     StatusCode::BAD_REQUEST,
                     "unauthorized_client",
-                    "only a client with a secret may use this grant",
+                    "only a client with a secret or a key may use this grant",
                 );
             }
             let scopes: Vec<String> = match form.get("scope") {

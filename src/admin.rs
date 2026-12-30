@@ -20,7 +20,7 @@ use crate::auth::Source;
 use crate::endpoints::Shared;
 use crate::identity::{Identity, Via};
 use crate::keys::Kind;
-use crate::model::{ClientKind, SCOPE_ADMIN, SCOPE_LINKS, User};
+use crate::model::{ClientKind, PublicKey, SCOPE_ADMIN, SCOPE_LINKS, User};
 use crate::ops::{Listing, NewCred, NewUser, OpError, PAGE_SIZE, Start};
 
 type R = Response<Body>;
@@ -372,10 +372,12 @@ pub struct NewClient {
     name: String,
     #[serde(default)]
     scopes: Vec<String>,
+    /// the client signs assertions with the private half of this key, and has no secret
+    public_key: Option<PublicKey>,
 }
 
 /// `POST {admin}/clients`: creates a service client, which may hold only `nauth:links`. The response holds its
-/// secret, which is not stored.
+/// secret, which is not stored, unless the request has a public key.
 pub async fn create_client(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewClient>) -> R {
     let by = admin!(s, h);
     if b.scopes.iter().any(|x| x != SCOPE_LINKS) {
@@ -385,13 +387,19 @@ pub async fn create_client(State(s): State<Shared>, h: HeaderMap, axum::Json(b):
             "a service client may hold only nauth:links; create an admin with `nauth admins add`",
         )
     } else {
-        match s.auth.ops.create_client(ClientKind::Service, &b.name, b.scopes).await {
-            Ok(c) => {
-                log_change(&by, "create client", &c.record.client_id, None);
-                created(json!({
-                    "name": c.record.name, "client_id": c.record.client_id, "client_secret": c.key,
-                    "scopes": c.record.scopes,
-                }))
+        let ops = &s.auth.ops;
+        let made = match b.public_key {
+            Some(key) => ops.create_key_client(ClientKind::Service, &b.name, b.scopes, key).await.map(|c| (c, None)),
+            None => ops.create_client(&b.name, b.scopes).await.map(|c| (c.record, Some(c.key))),
+        };
+        match made {
+            Ok((client, secret)) => {
+                log_change(&by, "create client", &client.client_id, None);
+                let mut out = json!({"name": client.name, "client_id": client.client_id, "scopes": client.scopes});
+                if let Some(secret) = secret {
+                    out["client_secret"] = json!(secret);
+                }
+                created(out)
             }
             Err(e) => change_error(&by, "create client", None, &e),
         }

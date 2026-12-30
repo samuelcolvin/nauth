@@ -150,8 +150,8 @@ the site, can also read those details at GitHub until the person withdraws nauth
 
 ## An admin key is a file that does not expire
 
-`nauth admins add` writes a client id and secret to `nauth_key.json`, not encrypted and readable by its owner.
-They work until `nauth admins remove`.
+`nauth admins add` writes the admin's private key to `nauth_key.json`, not encrypted and readable by its owner.
+It works until `nauth admins remove`.
 The holder can create a token without an expiry for any user, and add a user, who can then sign in whatever
 `signup.mode` says.
 They can also delete every user.
@@ -161,29 +161,21 @@ What an admin did is recorded only when nauth exports traces.
 **Potential impact: someone who copies the file acts as every user toward the application, and keeps what access they
 made for themselves after the admin is removed.**
 
-## The CLI prints some text with its control characters
+## Two names can look the same in the CLI's tables
 
-Tables and JSON are printed without the characters that a terminal acts on, and three other texts are not: the error
-in an answer of the admin API, the id of the new key that `nauth keys rotate` prints, and the name that
-`nauth admins remove` prints.
-The first two come from the server that the admin key names.
-The commands read `nauth_key.json` from the working directory, so someone who can put that file in a directory where an
-admin runs a command chooses the server.
-A table can also show characters that are invisible and that the terminal ignores, such as U+00AD, so two OAuth clients
-can seem to have the same name.
+The CLI prints no character that a terminal acts on.
+It does print some that are invisible and that a terminal ignores, such as U+00AD and U+3164.
 
-**Potential impact: a server that an admin did not mean to call can rewrite what the terminal shows, and in some
-terminals set the clipboard.**
+**Potential impact: an admin who reads a list takes one OAuth client for another with the same visible name.**
 
-## A file in the working directory can choose where an admin key is sent
+## A client's assertion can be used again until it expires
 
-`nauth admins add` reads `nauth.toml` from the working directory, and writes its `site.url` into the new key file.
-With `--store` and `NAUTH_SECRET` given from elsewhere, a `nauth.toml` that someone else wrote makes a working key for
-the real store whose URL is theirs, and the next command sends the key's secret there.
-A key file that others can write has the same effect, because its URL can be changed.
-nauth warns about a key file that others can read, and not about one that they can only write.
+A client with a key signs a JWT to get a token.
+nauth does not record the JWT's `jti`, and accepts an `exp` up to an hour away.
+nauth's own CLI signs for one minute.
 
-**Potential impact: someone who can write to the directory where an admin works gets an admin's secret.**
+**Potential impact: someone who reads a client's request to the token endpoint gets access tokens of that client until
+the JWT expires.**
 
 ## Admin requests have no capacity of their own
 

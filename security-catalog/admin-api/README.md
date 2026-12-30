@@ -9,12 +9,12 @@ HTTP with a key file.
 
 The API itself held: a wrong credential, scope, path spelling, cursor or limit got nothing in the requests that were
 tried.
-The CLI has these weaknesses, which are in [`known-security-issues.md`](../../known-security-issues.md):
+The CLI had two weaknesses, which the same pull request fixed:
 
-- It prints an error of the server, the id of a new signing key, and the name of a removed admin with their control
+- It printed an error of the server, the id of a new signing key, and the name of a removed admin with their control
   characters.
-- `nauth admins add` takes the URL for the new key from a `nauth.toml` in the working directory.
-- It does not warn about a key file that others can write.
+- It sent an admin's secret to the URL in the key file, which `nauth admins add` took from a `nauth.toml` in the working
+  directory. An admin now has a private key, which is not sent.
 
 ## How they were gathered
 

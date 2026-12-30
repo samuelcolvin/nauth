@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use common::*;
 use nauth::keys::Kind;
-use nauth::model::{ClientKind, Cred};
+use nauth::model::Cred;
 use nauth::ops::{Created, Listing, NewCred};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -44,9 +44,9 @@ async fn each_change_is_logged_once() {
             .send();
         r.await.unwrap().json::<Value>().await.unwrap()["access_token"].as_str().unwrap().to_string()
     };
-    let admin = ops.create_client(ClientKind::Admin, "zz-admin", vec!["nauth:admin".into()]).await.unwrap();
-    let app = ops.create_client(ClientKind::Service, "app", vec!["nauth:links".into()]).await.unwrap();
-    let (admin_token, app_token) = (token(&admin).await, token(&app).await);
+    let (admin, admin_key) = admin(&n, "zz-admin").await;
+    let app = ops.create_client("app", vec!["nauth:links".into()]).await.unwrap();
+    let (admin_token, app_token) = (token_with_key(&n, &admin, &admin_key).await, token(&app).await);
     let call = async |t: &str, method: Method, path: &str, body: Value| {
         let r = client().request(method, n.url(&format!("/auth/admin{path}"))).bearer_auth(t).json(&body);
         let r = r.send().await.unwrap();
@@ -58,8 +58,8 @@ async fn each_change_is_logged_once() {
         let of = |line: &str| line.split_once("an admin made a change ").map(|(_, fields)| fields.to_string());
         (text.lines().filter_map(of).collect::<Vec<_>>(), text)
     };
-    let by = format!("admin={}", admin.record.client_id);
-    let mut secrets = vec![admin.key.clone(), app.key.clone(), admin_token.clone(), app_token.clone()];
+    let by = format!("admin={admin}");
+    let mut secrets = vec![app.key.clone(), admin_token.clone(), app_token.clone()];
     let mut everything = String::new();
     let mut expect = |want: Vec<String>| {
         let (changes, text) = logged();

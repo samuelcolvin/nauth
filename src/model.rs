@@ -222,6 +222,13 @@ pub enum ClientKind {
     Admin,
 }
 
+/// An RSA public key, as the `n` and `e` of a JWK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicKey {
+    pub n: String,
+    pub e: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Client {
     pub client_id: String,
@@ -231,9 +238,12 @@ pub struct Client {
     pub redirect_uris: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
-    /// HMAC of the secret; dynamic clients have none
+    /// HMAC of the secret; dynamic clients have none, and nor do clients with a `public_key`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_hash: Option<String>,
+    /// verifies the client's assertions ([`crate::assertion`]); every admin has one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<PublicKey>,
     pub created: i64,
     /// when the last token issued to it expires; drives clean-up of dynamic clients
     #[serde(default, skip_serializing_if = "Option::is_none")]

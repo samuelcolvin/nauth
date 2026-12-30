@@ -467,12 +467,17 @@ No endpoint or command accepts a secret chosen by the caller: nauth generates ev
 It never overwrites a file, and only the file's owner can read it.
 The other commands read the path in `--key-file`, or else `nauth_key.json` in the working directory.
 
+The key is an RSA private key.
+nauth stores only the public half, and the commands never send the private one: they sign a request for an access token
+that works for a minute and only at the URL in the file.
+So another server that a wrong URL leads to gets nothing it can use at the real site.
+
 The key works until `nauth admins remove`, and its holder can delete every user and act as any of them.
 Keep it out of version control and container images: add `nauth_key.json` to `.gitignore` and `.dockerignore`.
 
 The file has the site's URL and the paths of the admin API and the OAuth endpoints.
 After changing `site.url`, `paths.login` or `paths.admin`, edit the file or create a new admin.
-The URL must be `https`, except on `localhost` and loopback addresses, because the secret is sent to it.
+The URL must be `https`, except on `localhost` and loopback addresses, because an access token is sent to it.
 It is always the site's own URL: nauth refuses a request for any other host, such as another name of the same server.
 
 With `--key-file -` the key is printed and not written, which is how to get it out of a container:
@@ -501,8 +506,9 @@ For users that is the order in which they were added, and for the others it has 
 
 ### The admin API
 
-An admin exchanges its client id and secret at `/auth/login/oauth/token` (`grant_type=client_credentials`) for a
-one-hour token, then calls:
+An admin gets a one-hour token at `/auth/login/oauth/token` with `grant_type=client_credentials` and an assertion that
+its private key signs, as [a service client with a key](#service-clients) does.
+Then it calls:
 
 | Endpoint                     | Methods                                            |
 | ---------------------------- | -------------------------------------------------- |
@@ -516,6 +522,9 @@ one-hour token, then calls:
 `user` is a user's id or email.
 `POST /auth/admin/users` takes `{"email", "name", "active"}`, of which only the email is required, and `PATCH` takes
 `{"active": false}` or `{"active": true}`.
+`POST /auth/admin/clients` takes `{"name", "scopes", "public_key"}`.
+The answer has a `client_secret` unless `public_key` is given.
+That is the `n` and `e` of an RSA JWK of 2048 to 8192 bits, and `e` must be `AQAB`.
 
 `GET` on `users`, `tokens`, `clients` and `links` returns part of the listing:
 
@@ -540,6 +549,41 @@ The event has no email address and no secret.
 A change that failed because of the store has an event too, which says that it may be partly made.
 A link that a `nauth:links` client makes is not recorded.
 Without a place to export traces to, there is no record of the changes.
+
+### Service clients
+
+A server that calls nauth, such as the application itself when it makes links, is a service client.
+It gets tokens from `/auth/login/oauth/token` with `grant_type=client_credentials`, and proves who it is in one of two
+ways, fixed when it is created:
+
+- `nauth clients add NAME` prints a client id and secret, which the client sends in the form or as Basic credentials.
+- `nauth clients add NAME --private-key app.pem` gives it a key and no secret (`private_key_jwt`, RFC 7523). The private
+  key is written to `app.pem`, readable by its owner, and nauth stores only the public key.
+
+With a key the client signs a JWT for each token request:
+
+```python
+import time, uuid
+
+import httpx, jwt
+
+now = int(time.time())
+site = "https://app.example.com"
+claims = {"iss": client_id, "sub": client_id, "aud": site, "exp": now + 60, "jti": str(uuid.uuid4())}
+form = {
+    "grant_type": "client_credentials",
+    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+    "client_assertion": jwt.encode(claims, private_key_pem, algorithm="RS256"),
+}
+token = httpx.post(f"{site}/auth/login/oauth/token", data=form).json()["access_token"]
+```
+
+`aud` is `site.url` or the URL of the token endpoint, and `exp` is at most an hour away.
+The algorithm is RS256.
+nauth does not record `jti`, so a JWT works again until it expires: keep `exp` short.
+Authlib's `PrivateKeyJWT` does the same.
+So does `PrivateKeyJWTOAuthProvider` of the MCP Python SDK, which asks for every scope that nauth has, and nauth refuses
+those the client does not hold: pass `select_scopes` to ask for no others.
 
 ### Temporary links
 

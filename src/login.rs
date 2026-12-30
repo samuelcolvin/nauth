@@ -815,7 +815,7 @@ async fn google_verified(login: &Login, p: &Provider, id_token: &str, nonce: Opt
     let (Some(n), Some(e)) = (jwk["n"].as_str(), jwk["e"].as_str()) else { return Err("bad key".into()) };
     // Google uses both spellings of its issuer
     let bare = p.issuer.trim_start_matches("https://");
-    let expect = crate::jwt::Expect { issuers: &[p.issuer.as_str(), bare], audience: &p.client_id, leeway: 60 };
+    let expect = crate::jwt::Expect { issuers: &[p.issuer.as_str(), bare], audiences: &[&p.client_id], leeway: 60 };
     let claims = crate::jwt::verify(id_token, n, e, &expect, now())?;
     let c: GoogleClaims = serde_json::from_value(claims).map_err(|e| format!("the ID token's claims: {e}"))?;
     if nonce.is_some_and(|want| !c.nonce.as_deref().is_some_and(|n| crate::crypto::eq(n, want))) {

@@ -59,6 +59,11 @@ pub fn printable(text: &str) -> String {
     text.chars().map(|c| if acts(c) { '\u{fffd}' } else { c }).collect()
 }
 
+/// Like [`printable`] for text of several lines: a newline and a tab stay.
+pub fn printable_lines(text: &str) -> String {
+    text.chars().map(|c| if acts(c) && !matches!(c, '\n' | '\t') { '\u{fffd}' } else { c }).collect()
+}
+
 /// `value` as indented JSON. The characters that a terminal acts on are escaped, which `serde_json` does only for some
 /// of them. They occur only in strings, so the JSON has the same value.
 pub fn json(value: &impl serde::Serialize) -> String {

@@ -1,4 +1,5 @@
-//! Verifying RS256 JWTs: Google's ID tokens, and nauth's own in the tests. Only RS256 is accepted.
+//! Verifying RS256 JWTs: Google's ID tokens, the assertions of OAuth clients that have a key, and nauth's own in the
+//! tests. Only RS256 is accepted.
 
 use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use base64::Engine;
@@ -19,8 +20,8 @@ pub struct Header {
 pub struct Expect<'a> {
     /// `iss` must be one of these
     pub issuers: &'a [&'a str],
-    /// `aud` must be this, or a list holding it
-    pub audience: &'a str,
+    /// `aud` must be one of these, or a list holding one
+    pub audiences: &'a [&'a str],
     /// seconds of clock difference allowed on `exp` and `nbf`
     pub leeway: i64,
 }
@@ -45,6 +46,11 @@ pub fn decode_header(token: &str) -> Result<Header, String> {
     json(parts(token)?[0], "header")
 }
 
+/// The claims, unverified: only for finding the key of the client that a JWT says it is from.
+pub fn decode_claims(token: &str) -> Result<Value, String> {
+    json(parts(token)?[1], "payload")
+}
+
 /// Verifies an RS256 JWT's signature and claims, and returns the claims.
 ///
 /// Fails if the header has `crit`, and unless `exp` is in the future, `nbf` (when present) has passed, `iss` and
@@ -53,7 +59,7 @@ pub fn decode_header(token: &str) -> Result<Header, String> {
 /// # Arguments
 /// * `token` - the compact JWT
 /// * `n`, `e` - the RSA public key's modulus and exponent, base64url as in a JWK
-/// * `expect` - the accepted issuers, the audience and the clock leeway
+/// * `expect` - the accepted issuers and audiences, and the clock leeway
 /// * `now` - the current time, in Unix seconds
 pub fn verify(token: &str, n: &str, e: &str, expect: &Expect<'_>, now: i64) -> Result<Value, String> {
     let [h, p, s] = parts(token)?;
@@ -81,10 +87,10 @@ pub fn verify(token: &str, n: &str, e: &str, expect: &Expect<'_>, now: i64) -> R
     if !claims["iss"].as_str().is_some_and(|i| expect.issuers.contains(&i)) {
         return Err("wrong issuer".into());
     }
+    let accepted = |aud: &Value| aud.as_str().is_some_and(|a| expect.audiences.contains(&a));
     let aud_ok = match &claims["aud"] {
-        Value::String(a) => a == expect.audience,
-        Value::Array(a) => a.iter().any(|x| x == expect.audience),
-        _ => false,
+        Value::Array(list) => list.iter().any(accepted),
+        aud => accepted(aud),
     };
     if !aud_ok {
         return Err("wrong audience".into());

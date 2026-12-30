@@ -3,6 +3,11 @@
 //! They are here and not in the modules they test because they call aws-lc and need a tokio runtime, neither of
 //! which miri can run, and `make miri` runs only the tests in `src`.
 
+/// The public half of a new key, for a client that has one.
+fn public_key() -> nauth::model::PublicKey {
+    nauth::assertion::PrivateKey::generate().unwrap().public()
+}
+
 /// `nauth::store`: conditional writes and the read cache.
 mod store {
     use std::time::Duration;
@@ -383,7 +388,9 @@ mod ops {
         let cred = Cred { user_id: Some(ada.id.clone()), ..Cred::default() };
         let session = old.issue(Kind::Session, cred, Some(Duration::from_secs(60))).await.unwrap();
         old.create_cred("ada@example.com", NewCred::Token { name: "ci", ttl: None }).await.unwrap();
-        old.create_client(ClientKind::Admin, "root", vec!["nauth:admin".into()]).await.unwrap();
+        old.create_key_client(ClientKind::Admin, "root", vec!["nauth:admin".into()], crate::public_key())
+            .await
+            .unwrap();
         let minute = Duration::from_secs(60);
         nauth::identity::rotate(&old.store, &old.secrets, minute, minute).await.unwrap();
         // tokens of a sign-in, which only the old secret opens
@@ -490,7 +497,7 @@ mod ops {
             Ops::new(o.store.clone(), Arc::new(Secrets::new(&secret).unwrap()))
         };
         let o = ops();
-        o.create_client(ClientKind::Service, "svc", vec![]).await.unwrap();
+        o.create_client("svc", vec![]).await.unwrap();
         assert!(o.reset_secret(true).await.is_err());
         assert_eq!(other(&o).reset_secret(false).await.unwrap().clients, 1);
         let o = ops();
@@ -623,7 +630,7 @@ mod ops {
     async fn revoking_sessions_takes_codes_and_leaves_tokens_and_links() {
         let o = ops();
         let u = o.create_user(new("ada@example.com")).await.unwrap();
-        let client = o.create_client(ClientKind::Service, "svc", vec![]).await.unwrap().record.client_id;
+        let client = o.create_client("svc", vec![]).await.unwrap().record.client_id;
         let cred = || Cred { user_id: Some(u.id.clone()), client_id: Some(client.clone()), ..Cred::default() };
         let hour = Some(Duration::from_hours(1));
         let mut gone = Vec::new();
@@ -653,7 +660,7 @@ mod ops {
     async fn sessions_are_listed_with_their_times() {
         let o = ops();
         let u = o.create_user(new("ada@example.com")).await.unwrap();
-        let client = o.create_client(ClientKind::Service, "svc", vec![]).await.unwrap().record.client_id;
+        let client = o.create_client("svc", vec![]).await.unwrap().record.client_id;
         let cred = || Cred { user_id: Some(u.id.clone()), client_id: Some(client.clone()), ..Cred::default() };
         let hour = Some(Duration::from_hours(1));
         let start = nauth::model::now();
@@ -760,8 +767,8 @@ mod ops {
     #[tokio::test]
     async fn listing_of_clients() {
         let o = ops();
-        o.create_client(ClientKind::Admin, "ops", vec!["nauth:admin".into()]).await.unwrap();
-        let svc = o.create_client(ClientKind::Service, "svc", vec![]).await.unwrap().record.client_id;
+        o.create_key_client(ClientKind::Admin, "ops", vec!["nauth:admin".into()], crate::public_key()).await.unwrap();
+        let svc = o.create_client("svc", vec![]).await.unwrap().record.client_id;
         let ids = |p: Page<nauth::model::Client>| p.items.into_iter().map(|c| c.client_id).collect::<Vec<_>>();
         assert_eq!(ids(o.page_of_clients(&Listing::default()).await.unwrap()), [svc]);
         o.store.create("clients/x.json", &"not a client").await.unwrap();
@@ -994,14 +1001,24 @@ mod ops {
     #[tokio::test]
     async fn clients() {
         let o = ops();
-        let c = o.create_client(ClientKind::Admin, "ops", vec![nauth::model::SCOPE_ADMIN.into()]).await.unwrap();
-        assert!(c.key.starts_with("nauth_secret_"));
-        assert!(o.client_secret_ok(&c.record, &c.key));
-        assert!(!o.client_secret_ok(&c.record, "nauth_secret_x.y"));
-        assert!(matches!(o.create_client(ClientKind::Admin, "ops", vec![]).await, Err(OpError::Conflict(_))));
-        assert!(o.create_client(ClientKind::Service, "x", vec!["openid".into()]).await.is_err());
-        assert_eq!(o.find_admin("ops").await.unwrap().client_id, c.record.client_id);
-        o.delete_client(&c.record.client_id).await.unwrap();
+        let c = o
+            .create_key_client(ClientKind::Admin, "ops", vec![nauth::model::SCOPE_ADMIN.into()], crate::public_key())
+            .await
+            .unwrap();
+        assert!(c.secret_hash.is_none() && !o.client_secret_ok(&c, "nauth_secret_x.y"));
+        let svc = o.create_client("ops", vec![]).await.unwrap();
+        assert!(svc.key.starts_with("nauth_secret_"));
+        assert!(o.client_secret_ok(&svc.record, &svc.key));
+        assert!(!o.client_secret_ok(&svc.record, "nauth_secret_x.y"));
+        let weak = nauth::model::PublicKey { e: "AQ".into(), ..crate::public_key() };
+        assert!(matches!(o.create_key_client(ClientKind::Service, "x", vec![], weak).await, Err(OpError::Invalid(_))));
+        assert!(matches!(
+            o.create_key_client(ClientKind::Admin, "ops", vec![], crate::public_key()).await,
+            Err(OpError::Conflict(_))
+        ));
+        assert!(o.create_client("x", vec!["openid".into()]).await.is_err());
+        assert_eq!(o.find_admin("ops").await.unwrap().client_id, c.client_id);
+        o.delete_client(&c.client_id).await.unwrap();
         assert!(o.find_admin("ops").await.is_err());
     }
 
@@ -1070,12 +1087,12 @@ mod ops {
     #[tokio::test]
     async fn admin_found_by_name_or_id() {
         let o = ops();
-        let c = o.create_client(ClientKind::Admin, "ops", vec![]).await.unwrap();
-        assert_eq!(o.find_admin(&c.record.client_id).await.unwrap().name, "ops");
+        let c = o.create_key_client(ClientKind::Admin, "ops", vec![], crate::public_key()).await.unwrap();
+        assert_eq!(o.find_admin(&c.client_id).await.unwrap().name, "ops");
         // a service client of the same name is not an admin
-        o.delete_client(&c.record.client_id).await.unwrap();
-        o.create_client(ClientKind::Service, "ops", vec![]).await.unwrap();
-        o.create_client(ClientKind::Admin, "other", vec![]).await.unwrap();
+        o.delete_client(&c.client_id).await.unwrap();
+        o.create_client("ops", vec![]).await.unwrap();
+        o.create_key_client(ClientKind::Admin, "other", vec![], crate::public_key()).await.unwrap();
         assert!(o.find_admin("ops").await.is_err());
     }
 }
@@ -1151,6 +1168,7 @@ mod sweep {
             redirect_uris: vec![],
             scopes: vec![],
             secret_hash: None,
+            public_key: None,
             created: t,
             last_token_expires: last,
         };
@@ -1162,12 +1180,12 @@ mod sweep {
         let used = mk(&ids[1], Some(t + 3600));
         ops.store.create(&Client::path(&never.client_id), &never).await.unwrap();
         ops.store.create(&Client::path(&used.client_id), &used).await.unwrap();
-        let admin = ops.create_client(ClientKind::Admin, "ops", vec![]).await.unwrap();
+        let admin = ops.create_key_client(ClientKind::Admin, "ops", vec![], crate::public_key()).await.unwrap();
         assert_eq!(sweep(&ops, t + UNUSED_CLIENT, 0).await.unwrap().clients, 0);
         assert_eq!(sweep(&ops, t + UNUSED_CLIENT + 1, 0).await.unwrap().clients, 1);
         assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT, 0).await.unwrap().clients, 0);
         assert_eq!(sweep(&ops, t + 3600 + IDLE_CLIENT + 1, 0).await.unwrap().clients, 1);
-        assert!(ops.client(&admin.record.client_id).await.unwrap().is_some(), "only registered clients");
+        assert!(ops.client(&admin.client_id).await.unwrap().is_some(), "only registered clients");
     }
 
     /// `run` first sweeps between 60 and 315 seconds after it starts, and returns when `stop` is canceled. Of several

@@ -1,7 +1,7 @@
 //! The CLI's side of the admin API: the admin key file, and the requests that the CLI makes with it.
 //!
-//! `nauth admins add` writes a [`KeyFile`]. [`Client::connect`] reads one and gets an access token for its client id
-//! and secret, [`Client::send`] makes the requests, and [`Client::close`] revokes the token.
+//! `nauth admins add` writes a [`KeyFile`]. [`Client::connect`] reads one and gets an access token with an assertion
+//! that its private key signs, [`Client::send`] makes the requests, and [`Client::close`] revokes the token.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::{Zeroize as _, Zeroizing};
 
+use crate::assertion::{self, PrivateKey};
 use crate::outbound::Http;
+use crate::table::printable;
 
 /// The key file when `--key-file` is not given, in the working directory.
 pub const DEFAULT_KEY_FILE: &str = "nauth_key.json";
@@ -28,7 +30,7 @@ fn fail(text: impl Into<String>) -> ClientError {
     ClientError(text.into())
 }
 
-/// An admin's credential, and where to use it. The secret works until the admin is removed.
+/// An admin's credential, and where to use it. The key works until the admin is removed.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyFile {
@@ -41,7 +43,8 @@ pub struct KeyFile {
     /// the admin's name, for people
     pub name: String,
     pub client_id: String,
-    pub client_secret: String,
+    /// PKCS#8 PEM, which is not sent anywhere
+    pub private_key: String,
 }
 
 impl std::fmt::Debug for KeyFile {
@@ -53,11 +56,12 @@ impl std::fmt::Debug for KeyFile {
 impl Drop for KeyFile {
     fn drop(&mut self) {
         // mutants-equivalent: `drop with ()` nothing reads the memory of a dropped key
-        self.client_secret.zeroize();
+        self.private_key.zeroize();
     }
 }
 
-/// Whether the admin's secret may be sent to `url`, which must be an origin: over `https`, or `http` to this machine.
+/// Whether an admin's access token may be sent to `url`, which must be an origin: over `https`, or `http` to this
+/// machine.
 /// Returns whether it is `http`.
 pub fn check_origin(url: &str) -> Result<bool, ClientError> {
     let parsed = url::Url::parse(url).map_err(|e| fail(format!("the url {url:?}: {e}")))?;
@@ -73,13 +77,13 @@ pub fn check_origin(url: &str) -> Result<bool, ClientError> {
     } else if parsed.scheme() == "https" || (parsed.scheme() == "http" && local) {
         Ok(parsed.scheme() == "http")
     } else {
-        Err(fail(format!("the url {url:?} must be https, because an admin's secret is sent to it")))
+        Err(fail(format!("the url {url:?} must be https, because an admin's access token is sent to it")))
     }
 }
 
 impl KeyFile {
     /// Reads and checks a key file, and warns on stderr when others on this machine can read it.
-    fn read(path: &Path) -> Result<Self, ClientError> {
+    fn read(path: &Path) -> Result<(Self, PrivateKey), ClientError> {
         let shown = path.display();
         let text = std::fs::read_to_string(path).map(Zeroizing::new).map_err(|e| {
             fail(if e.kind() == std::io::ErrorKind::NotFound {
@@ -91,10 +95,12 @@ impl KeyFile {
                 format!("cannot read {shown}: {e}")
             })
         })?;
-        // the error of `serde_json` can quote a value, which may be the secret
+        // the error of `serde_json` can quote a value, which may be the private key
         let key: Self = serde_json::from_str(&text).map_err(|e| {
             fail(format!("{shown} is not an admin key: line {}, column {} is not as expected", e.line(), e.column()))
         })?;
+        let private =
+            PrivateKey::from_pem(&key.private_key).map_err(|e| fail(format!("{shown}: private_key is {e}")))?;
         check_origin(&key.url).map_err(|e| fail(format!("{shown}: {e}")))?;
         for prefix in [&key.oauth_path, &key.admin_path] {
             // without this, a path such as `@example.com` would make the host a part of the URL's credentials
@@ -104,10 +110,10 @@ impl KeyFile {
         }
         if readable_by_others(path) {
             crate::cli::err(&format!(
-                "warning: others on this machine can read {shown}, which holds an admin's secret; run chmod 600 on it"
+                "warning: others on this machine can read {shown}, which holds an admin's key; run chmod 600 on it"
             ));
         }
-        Ok(key)
+        Ok((key, private))
     }
 }
 
@@ -117,8 +123,8 @@ fn readable_by_others(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o044 != 0)
 }
 
-/// A new, empty key file, readable by its owner only. [`NewKeyFile::write`] fills it.
-/// It is made before the admin, so that an admin is not created whose secret cannot be kept.
+/// A new, empty file for a private key, readable by its owner only. [`NewKeyFile::write`] fills it.
+/// It is made before the client, so that no client is created whose key cannot be kept.
 pub struct NewKeyFile {
     path: PathBuf,
     file: std::fs::File,
@@ -131,7 +137,7 @@ impl NewKeyFile {
         let shown = path.display();
         let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(|e| {
             fail(if e.kind() == std::io::ErrorKind::AlreadyExists {
-                format!("{shown} already exists and is not overwritten; give another path with --key-file")
+                format!("{shown} already exists and is not overwritten; give another path")
             } else {
                 format!("cannot create {shown}: {e}")
             })
@@ -139,14 +145,18 @@ impl NewKeyFile {
         Ok(Self { path: path.to_path_buf(), file })
     }
 
-    /// Writes the key, and waits until it is on the disk.
-    pub fn write(&mut self, key: &KeyFile) -> Result<(), ClientError> {
-        let text = Zeroizing::new(format!("{}\n", serde_json::to_string_pretty(key).unwrap_or_default()));
+    /// Writes an admin's key.
+    pub fn write_key(&mut self, key: &KeyFile) -> Result<(), ClientError> {
+        self.write(&Zeroizing::new(format!("{}\n", serde_json::to_string_pretty(key).unwrap_or_default())))
+    }
+
+    /// Writes `text`, and waits until it is on the disk.
+    pub fn write(&mut self, text: &str) -> Result<(), ClientError> {
         let written = self.file.write_all(text.as_bytes()).and_then(|()| self.file.sync_all());
         written.map_err(|e| fail(format!("cannot write {}: {e}", self.path.display())))
     }
 
-    /// Deletes the file, when no admin was created for it.
+    /// Deletes the file, when no client was created for it.
     pub fn remove(self) {
         if let Err(e) = std::fs::remove_file(&self.path) {
             crate::cli::err(&format!("warning: cannot delete {}: {e}", self.path.display()));
@@ -158,6 +168,7 @@ impl NewKeyFile {
 pub struct Client {
     http: Http,
     key: KeyFile,
+    private: PrivateKey,
     /// the key file's path, for messages
     file: String,
     token: Zeroizing<String>,
@@ -173,13 +184,14 @@ impl Client {
     /// Reads the key file and gets an access token with it.
     pub async fn connect(path: Option<&Path>) -> Result<Self, ClientError> {
         let path = path.unwrap_or(Path::new(DEFAULT_KEY_FILE));
-        let key = KeyFile::read(path)?;
+        let (key, private) = KeyFile::read(path)?;
         // building a client without certificates panics
         crate::tls::check_system_store().map_err(fail)?;
         let client = crate::tls::admin_client(check_origin(&key.url)?).map_err(|e| fail(e.to_string()))?;
         let mut out = Self {
             http: Http::new(client, false),
             key,
+            private,
             file: path.display().to_string(),
             token: Zeroizing::new(String::new()),
         };
@@ -189,7 +201,7 @@ impl Client {
             (Ok(issued), None) if status == StatusCode::OK => Zeroizing::new(issued.access_token),
             (_, Some("invalid_client" | "unauthorized_client")) => {
                 return Err(fail(format!(
-                    "{} refused the key in {}; its admin may have been removed",
+                    "{} refused the key in {}; its admin may have been removed, or this machine's clock may be wrong",
                     out.key.url, out.file
                 )));
             }
@@ -199,10 +211,13 @@ impl Client {
         Ok(out)
     }
 
-    /// Posts `form` to an OAuth endpoint with the client id and secret, and returns the status and the JSON body.
+    /// Posts `form` to an OAuth endpoint with a new assertion, and returns the status and the JSON body. The assertion
+    /// names the site that the key file does, so if that is another server, the real one refuses it.
     async fn oauth(&self, endpoint: &str, form: &[(&str, &str)]) -> Result<(StatusCode, Value), ClientError> {
         let url = format!("{}{}/{endpoint}", self.key.url, self.key.oauth_path);
-        let request = self.http.post(&url).basic_auth(&self.key.client_id, Some(&self.key.client_secret)).form(form);
+        let signed = self.private.sign(&self.key.client_id, &self.key.url, crate::model::now()).map_err(fail)?;
+        let client = [("client_assertion_type", assertion::TYPE), ("client_assertion", &signed)];
+        let request = self.http.post(&url).form(&[form, &client].concat());
         self.answer(request, false).await
     }
 
@@ -272,7 +287,8 @@ impl Client {
         let (status, body) = self.answer(request, changes).await?;
         match body["error"].as_str() {
             _ if status.is_success() => Ok(body),
-            Some(error) => Err(fail(error)),
+            // the server may be one that the admin did not mean to call
+            Some(error) => Err(fail(printable(error))),
             None => Err(self.unexpected(status)),
         }
     }
@@ -348,7 +364,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_secret_goes_to_https_or_this_machine() {
+    fn the_token_goes_to_https_or_this_machine() {
         for (url, plain) in [
             ("https://app.example.com", false),
             ("https://app.example.com:8443", false),
@@ -376,14 +392,14 @@ mod tests {
     }
 
     #[test]
-    fn debug_hides_the_secret() {
+    fn debug_hides_the_private_key() {
         let key = KeyFile {
             url: "https://app.example.com".into(),
             oauth_path: "/auth/login/oauth".into(),
             admin_path: "/auth/admin".into(),
             name: "ops".into(),
             client_id: "nauth_client_x".into(),
-            client_secret: "zzqq".into(),
+            private_key: "zzqq".into(),
         };
         assert_eq!(format!("{key:?}"), "KeyFile(nauth_client_x at https://app.example.com)");
     }
