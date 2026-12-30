@@ -161,6 +161,30 @@ What an admin did is recorded only when nauth exports traces.
 **Potential impact: someone who copies the file acts as every user toward the application, and keeps what access they
 made for themselves after the admin is removed.**
 
+## The CLI prints some text with its control characters
+
+Tables and JSON are printed without the characters that a terminal acts on, and three other texts are not: the error
+in an answer of the admin API, the id of the new key that `nauth keys rotate` prints, and the name that
+`nauth admins remove` prints.
+The first two come from the server that the admin key names.
+The commands read `nauth_key.json` from the working directory, so someone who can put that file in a directory where an
+admin runs a command chooses the server.
+A table can also show characters that are invisible and that the terminal ignores, such as U+00AD, so two OAuth clients
+can seem to have the same name.
+
+**Potential impact: a server that an admin did not mean to call can rewrite what the terminal shows, and in some
+terminals set the clipboard.**
+
+## A file in the working directory can choose where an admin key is sent
+
+`nauth admins add` reads `nauth.toml` from the working directory, and writes its `site.url` into the new key file.
+With `--store` and `NAUTH_SECRET` given from elsewhere, a `nauth.toml` that someone else wrote makes a working key for
+the real store whose URL is theirs, and the next command sends the key's secret there.
+A key file that others can write has the same effect, because its URL can be changed.
+nauth warns about a key file that others can read, and not about one that they can only write.
+
+**Potential impact: someone who can write to the directory where an admin works gets an admin's secret.**
+
 ## Admin requests have no capacity of their own
 
 A request to the admin API counts towards `limits.concurrency` like any other.
