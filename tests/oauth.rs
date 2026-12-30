@@ -539,7 +539,7 @@ async fn client_credentials_rules() {
         assert!(v.get("refresh_token").is_none() && v.get("scope").is_none(), "{v}");
         assert_eq!(status_with(&n, "/x", v["access_token"].as_str().unwrap()).await, 200);
     }
-    // wrong secret, missing secret, asking for a scope, the code grant
+    // wrong secret, empty secret, asking for a scope, the code grant
     for (extra, want) in [
         (&[("client_secret", "nauth_secret_AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAA")][..], (401, "invalid_client")),
         (&[("client_secret", "")], (401, "invalid_client")),
@@ -550,6 +550,8 @@ async fn client_credentials_rules() {
         let (st, error, _) = ask(extra).await;
         assert_eq!((st, error.as_deref()), (want.0, Some(want.1)), "{extra:?}");
     }
+    let (st, v) = token(&n, &[("grant_type", "client_credentials"), ("client_id", &id)]).await;
+    assert_eq!((st, v["error"].as_str()), (401, Some("invalid_client")), "no secret at all");
     // a registered (public) client cannot use the grant
     let public = register(&n).await;
     let (st, _) = token(&n, &[("grant_type", "client_credentials"), ("client_id", &public)]).await;

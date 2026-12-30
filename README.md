@@ -569,7 +569,8 @@ It is one of two types, fixed when it is created:
 - `nauth clients add NAME` makes a client that calls the application.
   It gets tokens from `/auth/login/oauth/token`.
 - `nauth clients add NAME --links` makes a client that creates links, such as the application itself.
-  It gets tokens from `/auth/admin/token`, which work only for `POST /auth/admin/links`.
+  It gets tokens from `/auth/admin/token`.
+  Such a token can only create links (`POST /auth/admin/links`) and end itself (`DELETE /auth/admin/token`).
 
 Both use `grant_type=client_credentials` with no `scope`, and prove who they are in one of two ways:
 

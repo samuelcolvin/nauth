@@ -24,9 +24,11 @@ use crate::ops::{Listing, NewCred, NewUser, OpError, PAGE_SIZE, Start};
 
 type R = Response<Body>;
 
-/// A JSON error response: `{"error": msg}`.
+/// A JSON error response, `{"error": msg}`, with `Cache-Control: no-store`: a message can name an email address.
 pub fn error(status: StatusCode, msg: &str) -> R {
-    (status, axum::Json(json!({"error": msg}))).into_response()
+    let mut r = ok(json!({"error": msg}));
+    *r.status_mut() = status;
+    r
 }
 
 /// The response for a failed operation: 404, 409 or 400 with the error's message, or a 500 with the cause logged

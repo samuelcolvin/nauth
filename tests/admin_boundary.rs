@@ -125,6 +125,7 @@ async fn each_client_has_one_token_endpoint() {
     let id = old.record.client_id.clone();
     let form = [("grant_type", "client_credentials"), ("client_id", id.as_str()), ("client_secret", old.key.as_str())];
     assert_eq!(ask(&n, ADMIN, &form).await.0, 200, "a service client");
+    assert_eq!(ask(&n, ADMIN, &form[..2]).await.0, 401, "without its secret");
     let path = Client::path(&id);
     let (_, version) = ops.store.get_fresh::<Client>(&path).await.unwrap().unwrap();
     ops.store.update(&path, &Client { kind: ClientKind::Admin, ..old.record }, version).await.unwrap();
@@ -193,10 +194,23 @@ async fn no_token_works_on_the_other_side() {
         ("one of no client", without_a_client),
         ("another secret", format!("{}{}", &admin_token[..admin_token.len() - 43], "A".repeat(43))),
     ];
+    // a body that the route can parse, so a refusal is for the token and not for the body
+    let body = |method: &str, path: &str| match (method, path) {
+        ("POST", "/users") => json!({"email": "eve@example.com"}),
+        ("PATCH", _) => json!({"active": false}),
+        ("POST", "/tokens") => json!({"user": "ada@example.com", "name": "x"}),
+        ("POST", "/clients") => json!({"name": "x"}),
+        ("POST", "/links") => json!({"user": "ada@example.com", "path": "/x"}),
+        _ => Value::Null,
+    };
     let status = async |token: &str, method: &str, path: &str| {
         let url = n.url(&format!("/auth/admin{path}"));
-        let r = client().request(method.parse::<Method>().unwrap(), url).bearer_auth(token).json(&json!({}));
-        r.send().await.unwrap().status().as_u16()
+        let r = client().request(method.parse::<Method>().unwrap(), url).bearer_auth(token).json(&body(method, path));
+        let r = r.send().await.unwrap();
+        // the answer to an admin can name a user, an error too
+        let kept_out = r.headers().get("cache-control").is_some_and(|v| v == "no-store");
+        assert!(r.status() == 204 || kept_out, "{method} {path}: {}", r.status());
+        r.status().as_u16()
     };
     for (why, token) in &refused {
         for (method, path) in ROUTES {
@@ -205,8 +219,7 @@ async fn no_token_works_on_the_other_side() {
     }
     // a client that may create links does nothing else
     for (method, path) in ROUTES.iter().filter(|route| !matches!(route, ("POST", "/links") | ("DELETE", "/token"))) {
-        let got = status(&links_token, method, path).await;
-        assert!(got == 403 || got == 422, "{method} {path}: {got}");
+        assert_eq!(status(&links_token, method, path).await, 403, "{method} {path}");
     }
     let link = json!({"user": "ada@example.com", "path": "/doc"});
     let r = client().post(n.url("/auth/admin/links")).bearer_auth(&links_token).json(&link).send().await.unwrap();
