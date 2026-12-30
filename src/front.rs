@@ -24,6 +24,9 @@ pub const CLOUDFLARE_HEADERS: [&str; 2] = ["cf-connecting-ip", "cf-visitor"];
 pub enum BehindProxy {
     /// `CF-Connecting-IP`, which holds one address
     Cloudflare,
+    /// the address before the last in `X-Forwarded-For`: Google Cloud's Application Load Balancer adds the client's
+    /// address and then its own
+    GcpApplicationLb,
     /// the last address in `X-Forwarded-For`, which is the one the proxy in front of nauth added
     XForwardedFor,
 }
@@ -33,12 +36,14 @@ impl BehindProxy {
     pub fn name(self) -> &'static str {
         match self {
             Self::Cloudflare => "cloudflare",
+            Self::GcpApplicationLb => "gcp-application-lb",
             Self::XForwardedFor => "x-forwarded-for",
         }
     }
 
     /// The client's address as the proxy gives it, from the headers nauth received. `None` when the header is missing
-    /// or its value is not an address, and when `CF-Connecting-IP` is there twice.
+    /// or its value is not an address, and when `CF-Connecting-IP` is there twice. The two addresses that Google's load
+    /// balancer adds must both be addresses, and in the last line of the header.
     pub fn client(self, headers: &HeaderMap) -> Option<IpAddr> {
         match self {
             Self::Cloudflare => {
@@ -48,14 +53,25 @@ impl BehindProxy {
                     _ => None,
                 }
             }
-            Self::XForwardedFor => {
-                let last = headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()?;
-                let last = last.rsplit(',').next()?.trim();
-                // Azure Application Gateway adds the client's port
-                last.parse().ok().or_else(|| last.parse::<SocketAddr>().ok().map(|a| a.ip()))
+            Self::GcpApplicationLb => {
+                let mut added = last_line(headers)?.rsplit(',').map(entry);
+                let (_load_balancer, client) = (added.next()??, added.next()??);
+                Some(client)
             }
+            Self::XForwardedFor => entry(last_line(headers)?.rsplit(',').next()?),
         }
     }
+}
+
+/// The last line of `X-Forwarded-For`, which is the one that a proxy adds to.
+fn last_line(headers: &HeaderMap) -> Option<&str> {
+    headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()
+}
+
+/// One entry of `X-Forwarded-For` as an address, without the client's port, which Azure Application Gateway adds.
+fn entry(text: &str) -> Option<IpAddr> {
+    let text = text.trim();
+    text.parse().ok().or_else(|| text.parse::<SocketAddr>().ok().map(|a| a.ip()))
 }
 
 /// A range of addresses: `10.0.0.0/8`, or one address.
@@ -136,14 +152,14 @@ impl Front {
         match (kind, addresses) {
             (None, None) => Ok(None),
             (None, Some(_)) => Err("upstream.proxy_addresses needs upstream.behind_proxy".into()),
-            (Some(BehindProxy::XForwardedFor), None) => Err(
-                "upstream.behind_proxy = \"x-forwarded-for\" needs upstream.proxy_addresses, the addresses that the \
-                     proxy connects from"
-                    .into(),
-            ),
-            (Some(kind), None) => {
+            (Some(kind @ BehindProxy::Cloudflare), None) => {
                 Ok(Some(Self { kind, networks: Vec::new(), lists: CLOUDFLARE_RANGES.map(str::to_string).to_vec() }))
             }
+            (Some(kind @ (BehindProxy::GcpApplicationLb | BehindProxy::XForwardedFor)), None) => Err(format!(
+                "upstream.behind_proxy = \"{}\" needs upstream.proxy_addresses, the addresses that the proxy connects \
+                 from",
+                kind.name()
+            )),
             (Some(_), Some([])) => Err("upstream.proxy_addresses is empty, so nauth would refuse every request".into()),
             (Some(kind), Some(addresses)) => {
                 let networks = addresses
@@ -300,7 +316,9 @@ mod tests {
         assert_eq!(Front::parse(None, None), Ok(None));
         for (kind, addresses, why) in [
             (None, Some(&some[..]), "needs upstream.behind_proxy"),
-            (Some(BehindProxy::XForwardedFor), None, "needs upstream.proxy_addresses"),
+            (Some(BehindProxy::XForwardedFor), None, "\"x-forwarded-for\" needs upstream.proxy_addresses"),
+            (Some(BehindProxy::GcpApplicationLb), None, "\"gcp-application-lb\" needs upstream.proxy_addresses"),
+            (Some(BehindProxy::GcpApplicationLb), Some(&[][..]), "is empty"),
             (Some(BehindProxy::XForwardedFor), Some(&[][..]), "is empty"),
             (Some(BehindProxy::Cloudflare), Some(&[][..]), "is empty"),
             (Some(BehindProxy::Cloudflare), Some(&["x".to_string()][..]), "entry \"x\" is not an IP address"),
@@ -322,7 +340,7 @@ mod tests {
 
     #[test]
     fn client_addresses() {
-        let (cf, xff) = (BehindProxy::Cloudflare, BehindProxy::XForwardedFor);
+        let (cf, gcp, xff) = (BehindProxy::Cloudflare, BehindProxy::GcpApplicationLb, BehindProxy::XForwardedFor);
         for (kind, sent, want) in [
             (cf, &[("cf-connecting-ip", "203.0.113.7")][..], Some("203.0.113.7")),
             (cf, &[("cf-connecting-ip", "2001:db8::7"), ("x-forwarded-for", "6.6.6.6")], Some("2001:db8::7")),
@@ -341,6 +359,19 @@ mod tests {
             (xff, &[("x-forwarded-for", "6.6.6.6,")], None),
             (xff, &[("x-forwarded-for", "6.6.6.6"), ("x-forwarded-for", "")], None),
             (xff, &[("cf-connecting-ip", "6.6.6.6")], None),
+            (gcp, &[("x-forwarded-for", "203.0.113.7,34.1.2.3")], Some("203.0.113.7")),
+            (gcp, &[("x-forwarded-for", "6.6.6.6, 7.7.7.7,203.0.113.7,34.1.2.3")], Some("203.0.113.7")),
+            (gcp, &[("x-forwarded-for", "junk,2001:db8::7, 2001:db8::1")], Some("2001:db8::7")),
+            (gcp, &[("x-forwarded-for", "6.6.6.6"), ("x-forwarded-for", "203.0.113.7,34.1.2.3")], Some("203.0.113.7")),
+            // not what the load balancer sends: the address before the last may be the client's own
+            (gcp, &[("x-forwarded-for", "203.0.113.7")], None),
+            (gcp, &[("x-forwarded-for", "6.6.6.6"), ("x-forwarded-for", "203.0.113.7")], None),
+            (gcp, &[("x-forwarded-for", "6.6.6.6,203.0.113.7,unknown")], None),
+            (gcp, &[("x-forwarded-for", "6.6.6.6,203.0.113.7,")], None),
+            (gcp, &[("x-forwarded-for", "6.6.6.6,unknown,34.1.2.3")], None),
+            (gcp, &[("x-forwarded-for", "")], None),
+            (gcp, &[("cf-connecting-ip", "6.6.6.6")], None),
+            (gcp, &[], None),
         ] {
             let mut headers = HeaderMap::new();
             for (name, value) in sent {

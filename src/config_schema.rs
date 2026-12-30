@@ -373,7 +373,7 @@ fn schema_agrees_with_the_parser() {
         ("login.github.read_orgs", &["off", "public", "all"]),
         ("otel.incoming_traceparent", &["ignore", "respect"]),
         ("pages.theme", &["light", "dark", "auto"]),
-        ("upstream.behind_proxy", &["cloudflare", "x-forwarded-for"]),
+        ("upstream.behind_proxy", &["cloudflare", "gcp-application-lb", "x-forwarded-for"]),
     ] {
         let client = if setting.starts_with("login") { "login.github.client_id = \"x\"\n" } else { "" };
         for word in words {

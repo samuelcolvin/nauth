@@ -784,6 +784,7 @@
           "description": "The proxy in front of nauth, whose header has the client's address. A request that does not come from it gets a\n403.",
           "enum": [
             "cloudflare",
+            "gcp-application-lb",
             "x-forwarded-for"
           ],
           "type": "string"
@@ -814,7 +815,7 @@
           "type": "integer"
         },
         "proxy_addresses": {
-          "description": "The IP addresses and ranges that the proxy connects from, which `x-forwarded-for` needs. Default, with\n`cloudflare`: the ranges that Cloudflare publishes.",
+          "description": "The IP addresses and ranges that the proxy connects from. Every `behind_proxy` but `cloudflare` needs them,\nwhose default is the ranges that Cloudflare publishes.",
           "items": {
             "type": "string"
           },

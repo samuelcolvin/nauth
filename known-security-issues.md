@@ -295,23 +295,22 @@ HTTPS.
 **Potential impact: a request goes around the firewall and rate limits of the site's own Cloudflare account, and the
 application reads a client address that the sender chose.**
 
-## The last address in `X-Forwarded-For` is not always the client's
+## nauth cannot check that `behind_proxy` names the right proxy
 
-With `upstream.behind_proxy = "x-forwarded-for"`, nauth sends the application the last address in the header.
-That is the client's only if the proxy in front adds the client's address at the end, and adds nothing after it.
-nauth cannot see which proxies do not:
+`upstream.behind_proxy` says which address of which header is the client's, and nauth cannot see a wrong setting:
 
-- Google Cloud's external Application Load Balancer adds the client's address and then its own, so the application gets
-  the load balancer's address for every client.
-- An AWS Application Load Balancer whose `routing.http.xff_header_processing.mode` is `preserve` passes the header on
-  as the client sent it, so the client chooses the address.
-  With `remove` there is no header, and the application gets the load balancer's address.
+- `"x-forwarded-for"` sends the application the last address in the header.
+  An AWS Application Load Balancer whose `routing.http.xff_header_processing.mode` is `preserve` passes the header on as
+  the client sent it, so the client chooses that address.
   The default, `append`, is right.
+- `"x-forwarded-for"` with Google Cloud's Application Load Balancer, which adds its own address last, sends the load
+  balancer's address for every client.
+- `"gcp-application-lb"` with a proxy that adds one address sends the address before it, which the client can choose.
 
 nauth's own decisions do not use the address.
 
-**Potential impact: an application that limits, blocks or records by address treats all clients as one, or, behind a
-proxy that adds nothing, takes the client's word for its address.**
+**Potential impact: with a wrong setting, an application that limits, blocks or records by address takes the client's
+word for its address, or treats all clients as one.**
 
 ## Headers that only a proxy should set are removed from lists
 

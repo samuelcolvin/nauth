@@ -82,11 +82,31 @@ async fn x_forwarded_for_is_the_last_address() {
     n.shutdown().await;
 }
 
+/// Google's load balancer adds the client's address and then its own, so the last address is not the client's.
+#[tokio::test]
+async fn gcp_client_address_is_before_the_load_balancers() {
+    let up = upstream().await;
+    let front = "behind_proxy = \"gcp-application-lb\"\nproxy_addresses = [\"127.0.0.0/8\"]";
+    let n = nauth(&format!("url = \"http://{up}\"\n{front}"), "").await;
+    for (headers, want) in [
+        (&[("x-forwarded-for", "203.0.113.7,34.1.2.3")][..], "203.0.113.7"),
+        (&[("x-forwarded-for", "6.6.6.6,203.0.113.7,34.1.2.3")], "203.0.113.7"),
+        (&[("x-forwarded-for", "6.6.6.6"), ("x-forwarded-for", "203.0.113.7,34.1.2.3")], "203.0.113.7"),
+        (&[("x-forwarded-for", "203.0.113.7")], "127.0.0.1"),
+        (&[("x-forwarded-for", "6.6.6.6,203.0.113.7,x")], "127.0.0.1"),
+        (&[], "127.0.0.1"),
+    ] {
+        let h = sent(&n, "/x", headers).await.unwrap();
+        assert_eq!(h["x-forwarded-for"], serde_json::json!([want]), "{headers:?}");
+    }
+    n.shutdown().await;
+}
+
 /// Another address gets a 403 on every path, whatever its headers say. Only the JWKS is served to this machine.
 #[tokio::test]
 async fn other_addresses_are_refused() {
     let up = upstream().await;
-    for kind in ["cloudflare", "x-forwarded-for"] {
+    for kind in ["cloudflare", "gcp-application-lb", "x-forwarded-for"] {
         let front = format!("behind_proxy = \"{kind}\"\nproxy_addresses = [\"10.0.0.0/8\"]");
         let n = nauth(&format!("url = \"http://{up}\"\n{front}"), "").await;
         let forged = [("cf-connecting-ip", "10.0.0.1"), ("x-forwarded-for", "10.0.0.1")];

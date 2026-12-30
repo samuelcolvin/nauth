@@ -460,18 +460,24 @@ proptest! {
     fn x_forwarded_for_is_what_the_proxy_added(
         client in prop::collection::vec("[0-9a-f.:, \\[\\]]{0,24}", 0..4),
         added in any::<std::net::IpAddr>(),
+        load_balancer in prop::option::of(any::<std::net::IpAddr>()),
         joined in any::<bool>(),
     ) {
+        // Google's load balancer adds its own address after the client's
+        let (kind, line) = match load_balancer {
+            Some(own) => (BehindProxy::GcpApplicationLb, format!("{added},{own}")),
+            None => (BehindProxy::XForwardedFor, added.to_string()),
+        };
         let mut values = client;
         match values.last_mut() {
-            Some(last) if joined => *last = format!("{last}, {added}"),
-            _ => values.push(added.to_string()),
+            Some(last) if joined => *last = format!("{last}, {line}"),
+            _ => values.push(line),
         }
         let mut h = HeaderMap::new();
         for v in &values {
             h.append("x-forwarded-for", HeaderValue::from_str(v).unwrap());
         }
-        to_upstream(&mut h, &Forwarding { behind: Some(BehindProxy::XForwardedFor), ..forwarding() });
+        to_upstream(&mut h, &Forwarding { behind: Some(kind), ..forwarding() });
         let sent: Vec<_> = h.get_all("x-forwarded-for").iter().collect();
         let added = added.to_string();
         prop_assert_eq!(sent, [added.as_str()], "{:?}", values);

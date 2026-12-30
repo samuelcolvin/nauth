@@ -124,7 +124,12 @@ fn behind_proxy(sent: &HeaderMap, f: &Forwarding<'_>) {
     static ALLOWED: std::sync::LazyLock<Blocked> = std::sync::LazyLock::new(|| {
         Blocked::parse(true, &nauth::front::CLOUDFLARE_HEADERS.map(str::to_string), &[]).unwrap()
     });
-    for (kind, blocked) in [(BehindProxy::Cloudflare, &*ALLOWED), (BehindProxy::XForwardedFor, f.blocked)] {
+    // what each proxy adds to the client's header, with 203.0.113.7 as the client's address
+    for (kind, blocked, added) in [
+        (BehindProxy::Cloudflare, &*ALLOWED, None),
+        (BehindProxy::GcpApplicationLb, f.blocked, Some("6.6.6.6,203.0.113.7,34.1.2.3")),
+        (BehindProxy::XForwardedFor, f.blocked, Some("6.6.6.6, 203.0.113.7")),
+    ] {
         let f = Forwarding { behind: Some(kind), blocked, ..*f };
         let mut h = sent.clone();
         to_upstream(&mut h, &f);
@@ -140,8 +145,8 @@ fn behind_proxy(sent: &HeaderMap, f: &Forwarding<'_>) {
         }
         // a proxy that appends to the client's header
         let mut h = sent.clone();
-        if kind == BehindProxy::XForwardedFor {
-            h.append("x-forwarded-for", HeaderValue::from_static("6.6.6.6, 203.0.113.7"));
+        if let Some(added) = added {
+            h.append("x-forwarded-for", HeaderValue::from_static(added));
             to_upstream(&mut h, &f);
             assert_eq!(address(&h, "x-forwarded-for").to_string(), "203.0.113.7", "{sent:?}");
         }

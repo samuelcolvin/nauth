@@ -240,8 +240,8 @@ struct UpstreamFile {
     /// The proxy in front of nauth, whose header has the client's address. A request that does not come from it gets a
     /// 403.
     behind_proxy: Option<BehindProxy>,
-    /// The IP addresses and ranges that the proxy connects from, which `x-forwarded-for` needs. Default, with
-    /// `cloudflare`: the ranges that Cloudflare publishes.
+    /// The IP addresses and ranges that the proxy connects from. Every `behind_proxy` but `cloudflare` needs them,
+    /// whose default is the ranges that Cloudflare publishes.
     proxy_addresses: Option<Vec<String>>,
     /// Remove the request headers of other proxies, platforms and frameworks that nauth has in its list. Default: true.
     block_known_headers: Option<bool>,
@@ -288,8 +288,11 @@ fn one_of<'de, D: serde::Deserializer<'de>, T: Words>(d: D) -> Result<T, D::Erro
 }
 
 impl Words for BehindProxy {
-    const WORDS: &'static [(&'static str, Self)] =
-        &[("cloudflare", Self::Cloudflare), ("x-forwarded-for", Self::XForwardedFor)];
+    const WORDS: &'static [(&'static str, Self)] = &[
+        ("cloudflare", Self::Cloudflare),
+        ("gcp-application-lb", Self::GcpApplicationLb),
+        ("x-forwarded-for", Self::XForwardedFor),
+    ];
 }
 
 impl<'de> Deserialize<'de> for BehindProxy {
@@ -2765,12 +2768,17 @@ url = "memory://"
         let c = parse("behind_proxy = \"x-forwarded-for\"\nproxy_addresses = [\"10.0.0.0/8\"]", &none).unwrap();
         assert_eq!(c.blocked, crate::headers::Blocked::known());
         assert_eq!(shown(&c, "upstream.proxy_addresses"), "10.0.0.0/8");
+        let c = parse("behind_proxy = \"gcp-application-lb\"\nproxy_addresses = [\"10.0.0.0/8\"]", &none).unwrap();
+        assert_eq!(c.front.as_ref().unwrap().kind, BehindProxy::GcpApplicationLb);
+        assert_eq!(c.blocked, crate::headers::Blocked::known());
+        assert_eq!(shown(&c, "upstream.behind_proxy"), "gcp-application-lb");
         for (bad, why) in [
             ("proxy_addresses = [\"10.0.0.0/8\"]", "upstream.proxy_addresses needs upstream.behind_proxy"),
             ("proxy_addresses = []", "upstream.proxy_addresses needs upstream.behind_proxy"),
             ("behind_proxy = \"x-forwarded-for\"", "needs upstream.proxy_addresses"),
-            ("behind_proxy = \"nginx\"", "wanted \"cloudflare\" or \"x-forwarded-for\""),
-            ("behind_proxy = true", "wanted \"cloudflare\" or \"x-forwarded-for\""),
+            ("behind_proxy = \"gcp-application-lb\"", "needs upstream.proxy_addresses"),
+            ("behind_proxy = \"nginx\"", "\"gcp-application-lb\""),
+            ("behind_proxy = true", "\"gcp-application-lb\""),
             ("behind_proxy = \"cloudflare\"\nproxy_addresses = []", "is empty"),
             ("behind_proxy = \"cloudflare\"\nproxy_addresses = [\"10.0.0.1/8\"]", "entry \"10.0.0.1/8\" has bits set"),
         ] {

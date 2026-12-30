@@ -215,14 +215,26 @@ proxy_addresses = ["10.0.0.0/8"]       # where the load balancer connects from: 
   Cloudflare sets on every request.
   The other headers of Cloudflare are still removed by default, because they depend on a setting there.
   Once `CF-IPCountry` is turned on in Cloudflare, for example, `allow_headers = ["cf-ipcountry"]` forwards it.
-- `"x-forwarded-for"` takes the last address in `X-Forwarded-For`, which is the one that the proxy in front of nauth
-  added.
-  The client can send the ones before it.
+- `"gcp-application-lb"` takes the address before the last in `X-Forwarded-For`, because Google Cloud's Application Load
+  Balancers, external and internal, add the client's address and then their own.
+  `proxy_addresses` needs the ranges that Google
+  [documents](https://docs.cloud.google.com/load-balancing/docs/firewall-rules) for the kind of load balancer.
+  For a global external one that connects over IPv4 they are `35.191.0.0/16` and `130.211.0.0/22`, and for a regional
+  or internal one your proxy-only subnet.
+  Health checks of a regional or internal one can come from `35.191.0.0/16` too, and get a 403 if it is not listed.
+- `"x-forwarded-for"` takes the last address in `X-Forwarded-For`.
+  Use it for a proxy that adds the client's address at the end of the header or replaces the header with it, such as an
+  AWS Application Load Balancer with its default settings.
+  Do not use it with that load balancer's `routing.http.xff_header_processing.mode` set to `preserve`, which passes on
+  what the client sent.
   With two proxies in front, the last address is that of the first proxy.
 
+A client can send addresses in `X-Forwarded-For` too, which come before those that the proxy adds.
+
 The application gets that one address in `X-Forwarded-For`.
-If the header is missing or its value is not an address, or `CF-Connecting-IP` is there twice, the application gets the
-address of the connection.
+It gets the address of the connection instead if the header is missing or its value is not an address, if
+`CF-Connecting-IP` is there twice, or if, with `"gcp-application-lb"`, the last line of the header does not end with two
+addresses.
 With `"cloudflare"` nauth then also removes `CF-Connecting-IP`.
 
 With `behind_proxy` nauth answers only the proxy.
