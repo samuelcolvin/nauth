@@ -13,9 +13,21 @@ See [docs.md](https://github.com/samuelcolvin/nauth/blob/main/docs.md) for the f
 
 ## Install
 
+### From PyPI
+
 ```bash
-uv tool install nauth      # or: cargo install nauth
+uvx nauth   # or: "pip install nauth", "uv tool install nauth" etc.
 ```
+
+See [nauth on PyPI](https://pypi.org/project/nauth/).
+
+### From crates.io
+
+```bash
+cargo install nauth
+```
+
+See [nauth on crates.io](https://crates.io/crates/nauth).
 
 ## Usage
 
