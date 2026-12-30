@@ -88,6 +88,11 @@ impl Http {
         self.client.post(url)
     }
 
+    /// A request with any method, to give to [`Http::send`].
+    pub fn request(&self, method: Method, url: &str) -> reqwest::RequestBuilder {
+        self.client.request(method, url)
+    }
+
     /// Sends `request` in a span, which has `path` in place of the URL's path when it is given.
     /// The span ends when the response's headers arrive, or with `record_http_bodies` when its body has been read.
     pub async fn send(

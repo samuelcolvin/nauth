@@ -111,6 +111,7 @@
 "nauth_refresh_"
 "nauth_code_"
 "nauth_link_"
+"nauth_admin_"
 "javascript:"
 "https://"
 "http://127.0.0.1"

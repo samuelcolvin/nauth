@@ -24,7 +24,8 @@ Risks to consider in every change:
   no longer passes the rule
 - nauth and the upstream reading the same path, query, header or cookie differently
 - a client setting a header that only nauth may set: the identity JWT, `X-Forwarded-*`, method and URL overrides
-- a credential of one kind accepted where only another is allowed, such as a link used as a bearer token
+- a credential of one kind accepted where only another is allowed, such as a link used as a bearer token, or an admin's
+  token used for the application
 - a key that works for a user whom no sign-in provider confirms any more, or a provider's outage read as a refusal
 - a secret in a log line, a span attribute, an error message, a `Debug` output or a child's environment
 - a redirect to another site, from `next` or an OAuth redirect URI
@@ -116,8 +117,19 @@ The secret is the last 43, and the key's own id the 32 before it.
 The id of a session begins with the user's id, and that of an OAuth key with the grant's id.
 The store holds an HMAC of the secret, never the secret, and every key in `crypto::Secrets` is derived from
 `NAUTH_SECRET`.
+An access token for the admin API has a kind of its own (`Kind::Admin`), which `auth::Source` accepts from nowhere and
+only `admin::caller` checks.
+Its record names the client, and the client's record says what it may do: an admin everything, and a `nauth:links`
+client only create links.
+`client_auth::authenticate` serves both token endpoints, `{paths.admin}/token` and the OAuth server's, and refuses a
+client at the one that is not its own (`Client::for_admin_api`).
+Keep the two apart: no token, client or endpoint of one may work for the other (`tests/admin_boundary.rs`).
 An id carries a tag that only this `NAUTH_SECRET` can make, for the kind and the user or grant, so an id nauth did not
 issue is refused without reading the store.
+
+Admins, and service clients made with `--private-key`, have a key pair and no secret.
+`assertion` signs and verifies the JWT that such a client authenticates with, and the client's record holds the public
+key.
 
 A user's record keeps the provider's tokens from each sign-in, encrypted (`model::ProviderLink`).
 `recheck::Rechecker::confirm` runs in `Auth::confirmed_user`, which every key that names a user passes through, and asks
@@ -125,7 +137,12 @@ the provider about the person again once `lifetimes.recheck` has passed.
 Code that accepts a user's key by another route must call `Auth::confirmed_user` too.
 
 `ops::Ops` holds the operations on users, credentials and clients.
-The CLI and the admin API both call it, so a new operation goes there and not in a handler.
+The admin API calls it, so a new operation goes there and not in a handler.
+The CLI calls it only for `admins` and `reset-secret`, which the API must not offer: they take `NAUTH_SECRET`.
+Every other management command is a client of the API (`client`), with the key that `nauth admins add` wrote.
+An admin API handler that changes something calls `admin::log_change`, or `admin::change_error` or
+`admin::log_failure` when it fails, with ids and never an email address.
+The exception is a link that a `nauth:links` client makes.
 
 Configuration is `nauth.toml` for settings and `NAUTH_*` environment variables for secrets (`config`).
 The file can hold the secrets too, which nauth warns about; a variable replaces the file's value.

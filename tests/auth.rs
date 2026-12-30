@@ -36,7 +36,7 @@ async fn verify(n: &Nauth, jwt: &str) -> Value {
     let jwks: Value = client().get(n.url("/.well-known/jwks.json")).send().await.unwrap().json().await.unwrap();
     let kid = nauth::jwt::decode_header(jwt).unwrap().kid.unwrap();
     let k = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == kid.as_str()).unwrap();
-    let expect = nauth::jwt::Expect { issuers: &[&n.origin], audience: &n.origin, leeway: 0 };
+    let expect = nauth::jwt::Expect { issuers: &[&n.origin], audiences: &[&n.origin], leeway: 0 };
     nauth::jwt::verify(jwt, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, nauth::model::now()).unwrap()
 }
 
@@ -472,7 +472,7 @@ mod keys {
             let owner = match kind {
                 Kind::Session => 22,
                 Kind::Access | Kind::Refresh | Kind::Code => ID_LEN,
-                Kind::Token | Kind::Link | Kind::Secret => 0,
+                Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => 0,
             };
             assert_eq!((k.owner().len(), k.own_id().len(), rest.len()), (owner, ID_LEN, owner + ID_LEN + SECRET_LEN));
             assert!(rest.bytes().all(|b| b.is_ascii_alphanumeric()), "{rest}");
@@ -486,7 +486,7 @@ mod keys {
             let path = match kind {
                 Kind::Session => format!("users/{}.json", session_user(&k.id).unwrap()),
                 Kind::Access | Kind::Refresh | Kind::Code => format!("grants/{}.json", k.owner()),
-                Kind::Token | Kind::Link | Kind::Secret => format!("cred/{kind}/{}.json", k.id),
+                Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => format!("cred/{kind}/{}.json", k.id),
             };
             assert_eq!(p.path(), path);
         }
@@ -788,7 +788,7 @@ mod jwt {
         let (n, e) = (B64.encode(&p.n), B64.encode(&p.e));
         let header = json!({"alg": "RS256", "kid": "k1"});
         let good = json!({"iss": "https://i", "aud": "app", "sub": "s", "exp": NOW + 10});
-        let expect = Expect { issuers: &["https://i", "i"], audience: "app", leeway: 60 };
+        let expect = Expect { issuers: &["https://i", "i"], audiences: &["app"], leeway: 60 };
         let check = |h: &Value, c: &Value| verify(&sign(&k, h, c), &n, &e, &expect, NOW);
 
         assert_eq!(check(&header, &good).unwrap()["sub"], "s");
@@ -867,7 +867,7 @@ mod identity {
     fn verify(jwks: &serde_json::Value, token: &str, iss: &str) -> serde_json::Value {
         let kid = nauth::jwt::decode_header(token).unwrap().kid.unwrap();
         let k = jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == kid.as_str()).unwrap();
-        let expect = nauth::jwt::Expect { issuers: &[iss], audience: iss, leeway: 0 };
+        let expect = nauth::jwt::Expect { issuers: &[iss], audiences: &[iss], leeway: 0 };
         nauth::jwt::verify(token, k["n"].as_str().unwrap(), k["e"].as_str().unwrap(), &expect, nauth::model::now())
             .unwrap()
     }
@@ -878,13 +878,7 @@ mod identity {
         let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
         let iss = "https://app.example.com";
         let s = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60)).await.unwrap();
-        let id = Identity {
-            user: Some(user()),
-            client_id: "nauth-session".into(),
-            via: Via::Session,
-            link: None,
-            scopes: vec![],
-        };
+        let id = Identity { user: Some(user()), client_id: "nauth-session".into(), via: Via::Session, link: None };
         let t = s.sign(&id).await.unwrap();
         let header = decode_header(&t).unwrap();
         assert_eq!(header.typ.as_deref(), Some("at+jwt"));
@@ -924,7 +918,7 @@ mod identity {
         let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
         let minute = Duration::from_secs(60);
         let s = Signer::load(store.clone(), secrets.clone(), "https://a".into(), minute).await.unwrap();
-        let id = Identity { user: None, client_id: "c".into(), via: Via::Oauth, link: None, scopes: vec![] };
+        let id = Identity { user: None, client_id: "c".into(), via: Via::Oauth, link: None };
         let kid = async || decode_header(&s.sign(&id).await.unwrap()).unwrap().kid.unwrap();
         tokio::time::sleep(ttl).await;
         let (first, reads) = (kid().await, store.reads());
@@ -994,8 +988,7 @@ mod identity {
         let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
         let s =
             Signer::load(Store::memory(), secrets, "https://a.example".into(), Duration::from_secs(60)).await.unwrap();
-        let id =
-            Identity { user: None, client_id: "nauth_client_x".into(), via: Via::Oauth, link: None, scopes: vec![] };
+        let id = Identity { user: None, client_id: "nauth_client_x".into(), via: Via::Oauth, link: None };
         let c = verify(&s.jwks().await, &s.sign(&id).await.unwrap(), "https://a.example");
         assert_eq!(c["sub"], "nauth_client_x");
         assert!(c.get("email").is_none());

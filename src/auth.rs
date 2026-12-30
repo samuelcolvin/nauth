@@ -31,7 +31,7 @@ pub enum Source {
 
 impl Source {
     /// Whether a key of `kind` is accepted from this place: tokens and access tokens as a bearer, links in the query,
-    /// sessions in the cookie.
+    /// sessions in the cookie. A token for the admin API is accepted from none: [`crate::admin`] checks it.
     fn accepts(self, kind: Kind) -> bool {
         match self {
             Source::Bearer => matches!(kind, Kind::Token | Kind::Access),
@@ -117,32 +117,23 @@ impl Auth {
             (None, None) => None,
         };
         match key.kind {
-            Kind::Session => Some(Identity {
-                user: Some(user?),
-                client_id: "nauth-session".into(),
-                via: Via::Session,
-                link: None,
-                scopes: vec![],
-            }),
+            Kind::Session => {
+                Some(Identity { user: Some(user?), client_id: "nauth-session".into(), via: Via::Session, link: None })
+            }
             Kind::Token | Kind::Link if covers(&cred, path, method) => {
                 let (client_id, via, link) = if key.kind == Kind::Link {
                     ("nauth-link", Via::Link, cred.data)
                 } else {
                     ("nauth-token", Via::Token, None)
                 };
-                Some(Identity { user: Some(user?), client_id: client_id.into(), via, link, scopes: vec![] })
+                Some(Identity { user: Some(user?), client_id: client_id.into(), via, link })
             }
             Kind::Access => {
                 let client_id = cred.client_id.clone()?;
-                // the client must still exist: deleting it ends its tokens
-                self.ops.client(&client_id).await.ok()??;
-                Some(Identity {
-                    user,
-                    client_id: client_id.into(),
-                    via: Via::Oauth,
-                    link: None,
-                    scopes: cred.scopes.clone(),
-                })
+                // the client must still exist: deleting it ends its tokens. One for the admin API may have such a token
+                // from before those had a kind of their own.
+                self.ops.client(&client_id).await.ok()?.filter(|client| !client.for_admin_api())?;
+                Some(Identity { user, client_id: client_id.into(), via: Via::Oauth, link: None })
             }
             _ => None,
         }
@@ -220,11 +211,6 @@ impl Auth {
         let mut clear_cookie = false;
         if let Some((key, source)) = presented {
             match self.check(&key, source, &path, &method).await {
-                Some(id) if !id.scopes.is_empty() => {
-                    // a scoped token is for nauth's own API, never for the upstream
-                    tracing::info!(client = %id.client_id, "a scoped token was refused by the proxy");
-                    return unauthorized(app, Some("invalid_token"));
-                }
                 Some(id) => return self.forward(app, req, peer, &path_and_query, &path, key, source, id).await,
                 // a stale session is treated as no session (and cleared), so an old cookie does not break
                 // open pages or stop a browser being sent to sign in

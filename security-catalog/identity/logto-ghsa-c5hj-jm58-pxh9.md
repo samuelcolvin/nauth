@@ -18,7 +18,7 @@ summary: "Logto Account API let third-party OAuth apps fetch a user's stored ups
 The Account API endpoints that return stored provider tokens lacked the first-party-client check that the other Account API routes had. A third-party application a user had authorized could call them and receive the user's live tokens for the upstream social or SSO provider. Fixed in 1.46.0 by rejecting third-party access tokens there.
 
 ## Relevance to nauth
-nauth does not store provider tokens. The analogous boundary is between MCP client tokens issued by src/oauth.rs and nauth's own admin API: src/auth.rs refuses scoped tokens at the proxy, and admin routes in src/admin.rs should accept only admin credentials, never a DCR client's access token.
+nauth does not store provider tokens. The analogous boundary is between MCP client tokens issued by src/oauth.rs and nauth's own admin API: admin tokens have a kind of their own (`Kind::Admin`), which src/auth.rs refuses at the proxy, and src/admin.rs accepts no other, so never a DCR client's access token.
 
 ## References
 - https://github.com/logto-io/logto/security/advisories/GHSA-c5hj-jm58-pxh9

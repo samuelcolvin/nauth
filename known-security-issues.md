@@ -148,6 +148,48 @@ GitHub's access token reads the person's profile and email addresses, and their 
 **Potential impact: someone with the store's contents and `NAUTH_SECRET`, who can already forge any credential for
 the site, can also read those details at GitHub until the person withdraws nauth's access.**
 
+## An admin key is a file that does not expire
+
+`nauth admins add` writes the admin's private key to `.nauth_key.json`, not encrypted and readable by its owner.
+The default is the working directory.
+The application that `nauth serve` starts there runs as the same user and can read the file, and one that serves its
+own directory could publish it.
+It works until `nauth admins remove`.
+The holder can create a token without an expiry for any user, and add a user, who can then sign in whatever
+`signup.mode` says.
+They can also delete every user.
+Removing the admin does not revoke the tokens, links, clients and users it made.
+What an admin did is recorded only when nauth exports traces.
+
+**Potential impact: someone who copies the file acts as every user toward the application, and keeps what access they
+made for themselves after the admin is removed.**
+
+## Two names can look the same in the CLI's tables
+
+The CLI replaces the characters that a terminal acts on in names, ids and the answers of a server.
+It does print some that are invisible and that a terminal ignores, such as U+00AD and U+3164.
+
+**Potential impact: an admin who reads a list takes one OAuth client for another with the same visible name.**
+
+## A client's assertion can be used again until it expires
+
+A client with a key signs a JWT to get a token.
+nauth does not record the JWT's `jti`, and accepts an `exp` up to an hour away.
+nauth's own CLI signs for one minute.
+
+**Potential impact: someone who reads a client's request to the token endpoint gets access tokens of that client until
+the JWT expires.**
+
+## Admin requests have no capacity of their own
+
+A request to the admin API counts towards `limits.concurrency` like any other.
+While other clients fill it, as [described above](#a-client-that-reads-a-response-slowly-holds-a-concurrency-permit), an
+admin gets a 503 too.
+`nauth admins` works on the store and is not affected, but it cannot deactivate a user or revoke a token.
+
+**Potential impact: a user cannot be deactivated, or a credential revoked, until nauth is restarted or the slow
+connections end.**
+
 ## A `nauth:links` client can act as any user
 
 A service client with the `nauth:links` scope can create a link for any user, on any path including `/` with
@@ -159,8 +201,9 @@ The upstream sees `nauth_via: "link"` in the identity JWT, and nothing else tell
 ## Revocation reaches other instances after the cache window
 
 Each instance caches a record for `lifetimes.cache` (30 s).
-A credential that is revoked, or a user that is deactivated, on one instance or by the CLI stays valid on the others
-until their copy expires.
+A credential that is revoked, or a user that is deactivated, on one instance stays valid on the others until their
+copy expires.
+An admin that `nauth admins remove` deletes stays valid for that time on every instance that has a copy of its record.
 A read that was in flight during a revocation can put the record back in the revoking instance's cache for the same
 time.
 Issuing an authorization code reads the store itself, so no new grant starts in a revoked session.
@@ -183,7 +226,7 @@ if nobody revokes it.**
 A `file://` store has no update-if-unchanged, so updates are last write wins.
 An update that overlaps a deletion or a deactivation can write the old record back: a client record deleted while
 it was getting a token, or a user deactivated during their own sign-in.
-Two instances, or an instance and the CLI, using one directory make this more likely.
+Two instances, or an instance and `nauth admins` or `nauth reset-secret`, using one directory make this more likely.
 Codes and refresh tokens are still single use.
 A reused refresh token revokes its chain on every store, but that race has no deterministic test.
 

@@ -17,6 +17,14 @@ fn nauth(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// Runs `work` with the operations on the store in `dir`, which was written under this `NAUTH_SECRET`.
+fn with_ops<T>(dir: &Path, secret: &str, work: impl AsyncFnOnce(nauth::ops::Ops) -> T) -> T {
+    let store = nauth::store::Store::open(&format!("file://{}", dir.display()), &[], std::time::Duration::ZERO);
+    let secrets = std::sync::Arc::new(nauth::crypto::Secrets::new(secret).unwrap());
+    let ops = nauth::ops::Ops::new(store.unwrap(), secrets);
+    tokio::runtime::Runtime::new().unwrap().block_on(work(ops))
+}
+
 fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -49,6 +57,22 @@ fn unknown_subcommand_suggestions() {
             None => assert!(!text.contains("tip:"), "{args:?}: {text}"),
         }
     }
+}
+
+/// Every subcommand and every argument has help text.
+#[test]
+fn every_command_and_argument_is_documented() {
+    fn blank(text: Option<&clap::builder::StyledStr>) -> bool {
+        text.is_none_or(|text| text.to_string().trim().is_empty())
+    }
+    fn undocumented(command: &clap::Command, path: &str) -> Vec<String> {
+        let args = command.get_arguments().filter(|a| blank(a.get_help())).map(|a| format!("{path} <{}>", a.get_id()));
+        let about = blank(command.get_about()).then(|| path.to_owned());
+        let nested = command.get_subcommands().flat_map(|c| undocumented(c, &format!("{path} {}", c.get_name())));
+        about.into_iter().chain(args).chain(nested).collect()
+    }
+    let missing = undocumented(&<nauth::cli::Cli as clap::CommandFactory>::command(), "nauth");
+    assert!(missing.is_empty(), "no help text for:\n{}", missing.join("\n"));
 }
 
 /// With no system certificates `check` says so and exits 1 without trying the parts after it, which would panic when
@@ -97,10 +121,10 @@ fn runs_without_a_configuration_file() {
     assert!(dir.path().join("nauth-store").is_dir());
     assert!(dir.path().join("nauth-store/.gitignore").is_file());
 
-    let o = nauth(dir.path(), &["users", "add", "ada@example.com"]);
+    let o = nauth(dir.path(), &["admins", "add", "ops"]);
     assert!(o.status.success(), "{}", stderr(&o));
-    let o = nauth(dir.path(), &["users", "list"]);
-    assert!(stdout(&o).contains("ada@example.com"), "{}{}", stdout(&o), stderr(&o));
+    let o = nauth(dir.path(), &["admins", "list"]);
+    assert!(stdout(&o).contains("ops"), "{}{}", stdout(&o), stderr(&o));
 
     // serve needs an upstream, which only the command line can give here
     // an address of its own, so that the test does not need port 8080 to be free
@@ -166,7 +190,7 @@ fn secret_from_the_file_is_used_with_a_warning() {
     assert!(err.contains("NAUTH_SECRET  ***"), "{err}");
     // `reset-secret` is refused only under the secret that made the client, so the two runs did use different
     // secrets; without `--confirm` it changes nothing
-    assert!(run(&["clients", "add", "svc"]).status.success());
+    assert!(run(&["admins", "add", "ops"]).status.success());
     let o = run(&["reset-secret"]);
     assert!(!o.status.success() && stderr(&o).contains("nothing to reset"), "{}{}", stdout(&o), stderr(&o));
     let o = run(&["-e", "x.env", "reset-secret"]);
@@ -201,9 +225,8 @@ fn env_file_from_the_configuration_file() {
     assert!(listed(&err, "env_file", "x.env") && listed(&err, "NAUTH_SECRET", "***"), "{err}");
     // the secret of x.env made this client, so `reset-secret` is refused under it and not under the secret of
     // other.env; without `--confirm` it changes nothing
-    assert!(run(&["-c", "conf/nauth.toml", "users", "add", "ada@example.com"]).status.success());
-    assert!(stdout(&run(&["-c", "conf/nauth.toml", "users", "list"])).contains("ada@example.com"));
-    assert!(run(&["-c", "conf/nauth.toml", "clients", "add", "svc"]).status.success());
+    assert!(run(&["-c", "conf/nauth.toml", "admins", "add", "ops"]).status.success());
+    assert!(stdout(&run(&["-c", "conf/nauth.toml", "admins", "list"])).contains("ops"));
     let o = run(&["-c", "conf/nauth.toml", "reset-secret"]);
     assert!(!o.status.success() && stderr(&o).contains("nothing to reset"), "{}{}", stdout(&o), stderr(&o));
     let o = run(&["-c", "conf/nauth.toml", "-e", "other.env", "reset-secret"]);
@@ -230,7 +253,7 @@ fn env_file_from_the_configuration_file() {
     let err = stderr(&o);
     assert!(o.status.success() && listed(&err, "NAUTH_SECRET", "***"), "{err}");
     assert!(err.lines().any(|l| l.trim_start().starts_with("env_file") && l.ends_with("conf/.env.nauth")), "{err}");
-    assert!(stdout(&run(&["-c", "conf/nauth.toml", "users", "list"])).contains("ada@example.com"));
+    assert!(stdout(&run(&["-c", "conf/nauth.toml", "admins", "list"])).contains("ops"));
     // and with no configuration file, the one in the working directory
     let o = run(&["check"]);
     assert!(o.status.success() && stderr(&o).lines().any(|l| l.ends_with("/.env.nauth")), "{}", stderr(&o));
@@ -327,8 +350,21 @@ fn reset_secret_command() {
             .output()
             .unwrap()
     };
-    assert!(run('a', &["users", "add", "ada@example.com"]).status.success());
-    assert!(run('a', &["tokens", "create", "ada@example.com", "--name", "ci"]).status.success());
+    let secret = |c: char| format!("NAUTH_SECRET_{}", c.to_string().repeat(40));
+    let store = dir.path().join("nauth-store");
+    let tokens = |c: char| {
+        with_ops(&store, &secret(c), async |ops| {
+            ops.list_creds(nauth::keys::Kind::Token, None, &nauth::ops::Listing::default()).await.unwrap().items.len()
+        })
+    };
+    // makes the store's directory
+    assert!(run('a', &["admins", "list"]).status.success());
+    with_ops(&store, &secret('a'), async |ops| {
+        let ada = nauth::ops::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() };
+        ops.create_user(ada).await.unwrap();
+        let token = nauth::ops::NewCred::Token { name: "ci", ttl: None };
+        ops.create_cred("ada@example.com", token).await.unwrap();
+    });
     let o = run('a', &["reset-secret", "--confirm"]);
     assert!(!o.status.success() && stderr(&o).contains("there is nothing to reset"), "{}", stderr(&o));
 
@@ -336,15 +372,14 @@ fn reset_secret_command() {
     let counted: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
     assert_eq!((&counted["done"], &counted["users"], &counted["credentials"]), (&false.into(), &1.into(), &1.into()));
     assert!(stderr(&o).contains("nothing was changed; run again with --confirm"), "{}", stderr(&o));
-    assert_ne!(stdout(&run('a', &["tokens", "list"])).trim(), "[]");
+    assert_eq!(tokens('a'), 1);
 
     let o = run('b', &["reset-secret", "--confirm"]);
     let done: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
     assert_eq!((&done["done"], &done["users"], &done["credentials"]), (&true.into(), &1.into(), &1.into()));
     assert!(!stderr(&o).contains("nothing was changed"), "{}", stderr(&o));
-    let o = run('b', &["users", "show", "ada@example.com"]);
-    assert!(o.status.success() && stdout(&o).contains("ada@example.com"), "{}{}", stdout(&o), stderr(&o));
-    assert_eq!(stdout(&run('b', &["tokens", "list"])).trim(), "[]");
+    with_ops(&store, &secret('b'), async |ops| ops.find_user("ada@example.com").await.unwrap());
+    assert_eq!(tokens('b'), 0);
 }
 
 /// Starts `nauth serve` in `dir` with no `NAUTH_SECRET`, and returns what it printed on stderr up to and
@@ -407,7 +442,7 @@ fn serve_generates_a_secret() {
 
     // the secret is usable: the same store opens again under it
     let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
-        .args(["keys", "list"])
+        .args(["admins", "list"])
         .current_dir(dir.path())
         .env_remove("NAUTH_CONFIG")
         .env("NAUTH_SECRET", &first)
@@ -415,7 +450,7 @@ fn serve_generates_a_secret() {
         .unwrap();
     assert!(o.status.success(), "{}", stderr(&o));
 
-    for args in [&["users", "list"][..], &["check"], &["tokens", "list"]] {
+    for args in [&["admins", "list"][..], &["check"], &["reset-secret"]] {
         let o = Command::new(env!("CARGO_BIN_EXE_nauth"))
             .args(args)
             .current_dir(dir.path())

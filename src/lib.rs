@@ -5,8 +5,11 @@
 
 pub mod access;
 pub mod admin;
+pub mod assertion;
 pub mod auth;
 pub mod cli;
+pub mod client;
+pub mod client_auth;
 pub mod config;
 pub mod crypto;
 pub mod endpoints;
@@ -26,6 +29,7 @@ pub mod recheck;
 pub mod server;
 pub mod store;
 pub mod sweep;
+pub mod table;
 pub mod telemetry;
 pub mod tls;
 pub mod upstream;

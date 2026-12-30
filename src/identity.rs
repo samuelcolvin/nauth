@@ -61,7 +61,6 @@ pub struct Identity {
     pub client_id: Cow<'static, str>,
     pub via: Via,
     pub link: Option<serde_json::Value>,
-    pub scopes: Vec<String>,
 }
 
 impl Identity {

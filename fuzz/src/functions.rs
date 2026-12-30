@@ -214,6 +214,7 @@ fn decode(s: &str) {
     }
     // no input verifies as a JWT: the key is not one anything was signed with
     let _ = nauth::jwt::decode_header(s);
-    let expect = nauth::jwt::Expect { issuers: &["https://i"], audience: "a", leeway: 0 };
+    let _ = nauth::assertion::claimed_client(s);
+    let expect = nauth::jwt::Expect { issuers: &["https://i"], audiences: &["a"], leeway: 0 };
     assert!(nauth::jwt::verify(s, "AQAB", "AQAB", &expect, 0).is_err(), "{s:?} verified");
 }

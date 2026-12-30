@@ -1,13 +1,13 @@
 //! The records nauth keeps in the object store and the path of each: users with their sessions, the email index,
-//! OAuth clients, OAuth grants, tokens and links ([`Cred`]), the per-user index of those three, and the signing keys.
+//! OAuth clients, OAuth grants, tokens, links and admin tokens ([`Cred`]), the per-user index of the grants, tokens and
+//! links, and the signing keys.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCOPE_ADMIN: &str = "nauth:admin";
+/// The one scope a service client can hold: to create links with the admin API.
 pub const SCOPE_LINKS: &str = "nauth:links";
-pub const SCOPES: [&str; 2] = [SCOPE_ADMIN, SCOPE_LINKS];
 
 /// Seconds since the Unix epoch.
 pub fn now() -> i64 {
@@ -143,8 +143,6 @@ pub struct Grant {
     #[serde(default)]
     pub revocations: u64,
     pub created: i64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scopes: Vec<String>,
     /// the resource (RFC 8707) that the client named
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
@@ -218,8 +216,15 @@ pub enum ClientKind {
     Dynamic,
     /// created by an admin, with a secret
     Service,
-    /// a service client with nauth:admin, named
+    /// an admin, named: the only kind that may do everything at the admin API
     Admin,
+}
+
+/// An RSA public key, as the `n` and `e` of a JWK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicKey {
+    pub n: String,
+    pub e: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,11 +234,15 @@ pub struct Client {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redirect_uris: Vec<String>,
+    /// what a service client may do at the admin API: nothing, or [`SCOPE_LINKS`]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
-    /// HMAC of the secret; dynamic clients have none
+    /// HMAC of the secret; dynamic clients have none, and nor do clients with a `public_key`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_hash: Option<String>,
+    /// verifies the client's assertions ([`crate::assertion`]); every admin has one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<PublicKey>,
     pub created: i64,
     /// when the last token issued to it expires; drives clean-up of dynamic clients
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,14 +259,20 @@ impl Client {
         format!("clients/{client_id}.json")
     }
 
+    /// Whether the client's tokens are for the admin API, and so never for the site. Any scope counts, also one that
+    /// this version of nauth does not know.
+    pub fn for_admin_api(&self) -> bool {
+        self.kind == ClientKind::Admin || !self.scopes.is_empty()
+    }
+
     /// The id part of a `client_id`, if it has the right shape.
     pub fn id_part(client_id: &str) -> Option<&str> {
         client_id.strip_prefix(CLIENT_PREFIX).filter(|id| crate::keys::valid_id(id))
     }
 }
 
-/// A token's or a link's record, `cred/<kind>/<id>.json`, and what a key of any kind says about its holder. Each kind
-/// uses the fields it needs.
+/// The record of a token, a link or an admin token, `cred/<kind>/<id>.json`, and what a key of any kind says about its
+/// holder. Each kind uses the fields it needs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Cred {
     pub kind: String,
@@ -271,8 +286,6 @@ pub struct Cred {
     pub expires: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

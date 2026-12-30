@@ -99,6 +99,8 @@ fn same_tag(version: &Version, listed: Option<&str>) -> bool {
     version.0.e_tag.as_deref().zip(listed).is_some_and(|(have, listed)| bare(have) == bare(listed))
 }
 
+/// How many records [`Store::get_all`] reads at the same time.
+const READS_AT_ONCE: usize = 16;
 /// How long an unknown path is remembered as missing.
 const MISSING_TTL: Duration = Duration::from_secs(5);
 
@@ -737,18 +739,27 @@ impl Store {
         Ok(paths)
     }
 
-    /// Every record under `prefix` ending in `.json`, read through the cache.
-    pub async fn list_records<T: DeserializeOwned>(&self, prefix: &str) -> Result<Vec<T>, StoreError> {
-        let mut out = Vec::new();
-        for p in self.list(prefix).await? {
-            // nauth names every record itself, always with this exact suffix
-            #[allow(clippy::case_sensitive_file_extension_comparisons)]
-            let is_record = p.ends_with(".json");
-            if is_record && let Some(v) = self.get(&p).await? {
-                out.push(v);
-            }
-        }
-        Ok(out)
+    /// The path of every record under `prefix`, sorted: those that end in `.json`.
+    pub async fn list_record_paths(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        let mut paths = self.list(prefix).await?;
+        // nauth names every record itself, always with this exact suffix
+        #[allow(clippy::case_sensitive_file_extension_comparisons)]
+        paths.retain(|p| p.ends_with(".json"));
+        Ok(paths)
+    }
+
+    /// Every record under `prefix`, read through the cache.
+    pub async fn list_records<T: DeserializeOwned + Send>(&self, prefix: &str) -> Result<Vec<T>, StoreError> {
+        let paths = self.list_record_paths(prefix).await?;
+        Ok(self.get_all(&paths).await?.into_iter().flatten().collect())
+    }
+
+    /// The records at `paths`, in their order, each `None` if there is none. They are read through the cache,
+    /// several at a time. The first error ends the reading.
+    pub async fn get_all<T: DeserializeOwned + Send>(&self, paths: &[String]) -> Result<Vec<Option<T>>, StoreError> {
+        // collected, because the compiler cannot prove that a stream which holds the closure is `Send`
+        let reads: Vec<_> = paths.iter().map(|path| self.get::<T>(path)).collect();
+        futures_util::stream::iter(reads).buffered(READS_AT_ONCE).try_collect().await
     }
 
     /// Checks that the store enforces conditional writes, which single use and unique emails depend on.

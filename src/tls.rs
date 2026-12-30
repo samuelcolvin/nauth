@@ -24,10 +24,24 @@ pub fn check_system_store() -> Result<String, String> {
 
 /// The HTTP client for Google, GitHub and `pages.favicon`. [`crate::outbound::Http`] wraps it, which adds the spans.
 pub fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    builder().timeout(std::time::Duration::from_secs(15)).build()
+}
+
+/// The HTTP client the CLI calls the admin API with. It waits longer, because a listing can take many reads of the
+/// store.
+///
+/// # Arguments
+/// * `direct` - ignore the proxy that `HTTP_PROXY` and the like name, which would get a plain `http` request, with the
+///   admin's access token in it
+pub fn admin_client(direct: bool) -> Result<reqwest::Client, reqwest::Error> {
+    let builder = builder().timeout(std::time::Duration::from_mins(2));
+    if direct { builder.no_proxy() } else { builder }.build()
+}
+
+/// What nauth's HTTP clients share: they follow no redirect, and a connection must open within 10 seconds.
+fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!("nauth/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(15))
         .connect_timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
-        .build()
 }

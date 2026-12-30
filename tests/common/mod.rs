@@ -159,6 +159,7 @@ pub async fn nauth_with(upstream: &str, access: &[&str], extra: &str, mut env: B
     );
     std::fs::create_dir_all(dir.path().join("store")).unwrap();
     env.entry("NAUTH_SECRET".into()).or_insert_with(|| SECRET.into());
+    let env_secret = env["NAUTH_SECRET"].clone();
     let config = Config::parse(&text, Path::new("nauth.toml"), &Env::from_map(env)).unwrap();
     let stop = CancellationToken::new();
     let s = stop.clone();
@@ -172,7 +173,7 @@ pub async fn nauth_with(upstream: &str, access: &[&str], extra: &str, mut env: B
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    Nauth { addr, origin, stop, done, dir, env_secret: SECRET.into() }
+    Nauth { addr, origin, stop, done, dir, env_secret }
 }
 
 /// nauth with every path open in front of an upstream at `upstream_addr`.
@@ -197,4 +198,26 @@ pub async fn raw(addr: SocketAddr, request: &[u8]) -> String {
 /// The first line of a raw HTTP response, such as `HTTP/1.1 400 Bad Request`.
 pub fn status_line(resp: &str) -> &str {
     resp.lines().next().unwrap_or("")
+}
+
+/// The `client_id` of a new admin with this name, and its private key.
+pub async fn admin(n: &Nauth, name: &str) -> (String, nauth::assertion::PrivateKey) {
+    let key = nauth::assertion::PrivateKey::generate().unwrap();
+    let ops = n.ops();
+    let c = ops.create_key_client(nauth::model::ClientKind::Admin, name, vec![], key.public()).await.unwrap();
+    (c.client_id, key)
+}
+
+/// A token for the admin API, for the admin or `nauth:links` client with this private key.
+pub async fn token_with_key(n: &Nauth, client_id: &str, key: &nauth::assertion::PrivateKey) -> String {
+    let signed = key.sign(client_id, &n.origin, nauth::model::now()).unwrap();
+    let form = [
+        ("grant_type", "client_credentials"),
+        ("client_assertion_type", nauth::assertion::TYPE),
+        ("client_assertion", &signed),
+    ];
+    let r = client().post(n.url("/auth/admin/token")).form(&form).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v: serde_json::Value = r.json().await.unwrap();
+    v["access_token"].as_str().unwrap().to_string()
 }
