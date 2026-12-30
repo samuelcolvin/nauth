@@ -119,8 +119,8 @@ The store holds an HMAC of the secret, never the secret, and every key in `crypt
 `NAUTH_SECRET`.
 An access token for the admin API has a kind of its own (`Kind::Admin`), which `auth::Source` accepts from nowhere and
 only `admin::caller` checks.
-Its record names the client, and the client's record says what it may do: an admin everything, and a `nauth:links`
-client only create links.
+Its record names the client, and the client's record says what it may do: an admin everything, a `nauth:users`
+client manage users, and a `nauth:links` client create links and revoke its own (`admin::Needs`).
 `client_auth::authenticate` serves both token endpoints, `{paths.admin}/token` and the OAuth server's, and refuses a
 client at the one that is not its own (`Client::for_admin_api`).
 Keep the two apart: no token, client or endpoint of one may work for the other (`tests/admin_boundary.rs`).
@@ -135,6 +135,7 @@ A user's record keeps the provider's tokens from each sign-in, encrypted (`model
 `recheck::Rechecker::confirm` runs in `Auth::confirmed_user`, which every key that names a user passes through, and asks
 the provider about the person again once `lifetimes.recheck` has passed.
 Code that accepts a user's key by another route must call `Auth::confirmed_user` too.
+A user's email never changes (`Ops::update_user`), because a sign-in finds its user by email.
 
 `ops::Ops` holds the operations on users, credentials and clients.
 The admin API calls it, so a new operation goes there and not in a handler.
@@ -142,7 +143,7 @@ The CLI calls it only for `admins` and `reset-secret`, which the API must not of
 Every other management command is a client of the API (`client`), with the key that `nauth admins add` wrote.
 An admin API handler that changes something calls `admin::log_change`, or `admin::change_error` or
 `admin::log_failure` when it fails, with ids and never an email address.
-The exception is a link that a `nauth:links` client makes.
+The exception is a link that a `nauth:links` client creates or revokes.
 
 Configuration is `nauth.toml` for settings and `NAUTH_*` environment variables for secrets (`config`).
 The file can hold the secrets too, which nauth warns about; a variable replaces the file's value.

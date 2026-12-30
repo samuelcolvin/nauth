@@ -6,8 +6,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// The one scope a service client can hold: to create links with the admin API.
+/// Lets a service client create links with the admin API, and revoke those it created.
 pub const SCOPE_LINKS: &str = "nauth:links";
+/// Lets a service client list, add, activate, deactivate and delete users with the admin API.
+pub const SCOPE_USERS: &str = "nauth:users";
+/// Every scope that a service client can hold.
+pub const SCOPES: [&str; 2] = [SCOPE_LINKS, SCOPE_USERS];
 
 /// Seconds since the Unix epoch.
 pub fn now() -> i64 {
@@ -234,7 +238,7 @@ pub struct Client {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redirect_uris: Vec<String>,
-    /// what a service client may do at the admin API: nothing, or [`SCOPE_LINKS`]
+    /// what a service client may do at the admin API: nothing, or what [`SCOPES`] allow
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
     /// HMAC of the secret; dynamic clients have none, and nor do clients with a `public_key`

@@ -54,6 +54,7 @@ async fn keys_never_logged() {
                 ttl: None,
                 max: std::time::Duration::from_secs(600),
                 paths: &nauth::config::Paths::default(),
+                client_id: None,
             }),
         )
         .await

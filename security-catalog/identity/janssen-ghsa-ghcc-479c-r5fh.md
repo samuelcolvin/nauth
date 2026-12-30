@@ -18,7 +18,7 @@ summary: "Janssen Config API kept honoring access tokens after the user's admin 
 When an admin role was removed from a Janssen user, the Admin UI stopped working for them but their existing bearer token still authorized Config API management calls until it expired. The API relied on role claims baked into the token or on state captured at issue time instead of re-checking current permissions.
 
 ## Relevance to nauth
-nauth's src/auth.rs check() looks up every credential in the store on each request and checks the user is still active, and src/admin.rs caller() reads the client's record too, which must be an admin's for all but creating a link. Removing an admin client therefore ends its tokens, on other instances once `lifetimes.cache` has passed. `tests/admin_boundary.rs` checks it without a cache. Worth a test that long-lived WebSocket connections rechecked in src/proxy.rs stop working.
+nauth's src/auth.rs check() looks up every credential in the store on each request and checks the user is still active, and src/admin.rs caller() reads the client's record too, which must be an admin's, or have the scope that the operation needs. Removing an admin client therefore ends its tokens, on other instances once `lifetimes.cache` has passed. `tests/admin_boundary.rs` checks it without a cache. Worth a test that long-lived WebSocket connections rechecked in src/proxy.rs stop working.
 
 ## References
 - https://github.com/JanssenProject/jans/security/advisories/GHSA-ghcc-479c-r5fh

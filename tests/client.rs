@@ -181,6 +181,9 @@ async fn commands() {
     let svc = printed(&remote(dir, &["clients", "add", "svc", "--links"]).await);
     assert_eq!(svc["scopes"], json!(["nauth:links"]));
     assert_eq!(printed(&remote(dir, &["clients", "add", "plain"]).await)["scopes"], json!([]));
+    assert_eq!(printed(&remote(dir, &["clients", "add", "staff", "--users"]).await)["scopes"], json!(["nauth:users"]));
+    let both = printed(&remote(dir, &["clients", "add", "both", "--users", "--links"]).await);
+    assert_eq!(both["scopes"], json!(["nauth:links", "nauth:users"]));
     let client_id = svc["client_id"].as_str().unwrap();
     let table = said(&remote(dir, &["clients", "list"]).await);
     assert!(table.contains(client_id) && !table.contains("ops"), "{table}");

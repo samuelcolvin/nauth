@@ -198,6 +198,16 @@ The upstream sees `nauth_via: "link"` in the identity JWT, and nothing else tell
 
 **Potential impact: a leaked `nauth:links` client secret lets its holder act as every user toward the application.**
 
+## A `nauth:users` client can lock everyone out
+
+A service client with the `nauth:users` scope can deactivate and delete every user, which revokes all they hold, and
+add users who can then sign in whatever `signup.mode` is.
+Deleting a user cannot be undone: the same person gets a new id when they are added again.
+With `nauth:links` as well, the client can add a user and act as them.
+
+**Potential impact: a leaked `nauth:users` client secret lets its holder delete every user, or give themselves an
+account.**
+
 ## Revocation reaches other instances after the cache window
 
 Each instance caches a record for `lifetimes.cache` (30 s).

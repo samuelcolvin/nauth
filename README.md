@@ -102,8 +102,13 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 }
 ```
 
-- `sub` is the user's id, which stays the same when their email changes.
-  For a client-credentials token `sub` is the client id and there are no person claims.
+- `sub` is the user's id.
+  For a client-credentials token `sub` is the client id and there are no person claims, so a request whose JWT has no
+  `email` is from a service.
+- `email_verified` is `true` for every user.
+  At a sign-in the provider has verified the address.
+  For a user whom an admin or a `nauth:users` client added and who has not signed in, it says only that they entered
+  the address, and a token or a link can act as such a user.
 - `nauth_via` is `session`, `token`, `oauth` or `link`. `nauth_link` holds a temporary link's JSON.
 - `github_orgs` is there only with `read_orgs` set to `"all"` or `"public"` in `[login.github]`, for a user who has
   signed in with GitHub since: the names, in lower case, of the organizations nauth read at their last GitHub
@@ -434,8 +439,8 @@ An admin is a client with a key, and not a user: nobody becomes one by signing i
 Admins have a token endpoint and a kind of token of their own.
 A session, a static token, a link or an OAuth access token does not work for the admin API, and a token for the admin
 API does not work for the application.
-The only other clients of the admin API are [service clients made with `--links`](#service-clients), which can create
-links and nothing else.
+The only other clients of the admin API are [service clients made with `--links` or `--users`](#service-clients), which
+can do only what those options say.
 
 Create the first one where nauth's configuration, `NAUTH_SECRET` and store are:
 
@@ -455,12 +460,14 @@ They read neither `nauth.toml` nor `NAUTH_SECRET`:
 ```bash
 nauth users add|list|show|deactivate|activate|remove
 nauth tokens create|list|revoke
-nauth clients add|list|remove       # service clients, optionally with nauth:links
+nauth clients add|list|remove       # service clients, optionally with nauth:links and nauth:users
 nauth sessions list|revoke
 nauth links create|list|revoke
 nauth keys list|rotate
 ```
 
+A user's email cannot be changed, because a sign-in finds its user by email.
+A person whose email changes at the sign-in provider is a new user to nauth.
 Deactivating or deleting a user revokes everything they hold.
 A token or a link cannot be created for a user who is not active.
 Revoking a user's sessions ends their sessions and OAuth grants, with every access token, refresh token and code; their
@@ -519,23 +526,27 @@ For users that is the order in which they were added, and for the others it has 
 An admin gets a one-hour token from `POST /auth/admin/token` with `grant_type=client_credentials` and an assertion that
 its private key signs, as [a service client with a key](#service-clients) does.
 `DELETE /auth/admin/token` ends the token it is called with.
-The OAuth endpoints refuse an admin, and this one refuses every other client but those with `nauth:links`.
+The OAuth endpoints refuse an admin, and this one refuses every other client but those with `nauth:links` or `nauth:users`.
 Then the admin calls:
 
-| Endpoint                     | Methods                                            |
-| ---------------------------- | -------------------------------------------------- |
-| `/auth/admin/users`          | `GET`, `POST`; `GET`, `PATCH`, `DELETE ?user=`     |
-| `/auth/admin/tokens`         | `GET`, `POST`; `DELETE /{id}`                      |
-| `/auth/admin/clients`        | `GET`, `POST`; `DELETE /{client_id}`               |
-| `/auth/admin/sessions?user=` | `GET`, `DELETE`; `DELETE /{kind}/{id}`             |
-| `/auth/admin/links`          | `GET`, `POST` (also `nauth:links`); `DELETE /{id}` |
-| `/auth/admin/keys`           | `GET`; `POST /rotate`                              |
+| Endpoint                     | Methods                                        | Also for                                      |
+| ---------------------------- | ---------------------------------------------- | --------------------------------------------- |
+| `/auth/admin/users`          | `GET`, `POST`; `GET`, `PATCH`, `DELETE ?user=` | `nauth:users`                                 |
+| `/auth/admin/tokens`         | `GET`, `POST`; `DELETE /{id}`                  |                                               |
+| `/auth/admin/clients`        | `GET`, `POST`; `DELETE /{client_id}`           |                                               |
+| `/auth/admin/sessions?user=` | `GET`, `DELETE`; `DELETE /{kind}/{id}`         |                                               |
+| `/auth/admin/links`          | `GET`, `POST`; `DELETE /{id}`                  | `nauth:links`: `POST`, and `DELETE` its links |
+| `/auth/admin/keys`           | `GET`; `POST /rotate`                          |                                               |
+
+A request must have the site's own host in its `Host` header, also one that the application sends to nauth on loopback.
+nauth answers any other host with a 400, `bad request: unknown host`.
+`NAUTH_ISSUER` has the site's URL.
 
 `user` is a user's id or email.
 `POST /auth/admin/users` takes `{"email", "name", "active"}`, of which only the email is required, and `PATCH` takes
 `{"active": false}` or `{"active": true}`.
 `POST /auth/admin/clients` takes `{"name", "scopes", "public_key"}`.
-`scopes` is empty or `["nauth:links"]`.
+`scopes` is a list that may hold `nauth:links` and `nauth:users`.
 The answer has a `client_secret` unless `public_key` is given.
 That is the `n` and `e` of an RSA JWK of 2048 to 8192 bits, and `e` must be `AQAB`.
 
@@ -556,25 +567,31 @@ Admins are left out of `clients`, so a page of them can be short.
 `site.access` does not apply to the admin API, as to none of nauth's own paths.
 Its requests count towards `limits.concurrency` as all others do.
 
-nauth records each change that an admin makes as an event in its [traces](#traces): the admin's client id, what was
+nauth records each change as an event in its [traces](#traces): the client id of the admin or service client, what was
 done, and the id of the user, credential, client or signing key.
 The event has no email address and no secret.
 A change that failed because of the store has an event too, which says that it may be partly made.
-A link that a `nauth:links` client makes is not recorded.
+A link that a `nauth:links` client creates or revokes is not recorded.
+The `client_id` in a link's record says which client created it.
 Without a place to export traces to, there is no record of the changes.
 
 ### Service clients
 
 A server that calls nauth or the application is a service client.
-It is one of two types, fixed when it is created:
+What it can do is fixed when it is created:
 
 - `nauth clients add NAME` makes a client that calls the application.
   It gets tokens from `/auth/login/oauth/token`.
 - `nauth clients add NAME --links` makes a client that creates links, such as the application itself.
-  It gets tokens from `/auth/admin/token`.
-  Such a token can only create links (`POST /auth/admin/links`) and end itself (`DELETE /auth/admin/token`).
+  It can also revoke the links it created, by the `id` in the answer, and no others.
+  It cannot list links.
+- `nauth clients add NAME --users` makes a client that lists, adds, activates, deactivates and deletes users.
+  It can delete every user, and a user it adds can sign in whatever `signup.mode` is.
 
-Both use `grant_type=client_credentials` with no `scope`, and prove who they are in one of two ways:
+A client with `--links`, `--users` or both gets tokens from `/auth/admin/token`, and they do not work for the
+application.
+
+All use `grant_type=client_credentials` with no `scope`, and prove who they are in one of two ways:
 
 - `nauth clients add NAME` prints a client id and secret, which the client sends in the form or as Basic credentials.
 - `nauth clients add NAME --private-key app.pem` gives it a key and no secret (`private_key_jwt`, RFC 7523). The private
@@ -600,7 +617,7 @@ form = {
 token = httpx.post(f"{site}/auth/login/oauth/token", data=form).json()["access_token"]
 ```
 
-A client made with `--links` posts to `/auth/admin/token` instead.
+A client made with `--links` or `--users` posts to `/auth/admin/token` instead.
 `aud` is `site.url` or the URL of the client's token endpoint, and `exp` is at most an hour away.
 The algorithm is RS256.
 nauth does not record `jti`, so a JWT works again until it expires: keep `exp` short.

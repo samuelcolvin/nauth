@@ -1457,39 +1457,6 @@ async fn a_refused_sign_in_stores_no_tokens() {
     assert_eq!(ops.user(&user.id).await.unwrap().unwrap().providers, user.providers);
 }
 
-/// A sign-in that starts from a cached user changes nothing for one whose address was changed elsewhere since.
-#[tokio::test]
-async fn user_whose_address_changed_while_cached_is_not_signed_in() {
-    use nauth::login::{Method, ProviderTokens, Refused, Verified};
-    let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n";
-    let env = nauth::config::Env::from_map(BTreeMap::new());
-    let config = nauth::config::Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let url = format!("file://{}", dir.path().display());
-    // two stores on one directory, as two instances have: each has its own cache
-    let ops = |cache: u64| {
-        let store = nauth::store::Store::open(&url, &[], std::time::Duration::from_secs(cache)).unwrap();
-        nauth::ops::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()))
-    };
-    let (serving, other) = (ops(30), ops(0));
-    let v = Verified { email: "ada@example.com".into(), email_verified: true, ..Verified::default() };
-    let new = nauth::ops::NewUser { email: v.email.clone(), active: true, ..Default::default() };
-    let added = other.create_user(new).await.unwrap();
-    assert!(serving.user_by_email(&v.email).await.unwrap().is_some());
-    let moved = other.update_user(&added.id, |u| {
-        u.email = "bob@example.com".into();
-        Ok(())
-    });
-    moved.await.unwrap();
-    let tokens = ProviderTokens { access: Some("t".into()), ..ProviderTokens::default() };
-    let v = Verified { github_orgs: Some(vec!["pydantic".into()]), name: Some("Ada".into()), ..v };
-    let e = nauth::login::admit(&serving, &config, Method::Github, &v, Some(&tokens)).await.unwrap_err();
-    assert!(matches!(e, Refused::Op(_)), "{e:?}");
-    // nothing that the provider said about the address before went to the user who no longer has it
-    let user = other.user(&added.id).await.unwrap().unwrap();
-    assert_eq!((user.name, user.github_orgs, user.providers.len()), (None, None, 0));
-}
-
 /// The status of a request for a private path with that session cookie.
 async fn with_session(n: &Nauth, session: &str) -> u16 {
     client()

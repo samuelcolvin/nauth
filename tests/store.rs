@@ -609,10 +609,10 @@ mod ops {
         assert_eq!(o.find_user("ada@example.com").await.unwrap().id, again.id);
     }
 
-    /// `update_user` writes the new address's index entry before the user record. Until the record is written the
-    /// entry names a user with another address, and it is still that user's.
+    /// An index entry stays with the user it names while that user has a record, also when the record has another
+    /// address.
     #[tokio::test]
-    async fn index_entry_of_a_user_changing_address_is_kept() {
+    async fn index_entry_of_an_existing_user_is_kept() {
         let o = ops();
         let ada = o.create_user(new("ada@example.com")).await.unwrap();
         let entry = nauth::model::EmailIndex { user_id: ada.id.clone() };
@@ -699,8 +699,16 @@ mod ops {
         o.create_user(new("a@b.com")).await.unwrap();
         let paths = nauth::config::Paths::default();
         for (max, secs) in [(Duration::from_hours(24), 3600), (Duration::from_mins(30), 1800)] {
-            let link =
-                NewLink { path: "/doc", prefix: false, methods: vec![], data: None, ttl: None, max, paths: &paths };
+            let link = NewLink {
+                path: "/doc",
+                prefix: false,
+                methods: vec![],
+                data: None,
+                ttl: None,
+                max,
+                paths: &paths,
+                client_id: None,
+            };
             let made = o.create_cred("a@b.com", NewCred::Link(link)).await.unwrap().record;
             assert_eq!(made.expires, Some(made.created + secs));
         }
@@ -799,9 +807,31 @@ mod ops {
         assert!(matches!(o.set_active("b@b.com", true).await, Err(OpError::NotFound(_))));
     }
 
-    /// An instance whose cache still has a user's old address does not delete or deactivate them, or create a token, by it.
+    /// A sign-in finds its user by email, so an email never moves to another user.
     #[tokio::test]
-    async fn an_old_address_in_the_cache_names_nobody() {
+    async fn an_email_is_fixed() {
+        let o = ops();
+        let a = o.create_user(new("a@example.com")).await.unwrap();
+        let b = o.create_user(new("b@example.com")).await.unwrap();
+        for email in ["c@example.com", "b@example.com", "not an email"] {
+            let changed = o.update_user(&a.id, |u| {
+                u.id.clone_from(&b.id);
+                u.email = email.into();
+                u.name = Some(email.into());
+                Ok(())
+            });
+            let changed = changed.await.unwrap();
+            assert_eq!((&changed.id, changed.email.as_str()), (&a.id, "a@example.com"));
+            assert_eq!(changed.name.as_deref(), Some(email), "the rest is changed");
+        }
+        assert_eq!(o.find_user("a@example.com").await.unwrap().id, a.id);
+        assert_eq!(o.find_user("b@example.com").await.unwrap().id, b.id);
+        assert!(o.user_by_email("c@example.com").await.unwrap().is_none());
+    }
+
+    /// An instance whose cache still has a user as active does not create a token for them.
+    #[tokio::test]
+    async fn no_token_for_a_user_deactivated_elsewhere() {
         let dir = tempfile::tempdir().unwrap();
         let open = |ttl| {
             let store = Store::open(&format!("file://{}", dir.path().display()), &[], ttl).unwrap();
@@ -810,26 +840,9 @@ mod ops {
         let (server, other) = (open(Duration::from_hours(1)), open(Duration::ZERO));
         let u = server.create_user(new("old@b.com")).await.unwrap();
         server.find_user("old@b.com").await.unwrap();
-        other
-            .update_user(&u.id, |u| {
-                u.email = "new@b.com".into();
-                Ok(())
-            })
-            .await
-            .unwrap();
-        assert_eq!(server.find_user("old@b.com").await.unwrap().email, "old@b.com", "the cache has the old record");
-        assert!(matches!(server.current_user("old@b.com").await, Err(OpError::NotFound(_))));
-        assert!(matches!(server.set_active("old@b.com", false).await, Err(OpError::NotFound(_))));
         let token = || NewCred::Token { name: "ci", ttl: None };
-        assert!(matches!(server.create_cred("old@b.com", token()).await, Err(OpError::NotFound(_))));
-        assert_eq!(server.current_user(&u.id).await.unwrap().email, "new@b.com");
-        // nor does it create a token for a user whom another instance has deactivated
         other.set_active(&u.id, false).await.unwrap();
         assert!(matches!(server.create_cred(&u.id, token()).await, Err(OpError::Invalid(_))));
-        // by id it deletes the address the user has now
-        server.delete_user(&u.id).await.unwrap();
-        other.create_user(new("new@b.com")).await.unwrap();
-        assert_eq!(other.list_users().await.unwrap().len(), 1);
     }
 
     /// Tokens and links are created and listed by the same functions, and a listing holds one kind only.
@@ -840,7 +853,16 @@ mod ops {
         let (max, paths) = (Duration::from_hours(24), nauth::config::Paths::default());
         let link = || {
             let ttl = None;
-            NewCred::Link(NewLink { path: "/doc", prefix: false, methods: vec![], data: None, ttl, max, paths: &paths })
+            NewCred::Link(NewLink {
+                path: "/doc",
+                prefix: false,
+                methods: vec![],
+                data: None,
+                ttl,
+                max,
+                paths: &paths,
+                client_id: None,
+            })
         };
         let token = o.create_cred("a@b.com", NewCred::Token { name: "ci", ttl: None }).await.unwrap().record;
         assert_eq!(token.expires, None);
@@ -878,92 +900,22 @@ mod ops {
         o.create_user(new("a@b.com")).await.unwrap();
         let (max, paths) = (Duration::from_mins(1), nauth::config::Paths::default());
         let link = |path| {
-            NewCred::Link(NewLink { path, prefix: false, methods: vec![], data: None, ttl: None, max, paths: &paths })
+            NewCred::Link(NewLink {
+                path,
+                prefix: false,
+                methods: vec![],
+                data: None,
+                ttl: None,
+                max,
+                paths: &paths,
+                client_id: None,
+            })
         };
         for path in ["/doc?x=1", "/doc#top", "/doc?"] {
             let made = o.create_cred("a@b.com", link(path)).await;
             assert!(matches!(made, Err(OpError::Invalid(_))), "{path}");
         }
         assert!(o.create_cred("a@b.com", link("/doc")).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn email_change_moves_index() {
-        let o = ops();
-        let a = o.create_user(new("a@example.com")).await.unwrap();
-        o.create_user(new("b@example.com")).await.unwrap();
-        assert!(matches!(
-            o.update_user(&a.id, |u| {
-                u.email = "b@example.com".into();
-                Ok(())
-            })
-            .await,
-            Err(OpError::Conflict(_))
-        ));
-        o.update_user(&a.id, |u| {
-            u.email = "c@example.com".into();
-            Ok(())
-        })
-        .await
-        .unwrap();
-        assert!(o.user_by_email("a@example.com").await.unwrap().is_none());
-        assert_eq!(o.user_by_email("c@example.com").await.unwrap().unwrap().id, a.id);
-        // the old address is free again
-        o.create_user(new("a@example.com")).await.unwrap();
-    }
-
-    /// A change of address that loses to another change of the same user releases the index entry it made for the
-    /// new address. Left as it was, the entry would name a user with another address, and nobody could take the
-    /// address: not another user, and not the same user trying again.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn index_entry_of_a_refused_address_change_is_released() {
-        let o = ops();
-        let a = o.create_user(new("a@example.com")).await.unwrap();
-        let (other, id) = (o.clone(), a.id.clone());
-        let lost = o
-            .update_user(&a.id, move |u| {
-                // `change` runs between the read and the write, which is where another caller's change must come
-                let rename = other.update_user(&id, |u| {
-                    u.name = Some("A".into());
-                    Ok(())
-                });
-                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(rename))?;
-                u.email = "b@example.com".into();
-                Ok(())
-            })
-            .await;
-        assert!(matches!(lost, Err(OpError::Conflict(_))), "{lost:?}");
-        assert_eq!(o.find_user("a@example.com").await.unwrap().name.as_deref(), Some("A"));
-        assert!(o.user_by_email("b@example.com").await.unwrap().is_none());
-        // the same user, trying again
-        let moved = o.update_user(&a.id, |u| {
-            u.email = "b@example.com".into();
-            Ok(())
-        });
-        assert_eq!(moved.await.unwrap().email, "b@example.com");
-        assert_eq!(o.find_user("b@example.com").await.unwrap().id, a.id);
-        // and another user, after another refused change
-        let (other, id) = (o.clone(), a.id.clone());
-        let lost = o
-            .update_user(&a.id, move |u| {
-                let rename = other.update_user(&id, |u| {
-                    u.name = Some("B".into());
-                    Ok(())
-                });
-                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(rename))?;
-                u.email = "c@example.com".into();
-                Ok(())
-            })
-            .await;
-        assert!(matches!(lost, Err(OpError::Conflict(_))), "{lost:?}");
-        let c = o.create_user(new("c@example.com")).await.unwrap();
-        assert_eq!(o.find_user("c@example.com").await.unwrap().id, c.id);
-        // an address that a user holds is still refused
-        let taken = o.update_user(&a.id, |u| {
-            u.email = "c@example.com".into();
-            Ok(())
-        });
-        assert!(matches!(taken.await, Err(OpError::Conflict(_))));
     }
 
     #[tokio::test]
@@ -1058,8 +1010,16 @@ mod ops {
             let methods = methods.into_iter().map(String::from).collect();
             async move {
                 let paths = nauth::config::Paths::default();
-                let link =
-                    NewLink { path: "/doc", prefix: true, methods, data, ttl: Some(ttl), max: day, paths: &paths };
+                let link = NewLink {
+                    path: "/doc",
+                    prefix: true,
+                    methods,
+                    data,
+                    ttl: Some(ttl),
+                    max: day,
+                    paths: &paths,
+                    client_id: None,
+                };
                 o.create_cred("a@b.com", NewCred::Link(link)).await
             }
         };

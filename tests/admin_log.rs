@@ -55,10 +55,10 @@ async fn each_change_is_logged_once() {
     // the changes logged since the last call, without the time and the span
     let logged = || {
         let text = String::from_utf8(std::mem::take(&mut *cap.0.lock().unwrap())).unwrap();
-        let of = |line: &str| line.split_once("an admin made a change ").map(|(_, fields)| fields.to_string());
+        let of = |line: &str| line.split_once("a client made a change ").map(|(_, fields)| fields.to_string());
         (text.lines().filter_map(of).collect::<Vec<_>>(), text)
     };
-    let by = format!("admin={admin}");
+    let by = format!("client={admin}");
     let mut secrets = vec![app.key.clone(), admin_token.clone(), app_token.clone()];
     let mut everything = String::new();
     let mut expect = |want: Vec<String>| {
@@ -91,7 +91,21 @@ async fn each_change_is_logged_once() {
     let (st, made) = call(&app_token, Method::POST, "/links", link).await;
     assert_eq!(st, 201);
     secrets.push(id(&made, "key"));
+    let own = format!("/links/{}", id(&made["link"], "id"));
+    assert_eq!(call(&app_token, Method::DELETE, &own, Value::Null).await.0, 204);
     expect(vec![]);
+    // what a client that manages users does is
+    let staff = ops.create_client("staff", vec!["nauth:users".into()]).await.unwrap();
+    let staff_token = token(&staff).await;
+    let (_, eve) = call(&staff_token, Method::POST, "/users", json!({"email": "eve@example.com"})).await;
+    let eve = id(&eve, "id");
+    call(&staff_token, Method::DELETE, &format!("/users?user={eve}"), Value::Null).await;
+    let staff_id = &staff.record.client_id;
+    expect(vec![
+        format!("client={staff_id} change=\"create user\" id=\"{eve}\""),
+        format!("client={staff_id} change=\"delete user\" id=\"{eve}\""),
+    ]);
+    secrets.extend([staff.key.clone(), staff_token]);
 
     let (_, made) = call(t, Method::POST, "/clients", json!({"name": "svc"})).await;
     secrets.push(id(&made, "client_secret"));
@@ -151,7 +165,7 @@ async fn each_change_is_logged_once() {
     assert!(ops.find_user(&ada).await.unwrap().active, "the change waits for the lock");
     drop(lock);
     for _ in 0..100 {
-        if String::from_utf8_lossy(&cap.0.lock().unwrap()).contains("an admin made a change") {
+        if String::from_utf8_lossy(&cap.0.lock().unwrap()).contains("a client made a change") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

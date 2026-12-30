@@ -79,8 +79,10 @@ async fn each_client_has_one_token_endpoint() {
     };
     let admin = client_with(ClientKind::Admin, "ops", &[]).await;
     let links = client_with(ClientKind::Service, "links", &["nauth:links"]).await;
+    let users = client_with(ClientKind::Service, "users", &["nauth:users"]).await;
     let service = client_with(ClientKind::Service, "service", &[]).await;
-    for (id, own, other) in [(&admin, ADMIN, OAUTH), (&links, ADMIN, OAUTH), (&service, OAUTH, ADMIN)] {
+    let clients = [(&admin, ADMIN, OAUTH), (&links, ADMIN, OAUTH), (&users, ADMIN, OAUTH), (&service, OAUTH, ADMIN)];
+    for (id, own, other) in clients {
         for audience in [n.origin.clone(), format!("{}/", n.origin), n.url(own)] {
             let form = signed(id, &key, &audience);
             assert_eq!(ask(&n, own, &as_str(&form)).await.0, 200, "{own} {audience}");
@@ -149,18 +151,22 @@ async fn no_token_works_on_the_other_side() {
     let key = PrivateKey::generate().unwrap();
     let scopes = vec!["nauth:links".into()];
     let links = ops.create_key_client(ClientKind::Service, "links", scopes, key.public()).await.unwrap().client_id;
+    let scopes = vec!["nauth:users".into()];
+    let users = ops.create_key_client(ClientKind::Service, "users", scopes, key.public()).await.unwrap().client_id;
     let service = ops.create_client("service", vec![]).await.unwrap().record.client_id;
     let (admin, admin_key) = admin(&n, "ops").await;
 
     // the admin API's tokens at the application, on a private and on an open path
     let admin_token = token_with_key(&n, &admin, &admin_key).await;
     let links_token = token_with_key(&n, &links, &key).await;
+    let users_token = token_with_key(&n, &users, &key).await;
     // a client of the admin API may have a token of the OAuth server from an earlier version
     let old = async |id: &str| {
         let cred = Cred { client_id: Some(id.into()), ..Cred::default() };
         ops.issue(Kind::Access, cred, None).await.unwrap().reveal().to_string()
     };
-    for token in [&admin_token, &links_token, &old(&admin).await, &old(&links).await] {
+    for token in [&admin_token, &links_token, &users_token, &old(&admin).await, &old(&links).await, &old(&users).await]
+    {
         for path in ["/x", "/public/x"] {
             assert_eq!(status_with(&n, path, token).await, 401, "{path} {}", &token[..14]);
             let url = format!("{}?auth={token}", n.url(path));
@@ -217,9 +223,13 @@ async fn no_token_works_on_the_other_side() {
             assert_eq!(status(token, method, path).await, 401, "{why}: {method} {path}");
         }
     }
-    // a client that may create links does nothing else
-    for (method, path) in ROUTES.iter().filter(|route| !matches!(route, ("POST", "/links") | ("DELETE", "/token"))) {
-        assert_eq!(status(&links_token, method, path).await, 403, "{method} {path}");
+    // a client with one scope does nothing else, and `x` is no user and no link
+    for (method, path) in ROUTES.iter().filter(|route| **route != ("DELETE", "/token")) {
+        let for_links = matches!((*method, *path), ("POST", "/links") | ("DELETE", "/links/x"));
+        for (token, may) in [(&links_token, for_links), (&users_token, path.starts_with("/users"))] {
+            let got = status(token, method, path).await;
+            assert_eq!(got == 403, !may, "{method} {path}: {got}");
+        }
     }
     let link = json!({"user": "ada@example.com", "path": "/doc"});
     let r = client().post(n.url("/auth/admin/links")).bearer_auth(&links_token).json(&link).send().await.unwrap();
@@ -236,5 +246,62 @@ async fn no_token_works_on_the_other_side() {
     let before = ops.store.list("cred/admin").await.unwrap().len();
     nauth::sweep::sweep(&ops, now() + 1, 0).await.unwrap();
     assert_eq!(ops.store.list("cred/admin").await.unwrap().len(), before - 1);
+    n.shutdown().await;
+}
+
+/// A `nauth:links` client revokes the links it created. Any other link is a 404 to it, as one that does not exist is.
+#[tokio::test]
+async fn a_client_revokes_only_its_own_links() {
+    let n = nauth_private(upstream().await, NO_CACHE).await;
+    let ops = n.ops();
+    let ada = NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() };
+    let ada_id = ops.create_user(ada).await.unwrap().id;
+    let key = PrivateKey::generate().unwrap();
+    let mut tokens = Vec::new();
+    for (name, scopes) in
+        [("a", &["nauth:links"][..]), ("b", &["nauth:links"]), ("both", &["nauth:links", "nauth:users"])]
+    {
+        let scopes = scopes.iter().map(ToString::to_string).collect();
+        let c = ops.create_key_client(ClientKind::Service, name, scopes, key.public()).await.unwrap();
+        tokens.push((c.client_id.clone(), token_with_key(&n, &c.client_id, &key).await));
+    }
+    let (admin, admin_key) = admin(&n, "ops").await;
+    tokens.push((admin.clone(), token_with_key(&n, &admin, &admin_key).await));
+    let make = async |(id, token): &(String, String)| {
+        let link = json!({"user": "ada@example.com", "path": "/doc"});
+        let r = client().post(n.url("/auth/admin/links")).bearer_auth(token).json(&link).send().await.unwrap();
+        let made = r.json::<Value>().await.unwrap();
+        assert_eq!(made["link"]["client_id"], json!(id));
+        (made["link"]["id"].as_str().unwrap().to_string(), made["url"].as_str().unwrap().to_string())
+    };
+    let revoke = async |(_, token): &(String, String), id: &str| {
+        let r = client().delete(n.url(&format!("/auth/admin/links/{id}"))).bearer_auth(token).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let works = async |url: &str| client().get(url).send().await.unwrap().status() == 200;
+
+    let [a, b, both, admin] = &tokens[..] else { panic!() };
+    let missing = revoke(a, "x").await;
+    assert_eq!(missing.0, 404);
+    for other in [b, both, admin] {
+        let (id, url) = make(other).await;
+        assert_eq!(revoke(a, &id).await, missing);
+        assert!(works(&url).await);
+        assert_eq!(revoke(other, &id).await.0, 204);
+        assert!(!works(&url).await);
+        assert_eq!(revoke(other, &id).await.0, 404);
+    }
+    let (id, url) = make(a).await;
+    assert_eq!(revoke(admin, &id).await.0, 204, "an admin revokes any link");
+    assert!(!works(&url).await);
+    // a link from before nauth recorded who made it is for an admin to revoke, and so is a key of another kind
+    let cred =
+        |client_id| Cred { user_id: Some(ada_id.clone()), client_id, path: Some("/doc".into()), ..Cred::default() };
+    let old = ops.issue(Kind::Link, cred(None), None).await.unwrap();
+    let token = ops.issue(Kind::Token, cred(Some(a.0.clone())), None).await.unwrap();
+    for id in [&old.id, &token.id] {
+        assert_eq!(revoke(a, id).await.0, 404);
+    }
+    assert_eq!(revoke(admin, &old.id).await.0, 204);
     n.shutdown().await;
 }

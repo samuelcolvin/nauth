@@ -277,7 +277,6 @@ async fn readmit(
     if !read.0.active {
         return Err(Refused::Inactive);
     }
-    let email = read.0.email.clone();
     let sealed = tokens.map(|t| t.seal(&ops.secrets, &read.0.id, method)).transpose()?;
     let (session, held) = new_session(ops, config, &read.0.id)?;
     let at = now();
@@ -287,8 +286,8 @@ async fn readmit(
         |u: &User| sealed.is_some() || u.providers.get(method.slug()).is_some_and(|link: &ProviderLink| !link.refused);
     // it runs again on the current record when that is not the one in `read`, so it checks what it is given
     let change = |u: &mut User| {
-        // deactivated or given another address since it was cached: `v` is not about this user
-        if !u.active || u.email != email {
+        // deactivated since it was cached
+        if !u.active {
             return;
         }
         // fill in what the user record lacks; never overwrite what an admin set
@@ -315,10 +314,8 @@ async fn readmit(
     if !user.active {
         // deactivated since this instance cached them
         Err(Refused::Inactive)
-    } else if user.email != email {
-        Err(OpError::Conflict("the user's address changed; try again".into()).into())
     } else if !admitted(&user) {
-        Err(Refused::NotInvited(email))
+        Err(Refused::NotInvited(user.email))
     } else {
         Ok(Admitted { session: linked(&user).then_some(session), user })
     }

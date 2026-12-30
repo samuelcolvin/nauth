@@ -12,8 +12,8 @@ use serde::Serialize;
 use crate::crypto::{CryptoError, Secrets};
 use crate::keys::{Key, Kind};
 use crate::model::{
-    CLIENT_KIND, Client, ClientKind, Code, Cred, EmailIndex, GRANT_KIND, Grant, Held, PublicKey, SigningKeys, User,
-    grant_index_path, index_path, index_prefix, now, secs,
+    CLIENT_KIND, Client, ClientKind, Code, Cred, EmailIndex, GRANT_KIND, Grant, Held, PublicKey, SCOPES, SigningKeys,
+    User, grant_index_path, index_path, index_prefix, now, secs,
 };
 use crate::store::{Store, StoreError, Version};
 
@@ -87,12 +87,14 @@ pub struct NewLink<'a> {
     pub max: Duration,
     /// the configured `[paths]`, used to refuse a reserved `path`
     pub paths: &'a crate::config::Paths,
+    /// the client that makes the link, which may revoke it: [`Ops::revoke_link_of`]
+    pub client_id: Option<String>,
 }
 
 impl NewLink<'_> {
     /// The link's record, without its user, and its lifetime. `Invalid` if a field breaks its rule.
     fn checked(self) -> Result<(Cred, Duration), OpError> {
-        let Self { path, prefix, methods, data, ttl, max, paths } = self;
+        let Self { path, prefix, methods, data, ttl, max, paths, client_id } = self;
         crate::path::check(path).map_err(|e| OpError::Invalid(format!("path {path:?}: {e}")))?;
         if paths.is_reserved(path) {
             return Err(OpError::Invalid(format!("{path} is nauth's own")));
@@ -112,7 +114,7 @@ impl NewLink<'_> {
         if data.as_ref().is_some_and(|d| d.to_string().len() > 4096) {
             return Err(OpError::Invalid("a link's data must be at most 4 KiB of JSON".into()));
         }
-        Ok((Cred { path: Some(path.to_string()), prefix, methods, data, ..Cred::default() }, ttl))
+        Ok((Cred { path: Some(path.to_string()), prefix, methods, data, client_id, ..Cred::default() }, ttl))
     }
 }
 
@@ -294,7 +296,6 @@ impl Ops {
         else {
             return Ok(None);
         };
-        // an entry that was released names no user
         if uuid::Uuid::parse_str(&ix.user_id).is_ok() {
             Ok(self.store.get_versioned::<User>(&User::path(&ix.user_id)).await?.filter(|(u, _)| u.email == email))
         } else {
@@ -376,31 +377,12 @@ impl Ops {
                 Err(e) => Err(e.into()),
             };
         };
-        // A record with another email is a user whose change of address is in progress: the entry is theirs.
         if self.store.get_fresh::<User>(&User::path(&existing.user_id)).await?.is_some() {
             return Ok(false);
         }
         match self.store.update(ix_path, entry, version).await {
             Ok(()) => Ok(true),
             Err(StoreError::Precondition) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// Gives up an email index entry that `user_id` reserved, if it still names them. When the user was deleted
-    /// after reserving it, another user may have taken the entry over, and theirs must stay.
-    ///
-    /// The entry is not deleted, because the store cannot delete only if unchanged. It is pointed at no user, and
-    /// written only if it has not changed since it was read; [`Ops::take_over_index`] gives such an entry to
-    /// the next user who wants the address.
-    async fn release_index(&self, ix_path: &str, user_id: &str) -> Result<(), OpError> {
-        let Some((entry, version)) = self.store.get_fresh::<EmailIndex>(ix_path).await? else { return Ok(()) };
-        if entry.user_id != user_id {
-            return Ok(());
-        }
-        match self.store.update(ix_path, &EmailIndex { user_id: String::new() }, version).await {
-            // changed since it was read: it is someone else's now
-            Ok(()) | Err(StoreError::Precondition) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -506,9 +488,10 @@ impl Ops {
         Ok(user)
     }
 
-    /// Changes a user, refusing to overwrite a concurrent change. Moving to an email that is taken is a conflict.
-    /// `change` edits the record; a change it makes to `id` is discarded. Making the user inactive ends their sessions
-    /// and grants in the same write, and then deletes their tokens and links.
+    /// Changes a user, refusing to overwrite a concurrent change. `change` edits the record. What it does to `id` and
+    /// `email` is discarded: a sign-in finds its user by email, so another email would give the account to another
+    /// person. Making the user inactive ends their sessions and grants in the same write, and then deletes their
+    /// tokens and links.
     pub async fn update_user<F>(&self, id: &str, change: F) -> Result<User, OpError>
     where
         F: FnOnce(&mut User) -> Result<(), OpError>,
@@ -528,40 +511,16 @@ impl Ops {
         let before = user.clone();
         change(&mut user)?;
         user.id = before.id.clone();
-        user.email = normalize_email(&user.email)?;
+        user.email.clone_from(&before.email);
         user.updated = now();
         let ended = before.active && !user.active;
         if ended {
             user.end_sessions();
         }
-        let new_ix = (user.email != before.email).then(|| EmailIndex::path(&crate::crypto::email_index(&user.email)));
-        if let Some(ix) = &new_ix {
-            let entry = EmailIndex { user_id: user.id.clone() };
-            let claimed = match self.store.create(ix, &entry).await {
-                Ok(()) => true,
-                // an entry that names no user is free: a deleted user's, or one released below
-                Err(StoreError::AlreadyExists) => self.take_over_index(ix, &entry).await?,
-                Err(e) => return Err(e.into()),
-            };
-            if !claimed {
-                return Err(OpError::Conflict(format!("a user with email {} already exists", user.email)));
-            }
-        }
         match self.store.update(&path, &user, version).await {
             Ok(()) => {}
-            Err(StoreError::Precondition) => {
-                // The record was not written, so the entry made above names a user with another address, and
-                // `take_over_index` would keep that address from everyone. After any other error the record may
-                // have been written, and the entry stays.
-                if let Some(ix) = &new_ix {
-                    self.release_index(ix, &user.id).await?;
-                }
-                return Err(OpError::Conflict("the user changed; try again".into()));
-            }
+            Err(StoreError::Precondition) => return Err(OpError::Conflict("the user changed; try again".into())),
             Err(e) => return Err(e.into()),
-        }
-        if new_ix.is_some() {
-            self.store.delete(&EmailIndex::path(&crate::crypto::email_index(&before.email))).await?;
         }
         if ended {
             self.delete_keys(&user.id).await?;
@@ -781,6 +740,20 @@ impl Ops {
         }
     }
 
+    /// [`Ops::revoke`] for a link that the client with this id made. False for any other link, as for none.
+    pub async fn revoke_link_of(&self, client_id: &str, id: &str) -> Result<bool, OpError> {
+        let link = if Kind::Link.issued(&self.secrets, id) {
+            self.store.get_fresh::<Cred>(&crate::keys::record_path(Kind::Link, id)).await?
+        } else {
+            None
+        };
+        if link.is_some_and(|(link, _)| link.client_id.as_deref() == Some(client_id)) {
+            self.revoke(Kind::Link, id).await
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Removes the session with this key id from its user's record, which was `read`. False when it is not there.
     async fn end_session(&self, read: (User, Version), id: &str) -> Result<bool, OpError> {
         let own_id = id.get(crate::crypto::UUID_TEXT_LEN..).unwrap_or_default();
@@ -870,7 +843,7 @@ impl Ops {
     /// Creates a bearer token or a link for a user, given by id or email. The returned `key` is the only copy of the
     /// secret. Both are refused for a user who is not active: [`Ops::set_active`] deletes what such a user holds.
     pub async fn create_cred(&self, user: &str, new: NewCred<'_>) -> Result<Created<CredInfo>, OpError> {
-        // not from the cache, in which the user can still be active, or have an email that is now another user's
+        // not from the cache, in which the user can still be active
         let user = self.current_user(user).await?;
         if !user.active {
             return Err(OpError::Invalid(format!("{} is not active", user.email)));
@@ -962,13 +935,11 @@ impl Ops {
         Ok(sessions + grants.len())
     }
 
-    /// [`Ops::find_user`], as the store has the record now. `NotFound` if the user has moved to another email than
-    /// the one given, which the cached record may still have.
+    /// [`Ops::find_user`], as the store has the record now.
     pub async fn current_user(&self, who: &str) -> Result<User, OpError> {
         let id = self.find_user(who).await?.id;
         let read = self.store.get_fresh::<User>(&User::path(&id)).await?.map(|(user, _)| user);
-        let is_theirs = |u: &User| !who.contains('@') || normalize_email(who).is_ok_and(|email| email == u.email);
-        read.filter(is_theirs).ok_or_else(|| OpError::NotFound(format!("user {who}")))
+        read.ok_or_else(|| OpError::NotFound(format!("user {who}")))
     }
 
     // ---- clients ----
@@ -982,7 +953,7 @@ impl Ops {
         }
     }
 
-    /// Creates a service client with a secret, shown once. `scopes` may hold only `nauth:links`.
+    /// Creates a service client with a secret, shown once. `scopes` may hold only those in [`SCOPES`].
     pub async fn create_client(&self, name: &str, scopes: Vec<String>) -> Result<Created<Client>, OpError> {
         let secret = Key::generate(Kind::Secret, &self.secrets)?;
         let mut client = self.new_client(ClientKind::Service, name, scopes)?;
@@ -1019,7 +990,7 @@ impl Ops {
     fn new_client(&self, kind: ClientKind, name: &str, scopes: Vec<String>) -> Result<Client, OpError> {
         if name.trim().is_empty() {
             Err(OpError::Invalid("a client needs a name".into()))
-        } else if let Some(s) = scopes.iter().find(|s| *s != crate::model::SCOPE_LINKS) {
+        } else if let Some(s) = scopes.iter().find(|s| !SCOPES.contains(&s.as_str())) {
             Err(OpError::Invalid(format!("unknown scope {s}")))
         } else {
             Ok(Client {
@@ -1084,41 +1055,6 @@ impl Ops {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A user reserves an address, is deleted, and another user registers the address before the first one's
-    /// change fails. Releasing the reservation must leave the entry with its new owner.
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
-    async fn releasing_a_reservation_leaves_another_users_entry() {
-        let store = crate::store::Store::memory();
-        let ops = Ops::new(store.clone(), std::sync::Arc::new(Secrets::new(crate::cli::TEST_SECRET).unwrap()));
-        let new = |email: &str| NewUser { email: email.into(), active: true, ..NewUser::default() };
-        let ix = EmailIndex::path(&crate::crypto::email_index("b@example.com"));
-
-        // what `update_user` has done when it is about to write a's record with the new address
-        let a = ops.create_user(new("a@example.com")).await.unwrap();
-        store.create(&ix, &EmailIndex { user_id: a.id.clone() }).await.unwrap();
-        // meanwhile a is deleted, and b registers the address, taking over the entry
-        ops.delete_user(&a.id).await.unwrap();
-        let b = ops.create_user(new("b@example.com")).await.unwrap();
-        // a's write fails, and its reservation is released
-        ops.release_index(&ix, &a.id).await.unwrap();
-        assert_eq!(store.get_fresh::<EmailIndex>(&ix).await.unwrap().unwrap().0.user_id, b.id);
-        assert_eq!(ops.user_by_email("b@example.com").await.unwrap().unwrap().id, b.id);
-        let again = ops.create_user(new("b@example.com")).await;
-        assert!(matches!(again, Err(OpError::Conflict(_))), "{again:?}");
-
-        // a reservation that is still its user's own is released: the address is free and found for nobody
-        let c = ops.create_user(new("c@example.com")).await.unwrap();
-        let ix = EmailIndex::path(&crate::crypto::email_index("d@example.com"));
-        store.create(&ix, &EmailIndex { user_id: c.id.clone() }).await.unwrap();
-        ops.release_index(&ix, &c.id).await.unwrap();
-        assert!(ops.user_by_email("d@example.com").await.unwrap().is_none());
-        let d = ops.create_user(new("d@example.com")).await.unwrap();
-        assert_eq!(ops.user_by_email("d@example.com").await.unwrap().unwrap().id, d.id);
-        // and releasing an entry that is not there is not an error
-        ops.release_index(&EmailIndex::path("none"), &c.id).await.unwrap();
-    }
 
     #[test]
     fn email_characters() {

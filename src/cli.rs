@@ -102,7 +102,7 @@ pub enum RemoteCommand {
     Users(Remote<UsersCmd>),
     /// Static bearer tokens, each acting as one user
     Tokens(Remote<TokensCmd>),
-    /// OAuth clients for services, optionally with the nauth:links scope
+    /// OAuth clients for services, optionally with the nauth:links and nauth:users scopes
     Clients(Remote<ClientsCmd>),
     /// A user's sessions and OAuth grants
     Sessions(Remote<SessionsCmd>),
@@ -152,9 +152,12 @@ pub enum ClientsCmd {
     Add {
         /// A name to recognize the client by in the list
         name: String,
-        /// may create temporary links (for the application itself)
+        /// Let the client create temporary links and revoke its own (for the application itself)
         #[arg(long)]
         links: bool,
+        /// Let the client list, add, activate, deactivate and delete users
+        #[arg(long)]
+        users: bool,
         /// Give the client a key pair, not a secret, and write the private key to this new file as PEM
         #[arg(long, value_name = "PATH")]
         private_key: Option<PathBuf>,
@@ -1097,8 +1100,9 @@ async fn clients(client: &Client, c: ClientsCmd) -> Result<(), CliError> {
         ("CREATED", "created", Show::Time),
     ];
     match c {
-        ClientsCmd::Add { name, links, private_key } => {
-            let scopes = if links { vec![crate::model::SCOPE_LINKS] } else { vec![] };
+        ClientsCmd::Add { name, links, users, private_key } => {
+            let asked = [(links, crate::model::SCOPE_LINKS), (users, crate::model::SCOPE_USERS)];
+            let scopes: Vec<&str> = asked.iter().filter(|(on, _)| *on).map(|(_, scope)| *scope).collect();
             let mut new = json!({"name": name, "scopes": scopes});
             // written before the client is created, so there is nothing to undo at the server when that fails
             let file = private_key.as_deref().map(new_key_pair).transpose()?;
