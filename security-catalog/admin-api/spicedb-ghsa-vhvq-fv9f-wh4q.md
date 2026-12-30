@@ -20,7 +20,7 @@ The LookupResources call returns a cursor that the client sends back for the nex
 Mechanism: A LookupResources optional_cursor decoded, its Sections field changed to an invalid relationship string, and sent back; tuple.MustParse panics.
 
 ## Relevance to nauth
-Listings are built from named fields (`admin::user_json`, `admin::client_json`, `manage::TokenInfo`), so hashes, sessions and the providers' tokens are not in them. `admin::ListQuery` refuses an unknown parameter, a `limit` outside 1 to 500, and `page` with `after`. The cursor is a record's id, and is only compared with ids: `../../x`, a NUL byte and an emoji gave an ordinary page. There is no filter or sort but `user`. Every caller of a listing is an admin, who may see all records. Checked with requests to a running nauth. Checked at commit 5312b6e. nauth has since removed service clients, client secrets, scopes and the methods of a link, and `client_json` with them.
+Listings are built from named fields (`api::user_json`, `manage::TokenInfo`, `manage::SessionInfo`), so hashes and the providers' tokens are not in them. A session's entry has the browser and address of its sign-in. `api::ListQuery` refuses an unknown parameter, a `limit` outside 1 to 500, and `page` with `after`. The cursor is a record's id, and is only compared with ids. There is no filter or sort but `user`. Every caller of a listing is an admin, who may see all records.
 
 ## References
 - https://github.com/authzed/spicedb/security/advisories/GHSA-vhvq-fv9f-wh4q

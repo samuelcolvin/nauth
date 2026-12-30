@@ -20,7 +20,7 @@ A query limited an index to the id of the signed-in user, and the cursor gave th
 Mechanism: paginationOpts.cursor set to ["<other user id>", 0], or to [], in a query that uses q.eq("userId", me) with stream or paginator.
 
 ## Relevance to nauth
-Listings are built from named fields (`admin::user_json`, `admin::client_json`, `manage::TokenInfo`), so hashes, sessions and the providers' tokens are not in them. `admin::ListQuery` refuses an unknown parameter, a `limit` outside 1 to 500, and `page` with `after`. The cursor is a record's id, and is only compared with ids: `../../x`, a NUL byte and an emoji gave an ordinary page. There is no filter or sort but `user`. Every caller of a listing is an admin, who may see all records. Checked with requests to a running nauth. Checked at commit 5312b6e. nauth has since removed service clients, client secrets, scopes and the methods of a link, and `client_json` with them.
+Listings are built from named fields (`api::user_json`, `manage::TokenInfo`, `manage::SessionInfo`), so hashes and the providers' tokens are not in them. A session's entry has the browser and address of its sign-in. `api::ListQuery` refuses an unknown parameter, a `limit` outside 1 to 500, and `page` with `after`. The cursor is a record's id, and is only compared with ids. There is no filter or sort but `user`. Every caller of a listing is an admin, who may see all records.
 
 ## References
 - https://github.com/get-convex/convex-helpers/security/advisories/GHSA-g5c8-w9fp-h5vm

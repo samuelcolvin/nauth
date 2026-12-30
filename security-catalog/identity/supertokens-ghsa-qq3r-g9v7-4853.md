@@ -20,7 +20,7 @@ SuperTokens Core's third-party sign-in updated a login method's email keyed on t
 
 ## Relevance to nauth
 
-nauth has no tenants and does not store provider subject ids; it trusts the verified email from the same provider response it validated (src/gateway/login.rs google()/github() feeding admit()). It never updates a stored email from a sign-in, so neither flaw has a direct counterpart.
+nauth has no tenants and does not store provider subject ids; it trusts the verified email from the same provider response it validated (src/gateway/login.rs google_verified()/github_verified() feeding admit()). It never updates a stored email from a sign-in, so neither flaw has a direct counterpart.
 
 ## References
 

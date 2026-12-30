@@ -20,7 +20,7 @@ A Pangolin share-link access token is meant to grant one resource. Before 1.22.0
 
 ## Relevance to nauth
 
-Same concern as nauth's temporary links: src/gateway/auth.rs link_matches() must run on every request carrying a link credential, and identities from Via::Link must not be upgraded into a session cookie that drops the path scope. Check that src/server.rs never converts ?auth= into a broader session.
+Same concern as nauth's temporary links: src/gateway/model.rs Token::allows() must run on every request carrying a link credential, and identities from Via::Link must not be upgraded into a session cookie that drops the path scope. Check that src/server.rs never converts ?auth= into a broader session.
 
 ## References
 

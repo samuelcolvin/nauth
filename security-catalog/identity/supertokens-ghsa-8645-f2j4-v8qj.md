@@ -20,7 +20,7 @@ In supertokens-node, the structural check that v4 and v5 access tokens carry a s
 
 ## Relevance to nauth
 
-nauth has no tenants. The general lesson, that a validation hidden in the wrong branch silently never runs, applies to claim checks in src/gateway/login.rs google() and `jwt::verify` (src/jwt.rs), where each check is a separate early return and none is inside a branch on another claim.
+nauth has no tenants. The general lesson, that a validation hidden in the wrong branch silently never runs, applies to claim checks in src/gateway/login.rs google_verified() and `jwt::verify` (src/jwt.rs), where each check is a separate early return and none is inside a branch on another claim.
 
 ## References
 

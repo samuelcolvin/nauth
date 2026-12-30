@@ -18,7 +18,7 @@ summary: "In ambient mode, PeerAuthentication and AuthorizationPolicy written wi
 In ambient mode istiod read a policy whose selector was present but empty (selector: {} or matchLabels: {}) as a workload-selector policy matching no workload, not as a namespace-wide or mesh-wide policy. Validation accepted it with at most a warning and ztunnel never enforced it. A related PeerAuthentication conversion bug dropped an inherited mesh-wide STRICT mode in some combinations. In every case the policy failed open without any error.
 
 ## Relevance to nauth
-nauth has no policy CRDs, but the lesson applies to its config parsing (src/config.rs): an empty or partly specified setting (e.g. empty signup domains, link methods, or a provider block) should either be rejected at load or mean the most restrictive thing, never "match nothing, so allow everything". auth.rs link_matches treats an empty methods list as GET/HEAD only, which fails closed.
+nauth has no policy CRDs, but the lesson applies to its config parsing (src/config.rs): an empty or partly specified setting (e.g. empty signup domains, link methods, or a provider block) should either be rejected at load or mean the most restrictive thing, never "match nothing, so allow everything". auth.rs Token::allows treats an empty methods list as GET/HEAD only, which fails closed.
 
 ## References
 - https://github.com/istio/istio/security/advisories/GHSA-6v6w-3mxm-pq9g

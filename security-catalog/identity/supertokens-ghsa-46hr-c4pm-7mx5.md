@@ -20,7 +20,7 @@ supertokens-node's AWS Lambda adapter removed the stage prefix from the path aft
 
 ## Relevance to nauth
 
-nauth never strips or rewrites prefixes: src/path.rs check() accepts a path only if it is already normal and the same string is used for the auth decision and forwarded upstream. The prefix-boundary bug is the same one public_match() in src/config.rs and link_matches() in src/gateway/auth.rs guard against by requiring the remainder to start with '/', which their tests cover.
+nauth never strips or rewrites prefixes: src/path.rs check() accepts a path only if it is already normal and the same string is used for the auth decision and forwarded upstream. The prefix-boundary bug is the same one Access::is_open() in src/config.rs and Token::allows() in src/gateway/auth.rs guard against by requiring the remainder to start with '/', which their tests cover.
 
 ## References
 

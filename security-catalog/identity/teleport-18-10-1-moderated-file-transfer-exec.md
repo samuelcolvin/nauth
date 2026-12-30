@@ -18,7 +18,7 @@ summary: "An approved Teleport moderated file-transfer request could be consumed
 Teleport moderated sessions can require a moderator to approve file transfers. The approval was not bound tightly to file-transfer use, so a non-interactive SSH exec request could consume it, letting a user with an approved transfer run arbitrary commands without oversight. Fixed in private release 18.10.1, announced in 18.10.7.
 
 ## Relevance to nauth
-nauth has no SSH or moderated sessions. The general point (a one-time approval must be bound to the action it approved) matches nauth temporary links, which src/gateway/auth.rs link_matches() binds to a path prefix and method; that check already applies.
+nauth has no SSH or moderated sessions. The general point (a one-time approval must be bound to the action it approved) matches nauth temporary links, which src/gateway/model.rs Token::allows() binds to a path prefix and method; that check already applies.
 
 ## References
 - https://goteleport.com/docs/changelog/
