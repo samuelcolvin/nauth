@@ -56,6 +56,8 @@ tempfile = "3"
 tokio = { version = "1.54", features = ["test-util"] }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 tokio-tungstenite = "0.30"
+schemars = { version = "1", default-features = false, features = ["derive", "std"] }
+jsonschema = { version = "0.68", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

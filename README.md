@@ -555,6 +555,28 @@ A template in `pages.dir` gets the favicon's address as `{{ favicon }}`, `paths.
 The only other endpoints are under `/.well-known/`, and those are fixed: `jwks.json` and the two OAuth discovery
 documents.
 
+### Checking the file in an editor
+
+[`nauth.schema.json`](nauth.schema.json) is a JSON Schema of `nauth.toml`.
+With it, an editor marks unknown settings, wrong types, and words and durations that nauth does not read, and shows
+the description of each setting.
+Name the schema in a comment at the top of the file, followed by an empty line:
+
+```toml
+#:schema https://raw.githubusercontent.com/samuelcolvin/nauth/main/nauth.schema.json
+
+[site]
+url = "https://app.example.com"
+```
+
+[Taplo](https://taplo.tamasfe.dev/configuration/directives.html), which the VS Code extension Even Better TOML uses,
+and [Tombi](https://tombi-toml.github.io/tombi/docs/json-schema) read that comment.
+The comment can also give a path relative to the file, such as `#:schema ./nauth.schema.json`.
+The URL is the schema of the `main` branch, which can have settings that your version of nauth does not.
+
+The schema does not cover rules between settings, the `NAUTH_*` variables, or which keys of `[store]` a kind of store
+has. `nauth check` tests those.
+
 ### Open and private paths
 
 `site.access` says which paths of the application need a credential:
