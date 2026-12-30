@@ -1,13 +1,12 @@
-//! The admin API under `paths.admin`, `/auth/admin/` by default: users, bearer tokens, service clients,
-//! sessions, links and signing keys. Admins are managed only with `nauth admins`, so an admin's token cannot create an
-//! admin.
+//! The admin API under `paths.admin`, `/auth/admin/` by default: users, bearer tokens, service clients, sessions, links
+//! and signing keys. Admins are managed only with `nauth admins`, so an admin's token cannot create an admin.
 //!
 //! Requests and responses are JSON. [`token`] gives an admin, or a client with the `nauth:links` scope, an access token
-//! of a kind that only this API accepts ([`Kind::Admin`]), and the other endpoints require one. The client's record says
-//! what it may do: an admin everything, and a `nauth:links` client only create links.
-//! Each handler calls [`crate::ops::Ops`]. The `nauth` command line is a client of this API ([`crate::client`]).
-//! Each change that an admin makes is recorded in the traces. It runs as a task of its own ([`authenticate`]), so a
-//! client that disconnects does not stop it half way.
+//! of a kind that only this API accepts ([`Kind::Admin`]), and the other endpoints require one. The client's record
+//! says what it may do: an admin everything, and a `nauth:links` client only create links. Each handler calls
+//! [`crate::ops::Ops`]. The `nauth` command line is a client of this API ([`crate::client`]). Each change that an admin
+//! makes is recorded in the traces. It runs as a task of its own ([`authenticate`]), so a client that disconnects does
+//! not stop it half way.
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};

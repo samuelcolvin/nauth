@@ -1,10 +1,10 @@
 //! The format of every credential nauth issues: `nauth_<kind>_<id><secret>`.
 //!
-//! This module generates a key, parses one a client presents, and gives the store path of its record.
-//! The secret is the last 43 letters and digits, and the id the ones before it, with nothing between. A token's, a
-//! link's or an admin token's id is 32 characters and names the key's own record. A session is kept in its user's record and the codes
-//! and tokens of an OAuth grant in the grant's, so their ids begin with the owner: the user's id in 22 characters, or
-//! the grant's id in 32. The kind is the only part with its own separator.
+//! This module generates a key, parses one a client presents, and gives the store path of its record. The secret is the
+//! last 43 letters and digits, and the id the ones before it, with nothing between. A token's, a link's or an admin
+//! token's id is 32 characters and names the key's own record. A session is kept in its user's record and the codes and
+//! tokens of an OAuth grant in the grant's, so their ids begin with the owner: the user's id in 22 characters, or the
+//! grant's id in 32. The kind is the only part with its own separator.
 
 use std::fmt;
 

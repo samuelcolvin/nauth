@@ -1,5 +1,5 @@
-//! The boundary between the admin API and the application behind nauth: no client, token or endpoint of one works at the
-//! other.
+//! The boundary between the admin API and the application behind nauth: no client, token or endpoint of one works at
+//! the other.
 
 mod common;
 
