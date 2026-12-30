@@ -52,6 +52,7 @@ make install         # cargo check, and install the prek git hooks from .pre-com
 make format          # cargo fmt
 make lint            # cargo fmt --check, clippy on all targets with -D warnings, and cargo deny
 make catalog       # write the lists of security-catalog again, and check its files
+make schema          # write nauth.schema.json again, after a change to the settings in src/config.rs
 make format-md       # mdformat on the tracked markdown files; `make lint-md` checks without writing
 make test            # cargo nextest run
 make all             # lint and test
@@ -88,7 +89,8 @@ A request goes through these steps:
 2. `server::route` checks the path (`path::check`) and the host.
    A reserved path goes to `endpoints::router`: sign-in (`login`), the OAuth server (`oauth`) and the admin API
    (`admin`).
-   With `upstream.behind_proxy`, `route` first refuses a connection that is not from the proxy in front (`front`).
+   With `upstream.behind_proxy`, `route` first refuses a connection that is not from the proxy in front (`front`),
+   except for a `GET` of the JWKS from this machine.
 3. Any other path goes to `auth::Auth::proxy`, which takes one credential from the bearer header, the `auth` query
    parameter or the session cookie, and validates it with `Auth::check`.
 4. With a valid credential, `identity::Signer` signs a short-lived RS256 JWT that says who the request is from.
@@ -148,6 +150,14 @@ The exception is a link that a `nauth:links` client makes.
 Configuration is `nauth.toml` for settings and `NAUTH_*` environment variables for secrets (`config`).
 The file can hold the secrets too, which nauth warns about; a variable replaces the file's value.
 The TOML structs refuse unknown keys.
+`nauth.schema.json` is the JSON Schema of the file, which editors read from the `main` branch.
+The tests generate it from the TOML structs, with the docstring of each field as the description, so write those
+docstrings for a person who is editing `nauth.toml`.
+Run `make schema` after changing the structs: a test fails when the schema is out of date.
+After updating `object_store`, add its new options to `STORE_OPTIONS` in `src/config_schema.rs`: no test finds a
+missing one.
+A type with a hand-written `Deserialize` needs a schema in `src/config_schema.rs`, which must not refuse anything
+that nauth accepts.
 The file is optional: every setting has a default, and `--site-url` and `--store` replace `site.url` and `store.url`.
 
 ## Tests
@@ -159,7 +169,7 @@ Include a regression test with every behavior change.
 - A test that needs a private item stays in a `mod tests` at the end of the module it tests.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
-  eleven.
+  eighteen.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.

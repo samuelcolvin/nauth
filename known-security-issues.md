@@ -284,8 +284,8 @@ Listing only what is open has no such gap, because a path that no entry matches 
 
 ## Anyone's Cloudflare account can reach a nauth that is behind Cloudflare
 
-With `upstream.behind_proxy = "cloudflare"` nauth answers only connections from Cloudflare's addresses, which all of
-Cloudflare's customers share.
+With `upstream.behind_proxy = "cloudflare"` and no `upstream.proxy_addresses`, nauth answers only connections from
+Cloudflare's addresses, which all of Cloudflare's customers share.
 Someone can point their own Cloudflare zone, or a Worker, at the server.
 A Worker can send any `CF-Connecting-IP`, and nauth passes that address to the application.
 nauth's sign-in and its check of `Host` still apply.

@@ -164,7 +164,7 @@ fn from_the_proxy<B>(config: &Config, req: &Request<B>, peer: SocketAddr) -> boo
 async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response<Body> {
     if !from_the_proxy(&app.config, &req, peer) {
         // the address is in the trace and not in the answer, which a misconfigured proxy would pass to its clients
-        tracing::warn!(peer = %peer.ip(), "refused a request that is not from upstream.proxy_addresses");
+        tracing::warn!(peer = %peer.ip(), "refused a request that is not from the upstream.behind_proxy proxy");
         return plain(StatusCode::FORBIDDEN, "forbidden: this server is reached through its proxy");
     }
     // a client sends CONNECT with the server's address as the target, so the upstream would get no path at all,

@@ -1,0 +1,838 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "description": "The configuration of nauth, an identity-aware reverse proxy.",
+  "properties": {
+    "env_file": {
+      "description": "A file of `NAUTH_*` variables, relative to this file. It must exist when it is named here.\nDefault: `.env.nauth` beside this file, if it is there.",
+      "type": "string"
+    },
+    "lifetimes": {
+      "additionalProperties": false,
+      "description": "How long credentials and cached records last.",
+      "properties": {
+        "access_token": {
+          "default": "1h",
+          "description": "How long an OAuth access token lasts.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        },
+        "cache": {
+          "default": "30s",
+          "description": "How long a change takes to reach other instances. `0s` turns the cache off.",
+          "pattern": "^[\\s\\x85]*(0s?|0*[1-9][0-9]*[smhd])[\\s\\x85]*$",
+          "type": "string"
+        },
+        "identity_jwt": {
+          "default": "1m",
+          "description": "How long the JWT sent to the application lasts, at most `1h`.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        },
+        "link_max": {
+          "default": "7d",
+          "description": "The longest a temporary link may last.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        },
+        "recheck": {
+          "default": "5m",
+          "description": "How long Google's or GitHub's answer about a person lasts before nauth asks again.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        },
+        "recheck_limit": {
+          "default": "2h",
+          "description": "How long a person's keys work while the provider gives no answer, at least `recheck`.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        },
+        "refresh_token": {
+          "default": "30d",
+          "description": "How long an OAuth refresh token lasts.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        },
+        "session": {
+          "default": "30d",
+          "description": "How long a browser session lasts.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "limits": {
+      "additionalProperties": false,
+      "description": "Limits on requests, connections and client registrations.",
+      "properties": {
+        "concurrency": {
+          "default": 1000,
+          "description": "How many requests are handled at once.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "header_bytes": {
+          "default": 32768,
+          "description": "The largest request line and headers, in bytes.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "header_timeout": {
+          "default": "10s",
+          "description": "How long a client has to send its headers.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        },
+        "idle_timeout": {
+          "default": "1m",
+          "description": "How long a connection may sit idle.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        },
+        "registered_clients": {
+          "default": 10000,
+          "description": "How many OAuth clients may register themselves.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upstream_timeout": {
+          "default": "1m",
+          "description": "How long the upstream has to start its response.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "login": {
+      "additionalProperties": false,
+      "description": "The sign-in providers.",
+      "properties": {
+        "github": {
+          "additionalProperties": false,
+          "description": "GitHub sign-in. Leave the table out to turn it off.",
+          "properties": {
+            "api_url": {
+              "description": "Replaces the address of the provider's API, for tests.",
+              "type": "string"
+            },
+            "authorize_url": {
+              "description": "Replaces the provider's authorization endpoint, for tests.",
+              "type": "string"
+            },
+            "client_id": {
+              "description": "The OAuth client's ID.",
+              "type": "string"
+            },
+            "client_secret": {
+              "description": "The OAuth client's secret. In production set `NAUTH_GOOGLE_CLIENT_SECRET` or `NAUTH_GITHUB_CLIENT_SECRET` instead.",
+              "type": "string"
+            },
+            "issuer": {
+              "description": "Replaces the issuer required in the provider's ID tokens, for tests.",
+              "type": "string"
+            },
+            "keys_url": {
+              "description": "Replaces the address of the provider's signing keys, for tests.",
+              "type": "string"
+            },
+            "read_orgs": {
+              "default": "off",
+              "description": "Only in `[login.github]`: the organizations to read at each sign-in. `all` needs the `read:org` scope, `public`\nreads those shown on the person's profile, and `off` reads none.",
+              "enum": [
+                "off",
+                "all",
+                "public"
+              ],
+              "type": "string"
+            },
+            "select_account": {
+              "description": "Only in `[login.google]`: show Google's account chooser at every sign-in. Default: true.",
+              "type": "boolean"
+            },
+            "token_url": {
+              "description": "Replaces the provider's token endpoint, for tests.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "client_id"
+          ],
+          "type": "object"
+        },
+        "google": {
+          "additionalProperties": false,
+          "description": "Google sign-in. Leave the table out to turn it off.",
+          "properties": {
+            "api_url": {
+              "description": "Replaces the address of the provider's API, for tests.",
+              "type": "string"
+            },
+            "authorize_url": {
+              "description": "Replaces the provider's authorization endpoint, for tests.",
+              "type": "string"
+            },
+            "client_id": {
+              "description": "The OAuth client's ID.",
+              "type": "string"
+            },
+            "client_secret": {
+              "description": "The OAuth client's secret. In production set `NAUTH_GOOGLE_CLIENT_SECRET` or `NAUTH_GITHUB_CLIENT_SECRET` instead.",
+              "type": "string"
+            },
+            "issuer": {
+              "description": "Replaces the issuer required in the provider's ID tokens, for tests.",
+              "type": "string"
+            },
+            "keys_url": {
+              "description": "Replaces the address of the provider's signing keys, for tests.",
+              "type": "string"
+            },
+            "read_orgs": {
+              "default": "off",
+              "description": "Only in `[login.github]`: the organizations to read at each sign-in. `all` needs the `read:org` scope, `public`\nreads those shown on the person's profile, and `off` reads none.",
+              "enum": [
+                "off",
+                "all",
+                "public"
+              ],
+              "type": "string"
+            },
+            "select_account": {
+              "description": "Only in `[login.google]`: show Google's account chooser at every sign-in. Default: true.",
+              "type": "boolean"
+            },
+            "token_url": {
+              "description": "Replaces the provider's token endpoint, for tests.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "client_id"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "otel": {
+      "additionalProperties": false,
+      "description": "Where nauth's traces go. Leave the table out to export nothing.",
+      "properties": {
+        "endpoint": {
+          "description": "An OTLP/HTTP collector, without `/v1/traces`. `OTEL_EXPORTER_OTLP_ENDPOINT` replaces it.",
+          "type": "string"
+        },
+        "environment": {
+          "description": "The deployment environment of the traces, such as `production`.",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Headers sent with every export. `OTEL_EXPORTER_OTLP_HEADERS` replaces a header of the same name.",
+          "type": "object"
+        },
+        "incoming_traceparent": {
+          "default": "ignore",
+          "description": "`respect` continues the trace of a request's `traceparent` header, and `ignore` starts a new one.",
+          "enum": [
+            "ignore",
+            "respect"
+          ],
+          "type": "string"
+        },
+        "logfire_token": {
+          "description": "The Logfire write token, sent to the endpoint as the bearer token. In production set `NAUTH_LOGFIRE_TOKEN`\ninstead.",
+          "type": "string"
+        },
+        "record_http_bodies": {
+          "default": false,
+          "description": "Record in spans the JSON and form bodies of nauth's requests to other services. This exports personal data, such\nas the names and email addresses of the people who sign in.",
+          "type": "boolean"
+        },
+        "service_name": {
+          "description": "The service name of the traces. `OTEL_SERVICE_NAME` replaces it. Default: `nauth`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "pages": {
+      "additionalProperties": false,
+      "description": "The text and appearance of nauth's own pages.",
+      "properties": {
+        "accent": {
+          "description": "The color of the focus ring and notices, as a hex color. Default: `#4f46e5`.",
+          "type": "string"
+        },
+        "dir": {
+          "description": "A directory of templates that replace the built-in ones of the same name.",
+          "type": "string"
+        },
+        "favicon": {
+          "description": "The icon of the pages: a URL that nauth fetches at start, or an open path of the application.",
+          "type": "string"
+        },
+        "heading": {
+          "description": "The first line of the sign-in page. Default: `Sign in to <name>`.",
+          "type": "string"
+        },
+        "logo": {
+          "description": "The address of an image shown above the heading.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The site's name on nauth's pages. Default: the site's host.",
+          "type": "string"
+        },
+        "secured_by": {
+          "description": "Show the \"Secured by nauth\" link at the foot of the pages. Default: true.",
+          "type": "boolean"
+        },
+        "subheading": {
+          "description": "The line under the heading.",
+          "type": "string"
+        },
+        "theme": {
+          "default": "auto",
+          "description": "The colors of the pages. `auto` follows the browser's setting.",
+          "enum": [
+            "auto",
+            "light",
+            "dark"
+          ],
+          "type": "string"
+        },
+        "unauthorized_message": {
+          "description": "The body of the plain text 401 for a request with no valid credential. Default: `unauthorized`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "paths": {
+      "additionalProperties": false,
+      "description": "The paths of nauth's own endpoints.",
+      "properties": {
+        "admin": {
+          "description": "The prefix of the admin API. Default: `/auth/admin`.",
+          "type": "string"
+        },
+        "login": {
+          "description": "The sign-in page. The provider callbacks and OAuth endpoints are under it. Default: `/auth/login`.",
+          "type": "string"
+        },
+        "logout": {
+          "description": "A POST to this path ends the session. Default: `/auth/logout`.",
+          "type": "string"
+        },
+        "static": {
+          "description": "The prefix of the stylesheet of nauth's pages. Default: `/auth/static`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "secret": {
+      "description": "The secret from which every key nauth uses is derived. In production set the `NAUTH_SECRET` variable instead.",
+      "type": "string"
+    },
+    "signup": {
+      "additionalProperties": false,
+      "description": "Who gets a user at their first sign-in.",
+      "properties": {
+        "domains": {
+          "default": [],
+          "description": "The Google Workspace domains whose members may join. Only with `mode = \"organizations\"`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "github_orgs": {
+          "default": [],
+          "description": "The GitHub organizations whose members may join. Only with `mode = \"organizations\"`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mode": {
+          "default": "invite",
+          "description": "Who gets a user at their first sign-in: `invite` (only those an admin added), `organizations` (members of\n`domains` and `github_orgs`) or `open` (anyone with a verified email).",
+          "enum": [
+            "invite",
+            "organizations",
+            "open"
+          ],
+          "type": "string"
+        },
+        "show_organizations": {
+          "default": false,
+          "description": "Name the organizations of `github_orgs` on the page that refuses a person who is in none of them.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "site": {
+      "additionalProperties": false,
+      "description": "The site's address, and the paths that need a sign-in.",
+      "properties": {
+        "access": {
+          "default": [],
+          "description": "Paths that need a sign-in (`auth:/private/*`) or not (`open:/public/*`). The first match decides, a `*` at the\nend matches any text, and a path that nothing matches needs a sign-in.",
+          "items": {
+            "pattern": "^(open|auth):/[^*?#;\\\\\\x00-\\x1f\\x7f]*\\*?$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "listen": {
+          "description": "The address nauth binds to. Default: `0.0.0.0:8080`.",
+          "type": "string"
+        },
+        "port": {
+          "description": "The port to listen on, on every IPv4 address. It replaces `listen`, and nauth refuses both together.",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "description": "The public address of the site, such as `https://app.example.com`. Default: `http://localhost:<port>`.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "store": {
+      "additionalProperties": false,
+      "description": "The object store that holds nauth's state.",
+      "patternProperties": {
+        "^(aws|google|azure)_[a-z0-9_]+$": {
+          "type": "string"
+        }
+      },
+      "properties": {
+        "access_key": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "access_key_id": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "account_key": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "account_name": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "allow_http": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "allow_invalid_certificates": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "application_credentials": {
+          "description": "A setting of these kinds of store: Google Cloud Storage.",
+          "type": "string"
+        },
+        "authority_host": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "authority_id": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "base_url": {
+          "description": "A setting of these kinds of store: Google Cloud Storage.",
+          "type": "string"
+        },
+        "bearer_token": {
+          "description": "A setting of these kinds of store: Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "bucket": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage.",
+          "type": "string"
+        },
+        "bucket_name": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage.",
+          "type": "string"
+        },
+        "checksum_algorithm": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "client_id": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "client_secret": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "conditional_put": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "connect_timeout": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "container_authorization_token_file": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "container_credentials_full_uri": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "container_credentials_relative_uri": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "container_name": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "copy_if_not_exists": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "credential_type": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "default_content_type": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "default_region": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "disable_bulk_delete": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage.",
+          "type": "string"
+        },
+        "disable_system_certificates": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "disable_tagging": {
+          "description": "A setting of these kinds of store: S3, Azure.",
+          "type": "string"
+        },
+        "encryption_key": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "endpoint": {
+          "description": "A setting of these kinds of store: S3, Azure.",
+          "type": "string"
+        },
+        "endpoint_url": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "endpoint_url_sts": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "fabric_cluster_identifier": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "fabric_session_token": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "fabric_token_service_url": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "fabric_workload_host": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "federated_token_file": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "http1_only": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "http2_keep_alive_interval": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "http2_keep_alive_timeout": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "http2_keep_alive_while_idle": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "http2_max_frame_size": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "http2_only": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "identity_endpoint": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "imdsv1_fallback": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "master_key": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "metadata_endpoint": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "msi_endpoint": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "msi_resource_id": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "object_id": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "pool_idle_timeout": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "pool_max_idle_per_host": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "proxy_ca_certificate": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "proxy_excludes": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "proxy_url": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "randomize_addresses": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "read_timeout": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "region": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "request_payer": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "role_arn": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "role_session_name": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "s3_express": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "sas_key": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "sas_token": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "secret_access_key": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "server_side_encryption": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "service_account": {
+          "description": "A setting of these kinds of store: Google Cloud Storage.",
+          "type": "string"
+        },
+        "service_account_key": {
+          "description": "A setting of these kinds of store: Google Cloud Storage.",
+          "type": "string"
+        },
+        "service_account_path": {
+          "description": "A setting of these kinds of store: Google Cloud Storage.",
+          "type": "string"
+        },
+        "session_token": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "skip_signature": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "sse_bucket_key_enabled": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "sse_customer_key_base64": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "sse_kms_key_id": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "tenant_id": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "timeout": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "token": {
+          "description": "A setting of these kinds of store: S3, Azure.",
+          "type": "string"
+        },
+        "unsigned_payload": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "url": {
+          "description": "The store: `s3://bucket/prefix`, `gs://...`, `az://...` or `file:///directory`. Default: `file://nauth-store`.",
+          "type": "string"
+        },
+        "use_azure_cli": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "use_dualstack_endpoint": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "use_emulator": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "use_fabric_endpoint": {
+          "description": "A setting of these kinds of store: Azure.",
+          "type": "string"
+        },
+        "user_agent": {
+          "description": "A setting of these kinds of store: S3, Google Cloud Storage, Azure.",
+          "type": "string"
+        },
+        "virtual_hosted_style_request": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        },
+        "web_identity_token_file": {
+          "description": "A setting of these kinds of store: S3.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "upstream": {
+      "additionalProperties": false,
+      "description": "The application that nauth forwards requests to. Leave the table out to give it on the command line, as in\n`nauth serve -- uv run server.py`.",
+      "properties": {
+        "allow_headers": {
+          "default": [],
+          "description": "Headers of that list to forward all the same: a whole name, or a prefix such as `cf-access-*`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "behind_proxy": {
+          "description": "The proxy in front of nauth, whose header has the client's address. A request that does not come from it gets a\n403.",
+          "enum": [
+            "cloudflare",
+            "x-forwarded-for"
+          ],
+          "type": "string"
+        },
+        "block_headers": {
+          "default": [],
+          "description": "More request headers to remove before forwarding: a whole name, or a prefix such as `x-acme-*`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "block_known_headers": {
+          "description": "Remove the request headers of other proxies, platforms and frameworks that nauth has in its list. Default: true.",
+          "type": "boolean"
+        },
+        "command": {
+          "description": "A program for nauth to run, with its arguments. It must listen on `$PORT`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "processes": {
+          "description": "How many copies of `command` to run, from 1 to 256. Default: 1.",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "proxy_addresses": {
+          "description": "The IP addresses and ranges that the proxy connects from, which `x-forwarded-for` needs. Default, with\n`cloudflare`: the ranges that Cloudflare publishes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "url": {
+          "description": "The address of an application that is already running. nauth refuses it together with `command`.",
+          "type": "string"
+        },
+        "websockets": {
+          "default": false,
+          "description": "Pass WebSocket upgrades to the application.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "title": "nauth.toml",
+  "type": "object"
+}

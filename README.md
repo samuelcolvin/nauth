@@ -213,7 +213,7 @@ proxy_addresses = ["10.0.0.0/8"]       # where the load balancer connects from: 
 
 - `"cloudflare"` takes the address from `CF-Connecting-IP`, and forwards `CF-Connecting-IP` and `CF-Visitor`, which
   Cloudflare sets on every request.
-  The other headers of Cloudflare are still removed, because they depend on a setting there.
+  The other headers of Cloudflare are still removed by default, because they depend on a setting there.
   Once `CF-IPCountry` is turned on in Cloudflare, for example, `allow_headers = ["cf-ipcountry"]` forwards it.
 - `"x-forwarded-for"` takes the last address in `X-Forwarded-For`, which is the one that the proxy in front of nauth
   added.
@@ -222,18 +222,19 @@ proxy_addresses = ["10.0.0.0/8"]       # where the load balancer connects from: 
 
 The application gets that one address in `X-Forwarded-For`.
 If the header is missing or its value is not an address, or `CF-Connecting-IP` is there twice, the application gets the
-address of the connection, and no `CF-Connecting-IP`.
+address of the connection.
+With `"cloudflare"` nauth then also removes `CF-Connecting-IP`.
 
 With `behind_proxy` nauth answers only the proxy.
-A connection from an address that is not in `proxy_addresses` gets a 403 on every path, so nobody can send these headers
-to nauth directly, or go around the proxy's firewall and rate limits.
+A connection from any address but those in `proxy_addresses`, or Cloudflare's ranges when that is not set, gets a 403.
+So nobody can send these headers to nauth directly, or go around the proxy's firewall and rate limits.
+The one exception is a `GET` of the JWKS from this machine, which the application that nauth runs needs.
 The refused address is in nauth's trace.
 Two kinds of request that do not come through the proxy are refused too:
 
-- a health check that connects to nauth directly, unless its address is in `proxy_addresses`;
+- a health check that connects to nauth directly, unless it is from one of those addresses;
 - a request from the application to nauth's own endpoints on loopback: send it to `site.url`, or add `127.0.0.1` to
   `proxy_addresses`.
-  The JWKS is the exception, which this machine can always fetch.
 
 With `"cloudflare"` and no `proxy_addresses`, `serve` reads the ranges from
 [`cloudflare.com/ips-v4`](https://www.cloudflare.com/ips-v4) and [`ips-v6`](https://www.cloudflare.com/ips-v6) when it
@@ -769,6 +770,31 @@ A template in `pages.dir` gets the favicon's address as `{{ favicon }}`, `paths.
 `error.html` also gets `{{ link }}`, which is none or has a `text` and a `url` for a button to another site.
 The only other endpoints are under `/.well-known/`, and those are fixed: `jwks.json` and the two OAuth discovery
 documents.
+
+### Checking the file in an editor
+
+[`nauth.schema.json`](nauth.schema.json) is a JSON Schema of `nauth.toml`.
+With it, an editor marks unknown settings, wrong types, unknown words and durations of the wrong form, and shows the
+description of each setting.
+Name the schema in a comment at the top of the file, followed by an empty line:
+
+```toml
+#:schema https://raw.githubusercontent.com/samuelcolvin/nauth/main/nauth.schema.json
+
+[site]
+url = "https://app.example.com"
+```
+
+[Taplo](https://taplo.tamasfe.dev/configuration/directives.html), which the VS Code extension Even Better TOML uses,
+and [Tombi](https://tombi-toml.github.io/tombi/docs/json-schema) read that comment.
+The comment can also give a path relative to the file, such as `#:schema ./nauth.schema.json`.
+The URL is the schema of the `main` branch, which can have settings that your version of nauth does not.
+
+In `[store]` the schema accepts the options of every kind of store, whichever kind `store.url` names, and any other
+name of lower-case letters, digits and underscores that starts with `aws_`, `google_` or `azure_`.
+It does not cover rules between settings or the longest duration a setting allows.
+`nauth check` tests all of these, and the values of the `NAUTH_*` variables that nauth reads.
+It ignores a variable whose name nauth does not know, such as `NAUTH_STORE_REGOIN`.
 
 ### Open and private paths
 

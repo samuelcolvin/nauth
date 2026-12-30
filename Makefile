@@ -40,6 +40,10 @@ lint-md: .uv ## Check markdown formatting with mdformat
 test: ## Run the tests with nextest
 	cargo nextest run
 
+.PHONY: schema
+schema: ## Write nauth.schema.json again, the JSON Schema of nauth.toml, after a change to the settings
+	NAUTH_WRITE_SCHEMA=1 cargo nextest run --lib -E 'test(schema_is_up_to_date)'
+
 .PHONY: cov
 cov: ## Run the tests with coverage and write an HTML report
 	cargo llvm-cov nextest --html
