@@ -2,9 +2,10 @@
 //! secrets too; a variable replaces the file's value, and [`Config::file_secrets`] names those the file supplied.
 //!
 //! [`Config::parse`] reads the TOML into the `*File` structs, which refuse unknown keys, then validates each
-//! value and builds [`Config`]. Every setting has a default, so the file is optional: [`read`] finds it, and
-//! an empty text stands for no file. [`Env`] holds the `NAUTH_*` variables from the process environment and
-//! from an optional env file, `.env.nauth` unless another is named.
+//! value and builds [`Config`]. The docstrings of their fields are the descriptions in `nauth.schema.json`, which
+//! the tests in `config_schema.rs` generate from the structs. Every setting has a default, so the file is
+//! optional: [`read`] finds it, and an empty text stands for no file. [`Env`] holds the `NAUTH_*` variables from
+//! the process environment and from an optional env file, `.env.nauth` unless another is named.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -148,65 +149,99 @@ impl<'de> Deserialize<'de> for Headers {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
-    /// the file of `NAUTH_*` variables, which [`env_file_of`] reads before the variables are loaded
+    /// A file of `NAUTH_*` variables, relative to this file. It must exist when it is named here.
+    /// Default: `.env.nauth` beside this file, if it is there.
     env_file: Option<PathBuf>,
-    /// `NAUTH_SECRET`, for a deployment that cannot set the variable
+    /// The secret from which every key nauth uses is derived. In production set the `NAUTH_SECRET` variable instead.
     secret: Option<Hidden>,
+    /// The site's address, and the paths that need a sign-in.
     #[serde(default)]
     site: SiteFile,
+    /// The application that nauth forwards requests to. Leave the table out to give it on the command line, as in
+    /// `nauth serve -- uv run server.py`.
     #[serde(default)]
     upstream: UpstreamFile,
+    /// The object store that holds nauth's state.
     #[serde(default)]
     store: StoreFile,
+    /// Who gets a user at their first sign-in.
     #[serde(default)]
     signup: SignupFile,
+    /// The sign-in providers.
     #[serde(default)]
     login: LoginFile,
+    /// How long credentials and cached records last.
     #[serde(default)]
     lifetimes: LifetimesFile,
+    /// Where nauth's traces go. Leave the table out to export nothing.
     #[serde(default)]
     otel: OtelFile,
+    /// The text and appearance of nauth's own pages.
     #[serde(default)]
     pages: PagesFile,
+    /// Limits on requests, connections and client registrations.
     #[serde(default)]
     limits: LimitsFile,
+    /// The paths of nauth's own endpoints.
     #[serde(default)]
     paths: PathsFile,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct PathsFile {
+    /// The sign-in page. The provider callbacks and OAuth endpoints are under it. Default: `/auth/login`.
     login: Option<String>,
+    /// The prefix of the admin API. Default: `/auth/admin`.
     admin: Option<String>,
+    /// A POST to this path ends the session. Default: `/auth/logout`.
     logout: Option<String>,
+    /// The prefix of the stylesheet of nauth's pages. Default: `/auth/static`.
     #[serde(rename = "static")]
     static_files: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct SiteFile {
+    /// The public address of the site, such as `https://app.example.com`. Default: `http://localhost:<port>`.
     url: Option<String>,
+    /// The address nauth binds to. Default: `0.0.0.0:8080`.
     listen: Option<String>,
+    /// The port to listen on, on every IPv4 address. It replaces `listen`, and nauth refuses both together.
     port: Option<u16>,
+    /// Paths that need a sign-in (`auth:/private/*`) or not (`open:/public/*`). The first match decides, a `*` at the
+    /// end matches any text, and a path that nothing matches needs a sign-in.
     #[serde(default)]
+    #[cfg_attr(test, schemars(inner(regex(pattern = r"^(open|auth):/[^*?#;\\\x00-\x1f\x7f]*\*?$"))))]
     access: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct UpstreamFile {
+    /// The address of an application that is already running. nauth refuses it together with `command`.
     url: Option<String>,
+    /// A program for nauth to run, with its arguments. It must listen on `$PORT`.
     command: Option<Vec<String>>,
+    /// How many copies of `command` to run, from 1 to 256. Default: 1.
+    #[cfg_attr(test, schemars(range(min = 1, max = 256)))]
     processes: Option<usize>,
+    /// Pass WebSocket upgrades to the application.
     #[serde(default)]
     websockets: bool,
+    /// Remove the request headers of other proxies, platforms and frameworks that nauth has in its list. Default: true.
     block_known_headers: Option<bool>,
+    /// Headers of that list to forward all the same: a whole name, or a prefix such as `cf-access-*`.
     #[serde(default)]
     allow_headers: Vec<String>,
+    /// More request headers to remove before forwarding: a whole name, or a prefix such as `x-acme-*`.
     #[serde(default)]
     block_headers: Vec<String>,
 }
@@ -214,16 +249,25 @@ struct UpstreamFile {
 /// `[store]`: `url`, and beside it the store's options, which [`store_option_known`] checks in place of
 /// `deny_unknown_fields`.
 #[derive(Debug, Deserialize, Default)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 struct StoreFile {
+    /// The store: `s3://bucket/prefix`, `gs://...`, `az://...` or `file:///directory`. Default: `file://nauth-store`.
     url: Option<String>,
     /// the `NAUTH_STORE_*` variables without the prefix, in lower case
     #[serde(flatten)]
     options: BTreeMap<String, Hidden>,
 }
 
+/// A setting that is one of a few words.
+trait Words: Copy + 'static {
+    /// Each word the file may have, and its value. The JSON Schema lists the same words.
+    const WORDS: &'static [(&'static str, Self)];
+}
+
 /// Reads a setting that is one of a few words: the value beside the word that the file gives as a string.
 /// Anything else is refused with an error that lists the words and does not repeat the value.
-fn one_of<'de, D: serde::Deserializer<'de>, T: Copy>(d: D, words: &[(&str, T)]) -> Result<T, D::Error> {
+fn one_of<'de, D: serde::Deserializer<'de>, T: Words>(d: D) -> Result<T, D::Error> {
+    let words = T::WORDS;
     let given = toml::Value::deserialize(d)?;
     words.iter().find(|(word, _)| given.as_str() == Some(word)).map(|(_, value)| *value).ok_or_else(|| {
         let quoted: Vec<String> = words.iter().map(|(word, _)| format!("\"{word}\"")).collect();
@@ -249,68 +293,98 @@ pub enum SignupMode {
     Open,
 }
 
+impl Words for SignupMode {
+    const WORDS: &'static [(&'static str, Self)] =
+        &[("invite", Self::Invite), ("organizations", Self::Organizations), ("open", Self::Open)];
+}
+
 impl<'de> Deserialize<'de> for SignupMode {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let words = [("invite", Self::Invite), ("organizations", Self::Organizations), ("open", Self::Open)];
-        one_of(d, &words)
+        one_of(d)
     }
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct SignupFile {
+    /// Who gets a user at their first sign-in: `invite` (only those an admin added), `organizations` (members of
+    /// `domains` and `github_orgs`) or `open` (anyone with a verified email).
     #[serde(default)]
     mode: SignupMode,
+    /// The Google Workspace domains whose members may join. Only with `mode = "organizations"`.
     #[serde(default)]
     domains: Vec<String>,
+    /// The GitHub organizations whose members may join. Only with `mode = "organizations"`.
     #[serde(default)]
     github_orgs: Vec<String>,
+    /// Name the organizations of `github_orgs` on the page that refuses a person who is in none of them.
     #[serde(default)]
     show_organizations: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct LoginFile {
+    /// Google sign-in. Leave the table out to turn it off.
     google: Option<ProviderFile>,
+    /// GitHub sign-in. Leave the table out to turn it off.
     github: Option<ProviderFile>,
 }
 
 /// A sign-in provider. The endpoint fields exist so tests can point at a stub; they are not documented.
 #[derive(Debug, Deserialize, Clone)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct ProviderFile {
+    /// The OAuth client's ID.
     client_id: String,
-    /// `NAUTH_GOOGLE_CLIENT_SECRET` or `NAUTH_GITHUB_CLIENT_SECRET`, for a deployment that cannot set the variable
+    /// The OAuth client's secret. In production set `NAUTH_GOOGLE_CLIENT_SECRET` or `NAUTH_GITHUB_CLIENT_SECRET` instead.
     client_secret: Option<Hidden>,
+    /// Replaces the provider's authorization endpoint, for tests.
     authorize_url: Option<String>,
+    /// Replaces the provider's token endpoint, for tests.
     token_url: Option<String>,
+    /// Replaces the address of the provider's signing keys, for tests.
     keys_url: Option<String>,
+    /// Replaces the address of the provider's API, for tests.
     api_url: Option<String>,
+    /// Replaces the issuer required in the provider's ID tokens, for tests.
     issuer: Option<String>,
-    /// only in `[login.google]`
+    /// Only in `[login.google]`: show Google's account chooser at every sign-in. Default: true.
     select_account: Option<bool>,
-    /// only in `[login.github]`
+    /// Only in `[login.github]`: the organizations to read at each sign-in. `all` needs the `read:org` scope, `public`
+    /// reads those shown on the person's profile, and `off` reads none.
     read_orgs: Option<ReadOrgs>,
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct LifetimesFile {
+    /// How long a browser session lasts.
     #[serde(default = "d_session")]
     session: Span,
+    /// How long an OAuth access token lasts.
     #[serde(default = "d_access")]
     access_token: Span,
+    /// How long an OAuth refresh token lasts.
     #[serde(default = "d_refresh")]
     refresh_token: Span,
+    /// How long the JWT sent to the application lasts, at most `1h`.
     #[serde(default = "d_jwt")]
     identity_jwt: Span,
+    /// How long a change takes to reach other instances. `0s` turns the cache off.
     #[serde(default = "d_cache")]
     cache: CacheSpan,
+    /// The longest a temporary link may last.
     #[serde(default = "d_link_max")]
     link_max: Span,
+    /// How long Google's or GitHub's answer about a person lasts before nauth asks again.
     #[serde(default = "d_recheck")]
     recheck: Span,
+    /// How long a person's keys work while the provider gives no answer, at least `recheck`.
     #[serde(default = "d_recheck_limit")]
     recheck_limit: Span,
 }
@@ -382,9 +456,13 @@ pub enum ReadOrgs {
     All,
 }
 
+impl Words for ReadOrgs {
+    const WORDS: &'static [(&'static str, Self)] = &[("off", Self::Off), ("all", Self::All), ("public", Self::Public)];
+}
+
 impl<'de> Deserialize<'de> for ReadOrgs {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        one_of(d, &[("off", Self::Off), ("all", Self::All), ("public", Self::Public)])
+        one_of(d)
     }
 }
 
@@ -406,26 +484,39 @@ pub enum IncomingTraceparent {
     Respect,
 }
 
+impl Words for IncomingTraceparent {
+    const WORDS: &'static [(&'static str, Self)] = &[("ignore", Self::Ignore), ("respect", Self::Respect)];
+}
+
 impl<'de> Deserialize<'de> for IncomingTraceparent {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        one_of(d, &[("ignore", Self::Ignore), ("respect", Self::Respect)])
+        one_of(d)
     }
 }
 
 /// `[otel]`: where nauth's traces go. [`resolve_otel`] combines it with the `OTEL_*` variables.
 #[derive(Debug, Deserialize, Default)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct OtelFile {
-    /// `NAUTH_LOGFIRE_TOKEN`, for a deployment that cannot set the variable
+    /// The Logfire write token, sent to the endpoint as the bearer token. In production set `NAUTH_LOGFIRE_TOKEN`
+    /// instead.
     logfire_token: Option<Hidden>,
+    /// An OTLP/HTTP collector, without `/v1/traces`. `OTEL_EXPORTER_OTLP_ENDPOINT` replaces it.
     endpoint: Option<String>,
+    /// Headers sent with every export. `OTEL_EXPORTER_OTLP_HEADERS` replaces a header of the same name.
     #[serde(default)]
     headers: Headers,
+    /// `respect` continues the trace of a request's `traceparent` header, and `ignore` starts a new one.
     #[serde(default)]
     incoming_traceparent: IncomingTraceparent,
+    /// Record in spans the JSON and form bodies of nauth's requests to other services. This exports personal data, such
+    /// as the names and email addresses of the people who sign in.
     #[serde(default)]
     record_http_bodies: bool,
+    /// The service name of the traces. `OTEL_SERVICE_NAME` replaces it. Default: `nauth`.
     service_name: Option<String>,
+    /// The deployment environment of the traces, such as `production`.
     environment: Option<String>,
 }
 
@@ -438,41 +529,64 @@ pub enum Theme {
     Auto,
 }
 
+impl Words for Theme {
+    const WORDS: &'static [(&'static str, Self)] =
+        &[("auto", Self::Auto), ("light", Self::Light), ("dark", Self::Dark)];
+}
+
 impl<'de> Deserialize<'de> for Theme {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        one_of(d, &[("auto", Self::Auto), ("light", Self::Light), ("dark", Self::Dark)])
+        one_of(d)
     }
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct PagesFile {
+    /// The site's name on nauth's pages. Default: the site's host.
     name: Option<String>,
+    /// The first line of the sign-in page. Default: `Sign in to <name>`.
     heading: Option<String>,
+    /// The line under the heading.
     subheading: Option<String>,
+    /// The color of the focus ring and notices, as a hex color. Default: `#4f46e5`.
     accent: Option<String>,
+    /// The colors of the pages. `auto` follows the browser's setting.
     #[serde(default)]
     theme: Theme,
+    /// The address of an image shown above the heading.
     logo: Option<String>,
+    /// The icon of the pages: a URL that nauth fetches at start, or an open path of the application.
     favicon: Option<String>,
+    /// Show the "Secured by nauth" link at the foot of the pages. Default: true.
     secured_by: Option<bool>,
+    /// The body of the plain text 401 for a request with no valid credential. Default: `unauthorized`.
     unauthorized_message: Option<String>,
+    /// A directory of templates that replace the built-in ones of the same name.
     dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct LimitsFile {
+    /// The largest request line and headers, in bytes.
     #[serde(default = "d_header_bytes")]
     header_bytes: usize,
+    /// How long a client has to send its headers.
     #[serde(default = "d_header_timeout")]
     header_timeout: Span,
+    /// How long a connection may sit idle.
     #[serde(default = "d_idle")]
     idle_timeout: Span,
+    /// How long the upstream has to start its response.
     #[serde(default = "d_upstream_timeout")]
     upstream_timeout: Span,
+    /// How many requests are handled at once.
     #[serde(default = "d_concurrency")]
     concurrency: usize,
+    /// How many OAuth clients may register themselves.
     #[serde(default = "d_clients")]
     registered_clients: usize,
 }
@@ -1924,6 +2038,10 @@ pub fn is_css_color(s: &str) -> bool {
     s.strip_prefix('#')
         .is_some_and(|hex| matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
+
+#[cfg(test)]
+#[path = "config_schema.rs"]
+mod config_schema;
 
 #[cfg(test)]
 mod tests {
