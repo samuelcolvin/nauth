@@ -159,6 +159,7 @@ pub async fn nauth_with(upstream: &str, access: &[&str], extra: &str, mut env: B
     );
     std::fs::create_dir_all(dir.path().join("store")).unwrap();
     env.entry("NAUTH_SECRET".into()).or_insert_with(|| SECRET.into());
+    let env_secret = env["NAUTH_SECRET"].clone();
     let config = Config::parse(&text, Path::new("nauth.toml"), &Env::from_map(env)).unwrap();
     let stop = CancellationToken::new();
     let s = stop.clone();
@@ -172,7 +173,7 @@ pub async fn nauth_with(upstream: &str, access: &[&str], extra: &str, mut env: B
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    Nauth { addr, origin, stop, done, dir, env_secret: SECRET.into() }
+    Nauth { addr, origin, stop, done, dir, env_secret }
 }
 
 /// nauth with every path open in front of an upstream at `upstream_addr`.

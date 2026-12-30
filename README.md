@@ -468,8 +468,8 @@ It never overwrites a file, and only the file's owner can read it.
 The other commands read the path in `--key-file`, or else `nauth_key.json` in the working directory.
 
 The key is an RSA private key.
-nauth stores only the public half, and the commands never send the private one: they sign a request for an access token
-that works for a minute and only at the URL in the file.
+nauth stores only the public half, and the commands never send the private one.
+To get an access token they sign a JWT that names the URL in the file and expires after a minute.
 So another server that a wrong URL leads to gets nothing it can use at the real site.
 
 The key works until `nauth admins remove`, and its holder can delete every user and act as any of them.
@@ -567,13 +567,15 @@ import time, uuid
 
 import httpx, jwt
 
-now = int(time.time())
 site = "https://app.example.com"
+client_id = "nauth_client_..."  # printed by `nauth clients add`
+private_key = open("app.pem").read()
+now = int(time.time())
 claims = {"iss": client_id, "sub": client_id, "aud": site, "exp": now + 60, "jti": str(uuid.uuid4())}
 form = {
     "grant_type": "client_credentials",
     "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-    "client_assertion": jwt.encode(claims, private_key_pem, algorithm="RS256"),
+    "client_assertion": jwt.encode(claims, private_key, algorithm="RS256"),
 }
 token = httpx.post(f"{site}/auth/login/oauth/token", data=form).json()["access_token"]
 ```

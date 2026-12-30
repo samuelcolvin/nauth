@@ -483,6 +483,9 @@ async fn no_answer_to_a_change() {
     assert!(err(&o).contains("the access token of this command was not revoked"), "{}", err(&o));
     let o = remote(dir.path(), &["users", "list"]).await;
     assert!(!o.status.success() && !err(&o).contains("may have been made"), "{}", err(&o));
+    let o = remote(dir.path(), &["clients", "add", "x", "--private-key", "x.pem"]).await;
+    refused(&o, "the key is kept in x.pem");
+    assert!(PrivateKey::from_pem(&std::fs::read_to_string(dir.path().join("x.pem")).unwrap()).is_ok());
 }
 
 /// The commands use the running nauth, so what they revoke stops working there at once although it is cached.
@@ -605,4 +608,23 @@ async fn answers_cannot_control_the_terminal() {
     // the error has the argument in it
     refused(&admins(&n, dir.path(), &["remove", "a\u{1b}[2Jb"]).await, "a\u{fffd}[2Jb");
     n.shutdown().await;
+}
+
+/// The private key is kept when the client may have been created, and deleted when the server says that it was not.
+#[tokio::test]
+async fn a_key_is_kept_when_its_client_may_exist() {
+    for (status, body, kept) in [
+        (500, "{\"error\": \"internal error\"}", true),
+        (502, "<html>", true),
+        (502, "{}", true),
+        (400, "{\"error\": \"no\"}", false),
+    ] {
+        let (_, dir) = fake(move |_| (StatusCode::from_u16(status).unwrap(), body).into_response()).await;
+        let o = remote(dir.path(), &["clients", "add", "x", "--private-key", "x.pem"]).await;
+        refused(&o, if kept { "the key is kept in x.pem" } else { "ERROR: no\n" });
+        assert_eq!(dir.path().join("x.pem").exists(), kept, "{status} {body}");
+        // without a key there is none to mention
+        let o = remote(dir.path(), &["clients", "add", "x"]).await;
+        assert!(!o.status.success() && !err(&o).contains("the key is kept"), "{}", err(&o));
+    }
 }

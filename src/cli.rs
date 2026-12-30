@@ -1103,12 +1103,20 @@ async fn clients(client: &Client, c: ClientsCmd) -> Result<(), CliError> {
             let scopes = if links { vec![crate::model::SCOPE_LINKS] } else { vec![] };
             let mut new = json!({"name": name, "scopes": scopes});
             // written before the client is created, so there is nothing to undo at the server when that fails
-            let file = private_key.map(|path| new_key_pair(&path)).transpose()?;
+            let file = private_key.as_deref().map(new_key_pair).transpose()?;
             if let Some((_, public)) = &file {
                 new["public_key"] = json!(public);
             }
             match client.send(Method::POST, "/clients", &[], Some(&new)).await {
                 Ok(created) => print_json(&created),
+                // nothing else has the key of a client that may have been created
+                Err(e) if e.may_have_changed && file.is_some() => {
+                    let path = private_key.unwrap_or_default();
+                    return Err(other(format!(
+                        "{e}; the key is kept in {}, because `nauth clients list` may show that the client was created",
+                        path.display()
+                    )));
+                }
                 Err(e) => {
                     if let Some((file, _)) = file {
                         file.remove();

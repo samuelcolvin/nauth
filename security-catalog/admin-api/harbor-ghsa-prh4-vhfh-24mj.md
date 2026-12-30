@@ -20,7 +20,7 @@ Harbor wrote the payload of a configuration change to its audit log. The LDAP se
 Mechanism: The audit event for a configuration update contains ldap_search_password and oidc_client_secret.
 
 ## Relevance to nauth
-The admin's private key is in the key file only, never in an argument, a URL or a request. `KeyFile` has its own `Debug` without the key, and `KeyFile::read` reports only the line and column of a JSON error, and that a key is not valid. `admin::log_change` and `admin::log_failure` record ids. `cli::out` and `cli::err` mask only `NAUTH_SECRET_` values, so a client's secret, a token or a link in a message would be printed. `nauth admins add --key-file -`, `tokens create`, `clients add` and `links create` print a new secret by design. `tests/secrets.rs` and `tests/admin_log.rs` check the log. From reading the code. Checked at the commit that gave admins keys, after 24441c6.
+The admin's private key is written to the key file, or to stdout with `nauth admins add --key-file -`. It is never in an argument, a URL or a request. `KeyFile` has its own `Debug` without the key, and `KeyFile::read` reports only the line and column of a JSON error, and that a key is not valid. `admin::log_change` and `admin::log_failure` record ids. `cli::out` and `cli::err` mask only `NAUTH_SECRET_` values, so a client's secret, a token or a link in a message would be printed. `tokens create`, `clients add` and `links create` print a new secret by design. `tests/secrets.rs` and `tests/admin_log.rs` check the log. From reading the code. Checked at the commit that gave admins keys, after 24441c6.
 
 ## References
 - https://github.com/goharbor/harbor/security/advisories/GHSA-prh4-vhfh-24mj

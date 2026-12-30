@@ -119,8 +119,9 @@ The store holds an HMAC of the secret, never the secret, and every key in `crypt
 An id carries a tag that only this `NAUTH_SECRET` can make, for the kind and the user or grant, so an id nauth did not
 issue is refused without reading the store.
 
-An admin, and a service client made with `--private-key`, has a key pair and no secret.
-`assertion` signs and verifies the JWT that it authenticates with, and its record holds the public key.
+Admins, and service clients made with `--private-key`, have a key pair and no secret.
+`assertion` signs and verifies the JWT that such a client authenticates with, and the client's record holds the public
+key.
 
 A user's record keeps the provider's tokens from each sign-in, encrypted (`model::ProviderLink`).
 `recheck::Rechecker::confirm` runs in `Auth::confirmed_user`, which every key that names a user passes through, and asks

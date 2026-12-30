@@ -22,12 +22,23 @@ pub const DEFAULT_KEY_FILE: &str = "nauth_key.json";
 const MOST: &str = "500";
 
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct ClientError(String);
+#[error("{text}")]
+pub struct ClientError {
+    text: String,
+    /// the request was to change something, and the server may have done it
+    pub may_have_changed: bool,
+}
+
+impl ClientError {
+    /// This error, for a request that may have changed something if `may`.
+    fn after_change(self, may: bool) -> Self {
+        Self { may_have_changed: may, ..self }
+    }
+}
 
 /// Any text as a [`ClientError`].
 fn fail(text: impl Into<String>) -> ClientError {
-    ClientError(text.into())
+    ClientError { text: text.into(), may_have_changed: false }
 }
 
 /// An admin's credential, and where to use it. The key works until the admin is removed.
@@ -233,12 +244,9 @@ impl Client {
         let lost = |e: &reqwest::Error| {
             let what = if e.is_timeout() { "did not answer in time".into() } else { crate::cli::root_cause(e) };
             // a connection that was never made carried no request
-            let done = if changes && !e.is_connect() {
-                "; the change may have been made, so check before trying again"
-            } else {
-                ""
-            };
-            fail(format!("{}: {what}{done}", self.key.url))
+            let may = changes && !e.is_connect();
+            let done = if may { "; the change may have been made, so check before trying again" } else { "" };
+            fail(format!("{}: {what}{done}", self.key.url)).after_change(may)
         };
         let response = self.http.send(request, None).await.map_err(|e| lost(&e))?;
         let status = response.status();
@@ -246,7 +254,9 @@ impl Client {
         if body.is_empty() && status.is_success() {
             Ok((status, Value::Null))
         } else {
-            serde_json::from_slice(&body).map(|body| (status, body)).map_err(|_| self.unexpected(status))
+            serde_json::from_slice(&body)
+                .map(|body| (status, body))
+                .map_err(|_| self.unexpected(status).after_change(changes))
         }
     }
 
@@ -288,8 +298,8 @@ impl Client {
         match body["error"].as_str() {
             _ if status.is_success() => Ok(body),
             // the server may be one that the admin did not mean to call
-            Some(error) => Err(fail(printable(error))),
-            None => Err(self.unexpected(status)),
+            Some(error) => Err(fail(printable(error)).after_change(changes && status.is_server_error())),
+            None => Err(self.unexpected(status).after_change(changes)),
         }
     }
 

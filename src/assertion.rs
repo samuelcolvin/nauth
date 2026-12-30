@@ -156,7 +156,10 @@ mod tests {
     fn pem_is_read_back() {
         let key = PrivateKey::generate().unwrap();
         let pem = key.to_pem().unwrap();
-        assert!(pem.lines().all(|line| line.len() <= 64) && pem.ends_with("-----END PRIVATE KEY-----\n"));
+        let lines: Vec<&str> = pem.lines().collect();
+        let (last, full) = lines[1..lines.len() - 1].split_last().unwrap();
+        assert_eq!((lines[0], lines[lines.len() - 1]), (PEM_BEGIN, PEM_END));
+        assert!(full.iter().all(|line| line.len() == 64) && (1..=64).contains(&last.len()) && pem.ends_with('\n'));
         let read = PrivateKey::from_pem(&pem).unwrap();
         assert!(read.public() == key.public() && acceptable(&key.public()));
         for bad in ["", "zzqq", &pem[..pem.len() / 2], &pem.replace("PRIVATE KEY", "PUBLIC KEY"), &pem.replace('M', "")]

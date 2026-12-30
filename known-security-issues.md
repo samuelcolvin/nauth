@@ -163,7 +163,7 @@ made for themselves after the admin is removed.**
 
 ## Two names can look the same in the CLI's tables
 
-The CLI prints no character that a terminal acts on.
+The CLI replaces the characters that a terminal acts on in names, ids and the answers of a server.
 It does print some that are invisible and that a terminal ignores, such as U+00AD and U+3164.
 
 **Potential impact: an admin who reads a list takes one OAuth client for another with the same visible name.**

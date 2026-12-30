@@ -18,6 +18,8 @@ is added to `known-security-issues.md`. Do not leave it on a branch of its own, 
 to do. Work in the checkout that has the branch, or in a worktree on a temporary branch that you fast-forward the
 branch to at the end and then delete.
 
+If HEAD is detached there is no branch to commit to: ask which one the update is for.
+
 Only an update that belongs to no branch, such as everything since the last date, gets a new branch from `main`, in a
 worktree under `./worktrees/`, and a pull request of its own.
 
@@ -107,5 +109,6 @@ other groups have. Correct the stale notes whose code this branch changed.
 
 In the group's README, say how the findings were gathered and what was not searched, and update the dates in
 `security-catalog/README.md`.
-Commit by path (`git add security-catalog/<name>`), push to the branch that the update is for, and report: how many were added, what the check of nauth
-found, and which sources are missing.
+Commit by path: `security-catalog/<name>`, `security-catalog/README.md`, and `known-security-issues.md` if it changed.
+Push to the branch that the update is for, and report: how many were added, what the check of nauth found, and which
+sources are missing.
