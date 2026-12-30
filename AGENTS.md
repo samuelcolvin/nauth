@@ -247,9 +247,9 @@ The `mutants` job in CI runs `make mutants-diff` on a pull request that changes 
 Each lists its own survivors in its summary.
 `check` needs it, so a survivor that no comment accounts for blocks the merge. Treat it as a missing test:
 
-1. Write a test that fails with the mutant.
-   The test may be a unit test of a private function, and may check what a cache holds or how many requests go to the
-   store.
+1. Write a test that fails with the mutant, then rerun that mutant with `-F` to confirm the test catches it.
+   This includes a mutant that changes only the cost, such as one more read of the store or an entry that stays in
+   memory: check the count of reads, or the entries, in a unit test of the module.
 2. If no test can reach the difference, change the code so that one can, or so that the mutant is gone.
    For example, `clock::younger` compares an age with its limit in a function that a test calls with the exact limit,
    and a match arm that does the same as the last one can be removed.
