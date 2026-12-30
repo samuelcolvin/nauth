@@ -218,7 +218,7 @@ struct SiteFile {
     /// Paths that need a sign-in (`auth:/private/*`) or not (`open:/public/*`). The first match decides, a `*` at the
     /// end matches any text, and a path that nothing matches needs a sign-in.
     #[serde(default)]
-    #[cfg_attr(test, schemars(inner(regex(pattern = r"^(open|auth):/[^*?#;\\]*\*?$"))))]
+    #[cfg_attr(test, schemars(inner(regex(pattern = r"^(open|auth):/[^*?#;\\\x00-\x1f\x7f]*\*?$"))))]
     access: Vec<String>,
 }
 
@@ -231,6 +231,7 @@ struct UpstreamFile {
     /// A program for nauth to run, with its arguments. It must listen on `$PORT`.
     command: Option<Vec<String>>,
     /// How many copies of `command` to run, from 1 to 256. Default: 1.
+    #[cfg_attr(test, schemars(range(min = 1, max = 256)))]
     processes: Option<usize>,
     /// Pass WebSocket upgrades to the application.
     #[serde(default)]
@@ -3592,6 +3593,21 @@ url = "memory://"
             assert!(schema_accepts(include_str!("../examples/nauth.full.toml")));
         }
 
+        /// The schema and nauth accept the same values of `upstream.processes`.
+        #[test]
+        #[cfg_attr(miri, ignore = "slow, and tests no code of nauth's that miri could fault")]
+        fn schema_limits_the_processes() {
+            for (processes, want) in [(0, false), (1, true), (256, true), (257, false)] {
+                let text = format!("[upstream]\ncommand = [\"a\"]\nprocesses = {processes}\n");
+                assert_eq!(
+                    Config::parse(&text, Path::new("/nauth.toml"), &Env::default()).is_ok(),
+                    want,
+                    "{processes}"
+                );
+                assert_eq!(schema_accepts(&text), want, "{processes}");
+            }
+        }
+
         /// Every option of `[store]` that the schema lists is one that nauth accepts for some kind of store. The schema
         /// refuses other names, except those with the prefix of a store.
         #[test]
@@ -3651,6 +3667,11 @@ url = "memory://"
             ] {
                 assert_eq!(Access::parse(&[entry.into()], |_| false).is_ok(), nauth, "nauth: {entry:?}");
                 assert_eq!(schema_accepts(&format!("site.access = ['{entry}']")), schema, "schema: {entry:?}");
+            }
+            for control in ['\0', '\t', '\n', '\u{1f}', '\u{7f}'] {
+                assert!(Access::parse(&[format!("open:/a{control}b")], |_| false).is_err(), "{control:?}");
+                let escaped = format!("site.access = [\"open:/a\\u{:04x}b\"]", u32::from(control));
+                assert!(!schema_accepts(&escaped), "{escaped}");
             }
         }
 

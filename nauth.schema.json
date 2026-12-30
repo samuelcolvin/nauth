@@ -386,7 +386,7 @@
           "default": [],
           "description": "Paths that need a sign-in (`auth:/private/*`) or not (`open:/public/*`). The first match decides, a `*` at the\nend matches any text, and a path that nothing matches needs a sign-in.",
           "items": {
-            "pattern": "^(open|auth):/[^*?#;\\\\]*\\*?$",
+            "pattern": "^(open|auth):/[^*?#;\\\\\\x00-\\x1f\\x7f]*\\*?$",
             "type": "string"
           },
           "type": "array"
@@ -801,7 +801,8 @@
         },
         "processes": {
           "description": "How many copies of `command` to run, from 1 to 256. Default: 1.",
-          "minimum": 0,
+          "maximum": 256,
+          "minimum": 1,
           "type": "integer"
         },
         "url": {

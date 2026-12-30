@@ -558,8 +558,8 @@ documents.
 ### Checking the file in an editor
 
 [`nauth.schema.json`](nauth.schema.json) is a JSON Schema of `nauth.toml`.
-With it, an editor marks unknown settings, wrong types, and words and durations that nauth does not read, and shows
-the description of each setting.
+With it, an editor marks unknown settings, wrong types, unknown words and durations of the wrong form, and shows the
+description of each setting.
 Name the schema in a comment at the top of the file, followed by an empty line:
 
 ```toml
@@ -576,7 +576,7 @@ The URL is the schema of the `main` branch, which can have settings that your ve
 
 In `[store]` the schema accepts the options of every kind of store, whichever kind `store.url` names, and any name that
 starts with `aws_`, `google_` or `azure_`.
-It does not cover rules between settings or the `NAUTH_*` variables.
+It does not cover rules between settings, the longest duration a setting allows, or the `NAUTH_*` variables.
 `nauth check` tests all of these.
 
 ### Open and private paths
