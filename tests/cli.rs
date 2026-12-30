@@ -18,10 +18,10 @@ fn nauth(dir: &Path, args: &[&str]) -> Output {
 }
 
 /// Runs `work` with the operations on the store in `dir`, which was written under this `NAUTH_SECRET`.
-fn with_ops<T>(dir: &Path, secret: &str, work: impl AsyncFnOnce(nauth::ops::Ops) -> T) -> T {
+fn with_ops<T>(dir: &Path, secret: &str, work: impl AsyncFnOnce(nauth::gateway::manage::Ops) -> T) -> T {
     let store = nauth::store::Store::open(&format!("file://{}", dir.display()), &[], std::time::Duration::ZERO);
     let secrets = std::sync::Arc::new(nauth::crypto::Secrets::new(secret).unwrap());
-    let ops = nauth::ops::Ops::new(store.unwrap(), secrets);
+    let ops = nauth::gateway::manage::Ops::new(store.unwrap(), secrets);
     tokio::runtime::Runtime::new().unwrap().block_on(work(ops))
 }
 
@@ -354,16 +354,20 @@ fn reset_secret_command() {
     let store = dir.path().join("nauth-store");
     let tokens = |c: char| {
         with_ops(&store, &secret(c), async |ops| {
-            ops.list_creds(nauth::keys::Kind::Token, None, &nauth::ops::Listing::default()).await.unwrap().items.len()
+            ops.list_tokens(None, &nauth::gateway::manage::Listing::default()).await.unwrap().items.len()
         })
     };
     // makes the store's directory
     assert!(run('a', &["admins", "list"]).status.success());
     with_ops(&store, &secret('a'), async |ops| {
-        let ada = nauth::ops::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() };
+        let ada =
+            nauth::gateway::manage::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() };
         ops.create_user(ada).await.unwrap();
-        let token = nauth::ops::NewCred::Token { name: "ci", ttl: None };
-        ops.create_cred("ada@example.com", token).await.unwrap();
+        let paths = nauth::config::Paths::default();
+        let limits =
+            nauth::gateway::manage::TokenLimits { link_max: std::time::Duration::from_hours(1), own_paths: &paths };
+        let token = nauth::gateway::manage::NewToken { name: Some("ci"), ..Default::default() };
+        ops.create_token("ada@example.com", token, &limits).await.unwrap();
     });
     let o = run('a', &["reset-secret", "--confirm"]);
     assert!(!o.status.success() && stderr(&o).contains("there is nothing to reset"), "{}", stderr(&o));

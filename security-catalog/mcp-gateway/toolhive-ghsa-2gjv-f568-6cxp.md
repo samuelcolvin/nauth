@@ -18,7 +18,7 @@ summary: "The OAuth callback accepted an upstream login completed by a browser t
 The state in the callback query was the only link to the pending flow, so an attacker could start a flow, have a victim complete the upstream login, and bind the victim's identity to the attacker's flow, or the reverse.
 
 ## Relevance to nauth
-Directly relevant to nauth's Google and GitHub callbacks (src/login.rs): state must be checked against a cookie set in the starting browser. nauth keeps sign-in state in a cookie with the PKCE verifier; confirm the callback requires that cookie and compares state with it.
+Directly relevant to nauth's Google and GitHub callbacks (src/gateway/login.rs): state must be checked against a cookie set in the starting browser. nauth keeps sign-in state in a cookie with the PKCE verifier; confirm the callback requires that cookie and compares state with it.
 
 ## References
 - https://github.com/stacklok/toolhive/security/advisories/GHSA-2gjv-f568-6cxp

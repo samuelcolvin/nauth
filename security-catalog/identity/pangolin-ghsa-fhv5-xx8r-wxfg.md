@@ -20,7 +20,7 @@ Pangolin's Badger ForwardAuth cached validated resource sessions by token alone.
 
 ## Relevance to nauth
 
-nauth's src/store.rs cache stores raw records keyed by object path, and src/auth.rs Auth::check() runs link_matches() and Source::accepts() on every call, so scoping is not skipped on a cache hit. Keep it that way if a verified-identity cache is ever added.
+nauth's src/store.rs cache stores raw records keyed by object path, and src/gateway/auth.rs Auth::check() runs Token::allows() and Source::accepts() on every call, so scoping is not skipped on a cache hit. Keep it that way if a verified-identity cache is ever added.
 
 ## References
 

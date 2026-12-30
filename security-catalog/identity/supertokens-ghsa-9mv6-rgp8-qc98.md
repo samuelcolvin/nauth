@@ -20,7 +20,7 @@ Through the deprecated non-v2 tenant create and update endpoints at CDI 5.0 or l
 
 ## Relevance to nauth
 
-nauth has no MFA and no per-tenant factor configuration, so this does not apply. The general lesson about null meaning "allow everything" is worth remembering in src/config.rs defaults (signup mode, public_paths, link methods: an empty methods list in link_matches() means GET/HEAD only, which is the safe direction).
+nauth has no MFA and no per-tenant factor configuration, so this does not apply. The general lesson about null meaning "allow everything" is worth remembering in src/config.rs defaults (signup mode, public_paths, link methods: an empty methods list in Token::allows() means GET/HEAD only, which is the safe direction).
 
 ## References
 

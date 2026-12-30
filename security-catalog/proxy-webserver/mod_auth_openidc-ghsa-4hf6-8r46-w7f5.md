@@ -18,7 +18,7 @@ summary: "mod_auth_openidc: OIDCPassClaimsAs ... none passes integer claims from
 With the `none` claim encoding, integer claims such as iat were formatted into a stack buffer whose pointer was stored in the header/env table without copying, so the value read later came from a dead stack frame. Applications saw garbage bytes, which could expose leftover stack memory in request headers or crash the process.
 
 ## Relevance to nauth
-nauth serializes claims into one signed JWT with serde (src/identity.rs) rather than per-claim headers; memory-safety issue with no analogue.
+nauth serializes claims into one signed JWT with serde (src/gateway/identity.rs) rather than per-claim headers; memory-safety issue with no analogue.
 
 ## References
 - https://github.com/OpenIDC/mod_auth_openidc/security/advisories/GHSA-4hf6-8r46-w7f5

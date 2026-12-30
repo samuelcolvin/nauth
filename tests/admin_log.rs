@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use nauth::keys::Kind;
-use nauth::model::Cred;
-use nauth::ops::{Created, Listing, NewCred};
+use nauth::admin::admins::Access;
+use nauth::gateway::keys::Kind;
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -36,21 +35,11 @@ async fn each_change_is_logged_once() {
     let up = upstream().await;
     let n = nauth_private(up, "[lifetimes]\ncache = \"0s\"\n").await;
     let ops = n.ops();
-    let token = async |c: &Created<nauth::model::Client>| {
-        let r = client()
-            .post(n.url("/auth/admin/token"))
-            .basic_auth(&c.record.client_id, Some(&c.key))
-            .form(&[("grant_type", "client_credentials")])
-            .send();
-        r.await.unwrap().json::<Value>().await.unwrap()["access_token"].as_str().unwrap().to_string()
-    };
-    let (admin, admin_key) = admin(&n, "zz-admin").await;
-    let app = ops.create_client("app", vec!["nauth:links".into()]).await.unwrap();
-    let (admin_token, app_token) = (token_with_key(&n, &admin, &admin_key).await, token(&app).await);
-    let call = async |t: &str, method: Method, path: &str, body: Value| {
-        let r = client().request(method, n.url(&format!("/auth/admin{path}"))).bearer_auth(t).json(&body);
-        let r = r.send().await.unwrap();
-        (r.status().as_u16(), serde_json::from_slice::<Value>(&r.bytes().await.unwrap()).unwrap_or_default())
+    let app = new_app(&ops, "app").await.client_id;
+    let writer = admin(&n, "zz-admin", Access::ReadWrite).await;
+    let reader = admin(&n, "reader", Access::ReadOnly).await;
+    let call = async |by: &TestAdmin, method: Method, path: &str, body: Value| {
+        call_api(&n, &by.jwt(), method, path, &[], body).await
     };
     // the changes logged since the last call, without the time and the span
     let logged = || {
@@ -58,8 +47,8 @@ async fn each_change_is_logged_once() {
         let of = |line: &str| line.split_once("an admin made a change ").map(|(_, fields)| fields.to_string());
         (text.lines().filter_map(of).collect::<Vec<_>>(), text)
     };
-    let by = format!("admin={admin}");
-    let mut secrets = vec![app.key.clone(), admin_token.clone(), app_token.clone()];
+    let by = format!("admin={}", writer.id);
+    let mut secrets = Vec::new();
     let mut everything = String::new();
     let mut expect = |want: Vec<String>| {
         let (changes, text) = logged();
@@ -67,7 +56,7 @@ async fn each_change_is_logged_once() {
         everything.push_str(&text);
     };
     let id = |v: &Value, field: &str| v[field].as_str().unwrap().to_string();
-    let t = admin_token.as_str();
+    let t = &writer;
     expect(vec![]);
 
     let (_, ada) = call(t, Method::POST, "/users", json!({"email": "ada@example.com"})).await;
@@ -75,38 +64,25 @@ async fn each_change_is_logged_once() {
     expect(vec![format!("{by} change=\"create user\" id=\"{ada}\"")]);
     let user = format!("/users?user={ada}");
 
-    let (_, made) = call(t, Method::POST, "/tokens", json!({"user": "ada@example.com", "name": "ci"})).await;
-    secrets.push(id(&made, "key"));
-    expect(vec![format!("{by} change=\"create token\" id=\"{}\" user=\"{ada}\"", id(&made, "id"))]);
-    call(t, Method::DELETE, &format!("/tokens/{}", id(&made, "id")), Value::Null).await;
-    expect(vec![format!("{by} change=\"revoke token\" id=\"{}\"", id(&made, "id"))]);
+    for body in [
+        json!({"user": "ada@example.com", "send": "header", "name": "ci"}),
+        json!({"user": "ada@example.com", "send": "url", "page": "/doc"}),
+    ] {
+        let (_, made) = call(t, Method::POST, "/tokens", body).await;
+        secrets.push(id(&made, "key"));
+        let token = id(&made["token"], "id");
+        expect(vec![format!("{by} change=\"create token\" id=\"{token}\" user=\"{ada}\"")]);
+        call(t, Method::DELETE, &format!("/tokens/{token}"), Value::Null).await;
+        expect(vec![format!("{by} change=\"revoke token\" id=\"{token}\"")]);
+    }
 
-    let link = json!({"user": "ada@example.com", "path": "/doc"});
-    let (_, made) = call(t, Method::POST, "/links", link.clone()).await;
-    secrets.push(id(&made, "key"));
-    expect(vec![format!("{by} change=\"create link\" id=\"{}\" user=\"{ada}\"", id(&made["link"], "id"))]);
-    call(t, Method::DELETE, &format!("/links/{}", id(&made["link"], "id")), Value::Null).await;
-    expect(vec![format!("{by} change=\"revoke link\" id=\"{}\"", id(&made["link"], "id"))]);
-    // the application's own links are not an admin's changes
-    let (st, made) = call(&app_token, Method::POST, "/links", link).await;
-    assert_eq!(st, 201);
-    secrets.push(id(&made, "key"));
-    expect(vec![]);
-
-    let (_, made) = call(t, Method::POST, "/clients", json!({"name": "svc"})).await;
-    secrets.push(id(&made, "client_secret"));
-    expect(vec![format!("{by} change=\"create client\" id=\"{}\"", id(&made, "client_id"))]);
-    call(t, Method::DELETE, &format!("/clients/{}", id(&made, "client_id")), Value::Null).await;
-    expect(vec![format!("{by} change=\"delete client\" id=\"{}\"", id(&made, "client_id"))]);
-
-    let cred = || Cred { user_id: Some(ada.clone()), client_id: Some(app.record.client_id.clone()), ..Cred::default() };
-    let session = ops.issue(Kind::Session, cred(), None).await.unwrap();
-    let access = ops.issue(Kind::Access, cred(), None).await.unwrap();
+    let session = issue(&ops, Kind::Session, &ada, "", None).await;
+    let access = issue(&ops, Kind::Access, &ada, &app, None).await;
     secrets.extend([session.reveal().to_string(), access.reveal().to_string()]);
-    call(t, Method::DELETE, &format!("/sessions/session/{}", session.id), Value::Null).await;
+    call(t, Method::DELETE, &format!("/sessions/{}", session.id), Value::Null).await;
     expect(vec![format!("{by} change=\"revoke session\" id=\"{}\"", session.id)]);
-    call(t, Method::DELETE, &format!("/sessions/grant/{}", access.owner()), Value::Null).await;
-    expect(vec![format!("{by} change=\"revoke grant\" id=\"{}\"", access.owner())]);
+    call(t, Method::DELETE, &format!("/sessions/{}", access.owner()), Value::Null).await;
+    expect(vec![format!("{by} change=\"revoke session\" id=\"{}\"", access.owner())]);
     let (st, _) = call(t, Method::DELETE, "/sessions?user=ada@example.com", Value::Null).await;
     assert_eq!(st, 200);
     expect(vec![format!("{by} change=\"revoke sessions\" id=\"{ada}\"")]);
@@ -117,7 +93,7 @@ async fn each_change_is_logged_once() {
     // a read, a change that is refused and one that finds nothing
     call(t, Method::GET, "/users", Value::Null).await;
     call(t, Method::GET, "/tokens", Value::Null).await;
-    assert_eq!(call(&app_token, Method::DELETE, &user, Value::Null).await.0, 403);
+    assert_eq!(call(&reader, Method::DELETE, &user, Value::Null).await.0, 403);
     assert_eq!(call(t, Method::POST, "/users", json!({"email": "ada@example.com"})).await.0, 409);
     assert_eq!(call(t, Method::DELETE, "/tokens/none", Value::Null).await.0, 404);
     assert_eq!(call(t, Method::DELETE, "/users?user=nobody@example.com", Value::Null).await.0, 404);
@@ -129,16 +105,17 @@ async fn each_change_is_logged_once() {
     expect(vec![format!("{by} change=\"activate user\" id=\"{ada}\"")]);
 
     // a client that goes away while the change waits for the store: the change is made, and logged
-    let held = ops.create_cred(&ada, NewCred::Token { name: "ci", ttl: None }).await.unwrap();
+    let held = new_token(&ops, &ada).await;
     secrets.push(held.key.clone());
     let store = n.dir.path().join("store");
     let lock = std::fs::OpenOptions::new().append(true).open(store.join(".lock")).unwrap();
     lock.lock().unwrap();
     let mut connection = tokio::net::TcpStream::connect(n.addr).await.unwrap();
     let request = format!(
-        "PATCH /auth/admin{user} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {t}\r\n\
+        "PATCH /auth/admin{user} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
          Content-Type: application/json\r\nContent-Length: 16\r\nExpect: 100-continue\r\n\r\n",
-        n.addr
+        n.addr,
+        t.jwt()
     );
     connection.write_all(request.as_bytes()).await.unwrap();
     // the server asks for the body once the change's own task reads it
@@ -157,14 +134,14 @@ async fn each_change_is_logged_once() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     expect(vec![format!("{by} change=\"deactivate user\" id=\"{ada}\"")]);
-    assert!(ops.list_creds(Kind::Token, Some(&ada), &Listing::default()).await.unwrap().items.is_empty());
+    assert!(tokens_of(&ops, Some(&ada)).await.is_empty());
     call(t, Method::PATCH, &user, json!({"active": true})).await;
     expect(vec![format!("{by} change=\"activate user\" id=\"{ada}\"")]);
 
     // a change that the store stops part way: a directory in place of the token's record cannot be deleted as a file
-    let made = ops.create_cred(&ada, NewCred::Token { name: "ci", ttl: None }).await.unwrap();
+    let made = new_token(&ops, &ada).await;
     secrets.push(made.key.clone());
-    let record = store.join(nauth::keys::record_path(Kind::Token, &made.record.id));
+    let record = store.join(nauth::gateway::model::Token::path(&made.token.id));
     std::fs::remove_file(&record).unwrap();
     std::fs::create_dir_all(record.join("x")).unwrap();
     let by_email = "/users?user=ada@example.com";
@@ -197,19 +174,16 @@ async fn each_change_is_logged_once() {
     std::fs::remove_file(&record).unwrap();
     std::fs::rename(&aside, &record).unwrap();
 
-    // links that cannot be stored, because a file is where their directory was: only the admin's is recorded
+    // a link that cannot be stored, because a file is where the directory of the tokens was
     call(t, Method::PATCH, &user, json!({"active": true})).await;
     logged();
-    let (links, aside) = (store.join("cred/link"), n.dir.path().join("aside"));
+    let (links, aside) = (store.join("tokens"), n.dir.path().join("aside"));
     std::fs::rename(&links, &aside).unwrap();
     std::fs::write(&links, "").unwrap();
-    let link = json!({"user": ada, "path": "/doc"});
-    assert_eq!(call(t, Method::POST, "/links", link.clone()).await.0, 500);
+    let link = json!({"user": ada, "send": "url", "page": "/doc"});
+    assert_eq!(call(t, Method::POST, "/tokens", link).await.0, 500);
     let (_, text) = logged();
-    assert!(text.contains(&format!("may be partly made {by} change=\"create link\"")), "{text}");
-    assert_eq!(call(&app_token, Method::POST, "/links", link).await.0, 500);
-    let (_, text) = logged();
-    assert!(!text.contains("may be partly made"), "{text}");
+    assert!(text.contains(&format!("may be partly made {by} change=\"create token\"")), "{text}");
     std::fs::remove_file(&links).unwrap();
     std::fs::rename(&aside, &links).unwrap();
 
@@ -219,6 +193,9 @@ async fn each_change_is_logged_once() {
 
     assert!(!everything.contains("ada@") && !everything.contains("auth="), "{everything}");
     for key in &secrets {
-        assert!(!everything.contains(&key[key.len() - nauth::keys::SECRET_LEN..]), "a key's secret was logged");
+        assert!(
+            !everything.contains(&key[key.len() - nauth::gateway::keys::SECRET_LEN..]),
+            "a key's secret was logged"
+        );
     }
 }

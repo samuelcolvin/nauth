@@ -18,7 +18,7 @@ summary: "authlib.jose ECDH-1PU+A*KW: decryption accepts any 'enc', so a co-reci
 ECDH-1PU key-wrap decryption accepted any content encryption algorithm, letting a co-recipient forge messages that other recipients would attribute to the original sender.
 
 ## Relevance to nauth
-nauth implements its own OAuth 2.1 server and OIDC client in Rust (src/oauth.rs, src/login.rs) rather than Authlib, so this is a same-bug-class check rather than an exposure.
+nauth implements its own OAuth 2.1 server and OIDC client in Rust (src/gateway/oauth.rs, src/gateway/login.rs) rather than Authlib, so this is a same-bug-class check rather than an exposure.
 
 ## References
 - https://github.com/authlib/authlib/security/advisories/GHSA-5mqf-4prf-9r2m

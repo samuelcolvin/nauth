@@ -18,7 +18,7 @@ summary: "Errors while evaluating CEL authorization rules on MCP routes silently
 When a CEL expression failed at runtime, the error branch ignored the failure and deny rules were not enforced, so requests that should have been refused were allowed.
 
 ## Relevance to nauth
-nauth's checks should fail closed: any error while loading a user, token or session (store errors in src/auth.rs, src/oauth.rs) must refuse the request. Worth a review of error branches for fall-through to allow.
+nauth's checks should fail closed: any error while loading a user, token or session (store errors in src/gateway/auth.rs, src/gateway/oauth.rs) must refuse the request. Worth a review of error branches for fall-through to allow.
 
 ## References
 - https://github.com/theagentrouter/agent-router/security/advisories/GHSA-qcwp-vgvh-h3cm

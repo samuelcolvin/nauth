@@ -1,12 +1,11 @@
 //! The OAuth 2.1 authorization server, which issues access tokens for this one site.
 //!
-//! An MCP client registers itself (RFC 7591) and uses the authorization code grant with PKCE: [`authorize`]
-//! shows the consent page, [`decide`] issues the code, and [`token`] exchanges it for an access token and a
-//! refresh token. All of them are kept in one record, the [`Grant`]: exchanging one is a conditional write to it, so a
-//! code or a refresh token works once, and presenting a used one deletes the grant with every token in it.
-//! A service client has a secret or a key and uses the client credentials grant. An admin, and a client that may only
-//! create links, get their tokens from the admin API instead ([`crate::admin::token`]).
-//! The discovery metadata (RFC 8414, RFC 9728) and revocation (RFC 7009) are here too.
+//! An app, such as an MCP client, registers itself (RFC 7591) and uses the authorization code grant with PKCE:
+//! [`authorize`] shows the consent page, [`decide`] issues the code, and [`token`] exchanges it for an access token and
+//! a refresh token. All of them are kept in one record, the [`Grant`]: exchanging one is a conditional write to it, so
+//! a code or a refresh token works once, and presenting a used one deletes the grant with every token in it. Every
+//! client is an [`App`] that acts for a user: it has no secret, and there is no grant for a client of its own. The
+//! discovery metadata (RFC 8414, RFC 9728) and revocation (RFC 7009) are here too.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -19,13 +18,15 @@ use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::auth::Source;
-use crate::client_auth::{AUTH_METHODS, Caller, Endpoint, authenticate, json_response, oauth_error, parse_form};
+use crate::clock::{now, secs};
 use crate::crypto::{Purpose, pkce_challenge};
-use crate::endpoints::Shared;
-use crate::keys::{Key, Kind};
-use crate::model::{Client, ClientKind, Cred, Grant, now, secs};
-use crate::recheck::Inactive;
+use crate::gateway::auth::Source;
+use crate::gateway::credentials::{self, Consent, held, is_secret_of};
+use crate::gateway::keys::{Key, Kind};
+use crate::gateway::manage::OpError;
+use crate::gateway::model::{APP_KIND, APP_PREFIX, APPS, App, Grant};
+use crate::gateway::recheck::Inactive;
+use crate::gateway::router::Shared;
 use crate::store::{StoreError, Version};
 
 /// How long an authorization code lives.
@@ -35,10 +36,10 @@ const CONSENT_TTL: i64 = 600;
 /// The context the consent request is sealed under; public for the tests.
 pub const CONSENT_CONTEXT: &str = "nauth consent";
 
-/// How old the count of registered clients may be when registration checks it against the cap.
-const CLIENT_COUNT_TTL: Duration = Duration::from_secs(60);
+/// How old the count of registered apps may be when registration checks it against the cap.
+const APP_COUNT_TTL: Duration = Duration::from_secs(60);
 
-/// The number of registered clients, listed at most once a minute per instance rather than on every
+/// The number of registered apps, listed at most once a minute per instance rather than on every
 /// registration. Between listings it counts this instance's own registrations, so the cap is exceeded only by
 /// what other instances register within that minute.
 #[derive(Default)]
@@ -63,8 +64,8 @@ impl Registrations {
         // held across the listing, so concurrent registrations wait for one LIST instead of each making one
         let mut count = self.count.lock().await;
         let (at, n) = match *count {
-            Some((at, n)) if now.duration_since(at) < CLIENT_COUNT_TTL => (at, n),
-            _ => (now, store.list("clients").await?.len()),
+            Some((at, n)) if now.duration_since(at) < APP_COUNT_TTL => (at, n),
+            _ => (now, store.list(APPS).await?.len()),
         };
         let ok = n < cap;
         *count = Some((at, n + usize::from(ok)));
@@ -72,10 +73,69 @@ impl Registrations {
     }
 }
 
+// ---- requests and responses ----
+
+/// How an app authenticates at the token and revocation endpoints: it names itself, and proves with PKCE that the code
+/// is its own.
+const AUTH_METHODS: [&str; 1] = ["none"];
+
+/// A JSON response with `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1).
+fn json_response(status: StatusCode, v: &Value) -> Response<Body> {
+    let mut r = (status, axum::Json(v)).into_response();
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    r
+}
+
+/// An OAuth error response: a JSON body with `error` and `error_description`.
+fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response<Body> {
+    json_response(status, &json!({"error": error, "error_description": description}))
+}
+
+/// Parses a form-encoded body. A parameter sent twice is a 400 `invalid_request`.
+fn parse_form(body: &[u8]) -> Result<BTreeMap<String, String>, Response<Body>> {
+    let mut out = BTreeMap::new();
+    for (k, v) in url::form_urlencoded::parse(body) {
+        // a parameter sent twice is an error (RFC 6749 section 3.2)
+        if out.insert(k.into_owned(), v.into_owned()).is_some() {
+            return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "a parameter was sent more than once"));
+        }
+    }
+    Ok(out)
+}
+
+/// The form of a request to the token or the revocation endpoint, and the app that its `client_id` names.
+///
+/// The error is a 401 `invalid_client` for an unknown app, and for a request with an `Authorization` header, a secret
+/// or an assertion: an app has none of them, and what nauth does not check it does not accept.
+async fn from_app(
+    s: &Shared,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(App, BTreeMap<String, String>), Response<Body>> {
+    let form = parse_form(body)?;
+    let given = |name: &str| form.get(name).is_some_and(|value| !value.is_empty());
+    let authenticates = headers.contains_key(header::AUTHORIZATION)
+        || ["client_secret", "client_assertion", "client_assertion_type"].into_iter().any(given);
+    let app = match form.get("client_id") {
+        Some(client_id) if !authenticates => s.auth.ops.app(client_id).await.map_err(|e| {
+            tracing::error!(error = %e, "reading an app failed");
+            oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "try again later")
+        })?,
+        _ => None,
+    };
+    let app = app.ok_or_else(|| {
+        let mut r = oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "client authentication failed");
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"nauth\""));
+        r
+    })?;
+    Ok((app, form))
+}
+
 // ---- discovery ----
 
 /// The authorization server metadata (RFC 8414) for a site at `origin` with its endpoints at `paths`.
-/// It has no `scopes_supported`: an MCP client asks for every scope listed there, and nauth's own are not for one.
+/// It has no `scopes_supported`: an MCP client asks for every scope listed there, and nauth has none.
 pub fn authorization_server_metadata(origin: &str, paths: &crate::config::Paths) -> Value {
     let (oauth, jwks) = (paths.oauth(), crate::path::JWKS);
     json!({
@@ -87,12 +147,10 @@ pub fn authorization_server_metadata(origin: &str, paths: &crate::config::Paths)
         "jwks_uri": format!("{origin}{jwks}"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
-        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": AUTH_METHODS,
-        "token_endpoint_auth_signing_alg_values_supported": ["RS256"],
         "revocation_endpoint_auth_methods_supported": AUTH_METHODS,
-        "revocation_endpoint_auth_signing_alg_values_supported": ["RS256"],
         "authorization_response_iss_parameter_supported": true,
     })
 }
@@ -198,9 +256,9 @@ pub fn redirect_uri_ok(u: &str) -> bool {
     }
 }
 
-/// `POST {paths.login}/oauth/register`: registers a public client (RFC 7591). Only the name and 1 to 10 redirect URIs
-/// are kept, and the client gets no secret and no scope. A redirect URI on this site is refused. 503 once
-/// `limits.registered_clients` clients exist.
+/// `POST {prefix}/login/oauth/register`: registers an app (RFC 7591). Only the name and 1 to 10 redirect URIs
+/// are kept, and the app gets no secret. A redirect URI on this site is refused. 503 once
+/// `limits.registered_clients` apps exist.
 pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
     let Ok(Value::Object(req)) = serde_json::from_slice::<Value>(&body) else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", "the body must be a JSON object");
@@ -242,41 +300,37 @@ pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
         .unwrap_or_else(|| "An unnamed application".into());
     match s.registrations.reserve(&s.auth.ops.store, s.config.limits.registered_clients).await {
         Ok(false) => {
-            tracing::warn!("the registered client limit was reached");
+            tracing::warn!("the limit of registered apps was reached");
             return oauth_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "temporarily_unavailable",
-                "too many clients are registered",
+                "too many apps are registered",
             );
         }
         Ok(true) => {}
         Err(e) => {
-            tracing::error!(error = %e, "listing clients failed");
+            tracing::error!(error = %e, "listing apps failed");
             return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
         }
     }
-    let Ok(id) = s.auth.ops.secrets.new_id(crate::model::CLIENT_KIND) else {
+    let Ok(id) = s.auth.ops.secrets.new_id(APP_KIND) else {
         return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
     };
-    let client_id = format!("{}{id}", crate::model::CLIENT_PREFIX);
-    // only the name and redirect URIs are kept: never a secret, a scope, or URLs nobody checks (logo_uri, client_uri)
+    let client_id = format!("{APP_PREFIX}{id}");
+    // only the name and redirect URIs are kept: never URLs nobody checks (logo_uri, client_uri)
     let created = now();
-    let client = Client {
+    let app = App {
         client_id: client_id.clone(),
-        kind: ClientKind::Dynamic,
         name: name.clone(),
         redirect_uris: uris.clone(),
-        scopes: Vec::new(),
-        secret_hash: None,
-        public_key: None,
         created,
         last_token_expires: None,
     };
-    if let Err(e) = s.auth.ops.store.create(&Client::path(&client_id), &client).await {
-        tracing::error!(error = %e, "registering a client failed");
+    if let Err(e) = s.auth.ops.store.create(&App::path(&client_id).unwrap_or_default(), &app).await {
+        tracing::error!(error = %e, "registering an app failed");
         return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
     }
-    tracing::info!(client = %client_id, name = %name, "registered a client");
+    tracing::info!(app = %client_id, name = %name, "registered an app");
     let out = json!({
         "client_id": client_id,
         "client_id_issued_at": created,
@@ -301,7 +355,6 @@ pub struct AuthorizeParams {
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
     resource: Option<String>,
-    scope: Option<String>,
 }
 
 /// What the consent form carries, encrypted, from the page to the Allow click.
@@ -352,7 +405,11 @@ fn redirect_error(s: &Shared, redirect_uri: &str, state: Option<&str>, error: &s
 
 /// Who is signed in in this browser: the user and the session's id. `fresh` reads the session and the user from
 /// the store itself, not the cache.
-async fn signed_in(s: &Shared, headers: &HeaderMap, fresh: bool) -> Option<(crate::identity::Identity, String)> {
+async fn signed_in(
+    s: &Shared,
+    headers: &HeaderMap,
+    fresh: bool,
+) -> Option<(crate::gateway::identity::Identity, String)> {
     let k = crate::headers::session_cookie(headers)?;
     let id = if fresh {
         s.auth.check_fresh(&k, Source::Cookie, "/", &http::Method::GET).await?
@@ -362,7 +419,7 @@ async fn signed_in(s: &Shared, headers: &HeaderMap, fresh: bool) -> Option<(crat
     Some((id, Key::parse(&k)?.id))
 }
 
-/// `GET {paths.login}/oauth/authorize`: validates the request, sends a browser that is not signed in to the login
+/// `GET {prefix}/login/oauth/authorize`: validates the request, sends a browser that is not signed in to the login
 /// page, and otherwise shows the consent page.
 /// An invalid request gets an error page here and is never redirected to the client.
 /// 403 for a request the browser says is not a page load, such as a script's `fetch`.
@@ -374,25 +431,25 @@ pub async fn authorize(
 ) -> Response<Body> {
     // The application's pages have this page's origin, so a script in one of them could fetch this page, read
     // the form and submit it. A script cannot make its `fetch` look like a page load.
-    if !crate::login::page_load(&headers) {
+    if !crate::gateway::login::page_load(&headers) {
         return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", "This page must be opened in the browser.");
     }
     let page_error = |msg: &str| s.pages.error(StatusCode::BAD_REQUEST, "Cannot continue", msg);
     // until the client and redirect URI are known good, errors are shown here, never redirected
     let Some(client_id) = q.client_id.as_deref() else { return page_error("The request names no client.") };
-    let client = match s.auth.ops.client(client_id).await {
-        Ok(Some(c)) if c.kind == ClientKind::Dynamic => c,
-        Ok(_) => {
+    let app = match s.auth.ops.app(client_id).await {
+        Ok(Some(app)) => app,
+        Ok(None) => {
             return page_error(
                 "The application is not registered here. It may have been removed; try connecting again.",
             );
         }
         Err(e) => {
-            tracing::error!(error = %e, "reading a client failed");
+            tracing::error!(error = %e, "reading an app failed");
             return s.pages.error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong", "Please try again.");
         }
     };
-    let Some(redirect_uri) = q.redirect_uri.as_deref().filter(|r| client.redirect_uris.iter().any(|u| u == r)) else {
+    let Some(redirect_uri) = q.redirect_uri.as_deref().filter(|r| app.redirect_uris.iter().any(|u| u == r)) else {
         return page_error("The application asked to be sent somewhere it did not register.");
     };
     // A malformed request is answered here, not by redirecting: anyone can register a client, so redirecting
@@ -410,24 +467,19 @@ pub async fn authorize(
     if q.resource.as_deref().is_some_and(|r| !resource_ok(&s.config.site.origin, r)) {
         return page_error("The application asked for access to a resource that is not on this site.");
     }
-    // a registered client never holds one of nauth's scopes; other scope names mean nothing here
-    if q.scope.as_deref().is_some_and(|sc| sc.split(' ').any(|x| x.starts_with("nauth:"))) {
-        return page_error("The application asked for a scope it cannot hold.");
-    }
     let Some((id, session_id)) = signed_in(&s, &headers, false).await else {
         let authorize = format!("{}/authorize", s.config.paths.oauth());
         let next = uri.path_and_query().map_or(authorize.as_str(), |p| p.as_str());
         let enc = percent_encoding::utf8_percent_encode(next, percent_encoding::NON_ALPHANUMERIC);
-        return found(&format!("{}?next={enc}", s.config.paths.login));
+        return found(&format!("{}?next={enc}", s.config.paths.login()));
     };
-    let Some(user) = id.user else { return page_error("Only a person can allow an application.") };
     let req = ConsentRequest {
-        client_id: client.client_id.clone(),
+        client_id: app.client_id.clone(),
         redirect_uri: redirect_uri.to_string(),
         state: q.state.clone(),
         code_challenge: q.code_challenge.clone().unwrap_or_default(),
         resource: q.resource.clone(),
-        user_id: user.id.clone(),
+        user_id: id.user.id.clone(),
         session_id,
         exp: now() + CONSENT_TTL,
     };
@@ -448,7 +500,7 @@ pub async fn authorize(
     let mut r = s.pages.page(
         StatusCode::OK,
         "consent.html",
-        minijinja::context! { client_name => client.name, email => user.email, redirect_host, request => sealed },
+        minijinja::context! { client_name => app.name, email => id.user.email, redirect_host, request => sealed },
     );
     // the page must never be framed: Allow is one click
     r.headers_mut().insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -461,7 +513,7 @@ pub struct Decision {
     decision: String,
 }
 
-/// `POST {paths.login}/oauth/authorize`: the consent form's submission. On `allow` it issues an authorization code
+/// `POST {prefix}/login/oauth/authorize`: the consent form's submission. On `allow` it issues an authorization code
 /// valid for 60 seconds and redirects to the client with it; otherwise it redirects with `access_denied`.
 /// The submission must come from this site, as a form submission and not a script's `fetch`, within 10 minutes,
 /// in the session that was shown the page.
@@ -471,7 +523,9 @@ pub async fn decide(
     axum::Form(f): axum::Form<Decision>,
 ) -> Response<Body> {
     // `page_load` refuses a script on the application's pages, which is same-origin: see `authorize`
-    if !crate::login::same_origin(&headers, &s.config.site.origin) || !crate::login::page_load(&headers) {
+    if !crate::gateway::login::same_origin(&headers, &s.config.site.origin)
+        || !crate::gateway::login::page_load(&headers)
+    {
         return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", "This must come from this site's own page.");
     }
     let Some(req) = s
@@ -496,8 +550,8 @@ pub async fn decide(
         );
     }
     // read from the store itself: a code must not be issued in a session that was revoked a moment ago
-    match signed_in(&s, &headers, true).await {
-        Some((id, sid)) if sid == req.session_id && id.user.as_ref().is_some_and(|u| u.id == req.user_id) => {}
+    let user = match signed_in(&s, &headers, true).await {
+        Some((id, sid)) if sid == req.session_id && id.user.id == req.user_id => id.user,
         _ => {
             return s.pages.error(
                 StatusCode::FORBIDDEN,
@@ -505,30 +559,31 @@ pub async fn decide(
                 "You are no longer signed in as the person who was asked.",
             );
         }
-    }
+    };
     if f.decision != "allow" {
         return redirect_error(&s, &req.redirect_uri, req.state.as_deref(), "access_denied");
     }
-    // the client may have been deleted since the page was shown
-    if !matches!(s.auth.ops.client(&req.client_id).await, Ok(Some(_))) {
+    // the app may have been deleted since the page was shown
+    if !matches!(s.auth.ops.app(&req.client_id).await, Ok(Some(_))) {
         return s.pages.error(StatusCode::BAD_REQUEST, "Cannot continue", "The application is no longer registered.");
     }
-    let cred = Cred {
-        user_id: Some(req.user_id.clone()),
-        client_id: Some(req.client_id.clone()),
-        redirect_uri: Some(req.redirect_uri.clone()),
-        code_challenge: Some(req.code_challenge.clone()),
+    let consent = Consent {
+        user_id: user.id,
+        // of the record just checked, so that sign-outs since then end this grant too
+        revocations: user.revocations,
+        client_id: req.client_id.clone(),
+        redirect_uri: req.redirect_uri.clone(),
+        code_challenge: req.code_challenge.clone(),
         resource: req.resource.clone(),
-        ..Cred::default()
     };
-    let code = match s.auth.ops.issue(Kind::Code, cred, Some(CODE_TTL)).await {
+    let code = match credentials::start_grant(&s.auth.ops, consent, CODE_TTL).await {
         Ok(k) => k,
         Err(e) => {
             tracing::error!(error = %e, "issuing a code failed");
             return s.pages.error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong", "Please try again.");
         }
     };
-    tracing::info!(user = %req.user_id, client = %req.client_id, "allowed a client");
+    tracing::info!(user = %req.user_id, app = %req.client_id, "allowed an app");
     let code = code.reveal();
     let mut p = vec![("code", code.as_str()), ("iss", s.config.site.origin.as_str())];
     if let Some(st) = req.state.as_deref() {
@@ -563,7 +618,7 @@ fn standing(s: &Shared, grant: &Grant, key: &Key) -> Standing {
         (Kind::Refresh, ..) => return Standing::Used,
         _ => return Standing::Unknown,
     };
-    if !s.auth.ops.is_secret_of(key, &held.hash) {
+    if !is_secret_of(&s.auth.ops, key, &held.hash) {
         Standing::Unknown
     } else if used {
         Standing::Used
@@ -580,9 +635,9 @@ fn invalid_grant(description: &str) -> Response<Body> {
 }
 
 /// Why a code cannot be exchanged by this request, if it cannot. The code is then used up all the same.
-fn code_refused(s: &Shared, grant: &Grant, caller: &Caller, form: &BTreeMap<String, String>) -> Option<Response<Body>> {
+fn code_refused(s: &Shared, grant: &Grant, app: &App, form: &BTreeMap<String, String>) -> Option<Response<Body>> {
     let verifier = form.get("code_verifier").map_or("", String::as_str);
-    let matches = grant.client_id == caller.client.client_id
+    let matches = grant.client_id == app.client_id
         && grant.code.as_ref().is_some_and(|code| {
             form.get("redirect_uri") == code.redirect_uri.as_ref()
                 && (43..=128).contains(&verifier.len())
@@ -602,7 +657,7 @@ fn code_refused(s: &Shared, grant: &Grant, caller: &Caller, form: &BTreeMap<Stri
 /// The grant's record may come from the cache. The write succeeds only if the record is unchanged in the store, so of
 /// two exchanges of one token, here or on two instances, one succeeds. The other then reads the record again and finds
 /// the token used, which deletes the grant: someone else may have the token.
-async fn exchange(s: &Shared, caller: &Caller, form: &BTreeMap<String, String>, kind: Kind) -> Response<Body> {
+async fn exchange(s: &Shared, app: &App, form: &BTreeMap<String, String>, kind: Kind) -> Response<Body> {
     let (field, name) = if kind == Kind::Code { ("code", "code") } else { ("refresh_token", "refresh token") };
     let (ops, lifetimes) = (&s.auth.ops, &s.config.lifetimes);
     let unknown = || invalid_grant(&format!("unknown {name}"));
@@ -621,7 +676,7 @@ async fn exchange(s: &Shared, caller: &Caller, form: &BTreeMap<String, String>, 
             Ok(None) => return unknown(),
             Err(e) => return failed(&e),
         };
-        if kind == Kind::Refresh && grant.client_id != caller.client.client_id {
+        if kind == Kind::Refresh && grant.client_id != app.client_id {
             return invalid_grant("the refresh token was not issued to this client");
         }
         match standing(s, &grant, &key) {
@@ -637,20 +692,17 @@ async fn exchange(s: &Shared, caller: &Caller, form: &BTreeMap<String, String>, 
                 if let Err(e) = ops.delete_grant(&grant).await {
                     return failed(&e);
                 }
-                tracing::warn!(client = %grant.client_id, "a used {name} was presented again; deleted its grant");
+                tracing::warn!(app = %grant.client_id, "a used {name} was presented again; deleted its grant");
                 return invalid_grant(&format!("the {name} was already used"));
             }
         }
         // Asked before the token is used: when nothing can be said about the user now, the client keeps it. The user is
         // read from the store, so that one who was deactivated or signed out elsewhere gets no new tokens.
-        let user = match grant.user_id.as_deref() {
-            Some(id) => s.auth.holder(id, Some(grant.revocations), true).await,
-            None => Err(Inactive::Ended),
-        };
+        let user = s.auth.holder(&grant.user_id, Some(grant.revocations), true).await;
         if matches!(user, Err(Inactive::Unknown)) {
             return oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "try again later");
         }
-        let refused = if kind == Kind::Code { code_refused(s, &grant, caller, form) } else { None };
+        let refused = if kind == Kind::Code { code_refused(s, &grant, app, form) } else { None };
         let refused = refused.or_else(|| user.is_err().then(|| invalid_grant("the user can no longer sign in")));
         let new = |kind| Key::generate_for(kind, &grant.id, &ops.secrets);
         let (access, refresh) = match (new(Kind::Access), new(Kind::Refresh)) {
@@ -662,8 +714,8 @@ async fn exchange(s: &Shared, caller: &Caller, form: &BTreeMap<String, String>, 
             code.used = true;
         }
         if refused.is_none() {
-            next.add_access(access.own_id(), ops.held(&access, Some(lifetimes.access_token)));
-            next.refresh = Some((refresh.own_id().to_string(), ops.held(&refresh, Some(lifetimes.refresh_token))));
+            next.add_access(access.own_id(), held(ops, &access, Some(lifetimes.access_token)));
+            next.refresh = Some((refresh.own_id().to_string(), held(ops, &refresh, Some(lifetimes.refresh_token))));
         }
         match ops.store.update(&path, &next, version).await {
             Ok(()) => {}
@@ -676,7 +728,7 @@ async fn exchange(s: &Shared, caller: &Caller, form: &BTreeMap<String, String>, 
         if let Some(refused) = refused {
             return refused;
         }
-        note_token(s, &caller.client, now().saturating_add(secs(lifetimes.refresh_token))).await;
+        note_token(s, app, now().saturating_add(secs(lifetimes.refresh_token))).await;
         return json_response(
             StatusCode::OK,
             &json!({
@@ -690,61 +742,33 @@ async fn exchange(s: &Shared, caller: &Caller, form: &BTreeMap<String, String>, 
     oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "try again later")
 }
 
-/// How far, in seconds, the expiry in a client's record may be behind. A registration is kept for 30 days after it.
+/// How far, in seconds, the expiry in an app's record may be behind. A registration is kept for 30 days after it.
 const NOTE_EVERY: i64 = 24 * 3600;
 
-/// Records when the client's newest token expires, which decides when an unused registration is removed. A record that
-/// is less than a day behind is left as it is.
-async fn note_token(s: &Shared, client: &Client, expires: i64) {
-    let behind = |c: &Client| c.last_token_expires.is_none_or(|e| e.saturating_add(NOTE_EVERY) <= expires);
-    let path = Client::path(&client.client_id);
-    if behind(client)
-        && let Ok(Some((mut c, v))) = s.auth.ops.store.get_fresh::<Client>(&path).await
-        && behind(&c)
+/// Records when the app's newest token expires, which decides when an unused registration is removed. A record that is
+/// less than a day behind is left as it is.
+async fn note_token(s: &Shared, app: &App, expires: i64) {
+    let behind = |app: &App| app.last_token_expires.is_none_or(|e| e.saturating_add(NOTE_EVERY) <= expires);
+    let path = App::path(&app.client_id).unwrap_or_default();
+    if behind(app)
+        && let Ok(Some((mut app, v))) = s.auth.ops.store.get_fresh::<App>(&path).await
+        && behind(&app)
     {
-        c.last_token_expires = Some(expires);
-        let _ = s.auth.ops.store.update(&path, &c, v).await;
+        app.last_token_expires = Some(expires);
+        let _ = s.auth.ops.store.update(&path, &app, v).await;
     }
 }
 
-/// `POST {paths.login}/oauth/token`: the `authorization_code`, `refresh_token` and `client_credentials` grants.
-/// A code or a refresh token is used once, and presenting a used one deletes its grant.
+/// `POST {prefix}/login/oauth/token`: the `authorization_code` and `refresh_token` grants, both for an app that acts
+/// for a user. A code or a refresh token is used once, and presenting a used one deletes its grant.
 pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
-    let form = match parse_form(&body) {
-        Ok(f) => f,
-        Err(r) => return r,
-    };
-    let caller = match authenticate(&s, &headers, &form, Endpoint::Oauth).await {
-        Ok(c) => c,
+    let (app, form) = match from_app(&s, &headers, &body).await {
+        Ok(found) => found,
         Err(r) => return r,
     };
     match form.get("grant_type").map(String::as_str) {
-        Some("authorization_code") if caller.client.kind != ClientKind::Dynamic => {
-            oauth_error(StatusCode::BAD_REQUEST, "unauthorized_client", "this client uses client_credentials")
-        }
-        Some("authorization_code") => exchange(&s, &caller, &form, Kind::Code).await,
-        Some("refresh_token") => exchange(&s, &caller, &form, Kind::Refresh).await,
-        Some("client_credentials") => {
-            if !caller.authenticated || caller.client.kind == ClientKind::Dynamic {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "unauthorized_client",
-                    "only a client with a secret or a key may use this grant",
-                );
-            }
-            if form.get("scope").is_some_and(|scope| !scope.trim().is_empty()) {
-                return oauth_error(StatusCode::BAD_REQUEST, "invalid_scope", "nauth's tokens have no scopes");
-            }
-            let ttl = s.config.lifetimes.access_token;
-            let cred = Cred { client_id: Some(caller.client.client_id.clone()), ..Cred::default() };
-            let Ok(access) = s.auth.ops.issue(Kind::Access, cred, Some(ttl)).await else {
-                return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
-            };
-            json_response(
-                StatusCode::OK,
-                &json!({"access_token": access.reveal().as_str(), "token_type": "Bearer", "expires_in": secs(ttl)}),
-            )
-        }
+        Some("authorization_code") => exchange(&s, &app, &form, Kind::Code).await,
+        Some("refresh_token") => exchange(&s, &app, &form, Kind::Refresh).await,
         Some(_) => oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type", "not a grant nauth supports"),
         None => oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "grant_type is required"),
     }
@@ -752,22 +776,18 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
 
 // ---- revocation (RFC 7009) ----
 
-/// `POST {paths.login}/oauth/revoke` (RFC 7009): revokes an access or refresh token of the calling client. Revoking a
+/// `POST {prefix}/login/oauth/revoke` (RFC 7009): revokes an access or refresh token of the calling app. Revoking a
 /// refresh token deletes its grant. Answers 200 whether or not the token existed.
 pub async fn revoke(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
-    let form = match parse_form(&body) {
-        Ok(f) => f,
-        Err(r) => return r,
-    };
-    let caller = match authenticate(&s, &headers, &form, Endpoint::Oauth).await {
-        Ok(c) => c,
+    let (app, form) = match from_app(&s, &headers, &body).await {
+        Ok(found) => found,
         Err(r) => return r,
     };
     let presented = form.get("token").map_or("", String::as_str);
     let key = Key::parse(presented)
         .filter(|k| matches!(k.kind, Kind::Access | Kind::Refresh) && k.issued(&s.auth.ops.secrets));
     if let Some(key) = key
-        && let Err(e) = end_token(&s, &caller.client, &key).await
+        && let Err(e) = end_token(&s, &app, &key).await
     {
         tracing::error!(error = %e, "revoking a token failed");
         return oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "try again");
@@ -775,26 +795,22 @@ pub async fn revoke(State(s): State<Shared>, headers: HeaderMap, body: Bytes) ->
     json_response(StatusCode::OK, &json!({}))
 }
 
-/// Ends a token of `client` whose id nauth issued: a refresh token with its whole grant, an access token by itself. A
-/// client can end only its own tokens; any other is ignored.
-async fn end_token(s: &Shared, client: &Client, key: &Key) -> Result<(), crate::ops::OpError> {
+/// Ends a token of `app` whose id nauth issued: a refresh token with its whole grant, an access token by itself. An app
+/// can end only its own tokens; any other is ignored.
+async fn end_token(s: &Shared, app: &App, key: &Key) -> Result<(), OpError> {
     let ops = &s.auth.ops;
     for _ in 0..3 {
         let Some((mut grant, version)) = ops.store.get_fresh::<Grant>(&key.path()).await? else { return Ok(()) };
-        if grant.client_id != client.client_id {
+        if grant.client_id != app.client_id {
             return Ok(());
         }
         if key.kind == Kind::Refresh {
             return if standing(s, &grant, key) == Standing::Unknown { Ok(()) } else { ops.delete_grant(&grant).await };
         }
-        if !grant.access.get(key.own_id()).is_some_and(|held| ops.is_secret_of(key, &held.hash)) {
+        if !grant.access.get(key.own_id()).is_some_and(|held| is_secret_of(ops, key, &held.hash)) {
             return Ok(());
         }
         grant.access.remove(key.own_id());
-        if grant.refresh.is_none() {
-            // the client credentials grant, whose record holds this one token
-            return ops.delete_grant(&grant).await;
-        }
         match ops.store.update(&key.path(), &grant, version).await {
             Err(StoreError::Precondition) => {}
             other => return Ok(other?),
@@ -809,21 +825,21 @@ mod tests {
 
     #[tokio::test]
     #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
-    async fn client_count_is_listed_once_a_minute() {
+    async fn app_count_is_listed_once_a_minute() {
         let store = crate::store::Store::memory();
         for name in ["a", "b"] {
-            store.create(&format!("clients/{name}.json"), &json!({})).await.unwrap();
+            store.create(&format!("apps/{name}.json"), &json!({})).await.unwrap();
         }
         let r = Registrations::default();
         let t = std::time::Instant::now();
         assert!(r.reserve_at(&store, 3, t).await.unwrap(), "2 listed, so a third fits");
         for name in ["a", "b"] {
-            store.delete(&format!("clients/{name}.json")).await.unwrap();
+            store.delete(&format!("apps/{name}.json")).await.unwrap();
         }
         let reads = store.reads();
         assert!(!r.reserve_at(&store, 3, t + Duration::from_secs(59)).await.unwrap(), "still counted as 3");
         assert_eq!(store.reads(), reads, "not listed again within the minute");
-        assert!(r.reserve_at(&store, 3, t + CLIENT_COUNT_TTL).await.unwrap(), "listed again: 0");
+        assert!(r.reserve_at(&store, 3, t + APP_COUNT_TTL).await.unwrap(), "listed again: 0");
         assert_eq!(store.reads(), reads + 1);
     }
 

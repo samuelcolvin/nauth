@@ -18,7 +18,7 @@ summary: "Kubernetes API proxy accepted PROXY protocol headers locally letting l
 The operator's API server proxy honored PROXY protocol headers on its localhost listener, so any local process could claim to be connecting from any tailnet node address. That identity was then passed to kube-apiserver, including for admin nodes. Remote tailnet clients could not do this. The fix ignores PROXY headers and uses the real source address.
 
 ## Relevance to nauth
-nauth does not parse PROXY protocol at all (no such code in src/server.rs), and the peer address is never an identity. The related exposure is the loopback listener of the upstream from src/upstream.rs, which is why the upstream must verify the JWT from src/identity.rs.
+nauth does not parse PROXY protocol at all (no such code in src/server.rs), and the peer address is never an identity. The related exposure is the loopback listener of the upstream from src/upstream.rs, which is why the upstream must verify the JWT from src/gateway/identity.rs.
 
 ## References
 - https://tailscale.com/security-bulletins#ts-2026-019

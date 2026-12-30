@@ -20,7 +20,7 @@ The WebAuthn account recovery endpoint in supertokens-node registered the new cr
 
 ## Relevance to nauth
 
-nauth has no WebAuthn, no account recovery and no email sending. The underlying lesson (never let an unverified email claim an account) is covered by admit() in src/login.rs, which refuses unless the provider says the email is verified.
+nauth has no WebAuthn, no account recovery and no email sending. The underlying lesson (never let an unverified email claim an account) is covered by admit() in src/gateway/login.rs, which refuses unless the provider says the email is verified.
 
 ## References
 

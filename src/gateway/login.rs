@@ -15,12 +15,14 @@ use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
+use crate::clock::{now, secs};
 use crate::config::{Config, Provider, ReadOrgs, SignupMode};
 use crate::crypto::{Purpose, pkce_challenge, random_token};
-use crate::endpoints::Shared;
-use crate::keys::{Key, Kind};
-use crate::model::{Held, ProviderLink, User, now, secs};
-use crate::ops::{NewUser, OpError, Ops};
+use crate::gateway::credentials::new_session;
+use crate::gateway::keys::{Key, Kind};
+use crate::gateway::manage::{NewUser, OpError, Ops};
+use crate::gateway::model::{ProviderLink, SignIn, USER_AGENT_LEN, User};
+use crate::gateway::router::Shared;
 use crate::outbound::Http;
 use crate::store::Version;
 
@@ -195,33 +197,32 @@ pub struct Admitted {
     pub session: Option<Key>,
 }
 
-/// A new session key for a user, and what their record holds of it.
-fn new_session(ops: &Ops, config: &Config, user_id: &str) -> Result<(Key, Held), OpError> {
-    let key = Key::for_session(user_id, &ops.secrets)?.ok_or_else(|| OpError::NotFound(format!("user {user_id}")))?;
-    let held = ops.held(&key, Some(config.lifetimes.session));
-    Ok((key, held))
-}
-
 /// Decides whether a verified person may sign in, creating them when the sign-up mode allows. One write to the user's
 /// record keeps the provider's tokens, that it confirmed the person now, and the new session.
 ///
 /// Refuses an email the provider has not verified, an inactive user, and a new person that `signup.mode` does not
 /// admit: `invite` admits none, `organizations` a Google Workspace account in `signup.domains` or a GitHub member of
 /// an organization in `signup.github_orgs`, and `open` anyone. An existing user goes through `readmit`.
+///
+/// # Arguments
+/// * `v` - what the provider says about the person
+/// * `tokens` - the provider's tokens, if it gave the ones that nauth needs to ask it again
+/// * `from` - what the record of the session says about the sign-in, whose `method` is the provider
 pub async fn admit(
     ops: &Ops,
     config: &Config,
     method: Method,
     v: &Verified,
     tokens: Option<&ProviderTokens>,
+    from: &SignIn,
 ) -> Result<Admitted, Refused> {
     if !v.email_verified {
         return Err(Refused::Unverified(method.name()));
     }
-    let email = crate::ops::normalize_email(&v.email)?;
+    let email = crate::gateway::manage::normalize_email(&v.email)?;
     let passes = passes(config, method, &email, v);
     if let Some(read) = ops.user_by_email_versioned(&email).await? {
-        return readmit(ops, config, method, v, passes, tokens, read).await;
+        return readmit(ops, config, method, v, passes, tokens, from, read).await;
     }
     if !passes {
         return Err(Refused::NotInvited(email));
@@ -235,14 +236,15 @@ pub async fn admit(
         github_orgs: v.github_orgs.clone(),
         signed_up: true,
         active: true,
+        created_by: None,
     };
-    let mut session = None;
+    let (mut session, ttl) = (None, Some(config.lifetimes.session));
     let fill = |user: &mut User| {
         if let Some(t) = tokens {
             let sealed = t.seal(&ops.secrets, &user.id, method)?;
             let link = ProviderLink { sealed, checked: now(), ..Default::default() };
             user.providers.insert(method.slug().to_string(), link);
-            let (key, held) = new_session(ops, config, &user.id)?;
+            let (key, held) = new_session(ops, &user.id, ttl, from.clone())?;
             user.add_session(key.own_id(), held);
             session = Some(key);
         }
@@ -254,7 +256,7 @@ pub async fn admit(
         // instance still remembered the address as unknown, and that user may be inactive.
         Err(OpError::Conflict(_)) => {
             let read = ops.user_by_email_versioned(&email).await?.ok_or(Refused::Inactive)?;
-            readmit(ops, config, method, v, passes, tokens, read).await
+            readmit(ops, config, method, v, passes, tokens, from, read).await
         }
         Err(e) => Err(e.into()),
     }
@@ -265,6 +267,7 @@ pub async fn admit(
 /// A user that an earlier sign-in created must pass the rule again (`passes`), so that leaving the organization or
 /// the domain ends their access; one an admin added is not asked. A missing name and picture are filled in from the
 /// provider, and the GitHub organizations are replaced by the ones this sign-in read, also when it is then refused.
+#[allow(clippy::too_many_arguments)]
 async fn readmit(
     ops: &Ops,
     config: &Config,
@@ -272,14 +275,14 @@ async fn readmit(
     v: &Verified,
     passes: bool,
     tokens: Option<&ProviderTokens>,
+    from: &SignIn,
     read: (User, Version),
 ) -> Result<Admitted, Refused> {
     if !read.0.active {
         return Err(Refused::Inactive);
     }
-    let email = read.0.email.clone();
     let sealed = tokens.map(|t| t.seal(&ops.secrets, &read.0.id, method)).transpose()?;
-    let (session, held) = new_session(ops, config, &read.0.id)?;
+    let (session, held) = new_session(ops, &read.0.id, Some(config.lifetimes.session), from.clone())?;
     let at = now();
     let admitted = |u: &User| passes || !u.signed_up;
     // with no new tokens, the ones of a link that the provider has not refused stay
@@ -287,8 +290,8 @@ async fn readmit(
         |u: &User| sealed.is_some() || u.providers.get(method.slug()).is_some_and(|link: &ProviderLink| !link.refused);
     // it runs again on the current record when that is not the one in `read`, so it checks what it is given
     let change = |u: &mut User| {
-        // deactivated or given another address since it was cached: `v` is not about this user
-        if !u.active || u.email != email {
+        // deactivated since it was cached
+        if !u.active {
             return;
         }
         // fill in what the user record lacks; never overwrite what an admin set
@@ -315,10 +318,8 @@ async fn readmit(
     if !user.active {
         // deactivated since this instance cached them
         Err(Refused::Inactive)
-    } else if user.email != email {
-        Err(OpError::Conflict("the user's address changed; try again".into()).into())
     } else if !admitted(&user) {
-        Err(Refused::NotInvited(email))
+        Err(Refused::NotInvited(user.email))
     } else {
         Ok(Admitted { session: linked(&user).then_some(session), user })
     }
@@ -336,7 +337,7 @@ pub fn safe_next<'a>(next: Option<&'a str>, paths: &crate::config::Paths) -> &'a
             && !n.chars().any(|c| c.is_control() || c == '\\')
             && crate::path::check(path).is_ok()
             // nauth's own pages are not somewhere to come back to, except the OAuth consent step
-            && (!paths.is_reserved(path) || path.strip_prefix(paths.oauth().as_str()) == Some("/authorize"))
+            && (!paths.is_reserved(path) || path == format!("{}/authorize", paths.oauth()))
     };
     next.filter(|n| ok(n)).unwrap_or("/")
 }
@@ -452,7 +453,7 @@ impl Login {
 
 /// The URL that a provider sends the person back to, which has to be registered with the provider.
 pub fn callback_url(config: &Config, m: Method) -> String {
-    config.site.url(&format!("{}/{}/callback", config.paths.login, m.slug()))
+    config.site.url(&format!("{}/{}/callback", config.paths.login(), m.slug()))
 }
 
 /// The configuration of a sign-in method, or `None` if it is not configured.
@@ -479,7 +480,7 @@ pub fn notice(query: Option<&str>) -> Option<&'static str> {
     named.then_some(SIGNED_OUT_NOTICE)
 }
 
-/// `GET {paths.login}`: the sign-in page, or straight on when already signed in. After [`logout`] the page says
+/// `GET {prefix}/login`: the sign-in page, or straight on when already signed in. After [`logout`] the page says
 /// that the person has signed out.
 pub async fn page(
     State(s): State<Shared>,
@@ -489,7 +490,7 @@ pub async fn page(
 ) -> Response<Body> {
     let next = safe_next(q.next.as_deref(), &s.config.paths);
     if let Some(k) = crate::headers::session_cookie(&headers)
-        && s.auth.check(&k, crate::auth::Source::Cookie, "/", &http::Method::GET).await.is_some()
+        && s.auth.check(&k, crate::gateway::auth::Source::Cookie, "/", &http::Method::GET).await.is_some()
     {
         redirect(next)
     } else {
@@ -509,14 +510,14 @@ fn login_page(s: &Shared, next: &str, message: Option<&str>, done: bool, status:
         .filter(|m| provider(&s.config, *m).is_some())
         .map(|m| crate::pages::Provider {
             name: m.name(),
-            url: form_url(&format!("{}/{}", s.config.paths.login, m.slug()), &[("next", next)]),
+            url: form_url(&format!("{}/{}", s.config.paths.login(), m.slug()), &[("next", next)]),
         })
         .collect();
     let providers = minijinja::Value::from(minijinja::value::Serde(providers));
     s.pages.page(status, "login.html", minijinja::context! { providers, message => message.unwrap_or(""), done })
 }
 
-/// `GET {paths.login}/{google,github}`: redirects to the provider's authorization page.
+/// `GET {prefix}/login/{google,github}`: redirects to the provider's authorization page.
 /// The `state`, the nonce, the PKCE verifier and `next` are set in an encrypted cookie that lasts 10 minutes.
 /// `consent` makes Google ask for consent again, which is when it gives a refresh token to an application the
 /// person has already allowed.
@@ -595,10 +596,20 @@ pub struct Callback {
     error: Option<String>,
 }
 
-/// `GET {paths.login}/{google,github}/callback`: finishes the sign-in, and deletes the sign-in cookie whether or
+/// `GET {prefix}/login/{google,github}/callback`: finishes the sign-in, and deletes the sign-in cookie whether or
 /// not it succeeded.
-pub async fn callback(s: &Shared, method: Method, q: Callback, headers: &HeaderMap) -> Response<Body> {
-    let mut resp = callback_inner(s, method, q, headers).await;
+///
+/// # Arguments
+/// * `peer` - the address of the connection, which the session's record keeps unless `upstream.behind_proxy` gives the
+///   browser's
+pub async fn callback(
+    s: &Shared,
+    method: Method,
+    q: Callback,
+    headers: &HeaderMap,
+    peer: std::net::IpAddr,
+) -> Response<Body> {
+    let mut resp = callback_inner(s, method, q, headers, peer).await;
     // the sign-in state is used once, whatever happened; a sign-in that starts again has set a new one
     let restarted = resp
         .headers()
@@ -611,9 +622,28 @@ pub async fn callback(s: &Shared, method: Method, q: Callback, headers: &HeaderM
     resp
 }
 
+/// What the record of a new session says about the sign-in: the provider, the start of the browser's `User-Agent`
+/// without control characters, and its address.
+pub fn sign_in(method: Method, headers: &HeaderMap, client: std::net::IpAddr) -> SignIn {
+    let agent = headers.get(header::USER_AGENT).map(|v| String::from_utf8_lossy(v.as_bytes()));
+    let agent = agent.map(|a| a.chars().filter(|c| !c.is_control()).take(USER_AGENT_LEN).collect::<String>());
+    SignIn {
+        method: method.slug().into(),
+        user_agent: agent.filter(|a| !a.is_empty()),
+        // an IPv4 client of a listener on every IPv6 address
+        address: Some(client.to_canonical().to_string()),
+    }
+}
+
 /// Checks the sign-in cookie against `state`, exchanges the code, verifies the person, admits them, creates a
 /// session and redirects to `next` with the session cookie. Any failure gives an error page instead.
-async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &HeaderMap) -> Response<Body> {
+async fn callback_inner(
+    s: &Shared,
+    method: Method,
+    q: Callback,
+    headers: &HeaderMap,
+    peer: std::net::IpAddr,
+) -> Response<Body> {
     let bad = |msg: &str| s.pages.error(StatusCode::BAD_REQUEST, "Sign-in failed", msg);
     let Some(p) = provider(&s.config, method) else { return bad("That sign-in method is not configured.") };
     let Some(sealed) = read_cookie(headers, SIGNIN_COOKIE) else {
@@ -658,7 +688,9 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
         }
     };
     let tokens = tokens.ok().and_then(|t| ProviderTokens::from_response(method, &t));
-    let (user, session) = match admit(&s.auth.ops, &s.config, method, &v, tokens.as_ref()).await {
+    let client = s.config.front.as_ref().and_then(|front| front.kind.client(headers));
+    let from = sign_in(method, headers, client.unwrap_or(peer));
+    let (user, session) = match admit(&s.auth.ops, &s.config, method, &v, tokens.as_ref(), &from).await {
         Ok(Admitted { user, session: Some(session) }) => (user, session),
         // Google gives a refresh token at the first consent only, and nauth holds none that it accepts
         Ok(_) if !st.consent => return start(s, method, Some(&st.next), true),
@@ -685,6 +717,7 @@ async fn callback_inner(s: &Shared, method: Method, q: Callback, headers: &Heade
             };
         }
     };
+    tracing::Span::current().record("session.id", session.id.as_str());
     tracing::info!(user = %user.id, provider = method.slug(), "signed in");
     let mut r = redirect(&st.next);
     r.headers_mut().append(
@@ -1070,7 +1103,7 @@ pub async fn read_person(login: &Login, p: &Provider, method: Method, renewed: &
     }
 }
 
-/// `POST {paths.logout}`: revokes the session in the cookie, deletes the cookie and redirects (303) to the sign-in
+/// `POST {prefix}/logout`: revokes the session in the cookie, deletes the cookie and redirects (303) to the sign-in
 /// page, which then says that the person has signed out.
 /// 403 unless the request comes from one of this site's own pages.
 pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Body> {
@@ -1080,21 +1113,24 @@ pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Bod
     if let Some(k) = crate::headers::session_cookie(&headers).and_then(|k| Key::parse(&k))
         && k.kind == Kind::Session
     {
-        // only the holder of the session can end it: `end_presented` checks the secret
-        match s.auth.ops.end_presented(&k).await {
-            Ok(Some(cred)) => tracing::info!(user = cred.user_id, "signed out"),
+        // only the holder of the session can end it: `end_session` checks the secret
+        match crate::gateway::credentials::end_session(&s.auth.ops, &k).await {
+            Ok(Some(user)) => {
+                tracing::Span::current().record("session.id", k.id.as_str());
+                tracing::info!(user, "signed out");
+            }
             Ok(None) => {}
             Err(e) => tracing::error!(error = %e, "ending a session failed"),
         }
     }
-    let mut r = redirect(&format!("{}?{SIGNED_OUT}", s.config.paths.login));
+    let mut r = redirect(&format!("{}?{SIGNED_OUT}", s.config.paths.login()));
     // 303, so that the browser follows the POST with a GET
     *r.status_mut() = StatusCode::SEE_OTHER;
-    r.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static(crate::auth::CLEAR_COOKIE));
+    r.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static(crate::gateway::auth::CLEAR_COOKIE));
     r
 }
 
-/// A [`Login`] in an `Arc`, as [`crate::endpoints::Shared`] holds it.
+/// A [`Login`] in an `Arc`, as [`crate::gateway::router::Shared`] holds it.
 pub fn shared_login(http: Http) -> Arc<Login> {
     Arc::new(Login::new(http))
 }

@@ -18,7 +18,7 @@ summary: "Per-connection NTLM/Kerberos sticky round tripper slot written without
 When a backend challenged with NTLM or Negotiate, Traefik stored a dedicated round tripper in the client connection context, read and written without locking. HTTP/2 and HTTP/3 multiplex concurrent requests on one connection, so racing requests could replace a round tripper in use, orphaning backend connections and breaking connection-bound auth, and a torn read could crash the process. The fix adds a mutex and keeps the first stored round tripper.
 
 ## Relevance to nauth
-nauth keeps no per-connection mutable upstream state (src/proxy.rs uses a shared, thread-safe hyper client). No analogue.
+nauth keeps no per-connection mutable upstream state (src/gateway/proxy.rs uses a shared, thread-safe hyper client). No analogue.
 
 ## References
 - https://github.com/traefik/traefik/security/advisories/GHSA-mhjw-hmjv-p99x

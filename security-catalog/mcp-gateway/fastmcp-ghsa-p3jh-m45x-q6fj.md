@@ -18,7 +18,7 @@ summary: "JWTVerifier did not check the nbf claim."
 Signature, exp, issuer, audience and scopes were checked, but tokens whose not-before time was in the future were accepted immediately.
 
 ## Relevance to nauth
-nauth verifies Google ID tokens in src/login.rs; check exp, iat/nbf, iss and aud there. The application verifying nauth's JWT should check exp (README).
+nauth verifies Google ID tokens in src/gateway/login.rs; check exp, iat/nbf, iss and aud there. The application verifying nauth's JWT should check exp (README).
 
 ## References
 - https://github.com/PrefectHQ/fastmcp/security/advisories/GHSA-p3jh-m45x-q6fj

@@ -18,7 +18,7 @@ summary: "mod_auth_openidc: DoS when using OIDCSessionType client-cookie and sen
 When clearing a chunked cookie, the module wrote one Set-Cookie per chunk announced by the client-supplied `_chunks` counter cookie, with no upper bound. A ~150 byte logout request to the redirect URI with a huge counter made the server allocate hundreds of MB and send a response with that many headers, with no session needed. It is the clearing-side counterpart of CVE-2024-24814 and affects client-cookie sessions (or server-cache with cookie fallback).
 
 ## Relevance to nauth
-nauth does not chunk cookies; logout in src/login.rs appends one fixed CLEAR_COOKIE and only revokes after validating the session. The general lesson (never size a response or loop on a client-supplied count) is worth keeping in mind for nauth's own endpoints.
+nauth does not chunk cookies; logout in src/gateway/login.rs appends one fixed CLEAR_COOKIE and only revokes after validating the session. The general lesson (never size a response or loop on a client-supplied count) is worth keeping in mind for nauth's own endpoints.
 
 ## References
 - https://github.com/OpenIDC/mod_auth_openidc/security/advisories/GHSA-ww76-2prx-j357

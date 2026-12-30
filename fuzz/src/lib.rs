@@ -117,6 +117,14 @@ pub fn meant_open(seen: &str) -> bool {
             && !under(&lower, "/shop/orders/private"))
 }
 
+/// The paths of a token that is not for every path.
+pub const LIMITED_PATHS: [&str; 2] = ["/doc", "/docs/*"];
+
+/// Whether [`LIMITED_PATHS`] means to cover a path, as an upstream reads it. Written without nauth's own matcher.
+pub fn in_limited(seen: &str) -> bool {
+    seen == "/doc" || seen == "/docs" || seen.starts_with("/docs/")
+}
+
 /// The path each kind of upstream routes on.
 pub fn upstream_views(raw: &str) -> Vec<(&'static str, String)> {
     let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();

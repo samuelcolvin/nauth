@@ -20,7 +20,7 @@ SuperTokens Core marked any email-password sign-up address ending in its placeho
 
 ## Relevance to nauth
 
-nauth has no passwords, no placeholder emails and no account linking. It matches users by email only when the provider marks the email verified (admit() in src/login.rs), so the auto-verify mistake has no counterpart.
+nauth has no passwords, no placeholder emails and no account linking. It matches users by email only when the provider marks the email verified (admit() in src/gateway/login.rs), so the auto-verify mistake has no counterpart.
 
 ## References
 

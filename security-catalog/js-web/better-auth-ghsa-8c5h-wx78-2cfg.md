@@ -18,7 +18,7 @@ summary: "@better-auth/sso: Unproven domain claims can allow account takeover or
 The SSO plugin trusts a provider for the email domains it claims. Two flaws let a provider owner gain that trust for a domain they do not control. With verification off, organization assignment trusts unverified domains; with it on, a provider update during a verification check can mark an unproven domain as verified.
 
 ## Relevance to nauth
-This is the same class of logic nauth implements itself for Google/GitHub sign-in, sessions and OAuth 2.1 (src/login.rs, src/oauth.rs, src/auth.rs), so it is a useful checklist item for nauth's own code rather than something nauth mitigates for the app.
+This is the same class of logic nauth implements itself for Google/GitHub sign-in, sessions and OAuth 2.1 (src/gateway/login.rs, src/gateway/oauth.rs, src/gateway/auth.rs), so it is a useful checklist item for nauth's own code rather than something nauth mitigates for the app.
 
 ## References
 - https://github.com/better-auth/better-auth/security/advisories/GHSA-8c5h-wx78-2cfg

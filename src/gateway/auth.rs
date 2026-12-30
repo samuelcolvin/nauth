@@ -12,12 +12,14 @@ use std::sync::Arc;
 use axum::body::Body;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 
+use crate::clock::now;
+use crate::gateway::credentials;
+use crate::gateway::identity::{Identity, Signer, Via};
+use crate::gateway::keys::{Key, Kind};
+use crate::gateway::manage::{OpError, Ops};
+use crate::gateway::model::User;
+use crate::gateway::recheck::Inactive;
 use crate::headers;
-use crate::identity::{Identity, Signer, Via};
-use crate::keys::{Key, Kind};
-use crate::model::{Cred, User, now};
-use crate::ops::{Ops, Presented};
-use crate::recheck::Inactive;
 use crate::server::{App, plain};
 
 /// Where a key was presented. Each place accepts only some kinds, so a link cannot be used as a bearer token,
@@ -31,7 +33,7 @@ pub enum Source {
 
 impl Source {
     /// Whether a key of `kind` is accepted from this place: tokens and access tokens as a bearer, links in the query,
-    /// sessions in the cookie. A token for the admin API is accepted from none: [`crate::admin`] checks it.
+    /// sessions in the cookie.
     fn accepts(self, kind: Kind) -> bool {
         match self {
             Source::Bearer => matches!(kind, Kind::Token | Kind::Access),
@@ -45,7 +47,7 @@ pub struct Auth {
     pub ops: Ops,
     pub signer: Arc<Signer>,
     /// asks a user's sign-in providers about them again; `None` where nothing signs in, as in the CLI
-    pub recheck: Option<Arc<crate::recheck::Rechecker>>,
+    pub recheck: Option<Arc<crate::gateway::recheck::Rechecker>>,
 }
 
 /// The `Bearer` credential in `Authorization`, if that is the scheme used.
@@ -55,24 +57,6 @@ pub fn bearer(h: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
 }
 
-/// Whether a token's or a link's record allows this request.
-/// The path must equal the record's `path`, or be under it when `prefix` is set, and the method must be one of
-/// `methods`, or GET or HEAD when it lists none. Only a token may have no `path`, and then every path is allowed, and
-/// every method unless it lists some. A link with no `path` allows nothing.
-pub fn covers(cred: &Cred, path: &str, method: &Method) -> bool {
-    let anywhere = cred.path.is_none() && cred.kind == Kind::Token.as_str();
-    let path_ok = cred.path.as_deref().map_or(anywhere, |p| {
-        path == p
-            || (cred.prefix && path.strip_prefix(p.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/')))
-    });
-    let method_ok = if cred.methods.is_empty() {
-        anywhere || *method == Method::GET || *method == Method::HEAD
-    } else {
-        cred.methods.iter().any(|m| m.eq_ignore_ascii_case(method.as_str()))
-    };
-    path_ok && method_ok
-}
-
 impl Auth {
     /// Checks a presented key: its record, its hash, its expiry, its owner. `None` is invalid, whatever the
     /// reason, so a caller learns nothing about which part failed.
@@ -80,7 +64,8 @@ impl Auth {
     /// # Arguments
     /// * `presented` - the key as the client sent it
     /// * `source` - where the client sent it, which limits the kinds accepted
-    /// * `path`, `method` - the request's path and method, compared with the limits of a token or a link ([`covers`])
+    /// * `path`, `method` - the request's path and method, compared with the limits of a token or a link
+    ///   ([`crate::gateway::model::Token::allows`])
     pub async fn check(&self, presented: &str, source: Source, path: &str, method: &Method) -> Option<Identity> {
         self.check_with(presented, source, path, method, false).await
     }
@@ -101,42 +86,59 @@ impl Auth {
         fresh: bool,
     ) -> Option<Identity> {
         let key = Key::parse(presented).filter(|key| source.accepts(key.kind))?;
-        let Presented { cred, revocations, user } = match self.ops.presented(&key, fresh).await {
-            Ok(found) => found?,
+        match self.identity(&key, path, method, fresh).await {
+            Ok(found) => found,
             Err(e) => {
                 tracing::error!(error = %e, "reading a credential failed");
-                return None;
+                None
             }
-        };
-        if cred.expired(now()) {
-            return None;
         }
-        let user = match (user, &cred.user_id) {
-            (Some((user, _)), _) => Some(self.confirm(user).await.ok()?),
-            (None, Some(id)) => Some(self.holder(id, revocations, fresh).await.ok()?),
-            (None, None) => None,
-        };
-        match key.kind {
+    }
+
+    /// Who the key makes a request from, or `None` if it does not work for this request.
+    async fn identity(&self, key: &Key, path: &str, method: &Method, fresh: bool) -> Result<Option<Identity>, OpError> {
+        let ops = &self.ops;
+        let found = match key.kind {
             Kind::Session => {
-                Some(Identity { user: Some(user?), client_id: "nauth-session".into(), via: Via::Session, link: None })
+                let read = credentials::session(ops, key, fresh).await?.filter(|(.., held)| !held.expired(now()));
+                let Some((user, ..)) = read else { return Ok(None) };
+                self.confirm(user).await.ok().map(|user| Identity {
+                    user,
+                    client_id: "nauth-session".into(),
+                    via: Via::Session,
+                    credential_id: key.id.clone(),
+                    link: None,
+                })
             }
-            Kind::Token | Kind::Link if covers(&cred, path, method) => {
-                let (client_id, via, link) = if key.kind == Kind::Link {
-                    ("nauth-link", Via::Link, cred.data)
-                } else {
-                    ("nauth-token", Via::Token, None)
-                };
-                Some(Identity { user: Some(user?), client_id: client_id.into(), via, link })
+            Kind::Token | Kind::Link => {
+                let read = credentials::token(ops, key, fresh).await?;
+                let Some(token) = read.filter(|t| !t.expired(now()) && t.allows(path, method)) else { return Ok(None) };
+                let (client_id, via) =
+                    if key.kind == Kind::Link { ("nauth-link", Via::Link) } else { ("nauth-token", Via::Token) };
+                self.holder(&token.user_id, None, fresh).await.ok().map(|user| Identity {
+                    user,
+                    client_id: client_id.into(),
+                    via,
+                    credential_id: key.id.clone(),
+                    link: token.data,
+                })
             }
             Kind::Access => {
-                let client_id = cred.client_id.clone()?;
-                // the client must still exist: deleting it ends its tokens. One for the admin API may have such a token
-                // from before those had a kind of their own.
-                self.ops.client(&client_id).await.ok()?.filter(|client| !client.for_admin_api())?;
-                Some(Identity { user, client_id: client_id.into(), via: Via::Oauth, link: None })
+                let read = credentials::access(ops, key, fresh).await?.filter(|(_, held)| !held.expired(now()));
+                let Some((grant, _)) = read else { return Ok(None) };
+                // the app must still exist: deleting it ends its grants
+                let Some(app) = ops.app(&grant.client_id).await? else { return Ok(None) };
+                self.holder(&grant.user_id, Some(grant.revocations), fresh).await.ok().map(|user| Identity {
+                    user,
+                    client_id: app.client_id.into(),
+                    via: Via::Oauth,
+                    credential_id: grant.id,
+                    link: None,
+                })
             }
-            _ => None,
-        }
+            Kind::Refresh | Kind::Code => None,
+        };
+        Ok(found)
     }
 
     /// The user who holds a key, if [`Auth::confirmed_user`] gives them and the key still works for them.
@@ -155,9 +157,8 @@ impl Auth {
     }
 
     /// The user with that id, if the record exists, is active, and a provider they signed in with still confirms
-    /// them ([`crate::recheck::Rechecker::confirm`]); otherwise whether that is final. A store error is logged and
-    /// gives [`Inactive::Unknown`].
-    /// `fresh` reads the store itself, not the cache.
+    /// them ([`crate::gateway::recheck::Rechecker::confirm`]); otherwise whether that is final. A store error is logged
+    /// and gives [`Inactive::Unknown`]. `fresh` reads the store itself, not the cache.
     pub async fn confirmed_user(&self, id: &str, fresh: bool) -> Result<User, Inactive> {
         let path = User::path(id);
         let read = if fresh {
@@ -211,7 +212,10 @@ impl Auth {
         let mut clear_cookie = false;
         if let Some((key, source)) = presented {
             match self.check(&key, source, &path, &method).await {
-                Some(id) => return self.forward(app, req, peer, &path_and_query, &path, key, source, id).await,
+                Some(id) => {
+                    trace(&id);
+                    return self.forward(app, req, peer, &path_and_query, &path, key, source, id).await;
+                }
                 // a stale session is treated as no session (and cleared), so an old cookie does not break
                 // open pages or stop a browser being sent to sign in
                 None if source == Source::Cookie => clear_cookie = true,
@@ -238,7 +242,7 @@ impl Auth {
     /// unless the upstream set `Cache-Control` itself, and on a link's response unless the upstream's value
     /// already keeps it out of shared caches.
     /// Returns 403 for a cookie-authenticated unsafe method or WebSocket upgrade that the browser says came from
-    /// another origin.
+    /// another origin, and 401 for a link's WebSocket upgrade, as for a method that a link does not allow.
     ///
     /// # Arguments
     /// * `path_and_query` - the target to send, with the `auth` parameter removed
@@ -260,15 +264,17 @@ impl Auth {
         // SameSite=Lax still sends the cookie with a form post from a sibling subdomain, and a WebSocket is not
         // subject to CORS, so a page there could otherwise act on the application as the signed-in user
         let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+        let websocket = headers::is_websocket_upgrade(req.method(), req.headers());
+        if id.via == Via::Link && websocket {
+            // the handshake is a GET, but the holder could then send the application anything
+            return unauthorized(app, Some("invalid_token"));
+        }
         if source == Source::Cookie
-            && (unsafe_method || headers::is_websocket_upgrade(req.method(), req.headers()))
+            && (unsafe_method || websocket)
             && from_another_origin(req.headers(), &app.config.site.origin)
         {
             return plain(StatusCode::FORBIDDEN, "forbidden: a request from another origin");
         }
-        let span = tracing::Span::current();
-        span.record("enduser.id", id.sub());
-        span.record("nauth.via", id.via.as_str());
         let jwt = match self.signer.sign(&id).await {
             Ok(j) => j,
             Err(e) => {
@@ -278,7 +284,7 @@ impl Auth {
         };
         let auth = self.clone();
         let (p, m) = (path.to_string(), req.method().clone());
-        let recheck: crate::proxy::Recheck = Arc::new(move || {
+        let recheck: crate::gateway::proxy::Recheck = Arc::new(move || {
             let (auth, key, p, m) = (auth.clone(), key.clone(), p.clone(), m.clone());
             Box::pin(async move { auth.check(&key, source, &p, &m).await.is_some() })
         });
@@ -300,6 +306,19 @@ impl Auth {
         }
         resp
     }
+}
+
+/// Records on the span of a request who it is from, and the credential: a session or an OAuth grant as `session.id`,
+/// and a token or a link as `nauth.credential.id`. An id is not a secret.
+fn trace(id: &Identity) {
+    let span = tracing::Span::current();
+    span.record("enduser.id", id.user.id.as_str());
+    span.record("nauth.via", id.via.as_str());
+    let field = match id.via {
+        Via::Session | Via::Oauth => "session.id",
+        Via::Token | Via::Link => "nauth.credential.id",
+    };
+    span.record(field, id.credential_id.as_str());
 }
 
 /// Whether `Cache-Control` lets a shared cache store the response: it has neither `private` nor `no-store`.
@@ -327,7 +346,8 @@ pub fn is_navigation<B>(req: &Request<B>) -> bool {
 /// Whether a browser says the request came from a page on another origin. A request with neither `Sec-Fetch-Site`
 /// nor `Origin` was not made by a web page, so another site cannot have sent it.
 fn from_another_origin(h: &HeaderMap, origin: &str) -> bool {
-    (h.contains_key("sec-fetch-site") || h.contains_key(header::ORIGIN)) && !crate::login::same_origin(h, origin)
+    (h.contains_key("sec-fetch-site") || h.contains_key(header::ORIGIN))
+        && !crate::gateway::login::same_origin(h, origin)
 }
 
 /// A 302 to the login page, with `next` (a path and query) percent-encoded into its `next` parameter.
@@ -335,7 +355,7 @@ pub fn redirect_to_login(app: &App, next: &str) -> Response<Body> {
     let next = percent_encoding::utf8_percent_encode(next, percent_encoding::NON_ALPHANUMERIC);
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::FOUND;
-    if let Ok(v) = HeaderValue::from_str(&format!("{}?next={next}", app.config.paths.login)) {
+    if let Ok(v) = HeaderValue::from_str(&format!("{}?next={next}", app.config.paths.login())) {
         r.headers_mut().insert(header::LOCATION, v);
     }
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -377,19 +397,20 @@ mod tests {
         let get = Method::GET;
 
         let before = store.reads();
-        for kind in [Kind::Token, Kind::Session, Kind::Link] {
+        for kind in [Kind::Token, Kind::Access, Kind::Session, Kind::Link] {
             let forged = Key::generate(kind, &other).unwrap();
             let source = match kind {
-                Kind::Token => Source::Bearer,
+                Kind::Token | Kind::Access => Source::Bearer,
                 Kind::Session => Source::Cookie,
                 _ => Source::Query,
             };
             assert!(auth.check(&forged.reveal(), source, "/", &get).await.is_none());
-            assert!(!auth.ops.revoke(kind, &forged.id).await.unwrap());
+            assert!(!auth.ops.revoke_token(&forged.id).await.unwrap());
+            assert!(auth.ops.end_one(&forged.id).await.unwrap().is_none());
         }
-        let forged_client =
-            format!("{}{}", crate::model::CLIENT_PREFIX, other.new_id(crate::model::CLIENT_KIND).unwrap());
-        assert!(auth.ops.client(&forged_client).await.unwrap().is_none());
+        let forged_app =
+            format!("{}{}", crate::gateway::model::APP_PREFIX, other.new_id(crate::gateway::model::APP_KIND).unwrap());
+        assert!(auth.ops.app(&forged_app).await.unwrap().is_none());
         assert_eq!(store.reads(), before, "nothing read for ids another secret made");
 
         // an id this secret made but that has no record is read once, then remembered as missing
@@ -400,48 +421,10 @@ mod tests {
     }
 
     #[test]
-    fn limits_of_links_and_tokens() {
-        let mut c = Cred { path: Some("/pages/report.md".into()), ..Cred::default() };
-        assert!(covers(&c, "/pages/report.md", &Method::GET));
-        assert!(covers(&c, "/pages/report.md", &Method::HEAD));
-        assert!(!covers(&c, "/pages/report.md", &Method::POST));
-        assert!(!covers(&c, "/pages/report.md/x", &Method::GET));
-        assert!(!covers(&c, "/pages/report.mdx", &Method::GET));
-        assert!(!covers(&c, "/pages", &Method::GET));
-        c.prefix = true;
-        c.path = Some("/pages/".into());
-        assert!(covers(&c, "/pages/x", &Method::GET));
-        assert!(covers(&c, "/pages/", &Method::GET));
-        assert!(!covers(&c, "/pagesx", &Method::GET));
-        c.path = Some("/pages".into());
-        assert!(covers(&c, "/pages/x/y", &Method::GET));
-        assert!(!covers(&c, "/pagesx", &Method::GET));
-        c.methods = vec!["POST".into()];
-        assert!(covers(&c, "/pages/x", &Method::POST));
-        assert!(!covers(&c, "/pages/x", &Method::GET));
-
-        // a record with no path: a token is for every path, and a link for none
-        let token = Cred { kind: "token".into(), ..Cred::default() };
-        assert!(covers(&token, "/", &Method::GET) && covers(&token, "/x/y", &Method::DELETE));
-        for kind in ["link", ""] {
-            let c = Cred { kind: kind.into(), ..Cred::default() };
-            assert!(!covers(&c, "/", &Method::GET), "{kind:?}");
-            let c = Cred { methods: vec!["GET".into()], ..c };
-            assert!(!covers(&c, "/", &Method::GET), "{kind:?}");
-        }
-        // limits in a token's record are applied, not ignored
-        let c = Cred { path: Some("/pages".into()), ..token.clone() };
-        assert!(covers(&c, "/pages", &Method::GET));
-        assert!(!covers(&c, "/pages", &Method::POST) && !covers(&c, "/x", &Method::GET));
-        let c = Cred { methods: vec!["GET".into()], ..token };
-        assert!(covers(&c, "/x", &Method::GET) && !covers(&c, "/x", &Method::POST));
-    }
-
-    #[test]
     fn sources() {
         assert!(Source::Bearer.accepts(Kind::Token));
         assert!(Source::Bearer.accepts(Kind::Access));
-        for k in [Kind::Session, Kind::Link, Kind::Refresh, Kind::Code, Kind::Secret] {
+        for k in [Kind::Session, Kind::Link, Kind::Refresh, Kind::Code] {
             assert!(!Source::Bearer.accepts(k));
         }
         assert!(Source::Query.accepts(Kind::Link));

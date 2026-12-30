@@ -18,7 +18,7 @@ summary: "Team-scoped admin tokens could list and manage every OAuth client regi
 The admin endpoints for dynamically registered OAuth clients ignored the token_teams restriction that other endpoints honor, so a token scoped to one team could see global registered clients and their metadata. The project also published a second advisory with the same title (GHSA-w8vq-gj3v-h664).
 
 ## Relevance to nauth
-nauth stores DCR clients and exposes them through admin routes (src/admin.rs lists redirect_uris and metadata). nauth has a single admin role, so the scoping issue does not arise, but confirm that client listings never return secrets and are admin-only.
+nauth stores DCR clients and exposes them through admin routes (src/admin/api.rs lists redirect_uris and metadata). nauth has a single admin role, so the scoping issue does not arise, but confirm that client listings never return secrets and are admin-only.
 
 ## References
 - https://github.com/IBM/mcp-context-forge/security/advisories/GHSA-gj7g-7r6g-jc8v

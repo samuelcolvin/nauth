@@ -18,7 +18,7 @@ summary: "OIDC Web clients can register `javascript:` redirect URIs, causing sam
 OIDC web clients could register javascript: redirect URIs; with response_mode=form_post the URI was placed in a form action, giving same-origin XSS on the authorization server.
 
 ## Relevance to nauth
-nauth implements its own OAuth 2.1 server and OIDC client in Rust (src/oauth.rs, src/login.rs) rather than Authlib, so this is a same-bug-class check rather than an exposure. nauth's redirect URI validation (src/oauth.rs) allows only https or loopback http, which blocks javascript:.
+nauth implements its own OAuth 2.1 server and OIDC client in Rust (src/gateway/oauth.rs, src/gateway/login.rs) rather than Authlib, so this is a same-bug-class check rather than an exposure. nauth's redirect URI validation (src/gateway/oauth.rs) allows only https or loopback http, which blocks javascript:.
 
 ## References
 - https://github.com/authlib/authlib/security/advisories/GHSA-gp2m-377p-m4j3

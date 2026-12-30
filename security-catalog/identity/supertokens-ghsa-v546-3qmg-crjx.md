@@ -20,7 +20,7 @@ Since core 12.0.8 a successful WebAuthn sign-in deletes its options to stop reus
 
 ## Relevance to nauth
 
-Same class as nauth's single-use codes and refresh tokens. use_once() in src/oauth.rs relies on Store::consume in src/store.rs, which uses a conditional update against the read version (or a create-if-absent marker for local directories) so only one caller wins, and the store probe refuses backends that ignore conditional writes. A race test exists in store.rs.
+Same class as nauth's single-use codes and refresh tokens. use_once() in src/gateway/oauth.rs relies on Store::consume in src/store.rs, which uses a conditional update against the read version (or a create-if-absent marker for local directories) so only one caller wins, and the store probe refuses backends that ignore conditional writes. A race test exists in store.rs.
 
 ## References
 

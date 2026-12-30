@@ -18,7 +18,7 @@ summary: "better-auth: Revoked sessions can stay valid with secondary storage or
 Bulk revocation. With secondary storage, two session changes at the same time could drop a session from the user's session list. Revoking all sessions or banning the user then missed it. Cached sessions.
 
 ## Relevance to nauth
-This is the same class of logic nauth implements itself for Google/GitHub sign-in, sessions and OAuth 2.1 (src/login.rs, src/oauth.rs, src/auth.rs), so it is a useful checklist item for nauth's own code rather than something nauth mitigates for the app.
+This is the same class of logic nauth implements itself for Google/GitHub sign-in, sessions and OAuth 2.1 (src/gateway/login.rs, src/gateway/oauth.rs, src/gateway/auth.rs), so it is a useful checklist item for nauth's own code rather than something nauth mitigates for the app.
 
 ## References
 - https://github.com/better-auth/better-auth/security/advisories/GHSA-fvxx-76fc-893x

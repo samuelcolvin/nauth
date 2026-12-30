@@ -18,7 +18,7 @@ summary: "Logto SMTP connector passed unvalidated config keys to nodemailer, let
 The SMTP connector checked its configuration against a schema but then passed the original object, including keys the schema did not know, to nodemailer. Nodemailer picks its transport from those keys, so extra keys could select the sendmail transport with an arbitrary program path and arguments. Anyone with Management API write access could run commands on the server.
 
 ## Relevance to nauth
-nauth sends no email and has no connectors. The general lesson, pass on only the fields that were validated, applies to how config and admin JSON are parsed (src/config.rs, src/admin.rs), but there is no matching sink.
+nauth sends no email and has no connectors. The general lesson, pass on only the fields that were validated, applies to how config and admin JSON are parsed (src/config.rs, src/admin/api.rs), but there is no matching sink.
 
 ## References
 - https://github.com/logto-io/logto/security/advisories/GHSA-7pwr-23v9-vqqq

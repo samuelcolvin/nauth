@@ -20,7 +20,7 @@ Several account changes in SuperTokens Core did not end access issued for the ol
 
 ## Relevance to nauth
 
-nauth has no passwords or reset tokens, but the revocation question applies: deactivating or deleting a user or client should end every credential. src/auth.rs check() rejects credentials of inactive users and access tokens of deleted clients on every request, and src/proxy.rs rechecks long connections each minute; also verify ops.revoke_all in src/ops.rs covers sessions, links, tokens and refresh families, and that the store cache TTL does not keep revoked credentials alive.
+nauth has no passwords or reset tokens, but the revocation question applies: deactivating or deleting a user or client should end every credential. src/gateway/auth.rs check() rejects credentials of inactive users and access tokens of deleted clients on every request, and src/gateway/proxy.rs rechecks long connections each minute; also verify ops.revoke_all in src/gateway/manage.rs covers sessions, links, tokens and refresh families, and that the store cache TTL does not keep revoked credentials alive.
 
 ## References
 

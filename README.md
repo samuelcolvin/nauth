@@ -102,8 +102,9 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 }
 ```
 
-- `sub` is the user's id, which stays the same when their email changes.
-  For a client-credentials token `sub` is the client id and there are no person claims.
+- `sub` is the user's id.
+  Every JWT names a user: a token or an app acts for one, and nauth has no accounts for machines.
+- `client_id` is the app's for an OAuth access token, and `nauth-session`, `nauth-token` or `nauth-link` otherwise.
 - `nauth_via` is `session`, `token`, `oauth` or `link`. `nauth_link` holds a temporary link's JSON.
 - `github_orgs` is there only with `read_orgs` set to `"all"` or `"public"` in `[login.github]`, for a user who has
   signed in with GitHub since: the names, in lower case, of the organizations nauth read at their last GitHub
@@ -269,15 +270,15 @@ Until then do not use the address to decide who may do what.
 
 ## Credentials
 
-| How it is sent           | Kind               | Created by                              |
-| ------------------------ | ------------------ | --------------------------------------- |
-| `__Host-nauth` cookie    | session            | signing in with Google or GitHub        |
-| `Authorization: Bearer`  | static token       | `nauth tokens create`, or the admin API |
-| `Authorization: Bearer`  | OAuth access token | the OAuth flow (MCP clients)            |
-| `?auth=` query parameter | temporary link     | `nauth links create`, or the admin API  |
+| How it is sent           | Kind               | Created by                                     |
+| ------------------------ | ------------------ | ---------------------------------------------- |
+| `__Host-nauth` cookie    | session            | signing in with Google or GitHub               |
+| `Authorization: Bearer`  | token              | `nauth tokens create`, or the admin API        |
+| `Authorization: Bearer`  | OAuth access token | the OAuth flow (MCP clients)                   |
+| `?auth=` query parameter | link               | `nauth tokens create --link`, or the admin API |
 
-The [admin API](#the-admin-api) has access tokens of its own, `nauth_admin_...`, which work there and nowhere else.
-None of the credentials in the table work there.
+Each of them acts as one user.
+None works for the [admin API](#the-admin-api), and an admin's key does not work for the application.
 
 Every key has the form `nauth_<kind>_<id><secret>`.
 After the kind a key is letters and digits only.
@@ -286,21 +287,26 @@ In a session the user's id comes first, as 22 characters, and in an OAuth access
 of its grant, which is 32.
 `nauth secret` prints `NAUTH_SECRET_` and a value of the same form as the secret.
 The store holds an HMAC of the secret, keyed from `NAUTH_SECRET`: for a session in the user's record
-(`users/<id>.json`), for the keys of an OAuth grant in the grant's (`grants/<id>.json`), for a client's secret in
-the client's (`clients/<id>.json`), and for a static token, a link or an admin token in a record of its own
-(`cred/<kind>/<id>.json`).
+(`users/<id>.json`), for the keys of an OAuth grant in the grant's (`grants/<id>.json`), and for a token or a link in
+a record of its own (`tokens/<id>.json`).
 A user has at most 100 sessions and a grant at most 10 access tokens; one more ends the oldest.
 Someone who can read the store gets no usable key.
 Someone who can write it cannot make a key, nor publish a signing key (the JWKS is made from the private keys, which
 are encrypted under `NAUTH_SECRET`), but can change who has access: records are not signed, so they could change a
-user's email, a token's owner or a client's scopes.
+user's email or a token's owner, or add an admin.
 Give write access to the store only to what you would let administer nauth.
 The id ends in a tag, an HMAC of the kind, the user or grant, and the id's random part, also keyed from
 `NAUTH_SECRET`.
 The tag of a refresh token covers its secret too, so a used one is recognized though its hash is no longer stored.
 nauth checks the tag before reading the store, so an id it did not issue costs no store request.
-OAuth client ids carry the same tag.
+The ids of OAuth apps and of admins carry the same tag.
 Each place accepts only its own kinds: a link does not work as a bearer token, and a token does not work in a URL.
+
+A session's record says how it was made: the provider, the `User-Agent` header (its first 200 characters) and the IP
+address of the browser.
+Behind a proxy that `upstream.behind_proxy` does not name, the address is the proxy's.
+Those are personal data, which anyone who can read the store and every admin can see.
+They are deleted with the session: when it is ended, or at the user's next sign-in after it has expired.
 
 A credential that is present but invalid gets 401, on open paths too.
 The one exception is a stale session cookie, which is cleared and treated as absent.
@@ -321,7 +327,7 @@ At most `limits.concurrency` requests (1000) are in flight at once, and further 
 A request counts until the last part of its response body is ready to send, and an open WebSocket counts until it
 closes.
 A request to one of nauth's own endpoints may have a body of at most 64 KiB, which must arrive within
-`limits.header_timeout`; the admin API checks the token before it reads the body.
+`limits.header_timeout`; the admin API checks who is calling before it reads the body.
 nauth does not time out a client that reads a response from the application slowly or not at all: that request
 counts until the connection closes, so let the load balancer limit it.
 
@@ -366,7 +372,7 @@ It keeps the provider's tokens from each sign-in, encrypted in the user's record
 access token with its refresh token when the GitHub app's tokens expire.
 Once a person's last confirmation is older than `lifetimes.recheck` (5 minutes), the next request with any of their
 keys makes nauth ask the provider again.
-That covers the session cookie, static tokens, OAuth access and refresh tokens, and links.
+That covers the session cookie, tokens, OAuth access and refresh tokens, and links.
 
 - Google: nauth uses the refresh token and reads the ID token that comes back.
 - GitHub: nauth reads the account's primary email and organizations again, as at sign-in, and the identity JWT then
@@ -393,9 +399,8 @@ So each instance asks the provider for itself, and after a restart nauth can cou
 already passed.
 
 A person who has signed in with both Google and GitHub keeps their keys while either confirms them.
-A user who has never signed in, such as one made with `nauth users add` for a static token, has no provider to ask
+A user who has never signed in, such as one made with `nauth users add` for a token, has no provider to ask
 and is not checked, and neither is a user whose last sign-in was with a version of nauth that kept no tokens.
-A service client's own tokens have no user and are not checked.
 
 Google gives a refresh token only the first time a person allows an application.
 When a sign-in brings none and nauth holds none that works, nauth sends the person to Google once more with
@@ -480,7 +485,7 @@ The client IDs go in `[login.google]` and `[login.github]` in `nauth.toml`, and 
 nauth is the authorization server for its own site.
 MCP clients (tested with Claude Code, Codex, claude.ai and ChatGPT) find it from the 401 and register themselves
 (RFC 7591).
-A registered client is always public, and its tokens never work for the admin API.
+A registered app has no secret (it is a public client), and its tokens never work for the admin API.
 Its redirect URIs are `https`, `http` on loopback, or an application's own scheme (`cursor://`, `com.example.app:/`).
 A redirect URI on the site itself is refused, and so is a scheme the browser or the operating system handles, such
 as `javascript:`, `file:`, `smb:` or `mailto:`.
@@ -495,7 +500,8 @@ redirector by a client anyone can register.
 nauth has no OAuth scopes: its metadata lists none, and its tokens hold none.
 An authorization request may name a scope, which nauth ignores without saying so in the token response.
 
-- Authorization code with PKCE `S256` (required), refresh tokens that rotate on every use, and client credentials.
+- Authorization code with PKCE `S256` (required), and refresh tokens that rotate on every use.
+  There is no client credentials grant, because an app acts only for a user who allowed it.
 - Presenting a used code or an old refresh token deletes the grant with every token in it.
 - `resource` (RFC 8707) must be the site URL or a URL under it.
   The site is one resource: an access token is accepted on every path, whatever path `resource` named.
@@ -505,44 +511,86 @@ An authorization request may name a scope, which nauth ignores without saying so
 ## Administration
 
 An admin manages nauth over HTTP, with the `nauth` command line or with their own requests to the admin API.
-An admin is a client with a key, and not a user: nobody becomes one by signing in.
-Admins have a token endpoint and a kind of token of their own.
-A session, a static token, a link or an OAuth access token does not work for the admin API, and a token for the admin
-API does not work for the application.
-The only other clients of the admin API are [service clients made with `--links`](#service-clients), which can create
-links and nothing else.
+An admin is a key, and not a user: nobody becomes one by signing in, and an admin's key does not open the application.
+A user's session, token, link or OAuth access token does not work for the admin API.
 
-Create the first one where nauth's configuration, `NAUTH_SECRET` and store are:
+Create the first admin where nauth's configuration, `NAUTH_SECRET` and store are:
 
 ```bash
 nauth admins add Samuel             # writes .nauth_key.json
+nauth admins add auditor --read-only --key-file auditor.json
 nauth admins list
 nauth admins remove Samuel
 ```
 
+An admin is `read-write` and may do everything that the admin API does, or with `--read-only` may only read.
+A read-only admin sees every user, token and session, but no secret.
 `admins` and `reset-secret` use the store directly, so they also work while nauth is not running.
 The admin API has no endpoint for admins: creating one takes `NAUTH_SECRET` and write access to the store, and an
-admin's token is not enough.
+admin's key is not enough.
 
 The other commands need only the key and a running nauth.
 They read neither `nauth.toml` nor `NAUTH_SECRET`:
 
 ```bash
 nauth users add|list|show|deactivate|activate|remove
-nauth tokens create|list|revoke
-nauth clients add|list|remove       # service clients, optionally with nauth:links
-nauth sessions list|revoke
-nauth links create|list|revoke
+nauth tokens create|list|revoke     # tokens and links
+nauth sessions list|revoke          # sessions, and the grants of OAuth apps
 nauth keys list|rotate
 ```
 
 Deactivating or deleting a user revokes everything they hold.
-A token or a link cannot be created for a user who is not active.
-Revoking a user's sessions ends their sessions and OAuth grants, with every access token, refresh token and code; their
-bearer tokens and links stay.
-In the list of a user's sessions an entry's `kind` is `session` or `grant`, and a grant stands for one client's access
-with all its tokens.
+A user's email address cannot be changed: add a user with the new address, and remove the old one.
 No endpoint or command accepts a secret chosen by the caller: nauth generates every secret and shows it once.
+
+### Tokens and links
+
+A token acts as one user, and works on the paths that it is created for.
+It is sent in the `Authorization` header, or it is a link, which has the secret in its URL.
+
+```bash
+nauth tokens create ada@example.com --name laptop
+nauth tokens create ada@example.com --name ci --path '/api/*' --expires 90d
+nauth tokens create ada@example.com --link /reports/q3.pdf --expires 30m --data '{"mode": "view"}'
+```
+
+The last one prints `https://app.example.com/reports/q3.pdf?auth=nauth_link_...`.
+
+- `--path` can be repeated.
+  A path that ends in `*` stands for every path that starts with the text before it, by the rules of an `open:` entry
+  in [`site.access`](#open-and-private-paths): `/api/*` also covers `/api`, and another spelling of a path does not
+  match.
+  Without `--path`, a token works on every path, and a link only for its own page.
+  A link whose page loads images or styles that need a sign-in needs their paths too, and the application has to put
+  `?auth=` in their URLs.
+- nauth answers its own paths itself, so a token cannot be for one of them.
+- A token works until it is revoked unless `--expires` gives a lifetime.
+  A link works for 1 hour, or for the lifetime in `--expires`, up to `lifetimes.link_max` (7 days by default).
+  If `link_max` is under 1 hour, it is the default too.
+- A link works only for `GET` and `HEAD`, and cannot open a WebSocket.
+  A token works for every method.
+- `--data` is JSON for the application, which gets it as `nauth_link` in the JWT.
+- nauth removes the `auth` parameter before forwarding, and a link's responses carry `Referrer-Policy: no-referrer`.
+- A token or a link cannot be created for a user who is not active.
+
+### Sessions
+
+`nauth sessions list ada@example.com` lists a user's sessions and OAuth grants, and `nauth sessions list` those of
+everyone.
+An entry's `kind` is `session` or `grant`, and a grant stands for one app's access with all its tokens.
+The browser and the app gave their own names, which nauth does not check.
+
+`nauth sessions revoke ada@example.com` ends all of a user's sessions and grants, with every access token, refresh token
+and code. Their tokens and links stay.
+`nauth sessions revoke --id ID` ends one session or grant.
+
+Sessions are in the users' records, so a page of everyone's is the sessions of 50 users.
+Each page reads those users and their grants from the store, whose provider charges for each request: `--all` for 10,000
+users costs at least 10,000 of them.
+
+nauth keeps no history of ended sessions.
+The span of each request has the user's id (`enduser.id`), and the id of the session or grant (`session.id`) or of the
+token or link (`nauth.credential.id`), so [traces](#traces) can list the requests of one session.
 
 ### The admin key
 
@@ -552,17 +600,19 @@ The other commands read the path in `--key-file`, or else `.nauth_key.json` in t
 
 The key is an RSA private key.
 nauth stores only the public half, and the commands never send the private one.
-To get an access token they sign a JWT that names the URL in the file and expires after a minute.
+They sign a JWT for each request, which names the URL in the file and expires after a minute.
 So another server that a wrong URL leads to gets nothing it can use at the real site.
 
-The key works until `nauth admins remove`, and its holder can delete every user and act as any of them.
+The key works until `nauth admins remove`, and the holder of a `read-write` one can delete every user, and act as any
+of them with a token.
 Keep it out of version control and container images: add `.nauth_key.json` to `.gitignore` and `.dockerignore`.
 Keep it out of the directory that nauth runs in too: the application that `nauth serve` starts runs there as the same
 user, so it can read the file.
 
 The file has the site's URL and the path of the admin API.
-After changing `site.url` or `paths.admin`, edit the file or create a new admin.
-The URL must be `https`, except on `localhost` and loopback addresses, because an access token is sent to it.
+After changing `site.url` or `paths.prefix`, edit the file or create a new admin.
+The URL must be `https`, except on `localhost` and loopback addresses, because the signed requests
+and the secrets of new tokens go over it.
 It is always the site's own URL: nauth refuses a request for any other host, such as another name of the same server.
 
 With `--key-file -` the key is printed and not written, which is how to get it out of a container:
@@ -572,128 +622,91 @@ With `--key-file -` the key is printed and not written, which is how to get it o
 ```
 
 If a key leaks, run `nauth admins remove`.
-That does not revoke what was made with the key: look through `nauth users list`, `tokens list`, `links list`,
-`clients list` and `keys list` for what should not be there.
+That does not revoke what was made with the key.
+`nauth users list --json` and `nauth tokens list` show who created each user and token, in `created_by`.
 
 ### Listings
 
-`users list`, `tokens list`, `links list` and `clients list` print the first 50 records as a table.
+`users list` and `tokens list` print the first 50 records as a table.
 `--page 2` prints the second 50, `--all` prints every record, and `--json` prints JSON:
 
 ```bash
 nauth users list --all --json > users.json
 ```
 
+`sessions list` without a user takes `--page` and `--all` too, and counts users.
 If a request fails during `--all`, the command prints no records and exits 1.
 Records are in the order of their ids.
-For users that is the order in which they were added, and for the others it has no meaning.
-`sessions list`, `keys list` and `admins list` take `--json` too, and have no pages.
+For users that is the order in which they were added, and for tokens it has no meaning.
+`sessions list USER`, `keys list` and `admins list` take `--json` too, and have no pages.
 
 ### The admin API
 
-An admin gets a one-hour token from `POST /auth/admin/token` with `grant_type=client_credentials` and an assertion that
-its private key signs, as [a service client with a key](#service-clients) does.
-`DELETE /auth/admin/token` ends the token it is called with.
-The OAuth endpoints refuse an admin, and this one refuses every other client but those with `nauth:links`.
-Then the admin calls:
+Each request has a JWT that the admin signs, in the `Authorization` header.
+nauth has no token endpoint for admins.
+This adds a user from Python, as an application that manages its own users would:
 
-| Endpoint                     | Methods                                            |
-| ---------------------------- | -------------------------------------------------- |
-| `/auth/admin/users`          | `GET`, `POST`; `GET`, `PATCH`, `DELETE ?user=`     |
-| `/auth/admin/tokens`         | `GET`, `POST`; `DELETE /{id}`                      |
-| `/auth/admin/clients`        | `GET`, `POST`; `DELETE /{client_id}`               |
-| `/auth/admin/sessions?user=` | `GET`, `DELETE`; `DELETE /{kind}/{id}`             |
-| `/auth/admin/links`          | `GET`, `POST` (also `nauth:links`); `DELETE /{id}` |
-| `/auth/admin/keys`           | `GET`; `POST /rotate`                              |
+```python
+import json, time
+
+import httpx, jwt
+
+key = json.load(open(".nauth_key.json"))
+api = key["url"] + key["admin_path"]
+
+
+def headers() -> dict[str, str]:
+    now = int(time.time())
+    claims = {"iss": key["id"], "sub": key["id"], "aud": api, "iat": now, "exp": now + 60}
+    return {"Authorization": f"Bearer {jwt.encode(claims, key['private_key'], algorithm='RS256')}"}
+
+
+response = httpx.post(f"{api}/users", headers=headers(), json={"email": "ada@example.com"})
+```
+
+`iss` and `sub` are the admin's id, `aud` is the URL of the admin API, and `exp` is at most 60 seconds away.
+nauth allows for 30 seconds between its clock and the admin's.
+It does not record a JWT, so one works again until it expires.
+A request that no admin signed gets a 401, and a read-only admin gets a 403 for every method but `GET`.
+
+| Endpoint               | Methods                                        |
+| ---------------------- | ---------------------------------------------- |
+| `/auth/admin/users`    | `GET`, `POST`; `GET`, `PATCH`, `DELETE ?user=` |
+| `/auth/admin/tokens`   | `GET`, `POST`; `DELETE /{id}`                  |
+| `/auth/admin/sessions` | `GET`; `GET`, `DELETE ?user=`; `DELETE /{id}`  |
+| `/auth/admin/keys`     | `GET`; `POST /rotate`                          |
 
 `user` is a user's id or email.
 `POST /auth/admin/users` takes `{"email", "name", "active"}`, of which only the email is required, and `PATCH` takes
 `{"active": false}` or `{"active": true}`.
-`POST /auth/admin/clients` takes `{"name", "scopes", "public_key"}`.
-`scopes` is empty or `["nauth:links"]`.
-The answer has a `client_secret` unless `public_key` is given.
-That is the `n` and `e` of an RSA JWK of 2048 to 8192 bits, and `e` must be `AQAB`.
+`POST /auth/admin/tokens` takes `{"user", "send", "name", "page", "paths", "expires", "data"}`.
+`send` is `"header"` for a token, which needs a `name`, or `"url"` for a link, which needs the `page` that it opens.
+`paths` is a list, and `expires` a duration such as `"90d"`.
+The `name` of a user or a token has at most 200 characters.
+The answer has the `key`, the `token` as the list shows it, and for a link its `url`.
 
-`GET` on `users`, `tokens`, `clients` and `links` returns part of the listing:
+`GET` on `users` and `tokens`, and on `sessions` without `user`, returns part of the listing:
 
 ```json
 {"items": [], "page": 1, "pages": 7, "next": "<id>"}
 ```
 
-- `limit` is how many records to return: 50 by default and at most 500.
+- `limit` is how many records to return, and for `sessions` of how many users: 50 by default and at most 500.
 - `page` is the page to return, from 1.
 - `after` returns the records after the one with this id, instead of a page. Give it the `next` of the last answer to
   get every record once, although others are deleted meanwhile. The answer has no `next` when there are no more.
-- `user` returns only that user's tokens or links.
+- `user` returns only that user's tokens.
 
-Admins are left out of `clients`, so a page of them can be short.
+`GET /auth/admin/sessions?user=` returns a list and not a page.
 
 `site.access` does not apply to the admin API, as to none of nauth's own paths.
 Its requests count towards `limits.concurrency` as all others do.
 
-nauth records each change that an admin makes as an event in its [traces](#traces): the admin's client id, what was
-done, and the id of the user, credential, client or signing key.
+nauth records each change that an admin makes as an event in its [traces](#traces): the admin's id, what was done,
+and the id of the user, token, session or signing key.
 The event has no email address and no secret.
 A change that failed because of the store has an event too, which says that it may be partly made.
-A link that a `nauth:links` client makes is not recorded.
 Without a place to export traces to, there is no record of the changes.
-
-### Service clients
-
-A server that calls nauth or the application is a service client.
-It is one of two types, fixed when it is created:
-
-- `nauth clients add NAME` makes a client that calls the application.
-  It gets tokens from `/auth/login/oauth/token`.
-- `nauth clients add NAME --links` makes a client that creates links, such as the application itself.
-  It gets tokens from `/auth/admin/token`.
-  Such a token can only create links (`POST /auth/admin/links`) and end itself (`DELETE /auth/admin/token`).
-
-Both use `grant_type=client_credentials` with no `scope`, and prove who they are in one of two ways:
-
-- `nauth clients add NAME` prints a client id and secret, which the client sends in the form or as Basic credentials.
-- `nauth clients add NAME --private-key app.pem` gives it a key and no secret (`private_key_jwt`, RFC 7523). The private
-  key is written to `app.pem`, readable by its owner, and nauth stores only the public key.
-
-With a key the client signs a JWT for each token request:
-
-```python
-import time, uuid
-
-import httpx, jwt
-
-site = "https://app.example.com"
-client_id = "nauth_client_..."  # printed by `nauth clients add`
-private_key = open("app.pem").read()
-now = int(time.time())
-claims = {"iss": client_id, "sub": client_id, "aud": site, "exp": now + 60, "jti": str(uuid.uuid4())}
-form = {
-    "grant_type": "client_credentials",
-    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-    "client_assertion": jwt.encode(claims, private_key, algorithm="RS256"),
-}
-token = httpx.post(f"{site}/auth/login/oauth/token", data=form).json()["access_token"]
-```
-
-A client made with `--links` posts to `/auth/admin/token` instead.
-`aud` is `site.url` or the URL of the client's token endpoint, and `exp` is at most an hour away.
-The algorithm is RS256.
-nauth does not record `jti`, so a JWT works again until it expires: keep `exp` short.
-Authlib's `PrivateKeyJWT` does the same.
-So does `PrivateKeyJWTOAuthProvider` of the MCP Python SDK.
-
-### Temporary links
-
-```bash
-nauth links create ada@example.com /reports/q3.pdf --expires 30m --data '{"mode": "view"}'
-```
-
-This prints `https://app.example.com/reports/q3.pdf?auth=nauth_link_...`.
-The link works only on that path, or under it with `--prefix`, and only for `GET` and `HEAD` unless `--method` names
-the methods it allows instead (`--method GET --method POST` for a form and its submission).
-A link works for 1 hour unless `--expires` gives another lifetime, up to `lifetimes.link_max` (7 days by default).
-If `link_max` is under 1 hour, it is the default too.
-nauth removes the parameter before forwarding, and its responses carry `Referrer-Policy: no-referrer`.
 
 ## Configuration
 
@@ -756,19 +769,24 @@ theme = "auto"                          # "light", "dark", or "auto" to follow t
 # unauthorized_message = "Sign in at https://app.example.com/" # the body of the 401; by default "unauthorized"
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 
-[paths]                                 # the defaults
-login = "/auth/login"                   # the sign-in page; the provider callbacks and OAuth endpoints are under it
-admin = "/auth/admin"                   # the prefix of the admin API
-logout = "/auth/logout"
-static = "/auth/static"                 # the prefix of the stylesheet of nauth's pages
+[paths]
+prefix = "/auth"                        # the default; nauth answers every path under it itself
 ```
 
-nauth answers requests to the `[paths]` itself, signed in or not, so the application never receives them.
-If the application has a route at one of them, set another path, made of letters, digits and `-._~`.
-Changing `paths.login` changes the redirect URIs registered with Google and GitHub, and moves the OAuth endpoints,
-which are under `{login}/oauth/`.
+nauth answers every path under `paths.prefix` itself, signed in or not, so the application never receives them:
+
+| Path                 | What it is                                              |
+| -------------------- | ------------------------------------------------------- |
+| `/auth/login`        | the sign-in page; the providers' callbacks are under it |
+| `/auth/login/oauth/` | the endpoints of the OAuth server                       |
+| `/auth/logout`       | a `POST` ends the session                               |
+| `/auth/static/`      | the stylesheet and the favicon of nauth's pages         |
+| `/auth/admin/`       | the [admin API](#the-admin-api)                         |
+
+If the application has a route under `/auth`, set another prefix, made of letters, digits and `-._~`.
+Changing it changes the redirect URIs registered with Google and GitHub and the URLs of the OAuth endpoints.
 `pages.favicon` is a URL or a path on the site.
-nauth fetches a URL once at start, and its pages link the copy it serves at `{static}/favicon.ico`, `favicon.png`
+nauth fetches a URL once at start, and its pages link the copy it serves at `/auth/static/favicon.ico`, `favicon.png`
 or `favicon.svg`, named after the `Content-Type` of the response.
 The URL must be `https`, or `http` on loopback, and must answer 200 with an ICO, PNG or SVG image of at most 1 MiB;
 nauth follows no redirect.
@@ -777,9 +795,9 @@ A path, such as `/favicon.svg`, is an image the application serves: nauth's page
 `site.access` must open it, because the sign-in page is shown to people who are not signed in.
 Use a path for an icon from the application itself, which is not running yet when nauth fetches a URL.
 The application's own pages are not changed: `/favicon.ico` still goes to the application.
-A template in `pages.dir` gets the favicon's address as `{{ favicon }}`, `paths.static` as `{{ static_path }}`,
-`paths.login` as `{{ login_path }}`, the OAuth prefix as `{{ oauth_path }}` and `pages.secured_by` as
-`{{ secured_by }}`.
+A template in `pages.dir` gets the favicon's address as `{{ favicon }}`, the path of the static files as
+`{{ static_path }}`, the sign-in page's as `{{ login_path }}`, the OAuth endpoints' as `{{ oauth_path }}` and
+`pages.secured_by` as `{{ secured_by }}`.
 `error.html` also gets `{{ link }}`, which is none or has a `text` and a `url` for a button to another site.
 The only other endpoints are under `/.well-known/`, and those are fixed: `jwks.json` and the two OAuth discovery
 documents.
@@ -880,10 +898,10 @@ So a secret in the wrong setting of `nauth.toml` is not shown in the list of set
 The only lines printed without this are the output of `nauth secret` and the secret that `serve` generates.
 
 If you lose `NAUTH_SECRET`, set a new one and run `nauth reset-secret --confirm`.
-It deletes every session, token, link, OAuth grant, client and signing key, because only the lost secret could use
+It deletes every session, token, link, OAuth grant, app, admin and signing key, because only the lost secret could use
 them, and keeps the users: who is added, who is deactivated and who signed up.
 It also deletes the provider tokens kept in each user's record, so nobody is asked about again until they sign in.
-Everyone signs in again, admins, tokens and clients have to be created again, and `serve` makes a new signing key.
+Everyone signs in again, admins, tokens and links have to be created again, and `serve` makes a new signing key.
 Without `--confirm` the command prints how many of each it would delete and changes nothing.
 It refuses to run when the secret it is given made anything in the store, so it cannot empty a store whose secret
 is not lost.
@@ -913,7 +931,7 @@ nauth --site-url https://app.example.com --store s3://my-bucket/nauth serve -- u
 A relative directory in `--store`, such as `file://data`, is under the working directory.
 `serve` and `check` print `site.url` and `store.url` at the start, whether or not anything set them.
 The commands other than `serve` do not see `serve`'s `--port` or `--listen`, so after `serve --port 9000` with no
-`site.url`, give `links create` the `--site-url` for its link to have the right port.
+`site.url`, give `admins add` the `--site-url` for its key file to have the right port.
 
 Secrets come from `NAUTH_*` environment variables, or from an env file, which may hold only `NAUTH_*` keys.
 `--env-file` (`-e`) names the env file, or `env_file` at the top of `nauth.toml`, where a relative path is relative to
@@ -1044,9 +1062,9 @@ A listing takes one request for each 1,000 objects.
 With more than 5,000 objects, or when a listing would take as many requests as there are records in use, nauth reads
 each record in use again instead.
 
-Once a day one of the instances sweeps the store: it deletes expired static tokens and links, OAuth grants in
-which every key is used or expired, clients that registered themselves and are no longer used, and signing keys that
-were rotated out.
+Once a day one of the instances sweeps the store: it deletes expired tokens and links, OAuth grants in
+which every key is used or expired, apps that registered themselves and are no longer used, signing keys that were
+rotated out, and what earlier versions of nauth left in the store.
 An expired credential is refused whether or not it has been swept.
 
 nauth verifies outbound TLS with the operating system's certificates.

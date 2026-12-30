@@ -18,7 +18,7 @@ summary: "A malicious MCP server could crash the Inspector proxy by keeping a PO
 The proxy buffered the whole event-stream response to a POST while waiting for the final reply, so a server that withheld the reply and kept streaming exhausted memory and killed every session.
 
 ## Relevance to nauth
-nauth streams SSE responses without buffering (src/proxy.rs). Check no path buffers an upstream body (error handling, compression, logging) and that idle and total timeouts are sensible for long-lived streams.
+nauth streams SSE responses without buffering (src/gateway/proxy.rs). Check no path buffers an upstream body (error handling, compression, logging) and that idle and total timeouts are sensible for long-lived streams.
 
 ## References
 - https://github.com/modelcontextprotocol/inspector/security/advisories/GHSA-9w48-x22j-rrm7

@@ -18,7 +18,7 @@ summary: "better-auth: Email OTP attempt limit can be raced and codes are loosel
 Attempt limit. Guesses that arrive at the same time could be counted as one attempt, so an attacker could make more guesses than allowedAttempts allows. Email change codes. Codes for changing an email address were stored under a key built from both addresses.
 
 ## Relevance to nauth
-nauth streams responses such as SSE through unchanged; it neither adds nor removes this injection risk, which lives in how the app builds event fields. This is the same class of logic nauth implements itself for Google/GitHub sign-in, sessions and OAuth 2.1 (src/login.rs, src/oauth.rs, src/auth.rs), so it is a useful checklist item for nauth's own code rather than something nauth mitigates for the app.
+nauth streams responses such as SSE through unchanged; it neither adds nor removes this injection risk, which lives in how the app builds event fields. This is the same class of logic nauth implements itself for Google/GitHub sign-in, sessions and OAuth 2.1 (src/gateway/login.rs, src/gateway/oauth.rs, src/gateway/auth.rs), so it is a useful checklist item for nauth's own code rather than something nauth mitigates for the app.
 
 ## References
 - https://github.com/better-auth/better-auth/security/advisories/GHSA-2f9c-7xj7-gh55

@@ -18,7 +18,7 @@ summary: "authentik matched JWTs from federated OIDC sources to existing users b
 When an OAuth2 provider accepted JWTs from federated OIDC sources, authentik mapped the token to any existing user with the same username. Anyone able to get the source IdP to issue a JWT with a chosen username could impersonate that user, which also converted the account into a service account.
 
 ## Relevance to nauth
-The nauth analogue is mapping a provider identity to a local user in src/login.rs admit: it matches by email only when email_verified is true (Google claim; GitHub verified primary). It does not accept third-party JWTs on the proxy. Check that GitHub mapping uses only the verified primary email and that a user-controllable field like name or login is never used for matching.
+The nauth analogue is mapping a provider identity to a local user in src/gateway/login.rs admit: it matches by email only when email_verified is true (Google claim; GitHub verified primary). It does not accept third-party JWTs on the proxy. Check that GitHub mapping uses only the verified primary email and that a user-controllable field like name or login is never used for matching.
 
 ## References
 - https://github.com/goauthentik/authentik/security/advisories/GHSA-6v2c-352p-ghmw

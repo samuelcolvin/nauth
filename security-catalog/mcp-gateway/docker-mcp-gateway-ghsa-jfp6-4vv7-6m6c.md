@@ -18,7 +18,7 @@ summary: "A malformed resource URI returned by a downstream MCP server crashed t
 Capability metadata from downstream servers was registered with the Go MCP SDK without validation. A resource URI such as a bare percent sign triggered a failure that took the whole gateway process down, affecting every client.
 
 ## Relevance to nauth
-nauth does not parse MCP capability lists, so it cannot be crashed this way; the general lesson is that a proxy must not panic on upstream data. nauth streams upstream bodies without parsing them (src/proxy.rs).
+nauth does not parse MCP capability lists, so it cannot be crashed this way; the general lesson is that a proxy must not panic on upstream data. nauth streams upstream bodies without parsing them (src/gateway/proxy.rs).
 
 ## References
 - https://github.com/docker/mcp-gateway/security/advisories/GHSA-jfp6-4vv7-6m6c

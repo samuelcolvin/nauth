@@ -20,7 +20,7 @@ SuperTokens Core's API-key and IP checks returned without enforcing when the app
 
 ## Relevance to nauth
 
-The fail-open plus time-of-check versus time-of-use lesson applies to nauth's credential and admin checks. src/auth.rs check() fails closed on store errors and misses; also confirm signing-key reloads in src/identity.rs and config/admin reloads swap atomically rather than clearing then refilling, and that admin authorization in src/admin.rs treats lookup errors as refusal.
+The fail-open plus time-of-check versus time-of-use lesson applies to nauth's credential and admin checks. src/gateway/auth.rs check() fails closed on store errors and misses; also confirm signing-key reloads in src/gateway/identity.rs and config/admin reloads swap atomically rather than clearing then refilling, and that admin authorization in src/admin/api.rs treats lookup errors as refusal.
 
 ## References
 

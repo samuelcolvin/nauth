@@ -18,7 +18,7 @@ summary: "The SQL sanitizer and resource_filter plugins decided on a string that
 Two policy plugins checked inputs with regexes and urlparse while the real consumers (a SQL engine and a WHATWG URL parser) interpreted the same text differently. Inputs crafted for the gap passed the checks but did something else downstream, including destructive SQL and requests to internal hosts.
 
 ## Relevance to nauth
-nauth makes no content-based policy decisions on proxied bodies. The general lesson applies to nauth's own URL checks (redirect_uri_ok and resource_ok in src/oauth.rs use the url crate, which is WHATWG-compatible, and redirect URIs are compared exactly).
+nauth makes no content-based policy decisions on proxied bodies. The general lesson applies to nauth's own URL checks (redirect_uri_ok and resource_ok in src/gateway/oauth.rs use the url crate, which is WHATWG-compatible, and redirect URIs are compared exactly).
 
 ## References
 - https://github.com/IBM/mcp-context-forge/security/advisories/GHSA-9qxh-fpx5-vxvw

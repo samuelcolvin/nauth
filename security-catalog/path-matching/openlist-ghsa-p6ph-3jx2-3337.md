@@ -20,7 +20,7 @@ With the bleve search engine, the search handler limits results to the user name
 Path form: The search handler restricts results to the user BasePath with a simple string prefix check that is not separator-aware, so sibling directories sharing the prefix match.
 
 ## Relevance to nauth
-In `site.access` (the `access-rules` branch (pull request 34)) the boundary is written in the entry. `auth:/account/*` and `open:/public/*` match `/account` or `/public` and what follows a `/`, never `/accounts` or `/publicity`. `/account*` matches every path that starts with that text, and is written that way on purpose. nauth's own paths are matched at a `/` boundary (`config::under`), and a link with a prefix covers only what follows a `/` (`src/auth.rs`). Checked: `/publicity` and `/healthzz` get a 401 with `open:/public/*` and `open:/healthz`. With `open:/*` last, `/accounts` and `/account.json` are open under `auth:/account/*`, which the README says.
+In `site.access` (the `access-rules` branch (pull request 34)) the boundary is written in the entry. `auth:/account/*` and `open:/public/*` match `/account` or `/public` and what follows a `/`, never `/accounts` or `/publicity`. `/account*` matches every path that starts with that text, and is written that way on purpose. nauth's own paths are matched at a `/` boundary (`config::under`), and a link with a prefix covers only what follows a `/` (`src/gateway/auth.rs`). Checked: `/publicity` and `/healthzz` get a 401 with `open:/public/*` and `open:/healthz`. With `open:/*` last, `/accounts` and `/account.json` are open under `auth:/account/*`, which the README says.
 
 ## References
 - https://github.com/advisories/GHSA-p6ph-3jx2-3337

@@ -18,7 +18,7 @@ summary: "Anyone could register an OAuth client with an external redirect URI an
 Obot's authorization server accepted dynamic client registration with any redirect URI and issued codes without a consent screen for signed-in users, so a link to the authorize endpoint sent the victim's token to the attacker. The token's audience also allowed use beyond the MCP server.
 
 ## Relevance to nauth
-This is the main DCR risk for nauth. nauth shows a consent page with the client name and redirect host and requires a same-origin POST (src/oauth.rs), and tokens are bound to the site via resource_ok. Keep consent mandatory for every dynamic client and every authorization, with no remembered consent.
+This is the main DCR risk for nauth. nauth shows a consent page with the client name and redirect host and requires a same-origin POST (src/gateway/oauth.rs), and tokens are bound to the site via resource_ok. Keep consent mandatory for every dynamic client and every authorization, with no remembered consent.
 
 ## References
 - https://github.com/obot-platform/obot/security/advisories/GHSA-xwmw-prc4-v3cr

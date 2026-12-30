@@ -18,7 +18,7 @@ summary: "Each unknown JWT kid triggered a JWKS refetch, amplifying unauthentica
 There was no negative cache or cooldown, so tokens with random kids caused a fetch of the IdP's JWKS per request.
 
 ## Relevance to nauth
-nauth refetches Google's keys on unknown kid at most once a minute (src/login.rs comment on find). Correct; no action needed.
+nauth refetches Google's keys on unknown kid at most once a minute (src/gateway/login.rs comment on find). Correct; no action needed.
 
 ## References
 - https://github.com/PrefectHQ/fastmcp/security/advisories/GHSA-p8g9-xjch-9mxg

@@ -18,7 +18,7 @@ summary: "kanidm compared OAuth2 client secrets with ordinary string equality, l
 Kanidm's token and introspection endpoints compared the presented client_secret with the stored one using String equality, which stops at the first differing byte. In principle this gives a timing oracle on the secret. The reporter noted that recovering a 48-byte random secret over HTTPS is not practical, hence the low rating.
 
 ## Relevance to nauth
-nauth stores only HMACs of credential secrets: client_secret_ok() in src/ops.rs and check() in src/auth.rs both go through verify_secret() in src/crypto.rs, which uses aws-lc-rs hmac::verify, and the PKCE comparison in src/oauth.rs uses crypto::eq (constant_time::verify_slices_are_equal). Any new secret comparison should use those helpers rather than ==.
+nauth stores only HMACs of credential secrets. `credentials::is_secret_of` compares a presented secret with one through `Secrets::verify_secret` in src/crypto.rs, which uses aws-lc-rs hmac::verify, and the PKCE comparison in src/gateway/oauth.rs uses crypto::eq (constant_time::verify_slices_are_equal). Any new secret comparison should use those helpers rather than ==.
 
 ## References
 - https://github.com/kanidm/kanidm/security/advisories/GHSA-53hj-r94p-8c8f

@@ -18,7 +18,7 @@ summary: "The trailing-slash redirect turned /%2Fevil.example/ into a redirect t
 Obot redirected any path ending in a slash to the same path without it. A crafted path such as /%2Fevil.example/ produced a Location starting with //, which browsers treat as another host.
 
 ## Relevance to nauth
-Check nauth emits no redirect built from the request path or a return-to parameter that could start with // or /\ (src/login.rs return-to handling, src/auth.rs sign-in redirect). The MCP Registry had the same bug (GHSA-v8vw-gw5j-w7m6).
+Check nauth emits no redirect built from the request path or a return-to parameter that could start with // or /\ (src/gateway/login.rs return-to handling, src/gateway/auth.rs sign-in redirect). The MCP Registry had the same bug (GHSA-v8vw-gw5j-w7m6).
 
 ## References
 - https://github.com/obot-platform/obot/security/advisories/GHSA-4h4x-wccp-crrx

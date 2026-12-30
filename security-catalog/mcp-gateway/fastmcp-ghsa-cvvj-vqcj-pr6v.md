@@ -18,7 +18,7 @@ summary: "Several auth providers dropped required_scopes when a custom token_ver
 Providers for WorkOS AuthKit, Supabase, Keycloak, Scalekit, Descope and others ignored required_scopes when given a custom verifier, so tokens without the required scopes were accepted.
 
 ## Relevance to nauth
-nauth does not use scopes for interactive users; client-credentials scopes are checked in src/oauth.rs. Low relevance.
+nauth does not use scopes for interactive users; client-credentials scopes are checked in src/gateway/oauth.rs. Low relevance.
 
 ## References
 - https://github.com/PrefectHQ/fastmcp/security/advisories/GHSA-cvvj-vqcj-pr6v

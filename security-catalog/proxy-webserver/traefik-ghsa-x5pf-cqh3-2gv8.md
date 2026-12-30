@@ -18,7 +18,7 @@ summary: "Compress middleware zstd encoder pins about 18 MiB per in-flight respo
 When zstd was enabled (the default), the Compress middleware created its encoder with library defaults, which keep about 18 MiB per response until it completes. An unauthenticated client opening many concurrent requests and reading slowly could make Traefik hold unbounded memory and crash. Patched versions bound encoder memory to under 1 MiB per response.
 
 ## Relevance to nauth
-nauth does not compress responses (src/proxy.rs streams bodies as they are); in-flight responses are capped by limits.concurrency in src/server.rs.
+nauth does not compress responses (src/gateway/proxy.rs streams bodies as they are); in-flight responses are capped by limits.concurrency in src/server.rs.
 
 ## References
 - https://github.com/traefik/traefik/security/advisories/GHSA-x5pf-cqh3-2gv8

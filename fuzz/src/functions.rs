@@ -10,8 +10,8 @@ use nauth::headers::{
 };
 
 use crate::{
-    KNOWN_BLOCKED, NEVER_FORWARDED, has_auth_param, has_nauth_cookie, known_blocked, meant_open, nauth_open,
-    sets_nauth_cookie, upstream_views,
+    KNOWN_BLOCKED, LIMITED_PATHS, NEVER_FORWARDED, has_auth_param, has_nauth_cookie, in_limited, known_blocked,
+    meant_open, nauth_open, sets_nauth_cookie, upstream_views,
 };
 
 /// What nauth removes with no `[upstream]` setting for it.
@@ -162,7 +162,8 @@ pub fn path(s: &str) {
     // the request target's path ends at '?'
     let s = s.split(['?', '#']).next().unwrap_or("");
     path_as_sent(&format!("/{s}"));
-    for prefix in ["/public/", "/public/x/", "/free", "/shop/", "/shop/account/public/", "/doc/"] {
+    for prefix in ["/public/", "/public/x/", "/free", "/shop/", "/shop/account/public/", "/doc/", "/docs/", "/docs/x/"]
+    {
         for dots in ["..", "."] {
             path_as_sent(&format!("{prefix}{dots}{s}"));
             path_as_sent(&format!("{prefix}{s}{dots}"));
@@ -170,7 +171,16 @@ pub fn path(s: &str) {
     }
 }
 
-/// A path nauth accepts as open is meant to be open however the upstream reads it, and decodes to UTF-8.
+/// A token with the paths [`LIMITED_PATHS`].
+static LIMITED: LazyLock<nauth::gateway::model::Token> = LazyLock::new(|| {
+    let record = serde_json::json!({
+        "send": "header", "hash": "", "user_id": "u", "paths": LIMITED_PATHS, "created": 0,
+    });
+    serde_json::from_value(record).unwrap()
+});
+
+/// A path nauth accepts as open is meant to be open however the upstream reads it, and decodes to UTF-8. One that a
+/// token's paths allow is one of them however the upstream reads it.
 fn path_as_sent(raw: &str) {
     // only what a request can carry: hyper parses the target with the http crate
     if http::uri::PathAndQuery::try_from(raw).is_err() || nauth::path::check(raw).is_err() {
@@ -182,15 +192,13 @@ fn path_as_sent(raw: &str) {
             assert!(meant_open(&seen), "{raw:?} is open to nauth, but {how} routes it to {seen:?}");
         }
     }
-    // a link for /doc covers only what every upstream reads as /doc, or as under it with a prefix
-    let exact = nauth::model::Cred { path: Some("/doc".into()), ..Default::default() };
-    let under = nauth::model::Cred { prefix: true, ..exact.clone() };
-    for (how, seen) in upstream_views(raw) {
-        if nauth::auth::covers(&exact, raw, &http::Method::GET) {
-            assert_eq!(seen, "/doc", "a link for /doc covers {raw:?}, which {how} routes elsewhere");
-        }
-        if nauth::auth::covers(&under, raw, &http::Method::GET) {
-            assert!(seen == "/doc" || seen.starts_with("/doc/"), "a link under /doc covers {raw:?}; {how}: {seen:?}");
+    // a token or link for /doc and /docs/* works only for what every upstream reads as one of those
+    if LIMITED.allows(raw, &http::Method::GET) {
+        for (how, seen) in upstream_views(raw) {
+            assert!(
+                in_limited(&seen),
+                "a token for /doc and /docs/* works for {raw:?}, which {how} routes to {seen:?}"
+            );
         }
     }
 }
@@ -210,11 +218,11 @@ pub fn query(s: &str) {
 fn urls(s: &str) {
     let site = url::Url::parse(SITE).unwrap();
 
-    let next = nauth::login::safe_next(Some(s), &nauth::config::Paths::default());
+    let next = nauth::gateway::login::safe_next(Some(s), &nauth::config::Paths::default());
     let went = site.join("/x/").unwrap().join(&next).unwrap();
     assert_eq!(went.origin(), site.origin(), "{s:?} -> {next:?}");
 
-    if nauth::oauth::redirect_uri_ok(s) {
+    if nauth::gateway::oauth::redirect_uri_ok(s) {
         let u = url::Url::parse(s).unwrap();
         let handled = ["javascript", "data", "file", "blob", "about", "vbscript", "view-source", "smb", "mailto"];
         assert!(!handled.contains(&u.scheme()), "{s:?}");
@@ -230,29 +238,29 @@ fn urls(s: &str) {
         }
     }
 
-    if nauth::oauth::resource_ok(SITE, s) {
+    if nauth::gateway::oauth::resource_ok(SITE, s) {
         assert_eq!(url::Url::parse(s).unwrap().origin(), site.origin(), "{s:?}");
     }
 }
 
 /// Values nauth decodes from clients: keys, sealed state, JWTs and email addresses.
 fn decode(s: &str) {
-    if let Some(k) = nauth::keys::Key::parse(s) {
+    if let Some(k) = nauth::gateway::keys::Key::parse(s) {
         assert_eq!(k.reveal().as_str(), s);
         // the owner and the key's own id name objects in the store
-        assert!(nauth::keys::valid_id(k.own_id()));
+        assert!(nauth::gateway::keys::valid_id(k.own_id()));
         assert!(k.owner().bytes().all(|b| b.is_ascii_alphanumeric()), "{s:?}");
         // the fuzzer does not have the secret, so it cannot make an id nauth issued
         assert!(!k.issued(&SECRETS), "{s:?} passes as an id nauth issued");
     }
     assert!(SECRETS.decrypt(Purpose::SignInState, "ctx", s).is_err(), "{s:?} decrypted");
-    if let Ok(e) = nauth::ops::normalize_email(s) {
-        assert_eq!(nauth::ops::normalize_email(&e).ok().as_deref(), Some(e.as_str()), "{s:?}");
+    if let Ok(e) = nauth::gateway::manage::normalize_email(s) {
+        assert_eq!(nauth::gateway::manage::normalize_email(&e).ok().as_deref(), Some(e.as_str()), "{s:?}");
         assert_eq!(e, e.to_ascii_lowercase());
     }
     // no input verifies as a JWT: the key is not one anything was signed with
     let _ = nauth::jwt::decode_header(s);
-    let _ = nauth::assertion::claimed_client(s);
+    let _ = nauth::jwt::decode_claims(s);
     let expect = nauth::jwt::Expect { issuers: &["https://i"], audiences: &["a"], leeway: 0 };
     assert!(nauth::jwt::verify(s, "AQAB", "AQAB", &expect, 0).is_err(), "{s:?} verified");
 }

@@ -18,7 +18,7 @@ summary: "The embedded authorization server parsed JWS inputs with x5c chains an
 Client assertions, request objects and JWT bearer grants were parsed in full before verification, so oversized headers or certificate chains exhausted memory without authentication.
 
 ## Relevance to nauth
-nauth's OAuth endpoints are rate-limited and store little: nauth does not accept client assertions, request objects or JWT bearer grants, and its form parser rejects duplicate parameters (src/oauth.rs). Check request bodies are size-limited.
+nauth's OAuth endpoints are rate-limited and store little: nauth does not accept client assertions, request objects or JWT bearer grants, and its form parser rejects duplicate parameters (src/gateway/oauth.rs). Check request bodies are size-limited.
 
 ## References
 - https://github.com/stacklok/toolhive/security/advisories/GHSA-w5cr-42f9-wc6f

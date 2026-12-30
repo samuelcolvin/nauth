@@ -18,7 +18,7 @@ summary: "The embedded authorization server rotated refresh tokens but never det
 Presenting a retired refresh token was simply refused; the server did not treat it as theft and revoke the token family, as OAuth 2.1 recommends for public clients.
 
 ## Relevance to nauth
-nauth implements reuse detection: use_once and revoke_family in src/oauth.rs revoke the chain when a used refresh token or code is presented again. Keep a test for it.
+nauth implements reuse detection: use_once and revoke_family in src/gateway/oauth.rs revoke the chain when a used refresh token or code is presented again. Keep a test for it.
 
 ## References
 - https://github.com/stacklok/toolhive/security/advisories/GHSA-p75j-74x4-x786

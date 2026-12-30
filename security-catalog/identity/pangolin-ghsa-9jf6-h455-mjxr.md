@@ -20,7 +20,7 @@ Pangolin's role deletion moved users to a replacement role but only rebuilt acce
 
 ## Relevance to nauth
 
-The analogous nauth concern is revocation reaching cached and long-lived access: src/store.rs caches records for a TTL, and src/proxy.rs rechecks credentials once a minute on long connections. Check that deactivating a user or deleting a client in src/ops.rs invalidates the cache and ends WebSockets/SSE promptly.
+The analogous nauth concern is revocation reaching cached and long-lived access: src/store.rs caches records for a TTL, and src/gateway/proxy.rs rechecks credentials once a minute on long connections. Check that deactivating a user or deleting a client in src/gateway/manage.rs invalidates the cache and ends WebSockets/SSE promptly.
 
 ## References
 

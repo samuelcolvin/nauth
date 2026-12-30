@@ -20,7 +20,7 @@ Pangolin's resource update looked up policies without an org check, and the raw 
 
 ## Relevance to nauth
 
-nauth has no per-tenant policies; signup modes and the domain list are global config in src/login.rs admit(). Not applicable.
+nauth has no per-tenant policies; signup modes and the domain list are global config in src/gateway/login.rs admit(). Not applicable.
 
 ## References
 

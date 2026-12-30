@@ -18,7 +18,7 @@ summary: "Guards on GET /oauth/authorize read client_id from the query, but the 
 Two guards used ParseForm, which only parses the query on GET, while fosite parsed a multipart body too, so a client_id in the body bypassed the guards.
 
 ## Relevance to nauth
-Relevant pattern: validate exactly the parameters you later act on. nauth's authorize reads AuthorizeParams from the query only, and the token endpoint parses one form body and rejects duplicates (parse_form in src/oauth.rs). Check no handler reads a parameter from both query and body.
+Relevant pattern: validate exactly the parameters you later act on. nauth's authorize reads AuthorizeParams from the query only, and the token endpoint parses one form body and rejects duplicates (parse_form in src/gateway/oauth.rs). Check no handler reads a parameter from both query and body.
 
 ## References
 - https://github.com/stacklok/toolhive/security/advisories/GHSA-cmf3-r76g-m472

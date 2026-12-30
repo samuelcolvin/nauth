@@ -20,7 +20,7 @@ After resource authentication, Pangolin issued a 30-second request token meant t
 
 ## Relevance to nauth
 
-nauth's single-use authorization codes and refresh tokens go through src/oauth.rs use_once(), which marks the record used via store.consume() and treats a second use as reuse (revoke_family for refresh). Check that consume() is atomic on every backend in src/store.rs and that tests cover a second redemption failing.
+nauth's single-use authorization codes and refresh tokens go through src/gateway/oauth.rs use_once(), which marks the record used via store.consume() and treats a second use as reuse (revoke_family for refresh). Check that consume() is atomic on every backend in src/store.rs and that tests cover a second redemption failing.
 
 ## References
 

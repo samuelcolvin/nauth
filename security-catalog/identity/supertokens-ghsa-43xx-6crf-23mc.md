@@ -20,7 +20,7 @@ The supertokens-python user management dashboard allowed non-admin dashboard use
 
 ## Relevance to nauth
 
-This is the classic mismatch between what an authorization rule matches and what the router dispatches. In nauth, src/auth.rs proxy() and Config::is_public()/public_match() in src/config.rs, link_matches() in src/auth.rs and is_reserved() in src/path.rs all work on req.uri().path() (query excluded) after path::check() in src/server.rs refuses non-normal paths, and the upstream receives the same path. Worth keeping a test that a query string containing a public path never makes a request public.
+This is the classic mismatch between what an authorization rule matches and what the router dispatches. In nauth, src/gateway/auth.rs proxy() and Access::is_open() in src/access.rs, Token::allows() in src/gateway/auth.rs and is_reserved() in src/path.rs all work on req.uri().path() (query excluded) after path::check() in src/server.rs refuses non-normal paths, and the upstream receives the same path. Worth keeping a test that a query string containing a public path never makes a request public.
 
 ## References
 

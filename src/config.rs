@@ -195,15 +195,9 @@ struct FileConfig {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct PathsFile {
-    /// The sign-in page. The provider callbacks and OAuth endpoints are under it. Default: `/auth/login`.
-    login: Option<String>,
-    /// The prefix of the admin API. Default: `/auth/admin`.
-    admin: Option<String>,
-    /// A POST to this path ends the session. Default: `/auth/logout`.
-    logout: Option<String>,
-    /// The prefix of the stylesheet of nauth's pages. Default: `/auth/static`.
-    #[serde(rename = "static")]
-    static_files: Option<String>,
+    /// nauth answers every path under this one itself, and the application receives none of them: `/login`, `/logout`,
+    /// `/static` and `/admin` are under it. Default: `/auth`.
+    prefix: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -361,7 +355,8 @@ struct LoginFile {
 struct ProviderFile {
     /// The OAuth client's ID.
     client_id: String,
-    /// The OAuth client's secret. In production set `NAUTH_GOOGLE_CLIENT_SECRET` or `NAUTH_GITHUB_CLIENT_SECRET` instead.
+    /// The OAuth client's secret. In production set `NAUTH_GOOGLE_CLIENT_SECRET` or `NAUTH_GITHUB_CLIENT_SECRET`
+    /// instead.
     client_secret: Option<Hidden>,
     /// Replaces the provider's authorization endpoint, for tests.
     authorize_url: Option<String>,
@@ -1039,7 +1034,7 @@ pub(crate) fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 57] = [
+const ORDER: [&str; 54] = [
     "env_file",
     "secret",
     "site.url",
@@ -1093,10 +1088,7 @@ const ORDER: [&str; 57] = [
     "limits.upstream_timeout",
     "limits.concurrency",
     "limits.registered_clients",
-    "paths.login",
-    "paths.admin",
-    "paths.logout",
-    "paths.static",
+    "paths.prefix",
 ];
 
 /// The settings that a configuration sets, read from its text without validating it: what `serve` and `check`
@@ -1296,7 +1288,7 @@ pub struct Pages {
     pub accent: String,
     pub theme: Theme,
     pub logo: Option<String>,
-    /// a URL, fetched once at start and served under `paths.static`, or an open path on the site, only linked
+    /// a URL, fetched once at start and served with nauth's static files, or an open path on the site, only linked
     pub favicon: Option<String>,
     /// whether the pages end with the "Secured by nauth" link; true unless the file says false
     pub secured_by: bool,
@@ -1306,28 +1298,16 @@ pub struct Pages {
     pub dir: Option<PathBuf>,
 }
 
-/// Where nauth answers sign-in, the admin API, sign-out, and its pages' static files. A request to one of these
-/// never reaches the upstream, so a site whose application has the same path sets another one in `[paths]`.
+/// Where nauth answers sign-in, sign-out, the admin API, and its pages' static files. A request for a path under the
+/// prefix never reaches the upstream, so a site whose application has such paths sets another one in `[paths]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
-    /// the sign-in page; each provider's start and callback, and the OAuth endpoints, are under it
-    pub login: String,
-    /// the prefix of the admin API
-    pub admin: String,
-    /// `POST` here ends the session
-    pub logout: String,
-    /// the prefix of the stylesheet of nauth's pages; `static` in the file
-    pub static_files: String,
+    pub prefix: String,
 }
 
 impl Default for Paths {
     fn default() -> Self {
-        Self {
-            login: "/auth/login".into(),
-            admin: "/auth/admin".into(),
-            logout: "/auth/logout".into(),
-            static_files: "/auth/static".into(),
-        }
+        Self { prefix: "/auth".into() }
     }
 }
 
@@ -1337,60 +1317,55 @@ fn under(prefix: &str, path: &str) -> bool {
 }
 
 impl Paths {
-    /// Fills in the defaults for `[paths]` and checks each path: segments of letters, digits and `-._~` with no
-    /// trailing slash, not one of nauth's fixed paths, and not equal to or under another of them.
+    /// Fills in the default for `[paths]` and checks the prefix: segments of letters, digits and `-._~` with no
+    /// trailing slash, and no path in common with nauth's fixed ones.
     fn parse(file: PathsFile) -> Result<Self, ConfigError> {
-        let d = Self::default();
-        let paths = Self {
-            login: file.login.unwrap_or_else(|| d.login.clone()),
-            admin: file.admin.unwrap_or_else(|| d.admin.clone()),
-            logout: file.logout.unwrap_or_else(|| d.logout.clone()),
-            static_files: file.static_files.unwrap_or_else(|| d.static_files.clone()),
-        };
-        let all = [
-            ("login", &paths.login, &d.login),
-            ("admin", &paths.admin, &d.admin),
-            ("logout", &paths.logout, &d.logout),
-            ("static", &paths.static_files, &d.static_files),
-        ];
-        for (name, p, default) in all {
-            // letters, digits and `-._~` only: nothing a router pattern or a URL reads specially
-            let plain = p.len() > 1
-                && p.starts_with('/')
-                && !p.ends_with('/')
-                && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
-                && crate::path::check(p).is_ok();
-            if !plain {
-                return Err(invalid(format!(
-                    "paths.{name} {p:?} must be a path like {default}: segments of letters, digits and -._~, \
-                     with no trailing slash"
-                )));
-            }
-            if crate::path::is_reserved(p) {
-                return Err(invalid(format!("paths.{name} {p:?} overlaps nauth's fixed paths")));
-            }
-            for (other, o, _) in all {
-                if other != name && under(o, p) {
-                    return Err(invalid(format!("paths.{name} {p:?} is the same as or under paths.{other} {o:?}")));
-                }
-            }
+        let Some(p) = file.prefix else { return Ok(Self::default()) };
+        // letters, digits and `-._~` only: nothing a router pattern or a URL reads specially
+        let plain = p.starts_with('/')
+            && !p.ends_with('/')
+            && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+            && crate::path::check(&p).is_ok();
+        if !plain {
+            Err(invalid(format!(
+                "paths.prefix {p:?} must be a path like /auth: segments of letters, digits and -._~, with no trailing \
+                 slash"
+            )))
+        } else if crate::path::is_reserved(&p) || under(&p, crate::path::JWKS) {
+            Err(invalid(format!("paths.prefix {p:?} overlaps nauth's fixed paths")))
+        } else {
+            Ok(Self { prefix: p })
         }
-        Ok(paths)
     }
 
-    /// The prefix of the OAuth endpoints (`authorize`, `token`, `register` and `revoke`): `oauth` under
-    /// `login`.
+    /// The sign-in page. Each provider's start and callback, and the OAuth endpoints, are under it.
+    pub fn login(&self) -> String {
+        format!("{}/login", self.prefix)
+    }
+
+    /// The prefix of the OAuth endpoints: `authorize`, `token`, `register` and `revoke`.
     pub fn oauth(&self) -> String {
-        format!("{}/oauth", self.login)
+        format!("{}/login/oauth", self.prefix)
     }
 
-    /// Paths nauth answers itself, which are never proxied: the configured ones and the fixed ones.
+    /// `POST` here ends the session.
+    pub fn logout(&self) -> String {
+        format!("{}/logout", self.prefix)
+    }
+
+    /// The prefix of the stylesheet of nauth's pages.
+    pub fn static_files(&self) -> String {
+        format!("{}/static", self.prefix)
+    }
+
+    /// The prefix of the admin API.
+    pub fn admin(&self) -> String {
+        format!("{}/admin", self.prefix)
+    }
+
+    /// Paths nauth answers itself, which are never proxied: every one under the prefix, and the fixed ones.
     pub fn is_reserved(&self, path: &str) -> bool {
-        crate::path::is_reserved(path)
-            || under(&self.login, path)
-            || under(&self.admin, path)
-            || path == self.logout
-            || under(&self.static_files, path)
+        crate::path::is_reserved(path) || under(&self.prefix, path)
     }
 }
 
@@ -1964,10 +1939,7 @@ impl Config {
         add("limits.upstream_timeout", span_text(m.upstream_timeout));
         add("limits.concurrency", m.concurrency.to_string());
         add("limits.registered_clients", m.registered_clients.to_string());
-        add("paths.login", self.paths.login.clone());
-        add("paths.admin", self.paths.admin.clone());
-        add("paths.logout", self.paths.logout.clone());
-        add("paths.static", self.paths.static_files.clone());
+        add("paths.prefix", self.paths.prefix.clone());
         // a secret the file supplied is listed above under its name in the file, and not here
         if !in_file("secret") {
             add("env.NAUTH_SECRET", masked(self.secret.is_some()));
@@ -2293,25 +2265,20 @@ url = "memory://"
         let c = parse(MIN).unwrap();
         assert_eq!(c.paths, Paths::default());
         for (p, reserved) in [
-            ("/auth/login", true),
+            ("/auth", true),
+            ("/auth/", true),
             ("/auth/login/google/callback", true),
-            ("/auth/loginx", false),
-            ("/auth/admin", true),
-            ("/auth/admin/tokens", true),
-            ("/auth/administrators", false),
+            ("/auth/login/oauth/token", true),
             ("/auth/logout", true),
-            ("/auth/logout/x", false),
-            ("/auth", false),
-            ("/auth/", false),
+            ("/auth/static/nauth.css", true),
+            ("/auth/admin/tokens", true),
+            // not a path nauth has, but the application does not get it
+            ("/auth/other", true),
+            ("/authx", false),
+            ("/authorize", false),
+            ("/x/auth", false),
             ("/.well-known/jwks.json", true),
             ("/.well-known/jwks.json/x", false),
-            ("/auth/static", true),
-            ("/auth/static/nauth.css", true),
-            ("/auth/staticx", false),
-            ("/auth/login/oauth/token", true),
-            ("/.nauth", false),
-            ("/.nauth/jwks.json", false),
-            ("/.nauth/static/nauth.css", false),
             ("/.well-known/oauth-protected-resource/mcp", true),
             ("/", false),
         ] {
@@ -2319,52 +2286,41 @@ url = "memory://"
         }
 
         let set = |body: &str| parse(&format!("{MIN}[paths]\n{body}\n"));
-        let c = set("login = \"/signin\"\nlogout = \"/api/v1/sign-out\"").unwrap();
-        assert_eq!((c.paths.login.as_str(), c.paths.admin.as_str()), ("/signin", "/auth/admin"));
-        assert!(c.paths.is_reserved("/signin/github") && c.paths.is_reserved("/api/v1/sign-out"));
-        assert!(!c.paths.is_reserved("/auth/login") && !c.paths.is_reserved("/auth/logout"));
-        let c = set("static = \"/assets/nauth\"\nlogin = \"/signin\"").unwrap();
-        assert!(c.paths.is_reserved("/assets/nauth/nauth.js") && !c.paths.is_reserved("/auth/static/nauth.js"));
-        // the OAuth endpoints follow paths.login, and the JWKS stays where it is
-        assert_eq!(c.paths.oauth(), "/signin/oauth");
-        assert!(c.paths.is_reserved("/signin/oauth/token") && !c.paths.is_reserved("/auth/login/oauth/token"));
+        let c = set("prefix = \"/api/nauth\"").unwrap();
+        assert!(c.paths.is_reserved("/api/nauth/login") && !c.paths.is_reserved("/api/x"));
+        assert!(!c.paths.is_reserved("/auth/login"));
+        assert_eq!(
+            [c.paths.login(), c.paths.oauth(), c.paths.logout(), c.paths.static_files(), c.paths.admin()],
+            ["login", "login/oauth", "logout", "static", "admin"].map(|p| format!("/api/nauth/{p}"))
+        );
+        // the JWKS stays where it is
         assert!(c.paths.is_reserved("/.well-known/jwks.json"));
-        // nothing of nauth's is under /.nauth, so a site may put its own paths there
-        assert!(set("static = \"/.nauth/static\"").is_ok());
-        // sharing the start of a name is not an overlap
-        assert!(set("logout = \"/auth/admin-logout\"").is_ok());
+        assert!(set("prefix = \"/.nauth\"").is_ok());
 
         for bad in [
-            "login = \"\"",
-            "login = \"/\"",
-            "login = \"signin\"",
-            "login = \"/signin/\"",
-            "login = \"/a//b\"",
-            "login = \"/a/../b\"",
-            "login = \"/{x}\"",
-            "login = \"/a*\"",
-            "login = \"/a?b\"",
-            "login = \"/a%20b\"",
-            "admin = \"/.well-known/oauth-authorization-server/admin\"",
-            "static = \"/auth/static/\"",
-            "static = \"/auth/login/static\"",
-            "static = \"/auth/logout\"",
-            "static = \"/.well-known/jwks.json\"",
-            "jwks = \"/keys.json\"",
-            "oauth = \"/o\"",
-            "logout = \"/.well-known/oauth-protected-resource\"",
-            "logout = \"/auth/login\"",
-            "logout = \"/auth/login/out\"",
-            "login = \"/auth/admin/login\"",
-            "admin = \"/auth/logout\"",
-            "admin = \"/auth/logout/admin\"",
-            "signin = \"/x\"",
+            "prefix = \"\"",
+            "prefix = \"/\"",
+            "prefix = \"auth\"",
+            "prefix = \"/auth/\"",
+            "prefix = \"/a//b\"",
+            "prefix = \"/a/../b\"",
+            "prefix = \"/{x}\"",
+            "prefix = \"/a*\"",
+            "prefix = \"/a?b\"",
+            "prefix = \"/a%20b\"",
+            "prefix = \"/.well-known\"",
+            "prefix = \"/.well-known/jwks.json\"",
+            "prefix = \"/.well-known/oauth-authorization-server/x\"",
+            "login = \"/signin\"",
+            "admin = \"/ops\"",
+            "logout = \"/bye\"",
+            "static = \"/s\"",
         ] {
             assert!(set(bad).is_err(), "{bad}");
         }
         let public = MIN.replace("[upstream]", "access = [\"open:/auth/login\"]\n[upstream]");
         assert!(parse(&public).is_err());
-        let moved = format!("{public}[paths]\nlogin = \"/signin\"\n");
+        let moved = format!("{public}[paths]\nprefix = \"/signin\"\n");
         assert!(parse(&moved).unwrap().access.is_open("/auth/login"));
     }
 
@@ -2452,7 +2408,7 @@ url = "memory://"
             ("pages.unauthorized_message", "unauthorized"),
             ("limits.header_bytes", "32768"),
             ("limits.header_timeout", "10s"),
-            ("paths.static", "/auth/static"),
+            ("paths.prefix", "/auth"),
             ("env.NAUTH_SECRET", MASK),
             ("env.NAUTH_STORE_ACCESS_KEY_ID", MASK),
             ("env.NAUTH_GITHUB_CLIENT_SECRET", MASK),
@@ -2495,7 +2451,7 @@ url = "memory://"
 
         let text = MIN.replace("[upstream]", "port = 9000\naccess = []\n[upstream]")
             + "[otel]\nendpoint = \"http://otel:4318\"\nheaders = { Authorization = \"x\" }\n\
-               [lifetimes]\ncache = \"30s\"\n[paths]\nstatic = \"/s\"\n[login.github]\nclient_id = \"gh\"\n";
+               [lifetimes]\ncache = \"30s\"\n[paths]\nprefix = \"/s\"\n[login.github]\nclient_id = \"gh\"\n";
         assert_eq!(
             names_set(&text, &["NAUTH_SECRET", "NAUTH_GITHUB_CLIENT_SECRET", "NAUTH_STORE_REGION"], &none),
             [
@@ -2508,7 +2464,7 @@ url = "memory://"
                 "lifetimes.cache",
                 "otel.endpoint",
                 "otel.headers",
-                "paths.static",
+                "paths.prefix",
                 "env.NAUTH_SECRET",
                 "env.NAUTH_STORE_REGION",
                 "env.NAUTH_GITHUB_CLIENT_SECRET",
@@ -2546,7 +2502,7 @@ url = "memory://"
         let none = Overrides::default();
 
         // a provider with no secret: everything the file sets, in the order of `Config::setup`
-        let text = "[paths]\nstatic = \"/s\"\n[login.google]\nclient_id = \"abc\"\n[lifetimes]\ncache = \"30s\"\n\
+        let text = "[paths]\nprefix = \"/s\"\n[login.google]\nclient_id = \"abc\"\n[lifetimes]\ncache = \"30s\"\n\
                     [otel]\nendpoint = \"http://u:otel-pass@otel:4318\"\nheaders = { X-Key = \"otel-secret\" }\n\
                     logfire_token = \"logfire-secret\"\n[upstream]\ncommand = [\"uv\", \"run\", \"my app.py\"]\n\
                     processes = 2\n[store]\nurl = \"s3://user:hunter2@bucket/nauth\"\n\
@@ -2564,7 +2520,7 @@ url = "memory://"
             ("otel.logfire_token", MASK),
             ("otel.endpoint", "http://u:***@otel:4318/"),
             ("otel.headers", "X-Key"),
-            ("paths.static", "/s"),
+            ("paths.prefix", "/s"),
             ("env.NAUTH_SECRET", MASK),
             ("env.NAUTH_STORE_REGION", MASK),
         ];

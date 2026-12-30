@@ -18,7 +18,7 @@ summary: "OAuthProxy could redeem one authorization code twice under concurrency
 Codes were consumed with a non-atomic get then delete, so two concurrent token requests could both read the code before either deleted it, yielding two token sets.
 
 ## Relevance to nauth
-Directly relevant: nauth consumes codes and refresh tokens with use_once, a conditional update through store.consume (src/oauth.rs). Check that consume is atomic on every store backend (S3, GCS, Azure, directory), for example by conditional writes on version or ETag, and that a lost race revokes the family.
+Directly relevant: nauth consumes codes and refresh tokens with use_once, a conditional update through store.consume (src/gateway/oauth.rs). Check that consume is atomic on every store backend (S3, GCS, Azure, directory), for example by conditional writes on version or ETag, and that a lost race revokes the family.
 
 ## References
 - https://github.com/PrefectHQ/fastmcp/security/advisories/GHSA-78c8-3jhx-5mg7

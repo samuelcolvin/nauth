@@ -1,30 +1,25 @@
-//! The records nauth keeps in the object store and the path of each: users with their sessions, the email index,
-//! OAuth clients, OAuth grants, tokens, links and admin tokens ([`Cred`]), the per-user index of the grants, tokens and
-//! links, and the signing keys.
+//! The records of the gateway side in the object store, and the path of each: users with their sessions, the email
+//! index, the apps that registered themselves, OAuth grants, tokens, the per-user index of the grants and tokens, and
+//! the signing keys.
 
 use std::collections::BTreeMap;
 
+use http::Method;
 use serde::{Deserialize, Serialize};
 
-/// The one scope a service client can hold: to create links with the admin API.
-pub const SCOPE_LINKS: &str = "nauth:links";
+use crate::access::Pattern;
 
-/// Seconds since the Unix epoch.
-pub fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-}
-
-/// A `Duration` as whole seconds, saturating at `i64::MAX`.
-pub fn secs(d: std::time::Duration) -> i64 {
-    i64::try_from(d.as_secs()).unwrap_or(i64::MAX)
+/// The admin that made a record, as they were then: the record is kept when the admin is removed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreatedBy {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct User {
     pub id: String,
-    /// lowercased; unique through the email index
+    /// lowercased; unique through the email index. It never changes, because a sign-in finds its user by it.
     pub email: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -47,12 +42,16 @@ pub struct User {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderLink>,
     pub active: bool,
-    /// the user's sessions, by the part of the key's id that is the session's own ([`crate::keys::Key::own_id`])
+    /// the user's sessions, by the part of the key's id that is the session's own
+    /// ([`crate::gateway::keys::Key::own_id`])
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sessions: BTreeMap<String, Held>,
     /// how many times every session and OAuth grant of the user was ended. A grant works while it holds this number.
     #[serde(default)]
     pub revocations: u64,
+    /// `None` for a user who was created by their own sign-in
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<CreatedBy>,
     pub created: i64,
     pub updated: i64,
 }
@@ -64,7 +63,27 @@ pub struct Held {
     pub created: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<i64>,
+    /// for a session, the sign-in that made it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignIn>,
 }
+
+/// What a session's record says about the sign-in. The browser chose its `User-Agent`, so that is not verified.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignIn {
+    /// `google` or `github`
+    pub method: String,
+    /// the `User-Agent` header, cut to [`USER_AGENT_LEN`] characters
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    /// the browser's IP address, or that of a proxy in front of nauth which `upstream.behind_proxy` does not name
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+/// How many characters of a `User-Agent` are kept: a user's record has up to [`MAX_SESSIONS`] of them, and is read for
+/// their requests.
+pub const USER_AGENT_LEN: usize = 200;
 
 impl Held {
     /// Whether `expires` is set and is at or before `at` (Unix seconds).
@@ -129,16 +148,17 @@ pub const MAX_ACCESS: usize = 10;
 /// The kind that a grant id's tag is made for (`Secrets::new_id`), and the grant's kind in listings.
 pub const GRANT_KIND: &str = "grant";
 
-/// What a client got from one consent, or from one use of the client credentials grant: `grants/<id>.json`. Its keys
+/// What an app got from one consent of a user: `grants/<id>.json`. Its keys
 /// are here and not in records of their own, so exchanging one for the next is a single conditional write, and
 /// deleting the record ends them all.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Grant {
     pub id: String,
+    /// the app's ([`App::client_id`])
     pub client_id: String,
-    /// `None` for the client credentials grant
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
+    /// empty only in a record of an earlier version, whose grants could be a client's own; it names no user
+    #[serde(default)]
+    pub user_id: String,
     /// [`User::revocations`] when the grant was made
     #[serde(default)]
     pub revocations: u64,
@@ -209,116 +229,99 @@ impl EmailIndex {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ClientKind {
-    /// registered by an MCP client (RFC 7591): public, never scoped
-    Dynamic,
-    /// created by an admin, with a secret
-    Service,
-    /// an admin, named: the only kind that may do everything at the admin API
-    Admin,
-}
-
-/// An RSA public key, as the `n` and `e` of a JWK.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublicKey {
-    pub n: String,
-    pub e: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Client {
+/// OAuth software that registered itself (RFC 7591) to act for users: `apps/<id>.json`. It has no secret, and nobody
+/// checked its name.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct App {
+    /// what OAuth calls it by: [`APP_PREFIX`] and the id in the record's path
     pub client_id: String,
-    pub kind: ClientKind,
     pub name: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redirect_uris: Vec<String>,
-    /// what a service client may do at the admin API: nothing, or [`SCOPE_LINKS`]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scopes: Vec<String>,
-    /// HMAC of the secret; dynamic clients have none, and nor do clients with a `public_key`
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret_hash: Option<String>,
-    /// verifies the client's assertions ([`crate::assertion`]); every admin has one
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public_key: Option<PublicKey>,
     pub created: i64,
-    /// when the last token issued to it expires; drives clean-up of dynamic clients
+    /// when the last token issued to it expires, which decides when an unused registration is deleted
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_token_expires: Option<i64>,
 }
 
-pub const CLIENT_PREFIX: &str = "nauth_client_";
-/// The kind a client id's tag is made for (`Secrets::new_id`).
-pub const CLIENT_KIND: &str = "client";
+pub const APP_PREFIX: &str = "nauth_app_";
+/// The kind that the tag of an app's id is made for (`Secrets::new_id`).
+pub const APP_KIND: &str = "app";
+/// The directory of the apps' records.
+pub const APPS: &str = "apps";
 
-impl Client {
-    /// The store path of a client's record: `clients/<client_id>.json`.
-    pub fn path(client_id: &str) -> String {
-        format!("clients/{client_id}.json")
+impl App {
+    /// The store path of the app with this `client_id`. `None` if that does not have the form of one.
+    pub fn path(client_id: &str) -> Option<String> {
+        Self::id_part(client_id).map(|id| format!("{APPS}/{id}.json"))
     }
 
-    /// Whether the client's tokens are for the admin API, and so never for the site. Any scope counts, also one that
-    /// this version of nauth does not know.
-    pub fn for_admin_api(&self) -> bool {
-        self.kind == ClientKind::Admin || !self.scopes.is_empty()
-    }
-
-    /// The id part of a `client_id`, if it has the right shape.
+    /// The id part of a `client_id`, if it has the right form.
     pub fn id_part(client_id: &str) -> Option<&str> {
-        client_id.strip_prefix(CLIENT_PREFIX).filter(|id| crate::keys::valid_id(id))
+        client_id.strip_prefix(APP_PREFIX).filter(|id| crate::gateway::keys::valid_id(id))
     }
 }
 
-/// The record of a token, a link or an admin token, `cred/<kind>/<id>.json`, and what a key of any kind says about its
-/// holder. Each kind uses the fields it needs.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Cred {
-    pub kind: String,
+/// How a token is sent, which is fixed when it is created. The other way is refused, because a URL is kept in histories
+/// and logs.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SentIn {
+    /// `Authorization: Bearer`
+    Header,
+    /// the `auth` query parameter: the token is a link
+    Url,
+}
+
+/// A key that acts as one user on the paths it lists: `tokens/<id>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Token {
+    pub send: SentIn,
     pub hash: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_id: Option<String>,
-    pub created: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires: Option<i64>,
+    pub user_id: String,
+    /// the paths it works for, as [`Pattern`]s. An empty list allows nothing, and `/*` everything.
+    #[serde(default)]
+    pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub redirect_uri: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code_challenge: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resource: Option<String>,
-    /// a link's path
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub prefix: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub methods: Vec<String>,
     /// a link's JSON, given to the upstream as `nauth_link`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<CreatedBy>,
+    pub created: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
 }
 
-impl Cred {
-    /// Whether `expires` is set and is at or before `at` (Unix seconds). A record with no `expires` never expires.
+/// The directory of the tokens' records.
+pub const TOKENS: &str = "tokens";
+
+impl Token {
+    /// The store path of a token's record: `tokens/<id>.json`.
+    pub fn path(id: &str) -> String {
+        format!("{TOKENS}/{id}.json")
+    }
+
+    /// Whether `expires` is set and is at or before `at` (Unix seconds).
     pub fn expired(&self, at: i64) -> bool {
         self.expires.is_some_and(|e| e <= at)
     }
+
+    /// Whether the token may be used for this request. One of its patterns must match the path as it is written, and a
+    /// link is only for `GET` and `HEAD`. A pattern that cannot be parsed matches nothing.
+    pub fn allows(&self, path: &str, method: &Method) -> bool {
+        (self.send == SentIn::Header || *method == Method::GET || *method == Method::HEAD)
+            && self.paths.iter().any(|p| Pattern::parse(p).is_ok_and(|pattern| pattern.matches_as_written(path)))
+    }
 }
 
-/// `index/<owner>/<kind>/<id>`: an empty marker per token and link, so a user's can be listed and revoked.
-pub fn index_path(owner: &str, kind: crate::keys::Kind, id: &str) -> String {
-    format!("index/{owner}/{}/{id}", kind.as_str())
-}
+/// The kind of a token's index marker, for links too.
+pub const TOKEN_KIND: &str = "token";
 
-/// `index/<user>/grant/<id>`: the marker of an OAuth grant.
-pub fn grant_index_path(user_id: &str, id: &str) -> String {
-    format!("index/{user_id}/{GRANT_KIND}/{id}")
+/// `index/<user>/<kind>/<id>`: an empty marker for each token and grant, so that a user's can be listed and revoked.
+/// `kind` is [`TOKEN_KIND`] or [`GRANT_KIND`].
+pub fn index_path(user_id: &str, kind: &str, id: &str) -> String {
+    format!("index/{user_id}/{kind}/{id}")
 }
 
 /// The prefix of every index marker of one user: `index/<user>`.
@@ -355,7 +358,7 @@ mod tests {
     use super::*;
 
     fn held(created: i64, expires: Option<i64>) -> Held {
-        Held { hash: String::new(), created, expires }
+        Held { created, expires, ..Held::default() }
     }
 
     /// Adding a key removes the expired ones, and the oldest when there would be more than the most.
@@ -388,6 +391,52 @@ mod tests {
         assert_eq!((grant.expires(), grant.expired(29), grant.expired(30)), (Some(30), false, true));
         grant.add_access("b", held(0, None));
         assert_eq!((grant.expires(), grant.expired(i64::MAX)), (None, false));
+    }
+
+    fn token(send: SentIn, paths: &[&str]) -> Token {
+        Token {
+            send,
+            hash: String::new(),
+            user_id: String::new(),
+            paths: paths.iter().map(ToString::to_string).collect(),
+            name: None,
+            data: None,
+            created_by: None,
+            created: 0,
+            expires: None,
+        }
+    }
+
+    #[test]
+    fn what_a_token_allows() {
+        let link = token(SentIn::Url, &["/pages/report.md"]);
+        assert!(link.allows("/pages/report.md", &Method::GET) && link.allows("/pages/report.md", &Method::HEAD));
+        for method in [Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS, Method::PATCH] {
+            assert!(!link.allows("/pages/report.md", &method), "{method}");
+        }
+        for path in ["/pages/report.md/x", "/pages/report.mdx", "/pages", "/", "/Pages/report.md", "/pages/report%2emd"]
+        {
+            assert!(!link.allows(path, &Method::GET), "{path}");
+        }
+
+        let t = token(SentIn::Header, &["/mcp/*", "/docs*"]);
+        for path in ["/mcp", "/mcp/x/y", "/docs", "/docs-private"] {
+            assert!(t.allows(path, &Method::GET) && t.allows(path, &Method::DELETE), "{path}");
+        }
+        for path in ["/mcpx", "/doc", "/", "/MCP/x", "/%6dcp/x", "/x/mcp/"] {
+            assert!(!t.allows(path, &Method::GET), "{path}");
+        }
+        assert!(token(SentIn::Header, &["/*"]).allows("/any/path", &Method::POST));
+        // a list that says nothing allows nothing, and so does one that nauth cannot read
+        for paths in [&[][..], &[""], &["*"], &["/a*b"], &["x"], &["open:/*"]] {
+            for path in ["/", "/x", "/a*b", "/ab"] {
+                assert!(!token(SentIn::Header, paths).allows(path, &Method::GET), "{paths:?} {path}");
+            }
+        }
+        // a record with no list
+        let old: Token =
+            serde_json::from_str(r#"{"send": "header", "hash": "", "user_id": "", "created": 0}"#).unwrap();
+        assert!(!old.allows("/", &Method::GET));
     }
 
     #[test]

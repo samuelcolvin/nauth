@@ -18,7 +18,7 @@ summary: "Component manager enable and disable routes skipped the auth provider 
 set_up_component_manager defaulted to no scopes, and in that case the management routes were registered without authentication, letting unauthenticated users enable or disable components.
 
 ## Relevance to nauth
-Check that nauth's admin routes always require admin credentials regardless of configuration (src/admin.rs, src/endpoints.rs).
+Check that nauth's admin routes always require admin credentials regardless of configuration (src/admin/api.rs, src/endpoints.rs).
 
 ## References
 - https://github.com/PrefectHQ/fastmcp/security/advisories/GHSA-63pr-7fpf-v477

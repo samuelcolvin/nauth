@@ -20,7 +20,7 @@ Pangolin's round-trip-message endpoint returned SSH/PAM connection status and er
 
 ## Relevance to nauth
 
-nauth has no multi-tenant data or sequential ids; its credential ids are random (src/keys.rs). Not applicable.
+nauth has no multi-tenant data or sequential ids; its credential ids are random (src/gateway/keys.rs). Not applicable.
 
 ## References
 

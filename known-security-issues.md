@@ -134,7 +134,7 @@ nauth loses the new tokens when it gets no answer to a refresh that GitHub did c
 between using a refresh token and writing the new ones to the store.
 On a `file://` store two instances can use the same one.
 
-**Potential impact: a current member loses their sessions, static tokens and OAuth grants, and has to sign in and
+**Potential impact: a current member loses their sessions, tokens and OAuth grants, and has to sign in and
 create the tokens again.**
 
 ## The store holds provider tokens
@@ -158,7 +158,7 @@ It works until `nauth admins remove`.
 The holder can create a token without an expiry for any user, and add a user, who can then sign in whatever
 `signup.mode` says.
 They can also delete every user.
-Removing the admin does not revoke the tokens, links, clients and users it made.
+Removing the admin does not revoke the tokens, links and users it made. Their records name the admin that made them.
 What an admin did is recorded only when nauth exports traces.
 
 **Potential impact: someone who copies the file acts as every user toward the application, and keeps what access they
@@ -171,14 +171,14 @@ It does print some that are invisible and that a terminal ignores, such as U+00A
 
 **Potential impact: an admin who reads a list takes one OAuth client for another with the same visible name.**
 
-## A client's assertion can be used again until it expires
+## An admin's JWT can be used again until it expires
 
-A client with a key signs a JWT to get a token.
-nauth does not record the JWT's `jti`, and accepts an `exp` up to an hour away.
-nauth's own CLI signs for one minute.
+An admin signs a JWT for each request to the admin API.
+nauth does not record it, and accepts it for up to 60 seconds, and 30 more for the difference between the clocks.
+The JWT names neither the method nor the path of the request.
 
-**Potential impact: someone who reads a client's request to the token endpoint gets access tokens of that client until
-the JWT expires.**
+**Potential impact: someone who reads the headers of an admin's request, such as in the log of a proxy, can make any
+request that the admin may make until the JWT expires.**
 
 ## Admin requests have no capacity of their own
 
@@ -190,13 +190,23 @@ admin gets a 503 too.
 **Potential impact: a user cannot be deactivated, or a credential revoked, until nauth is restarted or the slow
 connections end.**
 
-## A `nauth:links` client can act as any user
+## An application that creates links holds a full admin key
 
-A service client with the `nauth:links` scope can create a link for any user, on any path including `/` with
-`prefix`, for any methods, lasting up to `lifetimes.link_max` (7 days).
-The upstream sees `nauth_via: "link"` in the identity JWT, and nothing else tells such a request from the user's own.
+An admin is either `read-write` or `read-only`, so an application that creates links or adds users needs a `read-write`
+key.
+With it the application can also create tokens that do not expire for any user, delete users and rotate the signing
+keys.
 
-**Potential impact: a leaked `nauth:links` client secret lets its holder act as every user toward the application.**
+**Potential impact: a leaked key of such an application lets its holder act as every user, and lock everyone out.**
+
+## Sign-ins are recorded with the browser and address
+
+A session's record has the first 200 characters of the `User-Agent` header and the IP address of the sign-in, until the
+session is ended or the user signs in again after it has expired.
+nauth has no setting to leave them out.
+
+**Potential impact: anyone who can read the store, and every admin, sees from where and with which browser each person
+signed in.**
 
 ## Revocation reaches other instances after the cache window
 
@@ -215,8 +225,8 @@ minute more.**
 ## Refresh token chains have no absolute lifetime
 
 Each use of a refresh token issues a new one valid for `lifetimes.refresh_token` (30 days).
-A client that refreshes at least that often keeps access until the user is deactivated, the client is deleted or
-the chain is revoked.
+A client that refreshes at least that often keeps access until the user is deactivated or
+the grant is revoked.
 
 **Potential impact: access granted once to a client, including one a person allowed by mistake, lasts indefinitely
 if nobody revokes it.**
@@ -224,8 +234,8 @@ if nobody revokes it.**
 ## A directory store cannot make updates conditional
 
 A `file://` store has no update-if-unchanged, so updates are last write wins.
-An update that overlaps a deletion or a deactivation can write the old record back: a client record deleted while
-it was getting a token, or a user deactivated during their own sign-in.
+An update that overlaps a deletion or a deactivation can write the old record back, such as that of a user
+deactivated during their own sign-in.
 Two instances, or an instance and `nauth admins` or `nauth reset-secret`, using one directory make this more likely.
 Codes and refresh tokens are still single use.
 A reused refresh token revokes its chain on every store, but that race has no deterministic test.

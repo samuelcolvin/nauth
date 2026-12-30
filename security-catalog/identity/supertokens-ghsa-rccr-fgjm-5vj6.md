@@ -20,7 +20,7 @@ The single-use check added for GHSA-3r7x kept consumed assertion IDs only until 
 
 ## Relevance to nauth
 
-nauth has no SAML, but the same rule applies to its used-code and used-refresh-token records: they must be kept at least as long as the credential could still be accepted. src/oauth.rs keeps the used record "until it would have expired" and src/sweep.rs removes expired ones; confirm sweep deletes on the credential's own expiry, and that token() checks expiry for codes, so no purged record can be replayed.
+nauth has no SAML, but the same rule applies to its used-code and used-refresh-token records: they must be kept at least as long as the credential could still be accepted. src/gateway/oauth.rs keeps the used record "until it would have expired" and src/gateway/sweep.rs removes expired ones; confirm sweep deletes on the credential's own expiry, and that token() checks expiry for codes, so no purged record can be replayed.
 
 ## References
 

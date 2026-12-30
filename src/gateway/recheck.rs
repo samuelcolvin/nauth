@@ -14,10 +14,11 @@ use std::time::{Duration, Instant};
 
 use tracing::Instrument as _;
 
+use crate::clock::{now, secs};
 use crate::config::Config;
-use crate::login::{Failure, Login, Method, ProviderTokens, Verified};
-use crate::model::{ProviderLink, User, now, secs};
-use crate::ops::{OpError, Ops};
+use crate::gateway::login::{Failure, Login, Method, ProviderTokens, Verified};
+use crate::gateway::manage::{OpError, Ops};
+use crate::gateway::model::{ProviderLink, User};
 use crate::store::Version;
 
 /// How long one step of asking a provider may take before the answer counts as none.
@@ -309,7 +310,7 @@ impl Rechecker {
     async fn ask_one(&self, ops: &Ops, user: &User, method: Method, link: &ProviderLink) -> Asked {
         let failed = |why: Failure, claimed: bool| Asked { read: link.sealed.clone(), answer: Err(why), claimed };
         let late = || Failure::Unknown("the provider did not answer in time".into());
-        let Some(p) = crate::login::provider(&self.config, method) else {
+        let Some(p) = crate::gateway::login::provider(&self.config, method) else {
             return failed(Failure::Unknown(format!("login.{} is not configured", method.slug())), false);
         };
         let Some(tokens) = ProviderTokens::open(&ops.secrets, &user.id, method, &link.sealed) else {
@@ -317,7 +318,7 @@ impl Rechecker {
         };
         // GitHub accepts a refresh token once. The instance whose conditional write marks the link uses it, and
         // any other learns nothing this time: a second use would be refused, and read as GitHub refusing the person.
-        let claimed = crate::login::access_expired(&tokens);
+        let claimed = crate::gateway::login::access_expired(&tokens);
         if claimed {
             let (slug, read, at) = (method.slug(), link.sealed.clone(), now());
             let marked = ops
@@ -333,7 +334,7 @@ impl Rechecker {
                 return failed(Failure::Unknown(e.to_string()), false);
             }
         }
-        let renewing = crate::login::renew(&self.login, p, method, tokens);
+        let renewing = crate::gateway::login::renew(&self.login, p, method, tokens);
         let renewed = if claimed {
             // only the HTTP client's timeout: giving up on an answer that is on its way would lose the new tokens
             renewing.await
@@ -352,12 +353,13 @@ impl Rechecker {
         } else {
             link.sealed.clone()
         };
-        let reading = crate::login::read_person(&self.login, p, method, &renewed);
+        let reading = crate::gateway::login::read_person(&self.login, p, method, &renewed);
         let answer = tokio::time::timeout(ASK_TIMEOUT, reading).await.unwrap_or_else(|_| Err(late())).and_then(|v| {
-            let same = v.email_verified && crate::ops::normalize_email(&v.email).is_ok_and(|e| e == user.email);
+            let same =
+                v.email_verified && crate::gateway::manage::normalize_email(&v.email).is_ok_and(|e| e == user.email);
             if !same {
                 Err(Failure::Refused("the provider no longer gives the user's address as verified".into()))
-            } else if user.signed_up && !crate::login::passes(&self.config, method, &user.email, &v) {
+            } else if user.signed_up && !crate::gateway::login::passes(&self.config, method, &user.email, &v) {
                 Err(Failure::Refused("signup.mode no longer admits the user".into()))
             } else {
                 Ok(v)

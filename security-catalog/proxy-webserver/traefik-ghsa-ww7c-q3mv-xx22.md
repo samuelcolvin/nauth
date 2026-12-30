@@ -18,7 +18,7 @@ summary: "FastProxy: data race on the shared bufio.Reader after an HTTP/1 upgrad
 After a backend answered 101 Switching Protocols in the experimental FastProxy, the pool kept reading from the backend connection while the tunnel copier read the same buffered reader, unsynchronized. A client repeatedly opening and aborting upgraded connections could corrupt the reader and trigger an unrecovered panic that killed Traefik. Only deployments enabling experimental.fastProxy were affected.
 
 ## Relevance to nauth
-nauth splices upgrades with hyper::upgrade::on and tokio copy_bidirectional (splice in src/proxy.rs); Rust ownership rules out this kind of shared-reader race. A panic in a spawned task would not take the process down.
+nauth splices upgrades with hyper::upgrade::on and tokio copy_bidirectional (splice in src/gateway/proxy.rs); Rust ownership rules out this kind of shared-reader race. A panic in a spawned task would not take the process down.
 
 ## References
 - https://github.com/traefik/traefik/security/advisories/GHSA-ww7c-q3mv-xx22

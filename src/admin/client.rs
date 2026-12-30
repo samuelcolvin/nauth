@@ -1,7 +1,7 @@
 //! The CLI's side of the admin API: the admin key file, and the requests that the CLI makes with it.
 //!
-//! `nauth admins add` writes a [`KeyFile`]. [`Client::connect`] reads one and gets an access token with an assertion
-//! that its private key signs, [`Client::send`] makes the requests, and [`Client::close`] revokes the token.
+//! `nauth admins add` writes a [`KeyFile`]. [`Client::open`] reads one, and [`Client::send`] makes the requests, each
+//! with a new JWT that the private key signs.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::assertion::{self, PrivateKey};
+use crate::admin::signing::PrivateKey;
 use crate::outbound::Http;
 use crate::table::printable;
 
@@ -47,18 +47,18 @@ fn fail(text: impl Into<String>) -> ClientError {
 pub struct KeyFile {
     /// the site's origin. nauth answers no other host, so this cannot be an internal address.
     pub url: String,
-    /// `paths.admin`
+    /// the path of the admin API: `paths.prefix` and `/admin`
     pub admin_path: String,
     /// the admin's name, for people
     pub name: String,
-    pub client_id: String,
+    pub id: String,
     /// PKCS#8 PEM, which is not sent anywhere
     pub private_key: String,
 }
 
 impl std::fmt::Debug for KeyFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "KeyFile({} at {})", self.client_id, self.url)
+        write!(f, "KeyFile({} at {})", self.id, self.url)
     }
 }
 
@@ -69,8 +69,7 @@ impl Drop for KeyFile {
     }
 }
 
-/// Whether an admin's access token may be sent to `url`, which must be an origin: over `https`, or `http` to this
-/// machine.
+/// Checks that an admin's requests may go to `url`, which must be an origin: over `https`, or `http` to this machine.
 /// Returns whether it is `http`.
 pub fn check_origin(url: &str) -> Result<bool, ClientError> {
     let parsed = url::Url::parse(url).map_err(|e| fail(format!("the url {url:?}: {e}")))?;
@@ -86,7 +85,7 @@ pub fn check_origin(url: &str) -> Result<bool, ClientError> {
     } else if parsed.scheme() == "https" || (parsed.scheme() == "http" && local) {
         Ok(parsed.scheme() == "http")
     } else {
-        Err(fail(format!("the url {url:?} must be https, because an admin's access token is sent to it")))
+        Err(fail(format!("the url {url:?} must be https, because an admin's credentials are sent to it")))
     }
 }
 
@@ -131,7 +130,7 @@ fn readable_by_others(path: &Path) -> bool {
 }
 
 /// A new, empty file for a private key, readable by its owner only. [`NewKeyFile::write`] fills it.
-/// It is made before the client, so that no client is created whose key cannot be kept.
+/// It is made before the admin, so that no admin is created whose key cannot be kept.
 pub struct NewKeyFile {
     path: PathBuf,
     file: std::fs::File,
@@ -152,18 +151,14 @@ impl NewKeyFile {
         Ok(Self { path: path.to_path_buf(), file })
     }
 
-    /// Writes an admin's key.
-    pub fn write_key(&mut self, key: &KeyFile) -> Result<(), ClientError> {
-        self.write(&Zeroizing::new(format!("{}\n", serde_json::to_string_pretty(key).unwrap_or_default())))
-    }
-
-    /// Writes `text`, and waits until it is on the disk.
-    pub fn write(&mut self, text: &str) -> Result<(), ClientError> {
+    /// Writes an admin's key, and waits until it is on the disk.
+    pub fn write(&mut self, key: &KeyFile) -> Result<(), ClientError> {
+        let text = Zeroizing::new(format!("{}\n", serde_json::to_string_pretty(key).unwrap_or_default()));
         let written = self.file.write_all(text.as_bytes()).and_then(|()| self.file.sync_all());
         written.map_err(|e| fail(format!("cannot write {}: {e}", self.path.display())))
     }
 
-    /// Deletes the file, when no client was created for it.
+    /// Deletes the file, when no admin was created for it.
     pub fn remove(self) {
         if let Err(e) = std::fs::remove_file(&self.path) {
             crate::cli::err(&format!("warning: cannot delete {}: {e}", self.path.display()));
@@ -178,58 +173,17 @@ pub struct Client {
     private: PrivateKey,
     /// the key file's path, for messages
     file: String,
-    token: Zeroizing<String>,
-}
-
-/// The answer of the token endpoint. A field that is not used here is ignored.
-#[derive(Deserialize)]
-struct Issued {
-    access_token: String,
 }
 
 impl Client {
-    /// Reads the key file and gets an access token with it.
-    pub async fn connect(path: Option<&Path>) -> Result<Self, ClientError> {
+    /// Reads the key file. No request is made yet.
+    pub fn open(path: Option<&Path>) -> Result<Self, ClientError> {
         let path = path.unwrap_or(Path::new(DEFAULT_KEY_FILE));
         let (key, private) = KeyFile::read(path)?;
         // building a client without certificates panics
         crate::tls::check_system_store().map_err(fail)?;
         let client = crate::tls::admin_client(check_origin(&key.url)?).map_err(|e| fail(e.to_string()))?;
-        let mut out = Self {
-            http: Http::new(client, false),
-            key,
-            private,
-            file: path.display().to_string(),
-            token: Zeroizing::new(String::new()),
-        };
-        let (status, body) = out.request_token().await?;
-        let error = body["error"].as_str().map(str::to_string);
-        out.token = match (serde_json::from_value::<Issued>(body), error.as_deref()) {
-            (Ok(issued), None) if status == StatusCode::OK => Zeroizing::new(issued.access_token),
-            (_, Some("invalid_client" | "unauthorized_client")) => {
-                return Err(fail(format!(
-                    "{} refused the key in {}; its admin may have been removed, or this machine's clock may be wrong",
-                    out.key.url, out.file
-                )));
-            }
-            (_, Some(error)) => return Err(fail(format!("{} gave no access token: {error:?}", out.key.url))),
-            _ => return Err(out.unexpected(status)),
-        };
-        Ok(out)
-    }
-
-    /// Asks for an access token with a new assertion, and returns the status and the JSON body. The assertion names the
-    /// site that the key file does, so if that is another server, the real one refuses it.
-    async fn request_token(&self) -> Result<(StatusCode, Value), ClientError> {
-        let url = format!("{}{}/token", self.key.url, self.key.admin_path);
-        let signed = self.private.sign(&self.key.client_id, &self.key.url, crate::model::now()).map_err(fail)?;
-        let form = [
-            ("grant_type", "client_credentials"),
-            ("client_assertion_type", assertion::TYPE),
-            ("client_assertion", &signed),
-        ];
-        let request = self.http.post(&url).form(&form);
-        self.answer(request, false).await
+        Ok(Self { http: Http::new(client, false), key, private, file: path.display().to_string() })
     }
 
     /// Sends a request, and returns the status and the JSON body, or null when the body is empty.
@@ -275,7 +229,7 @@ impl Client {
     /// the API answers with is returned as its message.
     ///
     /// # Arguments
-    /// * `path` - the path under `paths.admin`, such as `/users`
+    /// * `path` - the path under `{prefix}/admin`, such as `/users`
     pub async fn send(
         &self,
         method: Method,
@@ -284,12 +238,14 @@ impl Client {
         body: Option<&Value>,
     ) -> Result<Value, ClientError> {
         let changes = method != Method::GET;
-        let mut url = url::Url::parse(&format!("{}{}{path}", self.key.url, self.key.admin_path))
-            .map_err(|e| fail(e.to_string()))?;
+        let api = format!("{}{}", self.key.url, self.key.admin_path);
+        let mut url = url::Url::parse(&format!("{api}{path}")).map_err(|e| fail(e.to_string()))?;
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
-        let request = self.http.request(method, url.as_str()).bearer_auth(self.token.as_str());
+        // The JWT names the API that the key file does, so if that is another server, the real one refuses it.
+        let jwt = self.private.sign(&self.key.id, &api, crate::clock::now()).map_err(fail)?;
+        let request = self.http.request(method, url.as_str()).bearer_auth(jwt);
         let request = match body {
             Some(body) => request.json(body),
             None => request,
@@ -297,6 +253,10 @@ impl Client {
         let (status, body) = self.answer(request, changes).await?;
         match body["error"].as_str() {
             _ if status.is_success() => Ok(body),
+            Some(_) if status == StatusCode::UNAUTHORIZED => Err(fail(format!(
+                "{} refused the key in {}; its admin may have been removed, or this machine's clock may be wrong",
+                self.key.url, self.file
+            ))),
             // the server may be one that the admin did not mean to call
             Some(error) => Err(fail(printable(error)).after_change(changes && status.is_server_error())),
             None => Err(self.unexpected(status).after_change(changes)),
@@ -337,21 +297,6 @@ impl Client {
             _ => Err(self.unexpected(StatusCode::OK)),
         }
     }
-
-    /// Revokes the access token, which would otherwise work for an hour and stay in the store until the next sweep.
-    /// A failure is a warning, since what the command did is done.
-    pub async fn close(self) {
-        let url = format!("{}{}/token", self.key.url, self.key.admin_path);
-        let request = self.http.request(Method::DELETE, &url).bearer_auth(self.token.as_str());
-        let why = match self.answer(request, false).await {
-            Ok((StatusCode::NO_CONTENT, _)) => return,
-            Ok((status, _)) => status.to_string(),
-            Err(e) => e.to_string(),
-        };
-        crate::cli::err(&format!(
-            "warning: the access token of this command was not revoked, and expires by itself: {why}"
-        ));
-    }
 }
 
 /// The `items` of a page, taken out of it.
@@ -375,7 +320,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_token_goes_to_https_or_this_machine() {
+    fn requests_go_to_https_or_this_machine() {
         for (url, plain) in [
             ("https://app.example.com", false),
             ("https://app.example.com:8443", false),
@@ -408,10 +353,10 @@ mod tests {
             url: "https://app.example.com".into(),
             admin_path: "/auth/admin".into(),
             name: "ops".into(),
-            client_id: "nauth_client_x".into(),
+            id: "x1".into(),
             private_key: "zzqq".into(),
         };
-        assert_eq!(format!("{key:?}"), "KeyFile(nauth_client_x at https://app.example.com)");
+        assert_eq!(format!("{key:?}"), "KeyFile(x1 at https://app.example.com)");
     }
 
     #[test]

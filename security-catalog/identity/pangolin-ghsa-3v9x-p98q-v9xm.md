@@ -20,7 +20,7 @@ Any user who created an org could set an AI provider upstreamUrl, validated only
 
 ## Relevance to nauth
 
-nauth's outbound requests go only to configured Google/GitHub endpoints (src/login.rs) and its configured store (src/store.rs); DCR redirect_uris in src/oauth.rs are never fetched server-side. Not applicable as long as no admin- or client-supplied URL is fetched.
+nauth's outbound requests go only to configured Google/GitHub endpoints (src/gateway/login.rs) and its configured store (src/store.rs); DCR redirect_uris in src/gateway/oauth.rs are never fetched server-side. Not applicable as long as no admin- or client-supplied URL is fetched.
 
 ## References
 

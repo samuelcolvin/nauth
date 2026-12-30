@@ -20,7 +20,7 @@ Between March 1 and May 29, 2026, Tailscale's coordination server recorded full 
 
 ## Relevance to nauth
 
-Directly relevant to nauth's logging. Check that src/oauth.rs token()/issue_pair(), src/admin.rs token and link creation, and src/ops.rs issue() never log Key::reveal() output or the response body, and that request spans in src/server.rs do not record query strings (which can carry ?auth= link secrets) or Authorization headers; logged fields seen so far are ids, not secrets.
+Directly relevant to nauth's logging. Check that src/gateway/oauth.rs token()/issue_pair(), src/admin/api.rs token and link creation, and src/gateway/manage.rs issue() never log Key::reveal() output or the response body, and that request spans in src/server.rs do not record query strings (which can carry ?auth= link secrets) or Authorization headers; logged fields seen so far are ids, not secrets.
 
 ## References
 

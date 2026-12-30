@@ -20,7 +20,7 @@ Core 11.2.0 added AspectJ-based OpenTelemetry method spans that recorded the str
 
 ## Relevance to nauth
 
-nauth exports traces (src/telemetry.rs, Logfire token in config). Check that spans created in src/server.rs and src/auth.rs record only method, path and ids, never the query string with ?auth= link secrets, Authorization or Cookie headers, and that #[instrument] is not used on functions taking Config, Key or secrets without skip.
+nauth exports traces (src/telemetry.rs, Logfire token in config). Check that spans created in src/server.rs and src/gateway/auth.rs record only method, path and ids, never the query string with ?auth= link secrets, Authorization or Cookie headers, and that #[instrument] is not used on functions taking Config, Key or secrets without skip.
 
 ## References
 

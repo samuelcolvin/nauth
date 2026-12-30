@@ -18,7 +18,7 @@ summary: "Testing an authentik webhook notification transport returned the targe
 The test action for webhook notification transports returned the body of the response, not just a status. Non-superusers allowed to edit transports could point them at internal URLs and read the responses.
 
 ## Relevance to nauth
-nauth has no webhooks and makes outbound requests only to fixed provider endpoints (src/login.rs) and its object store (src/store.rs). Not applicable.
+nauth has no webhooks and makes outbound requests only to fixed provider endpoints (src/gateway/login.rs) and its object store (src/store.rs). Not applicable.
 
 ## References
 - https://github.com/goauthentik/authentik/security/advisories/GHSA-4x4c-384x-386f

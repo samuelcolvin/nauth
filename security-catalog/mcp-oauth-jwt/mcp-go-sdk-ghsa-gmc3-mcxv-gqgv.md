@@ -18,7 +18,7 @@ summary: "HTTP client transports and OAuth requests followed cross-origin redire
 The MCP Go SDK advisory "HTTP client transports and OAuth requests followed cross-origin redirects, forwarding headers and request bodies" was published on 2026-12-08. In github.com/modelcontextprotocol/go-sdk (v1.8.0 and earlier), the HTTP client transports and OAuth client flows use Go's default net/http redirect policy whenever the caller does not configure a custom CheckRedirect on the http.Client. Affected: github.com/modelcontextprotocol/go-sdk <1.9.0. Fixed: github.com/modelcontextprotocol/go-sdk 1.9.0.
 
 ## Relevance to nauth
-nauth's outbound reqwest client is built with redirect::Policy::none() (src/tls.rs), and the upstream hyper client in src/proxy.rs does not follow redirects, so the provider client_secret sent in src/login.rs exchange and the GitHub bearer token cannot follow a redirect. Keep both settings.
+nauth's outbound reqwest client is built with redirect::Policy::none() (src/tls.rs), and the upstream hyper client in src/gateway/proxy.rs does not follow redirects, so the provider client_secret sent in src/gateway/login.rs exchange and the GitHub bearer token cannot follow a redirect. Keep both settings.
 
 ## References
 - https://github.com/advisories/GHSA-gmc3-mcxv-gqgv

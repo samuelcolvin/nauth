@@ -18,7 +18,7 @@ summary: "Dynamic client registration accepts javascript: URLs in client_uri, to
 Dynamic client registration accepted javascript: URLs for client_uri, tos_uri and policy_uri, which could run script when rendered as links on consent pages.
 
 ## Relevance to nauth
-nauth implements its own OAuth 2.1 server and OIDC client in Rust (src/oauth.rs, src/login.rs) rather than Authlib, so this is a same-bug-class check rather than an exposure. nauth's consent page shows client_name and the redirect host (src/oauth.rs, src/pages/consent.html); any client-provided URL it renders must be scheme-checked.
+nauth implements its own OAuth 2.1 server and OIDC client in Rust (src/gateway/oauth.rs, src/gateway/login.rs) rather than Authlib, so this is a same-bug-class check rather than an exposure. nauth's consent page shows client_name and the redirect host (src/gateway/oauth.rs, src/pages/consent.html); any client-provided URL it renders must be scheme-checked.
 
 ## References
 - https://github.com/authlib/authlib/security/advisories/GHSA-vg67-6p2g-mfhc

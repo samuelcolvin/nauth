@@ -18,7 +18,7 @@ summary: "Teleport AWS app access trusted a client X-Forwarded-Host header, lett
 Teleport AWS application access re-signs AWS API calls with IAM credentials and forwards them. It used the client-supplied X-Forwarded-Host header when deciding where to send the request, so a crafted header could divert IAM-signed requests to an attacker-controlled host. The changelog lists the fix under 18.9.2 (PR 67706).
 
 ## Relevance to nauth
-This is the trusted-forwarding-header class nauth is built to avoid. src/headers.rs strips every client X-Forwarded-* and Forwarded header and sets X-Forwarded-Host from site.url; also confirm that nothing in src/login.rs, src/oauth.rs (issuer, redirect and resource_metadata URLs) or src/server.rs builds absolute URLs from the request Host or X-Forwarded-Host rather than the configured site URL.
+This is the trusted-forwarding-header class nauth is built to avoid. src/headers.rs strips every client X-Forwarded-* and Forwarded header and sets X-Forwarded-Host from site.url; also confirm that nothing in src/gateway/login.rs, src/gateway/oauth.rs (issuer, redirect and resource_metadata URLs) or src/server.rs builds absolute URLs from the request Host or X-Forwarded-Host rather than the configured site URL.
 
 ## References
 - https://goteleport.com/docs/changelog/

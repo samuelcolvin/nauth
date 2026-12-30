@@ -18,7 +18,7 @@ summary: "staticTokenVerifier accepted names like toString as valid bearer token
 The verifier looked up the presented token as a property of a plain object, so inherited Object.prototype names matched and were accepted as valid tokens.
 
 ## Relevance to nauth
-nauth parses tokens into typed keys and verifies a hash (src/oauth.rs load, Key::parse). Not applicable.
+nauth parses tokens into typed keys and verifies a hash (src/gateway/oauth.rs load, Key::parse). Not applicable.
 
 ## References
 - https://github.com/PrefectHQ/fastmcp/security/advisories/GHSA-9r2p-wqjm-p73w

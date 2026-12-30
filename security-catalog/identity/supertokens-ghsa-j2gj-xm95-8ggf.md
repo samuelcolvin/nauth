@@ -20,7 +20,7 @@ SuperTokens Core's TOTP verification read used codes and failure counts without 
 
 ## Relevance to nauth
 
-nauth has no TOTP or MFA. The concurrency lesson applies to its single-use credentials: authorization codes and refresh tokens are consumed through Store::consume in src/store.rs, which uses a conditional write (or create-if-absent marker locally) so exactly one concurrent caller wins, with a race test; rate limits on token and register in src/oauth.rs are in-process only.
+nauth has no TOTP or MFA. The concurrency lesson applies to its single-use credentials: authorization codes and refresh tokens are consumed through Store::consume in src/store.rs, which uses a conditional write (or create-if-absent marker locally) so exactly one concurrent caller wins, with a race test; rate limits on token and register in src/gateway/oauth.rs are in-process only.
 
 ## References
 

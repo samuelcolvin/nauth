@@ -300,6 +300,12 @@ pub fn random_token() -> Result<String, CryptoError> {
     random_alphanumeric(TOKEN_LEN)
 }
 
+/// A random id for something never looked up from a request (a JWT id, a key id): 16 bytes,
+/// base64url.
+pub fn random_id() -> Result<String, CryptoError> {
+    Ok(B64.encode(random_bytes::<16>()?))
+}
+
 /// The PKCE `S256` challenge for a verifier (RFC 7636 section 4.2).
 pub fn pkce_challenge(verifier: &str) -> String {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, verifier.as_bytes());

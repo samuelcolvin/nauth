@@ -20,7 +20,7 @@ An HTTP filter configuration in Pomerium stopped connections to an upstream bein
 
 ## Relevance to nauth
 
-nauth's src/proxy.rs forwards to a single upstream; it is worth checking that its HTTP client pools and reuses upstream connections and does not open one per downstream connection, but the specific Envoy bug does not apply.
+nauth's src/gateway/proxy.rs forwards to a single upstream; it is worth checking that its HTTP client pools and reuses upstream connections and does not open one per downstream connection, but the specific Envoy bug does not apply.
 
 ## References
 

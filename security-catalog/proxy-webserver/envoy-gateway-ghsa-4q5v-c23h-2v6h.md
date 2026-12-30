@@ -18,7 +18,7 @@ summary: "The OCI permission cache held a lock during remote registry I/O, so a 
 Envoy Gateway held a lock in its OCI permission cache while talking to a remote registry. A tenant controlling a registry referenced by an EnvoyExtensionPolicy could tarpit it and block config translation for every tenant until it responded.
 
 ## Relevance to nauth
-The general pattern (holding a lock across network I/O) is worth checking in nauth: src/login.rs GoogleKeys::find releases the read lock before fetching and takes the write lock only to store the result, so it does not have this problem. Low relevance.
+The general pattern (holding a lock across network I/O) is worth checking in nauth: src/gateway/login.rs GoogleKeys::find releases the read lock before fetching and takes the write lock only to store the result, so it does not have this problem. Low relevance.
 
 ## References
 - https://github.com/envoyproxy/gateway/security/advisories/GHSA-4q5v-c23h-2v6h

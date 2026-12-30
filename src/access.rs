@@ -9,8 +9,21 @@
 //! upstream may route to the same place: other letter case, percent-encodings, `;params`, and spaces and dots at the
 //! end of a segment. Upstreams differ on an encoded `?` or `#`: one ends the path there, and one that drops `;params`
 //! first never decodes it. An `auth:` entry matches a path that either reading puts under it.
+//!
+//! The paths of a token are [`Pattern`]s too, and match as an `open:` entry does.
 
 use percent_encoding::{percent_decode, percent_decode_str};
+
+/// The path of an entry of `site.access`, or of a token: one path, or every path that starts with the text before a
+/// `*`.
+#[derive(Debug, Clone)]
+pub struct Pattern {
+    /// the path without its `*`
+    path: String,
+    wildcard: bool,
+    /// `path` as [`Pattern::matches_respelled`] builds the path of a request, up to the `*` if there is one
+    respelled: String,
+}
 
 /// One entry of `site.access`.
 #[derive(Debug, Clone)]
@@ -18,11 +31,7 @@ struct Entry {
     /// the entry as the file has it
     text: String,
     open: bool,
-    /// the path without its `*`
-    path: String,
-    wildcard: bool,
-    /// `path` as [`Entry::matches_respelled`] builds the path of a request, up to the `*` if there is one
-    respelled: String,
+    pattern: Pattern,
 }
 
 /// The entries of `site.access` in order. The default has none, so every path needs a credential.
@@ -53,15 +62,10 @@ fn push(path: &mut String, segment: &str) {
     }
 }
 
-impl Entry {
-    /// Parses an entry such as `open:/docs/*`. The error says what is wrong with it, without naming the entry.
-    fn parse(text: &str) -> Result<Self, String> {
-        let (open, path) = match text.split_once(':') {
-            Some(("open", path)) => (true, path),
-            Some(("auth", path)) => (false, path),
-            _ => return Err("it must start with open: or auth:".into()),
-        };
-        let (path, wildcard) = path.strip_suffix('*').map_or((path, false), |before| (before, true));
+impl Pattern {
+    /// Parses a pattern such as `/docs/*`. The error says what is wrong with it, without naming the pattern.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let (path, wildcard) = text.strip_suffix('*').map_or((text, false), |before| (before, true));
         if path.contains('*') {
             return Err("it may have a * only at its end, as in /docs/* or /docs*".into());
         }
@@ -96,20 +100,24 @@ impl Entry {
             push(&mut respelled, trim(segment));
         }
         respelled.push_str(start);
-        Ok(Self { text: text.into(), open, path: path.into(), wildcard, respelled })
+        Ok(Self { path: path.into(), wildcard, respelled })
     }
 
-    /// Whether the entry applies to a request for `path`.
-    fn matches(&self, path: &str) -> bool {
-        let as_written = if self.wildcard {
+    /// The path without its `*`.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Whether the pattern matches `path` as it is written. Another spelling of the path does not match.
+    pub fn matches_as_written(&self, path: &str) -> bool {
+        if self.wildcard {
             path.starts_with(&self.path) || self.path.strip_suffix('/') == Some(path)
         } else {
             path == self.path
-        };
-        as_written || (!self.open && self.matches_respelled(path))
+        }
     }
 
-    /// Whether some upstream may read `path` as one that the entry is written for. Builds the path in one spelling,
+    /// Whether some upstream may read `path` as one that the pattern is written for. Builds the path in one spelling,
     /// without what upstreams drop from the end of each segment, and compares it with `respelled`.
     fn matches_respelled(&self, path: &str) -> bool {
         let mut read = String::from("/");
@@ -135,18 +143,36 @@ impl Entry {
         self.covers(&read)
     }
 
-    /// Whether the entry matches a path that [`Entry::matches_respelled`] has built.
+    /// Whether the pattern matches a path that [`Pattern::matches_respelled`] has built.
     fn covers(&self, read: &str) -> bool {
         if self.wildcard { read.starts_with(&self.respelled) } else { read == self.respelled }
+    }
+}
+
+impl Entry {
+    /// Parses an entry such as `open:/docs/*`. The error says what is wrong with it, without naming the entry.
+    fn parse(text: &str) -> Result<Self, String> {
+        let (open, path) = match text.split_once(':') {
+            Some(("open", path)) => (true, path),
+            Some(("auth", path)) => (false, path),
+            _ => return Err("it must start with open: or auth:".into()),
+        };
+        Ok(Self { text: text.into(), open, pattern: Pattern::parse(path)? })
+    }
+
+    /// Whether the entry applies to a request for `path`.
+    fn matches(&self, path: &str) -> bool {
+        self.pattern.matches_as_written(path) || (!self.open && self.pattern.matches_respelled(path))
     }
 
     /// Whether this entry matches every path that `later` is written for, so that `later` can never apply.
     fn hides(&self, later: &Self) -> bool {
-        if later.wildcard {
+        let Pattern { path, wildcard, .. } = &later.pattern;
+        if *wildcard {
             // `/a/*` matches `/a` but not `/ax`, so it does not hide `/a*`
-            self.wildcard && self.matches(&later.path) && self.matches(&format!("{}x", later.path))
+            self.pattern.wildcard && self.matches(path) && self.matches(&format!("{path}x"))
         } else {
-            self.matches(&later.path)
+            self.matches(path)
         }
     }
 }
@@ -162,7 +188,7 @@ impl Access {
         for text in entries {
             let entry = Entry::parse(text).map_err(|e| format!("site.access entry {text:?}: {e}"))?;
             // `/*` is allowed although nauth's own paths are under it: nauth answers those before it looks here
-            if reserved(&entry.path) {
+            if reserved(entry.pattern.path()) {
                 return Err(format!("site.access entry {text:?} overlaps nauth's own paths"));
             }
             if let Some(earlier) = parsed.iter().find(|earlier| earlier.hides(&entry)) {

@@ -20,7 +20,7 @@ The person who signs in can edit the scope in the authorization request before i
 Mechanism: Remove a scope from the authorization URL in the address bar before the page loads.
 
 ## Relevance to nauth
-nauth does this. `oauth::authorize` ignores a scope that it does not know, and the token response has no `scope`, which RFC 6749 section 5.1 says means that the client got what it asked for. A client whose authorization request asked for `read` got a token with which it could GET and POST any path of the application. A client credentials request that names a scope is refused. This is by design: nauth has no OAuth scopes, as the README says, and the Allow page says that the client will act as the person. Checked with requests to a running nauth at commit 7229414.
+nauth does this. `oauth::authorize` ignores every scope, and the token response has no `scope`, which RFC 6749 section 5.1 says means that the client got what it asked for. A client whose authorization request asked for `read` got a token with which it could GET and POST any path of the application. This is by design: nauth has no OAuth scopes, as the README says, and the Allow page says that the client will act as the person. Checked with requests to a running nauth at commit 7229414.
 
 ## References
 - https://go.mail-archive.com/oauth@ietf.org/msg07404.html

@@ -20,7 +20,7 @@ In SuperTokens Core's legacy SAML OAuth-style flow, the token endpoint verified 
 
 ## Relevance to nauth
 
-nauth's token endpoint in src/oauth.rs token() loads the code record, verifies its HMAC, and checks client, redirect_uri, expiry and PKCE S256, and access tokens are random credentials, not derived from the code. One related detail: use_once() consumes the code before the client/PKCE match is checked, so anyone who sees a code can burn it (and trigger revoke_family on the legitimate redemption), a denial of service rather than a takeover.
+nauth's token endpoint in src/gateway/oauth.rs token() loads the code record, verifies its HMAC, and checks client, redirect_uri, expiry and PKCE S256, and access tokens are random credentials, not derived from the code. One related detail: use_once() consumes the code before the client/PKCE match is checked, so anyone who sees a code can burn it (and trigger revoke_family on the legitimate redemption), a denial of service rather than a takeover.
 
 ## References
 

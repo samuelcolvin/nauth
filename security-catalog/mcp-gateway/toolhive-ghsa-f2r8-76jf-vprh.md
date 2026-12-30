@@ -18,7 +18,7 @@ summary: "The embedded authorization server issued codes and tokens to any self-
 Dynamically registered clients received authorization codes for signed-in users without the user approving them, so a link to the authorize endpoint gave an attacker's client tokens.
 
 ## Relevance to nauth
-Directly relevant: nauth always shows a consent page for dynamic clients (src/oauth.rs consent.html). Keep consent mandatory with no auto-approval path.
+Directly relevant: nauth always shows a consent page for dynamic clients (src/gateway/oauth.rs consent.html). Keep consent mandatory with no auto-approval path.
 
 ## References
 - https://github.com/stacklok/toolhive/security/advisories/GHSA-f2r8-76jf-vprh

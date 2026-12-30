@@ -18,7 +18,7 @@ summary: "istiod panicked when its OIDC/JWT authenticator received a token with 
 Bulletin ISTIO-SECURITY-2026-007 lists, without a CVE, GHSA or score, a fix for an istiod panic when the OIDC/JWT authenticator received a token whose sub claim was malformed. A client presenting such a token could crash the control plane. The bulletin gives no further detail.
 
 ## Relevance to nauth
-nauth reads claims from Google ID tokens (src/login.rs) and from its own OAuth tokens (src/oauth.rs, src/auth.rs). Check that a missing, non-string or oddly formatted sub, email or hd claim produces an error rather than an unwrap panic, ideally with a test using a validly signed token carrying such claims.
+nauth reads claims from Google ID tokens (src/gateway/login.rs) and from its own OAuth tokens (src/gateway/oauth.rs, src/gateway/auth.rs). Check that a missing, non-string or oddly formatted sub, email or hd claim produces an error rather than an unwrap panic, ideally with a test using a validly signed token carrying such claims.
 
 ## References
 - https://istio.io/latest/news/security/istio-security-2026-007/

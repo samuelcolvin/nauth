@@ -18,7 +18,7 @@ summary: "Webhook and rate-limit middlewares were skipped for POSTs with a non-J
 Middlewares ran only on requests the MCP parser had parsed; sending JSON with another content type skipped validating and mutating webhooks and the rate limiter, while the backend still processed it.
 
 ## Relevance to nauth
-nauth's authentication does not depend on Content-Type. Check its rate limiting (src/oauth.rs register/token limits) applies regardless of content type.
+nauth's authentication does not depend on Content-Type. Check its rate limiting (src/gateway/oauth.rs register/token limits) applies regardless of content type.
 
 ## References
 - https://github.com/stacklok/toolhive/security/advisories/GHSA-g7gq-2r4g-3qw8

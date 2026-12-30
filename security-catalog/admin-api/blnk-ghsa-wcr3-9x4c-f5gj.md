@@ -20,7 +20,7 @@ The key management endpoints used the owner and scopes in the request to decide 
 Mechanism: Key create, list and revoke requests with a different owner value, or a create request with scopes the calling key lacks.
 
 ## Relevance to nauth
-nauth has two levels of access to this API. A `nauth:links` token got a 403 for each of the 17 operations but creating a link and ending itself. No request makes an admin: `admin::create_client` refuses any scope but `nauth:links`, `admin::delete_client` refuses an admin, and no endpoint rotates a client's secret. The tokens of this API have a kind and an endpoint of their own (`admin::token`), and hold no scopes. A client that registered itself cannot use that endpoint. What `nauth:links` does allow is broad: a link acts as any user, on any path, as `known-security-issues.md` says. Checked with requests to a running nauth. Checked at commit 5312b6e, and the tokens again at 149a227, after 8c8d9dd gave them a kind and an endpoint of their own (`tests/admin_boundary.rs`).
+An admin of this API is `read-write` or `read-only`, and a read-only admin gets a 403 for every method but `GET`, on every route (`caller::check`). No request makes an admin or changes the access of one: only `nauth admins` does, on the store itself and with `NAUTH_SECRET`. A user's session, token, link or OAuth token is refused here, and no endpoint issues an admin a credential. An application that creates links needs a `read-write` key, with which it can act as any user, as `known-security-issues.md` says. A link acts as one user, on the paths in its record, for `GET` and `HEAD` only. `tests/admin_boundary.rs` checks these.
 
 ## References
 - https://github.com/blnkfinance/blnk/security/advisories/GHSA-wcr3-9x4c-f5gj

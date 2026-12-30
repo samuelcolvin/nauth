@@ -18,7 +18,7 @@ summary: "Dex's token-exchange handler skipped the per-client AllowedConnectors 
 Dex lets each client be restricted to a list of connectors (upstream identity sources). The login and authorization-code paths enforce that list, but handleTokenExchange read connector_id from the request and issued tokens without checking it. A client limited to one connector could obtain tokens carrying identities from a connector it was not allowed to use.
 
 ## Relevance to nauth
-nauth has no token exchange grant and no per-client connector restrictions; every sign-in goes through src/login.rs with the same admit() policy. The general lesson (every grant type in src/oauth.rs token handling must apply the same client checks) still applies to the authorization code, refresh and client credentials branches.
+nauth has no token exchange grant and no per-client connector restrictions; every sign-in goes through src/gateway/login.rs with the same admit() policy. The general lesson (every grant type in src/gateway/oauth.rs token handling must apply the same client checks) still applies to the authorization code, refresh and client credentials branches.
 
 ## References
 - https://github.com/dexidp/dex/security/advisories/GHSA-7qjx-gp9h-65qj

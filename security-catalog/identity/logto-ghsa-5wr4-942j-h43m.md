@@ -18,7 +18,7 @@ summary: "Logto JWT customizer scripts ran in node:vm with no effective timeout,
 Logto lets tenants supply a script that customizes JWT claims, run in a local node:vm context. The first evaluation, which runs the script's top-level code, had no timeout, and the later timeout did not cover the async work. A script with an endless loop could therefore block the process and every tenant on it.
 
 ## Relevance to nauth
-nauth has no scripting or templating of tokens; the upstream JWT claims are fixed in src/identity.rs. Does not apply.
+nauth has no scripting or templating of tokens; the upstream JWT claims are fixed in src/gateway/identity.rs. Does not apply.
 
 ## References
 - https://github.com/logto-io/logto/security/advisories/GHSA-5wr4-942j-h43m

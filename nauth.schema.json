@@ -126,7 +126,7 @@
               "type": "string"
             },
             "client_secret": {
-              "description": "The OAuth client's secret. In production set `NAUTH_GOOGLE_CLIENT_SECRET` or `NAUTH_GITHUB_CLIENT_SECRET` instead.",
+              "description": "The OAuth client's secret. In production set `NAUTH_GOOGLE_CLIENT_SECRET` or `NAUTH_GITHUB_CLIENT_SECRET`\ninstead.",
               "type": "string"
             },
             "issuer": {
@@ -178,7 +178,7 @@
               "type": "string"
             },
             "client_secret": {
-              "description": "The OAuth client's secret. In production set `NAUTH_GOOGLE_CLIENT_SECRET` or `NAUTH_GITHUB_CLIENT_SECRET` instead.",
+              "description": "The OAuth client's secret. In production set `NAUTH_GOOGLE_CLIENT_SECRET` or `NAUTH_GITHUB_CLIENT_SECRET`\ninstead.",
               "type": "string"
             },
             "issuer": {
@@ -317,20 +317,8 @@
       "additionalProperties": false,
       "description": "The paths of nauth's own endpoints.",
       "properties": {
-        "admin": {
-          "description": "The prefix of the admin API. Default: `/auth/admin`.",
-          "type": "string"
-        },
-        "login": {
-          "description": "The sign-in page. The provider callbacks and OAuth endpoints are under it. Default: `/auth/login`.",
-          "type": "string"
-        },
-        "logout": {
-          "description": "A POST to this path ends the session. Default: `/auth/logout`.",
-          "type": "string"
-        },
-        "static": {
-          "description": "The prefix of the stylesheet of nauth's pages. Default: `/auth/static`.",
+        "prefix": {
+          "description": "nauth answers every path under this one itself, and the application receives none of them: `/login`, `/logout`,\n`/static` and `/admin` are under it. Default: `/auth`.",
           "type": "string"
         }
       },

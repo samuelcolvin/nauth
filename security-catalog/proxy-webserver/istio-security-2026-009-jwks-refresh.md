@@ -18,7 +18,7 @@ summary: "istiod's background JWKS refresh cached fetched responses without chec
 Bulletin ISTIO-SECURITY-2026-009 lists, without a CVE, GHSA or score, a fix to istiod's JWKS resolver: the periodic background refresh stored whatever it fetched without checking it was a valid JWKS, while the first synchronous fetch did check. An endpoint returning garbage on a later refresh could replace good keys in the cache. The fix applies the same validation on both paths.
 
 ## Relevance to nauth
-nauth's src/login.rs GoogleKeys::find replaces its cached key list after any successful HTTP fetch that parses as JSON; a response without a keys array becomes an empty list (unwrap_or_default), which fails closed (unknown key) but evicts good keys for up to 60 s. Consider keeping the old keys when the new document has no usable keys.
+nauth's src/gateway/login.rs GoogleKeys::find replaces its cached key list after any successful HTTP fetch that parses as JSON; a response without a keys array becomes an empty list (unwrap_or_default), which fails closed (unknown key) but evicts good keys for up to 60 s. Consider keeping the old keys when the new document has no usable keys.
 
 ## References
 - https://istio.io/latest/news/security/istio-security-2026-009/

@@ -18,7 +18,7 @@ summary: "Authlib removes validate hooks from the caller's claims_options, so an
 Authlib removed validate hooks from the caller's claims_options dict, so an app's custom ID token claim check ran only for the first token validated.
 
 ## Relevance to nauth
-nauth implements its own OAuth 2.1 server and OIDC client in Rust (src/oauth.rs, src/login.rs) rather than Authlib, so this is a same-bug-class check rather than an exposure.
+nauth implements its own OAuth 2.1 server and OIDC client in Rust (src/gateway/oauth.rs, src/gateway/login.rs) rather than Authlib, so this is a same-bug-class check rather than an exposure.
 
 ## References
 - https://github.com/authlib/authlib/security/advisories/GHSA-j9px-qhmf-w8c3

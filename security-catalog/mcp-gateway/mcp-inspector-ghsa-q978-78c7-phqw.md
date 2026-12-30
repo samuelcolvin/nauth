@@ -18,7 +18,7 @@ summary: "A remote MCP server could run code on Windows and WSL through the OAut
 When a server answered 401 and named an authorization endpoint, the Inspector passed that string to PowerShell to open a browser, and PowerShell subexpressions in it executed. This repeats the mcp-remote CVE-2025-6514 pattern.
 
 ## Relevance to nauth
-Client/developer-tool issue; nauth is the server side. nauth advertises only fixed endpoints under its own origin (authorization_server_metadata in src/oauth.rs), so it cannot be the vector.
+Client/developer-tool issue; nauth is the server side. nauth advertises only fixed endpoints under its own origin (authorization_server_metadata in src/gateway/oauth.rs), so it cannot be the vector.
 
 ## References
 - https://github.com/modelcontextprotocol/inspector/security/advisories/GHSA-q978-78c7-phqw
