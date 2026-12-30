@@ -573,6 +573,7 @@ The event has no email address and no secret.
 A change that failed because of the store has an event too, which says that it may be partly made.
 A link that a `nauth:links` client creates or revokes is not recorded.
 The `client_id` in a link's record says which client created it.
+A link from before nauth recorded that has none, and only an admin can revoke it.
 Without a place to export traces to, there is no record of the changes.
 
 ### Service clients
@@ -586,7 +587,7 @@ What it can do is fixed when it is created:
   It can also revoke the links it created, by the `id` in the answer, and no others.
   It cannot list links.
 - `nauth clients add NAME --users` makes a client that lists, adds, activates, deactivates and deletes users.
-  It can delete every user, and a user it adds can sign in whatever `signup.mode` is.
+  It can delete every user, and an active user it adds can sign in whatever `signup.mode` is.
 
 A client with `--links`, `--users` or both gets tokens from `/auth/admin/token`, and they do not work for the
 application.
