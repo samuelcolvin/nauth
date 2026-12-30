@@ -493,6 +493,7 @@ the page and submit the form.
 A malformed authorization request gets an error page, never a redirect, so nauth cannot be used as an open
 redirector by a client anyone can register.
 nauth has no OAuth scopes: its metadata lists none, and its tokens hold none.
+An authorization request may name a scope, which nauth ignores without saying so in the token response.
 
 - Authorization code with PKCE `S256` (required), refresh tokens that rotate on every use, and client credentials.
 - Presenting a used code or an old refresh token deletes the grant with every token in it.
