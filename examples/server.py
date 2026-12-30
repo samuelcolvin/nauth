@@ -51,7 +51,7 @@ FAVICON = (
 
 
 def verify(assertion: str) -> dict:
-    """The claims of the identity JWT, checked as the README says an application must."""
+    """The claims of the identity JWT, checked as docs/usage/application.md says an application must."""
     key = jwks.get_signing_key_from_jwt(assertion)
     return jwt.decode(assertion, key, algorithms=['RS256'], issuer=ISSUER, audience=ISSUER)
 

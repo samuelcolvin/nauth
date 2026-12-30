@@ -40,6 +40,14 @@ lint-md: .uv ## Check markdown formatting with mdformat
 test: ## Run the tests with nextest
 	cargo nextest run
 
+.PHONY: docs
+docs: .uv ## Build the documentation into ./site, and fail on a broken link
+	uv run --locked zensical build --clean --strict
+
+.PHONY: docs-serve
+docs-serve: .uv ## Serve the documentation on localhost:8000, and build it again on a change
+	uv run --locked zensical serve
+
 .PHONY: schema
 schema: ## Write nauth.schema.json again, the JSON Schema of nauth.toml, after a change to the settings
 	NAUTH_WRITE_SCHEMA=1 cargo nextest run --lib -E 'test(schema_is_up_to_date)'

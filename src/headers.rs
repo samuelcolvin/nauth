@@ -64,8 +64,8 @@ known_names! {
     /// Whether a header name, in lower case, is one that an application may trust because another proxy, a platform
     /// or its own framework sets it. nauth sets none of them, and `upstream.block_known_headers` removes them. With
     /// [`KNOWN_PREFIXES`] this is a best effort and not a complete list: it has the names found in the documentation
-    /// of the products read for it, and a product nobody read is not in it. `README.md` has the same names, which a
-    /// test checks.
+    /// of the products read for it, and a product nobody read is not in it. `docs/reference/headers.md` has the same
+    /// names, which a test checks.
     // The comment on each name says which product sets or reads it, and what it holds. In order: who the person is,
     // an assertion about them or a client certificate, from an authenticating proxy, a gateway or a platform; the
     // client's address, scheme or location from a platform; and the headers a framework reads in place of the
@@ -856,11 +856,11 @@ mod tests {
         }
     }
 
-    /// The README lists every known header, a family as its prefix and a `*`.
+    /// `docs/reference/headers.md` lists every known header, a family as its prefix and a `*`.
     #[test]
-    fn readme_lists_the_known_headers() {
-        let readme = include_str!("../README.md");
-        let listed: Vec<&str> = readme
+    fn docs_list_the_known_headers() {
+        let docs = include_str!("../docs/reference/headers.md");
+        let listed: Vec<&str> = docs
             .split("<!-- known headers -->")
             .nth(1)
             .and_then(|rest| rest.split("```").nth(1))
@@ -870,10 +870,13 @@ mod tests {
         let known: Vec<String> =
             KNOWN.iter().map(ToString::to_string).chain(KNOWN_PREFIXES.iter().map(|p| format!("{p}*"))).collect();
         for name in &known {
-            assert!(listed.contains(&name.as_str()), "README.md does not list {name}");
+            assert!(listed.contains(&name.as_str()), "docs/reference/headers.md does not list {name}");
         }
         for name in &listed[1..] {
-            assert!(known.iter().any(|k| k == name), "README.md lists {name}, which nauth does not remove");
+            assert!(
+                known.iter().any(|k| k == name),
+                "docs/reference/headers.md lists {name}, which nauth does not remove"
+            );
         }
     }
 

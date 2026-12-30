@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 description = "An identity-aware reverse proxy: sign-in, OAuth 2.1 and MCP authorization in front of one web application"
+documentation = "https://samuelcolvin.github.io/nauth/"
 repository = "https://github.com/samuelcolvin/nauth"
 readme = "README.md"
 keywords = ["proxy", "oauth", "authentication", "mcp", "identity"]

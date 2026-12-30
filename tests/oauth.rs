@@ -1009,7 +1009,7 @@ async fn link_responses_stay_out_of_shared_caches() {
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["cache-control"], "private");
     assert_eq!(r.headers()["referrer-policy"], "no-referrer");
-    // with a session the application's own Cache-Control is kept, as the README says
+    // with a session the application's own Cache-Control is kept, as the docs say
     let r = client().get(n.url("/cacheable")).header("cookie", format!("__Host-nauth={s}")).send().await.unwrap();
     assert_eq!(r.headers()["cache-control"], "public, max-age=3600");
     n.shutdown().await;

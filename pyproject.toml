@@ -24,6 +24,7 @@ classifiers = [
 dynamic = ["version"]
 
 [project.urls]
+Documentation = "https://samuelcolvin.github.io/nauth/"
 Source = "https://github.com/samuelcolvin/nauth"
 
 [dependency-groups]
@@ -36,6 +37,8 @@ dev = [
     "mdformat-gfm>=1.0.0",
     # `make test-scripts`
     "pytest>=9",
+    # `make docs`; the settings are in zensical.toml
+    "zensical>=0.1",
 ]
 
 [tool.uv]

@@ -1,0 +1,83 @@
+# The documentation site, https://samuelcolvin.github.io/nauth/: `make docs` builds it, and `make docs-serve` serves it.
+[project]
+site_name = "nauth"
+site_url = "https://samuelcolvin.github.io/nauth/"
+site_description = "A reverse proxy that signs people in before they reach your application"
+site_author = "Samuel Colvin"
+repo_url = "https://github.com/samuelcolvin/nauth"
+repo_name = "samuelcolvin/nauth"
+edit_uri = "edit/main/docs/"
+nav = [
+  { "Introduction" = "index.md" },
+  { "Install" = "install.md" },
+  { "Usage" = [
+    { "Quick start" = "usage/quick-start.md" },
+    { "Configuration" = "usage/configuration.md" },
+    { "Sign-in" = "usage/sign-in.md" },
+    { "Open and private paths" = "usage/access.md" },
+    { "Your application" = "usage/application.md" },
+    { "Tokens and links" = "usage/tokens-and-links.md" },
+    { "OAuth and MCP" = "usage/oauth-and-mcp.md" },
+    { "Administration" = "usage/administration.md" },
+    { "Admin API from code" = "usage/admin-api.md" },
+    { "Deployment" = "usage/deployment.md" },
+    { "Traces" = "usage/traces.md" },
+  ] },
+  { "Examples" = [
+    { "FastAPI" = "examples/fastapi.md" },
+    { "Django" = "examples/django.md" },
+    { "Next.js" = "examples/nextjs.md" },
+    { "MCP server" = "examples/mcp.md" },
+    { "Static sites and single-page apps" = "examples/static-and-spa.md" },
+  ] },
+  { "Reference" = [
+    { "Settings" = "reference/settings.md" },
+    { "Command line" = "reference/cli.md" },
+    { "Admin API" = "reference/admin-api.md" },
+    { "Credentials" = "reference/credentials.md" },
+    { "Request headers" = "reference/headers.md" },
+    { "Security" = "reference/security.md" },
+  ] },
+  { "Contributing" = "contributing.md" },
+]
+
+[project.theme]
+features = [
+  "content.action.edit",
+  "content.code.copy",
+  "navigation.footer",
+  "navigation.instant",
+  "navigation.sections",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+]
+icon.repo = "fontawesome/brands/github"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
+
+[project.markdown_extensions]
+tables = {}
+toc.permalink = true
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.magiclink = {}
+pymdownx.superfences = {}
+# relative to the root of the repository; a missing file fails the build
+pymdownx.snippets.base_path = ["."]
+pymdownx.snippets.check_paths = true

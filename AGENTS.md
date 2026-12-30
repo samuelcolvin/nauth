@@ -4,8 +4,9 @@ This file gives agents the commands, architecture and rules for working in this 
 Keep it up to date when its guidance becomes stale.
 
 nauth is a reverse proxy that signs people in before they reach one web application.
-[`README.md`](README.md) is the user documentation: the configuration, the credentials, the HTTP endpoints and the CLI.
-Read it before changing behavior, and update it in the same change.
+[`docs/`](docs/index.md) is the user documentation: the configuration, the credentials, the HTTP endpoints and the CLI.
+[`README.md`](README.md) is only a short introduction that links to it.
+Read the pages on it before changing behavior, and update them in the same change.
 
 ## Two sides: admin and gateway
 
@@ -88,6 +89,8 @@ make lint            # cargo fmt --check, clippy on all targets with -D warnings
 make catalog       # write the lists of security-catalog again, and check its files
 make schema          # write nauth.schema.json again, after a change to the settings in src/config.rs
 make format-md       # mdformat on the tracked markdown files; `make lint-md` checks without writing
+make docs            # build the documentation into ./site; fails on a broken link
+make docs-serve      # serve it on localhost:8000, and build again on a change
 make test            # cargo nextest run
 make all             # lint and test
 make help            # list every recipe; `make` alone does the same
@@ -102,7 +105,7 @@ make build-py        # the PyPI wheel, built with maturin into ./dist
 uvx prek run --all-files            # every hook, as the lint job in CI runs them
 ```
 
-The Python tools the recipes use (maturin, mdformat, pytest) are the `dev` group of `pyproject.toml`, pinned in
+The Python tools the recipes use (maturin, mdformat, pytest, zensical) are the `dev` group of `pyproject.toml`, pinned in
 `uv.lock`.
 The recipes run them with `uv run --locked`; after changing the group, run `uv lock`.
 
@@ -263,7 +266,7 @@ and the reason is required.
 ## CI and releases
 
 `.github/workflows/ci.yml` is the only workflow.
-The `check` job passes when `lint`, `test`, `miri`, `fuzz`, `mutants` and `build-sdist` pass, and is the one to
+The `check` job passes when `lint`, `test`, `miri`, `fuzz`, `mutants`, `docs` and `build-sdist` pass, and is the one to
 require in branch protection.
 `mutants` runs only on a pull request, and `check` accepts it as skipped on a push.
 `lint` runs every hook in `.pre-commit-config.yaml` with prek, which includes `make lint` and zizmor on the workflow.
@@ -276,7 +279,25 @@ The wheels are built with maturin on pushes to `main`, on tags, and on a pull re
 Each holds the `nauth` binary and no Python code.
 There is no Windows wheel: `src/upstream.rs` uses Unix process groups and signals, so nauth does not compile there.
 Pushing a tag that matches the version in `Cargo.toml` runs `release-pypi` and then `release-crates`.
-Both use trusted publishing through the GitHub environments of the same names, so the repository holds no token.
+Then `release-docs` publishes the documentation.
+The first two use trusted publishing through the GitHub environments of the same names, so the repository holds no token.
+
+## Documentation
+
+[Zensical](https://zensical.org) builds `docs/` with the settings in `zensical.toml`, which also lists the pages: add a new
+page to `nav`.
+The site is <https://samuelcolvin.github.io/nauth/>, and is published only for a release, so it describes the version
+that people install.
+
+- `docs/usage/` explains how to do something, `docs/examples/` has a page for each framework, and `docs/reference/` has
+  the complete lists.
+- `docs/reference/settings.md` includes `examples/nauth.full.toml`, and a test compares the list in
+  `docs/reference/headers.md` with the code.
+- Nothing runs the code on the pages.
+  After changing the identity JWT or the admin API, run the examples that use them.
+- Use only CommonMark and tables: mdformat breaks admonitions and content tabs, which need indented text.
+- Link to a file outside `docs/` by its GitHub URL.
+- The links in `README.md` are absolute, because PyPI and crates.io show it too.
 
 ## Security catalog
 

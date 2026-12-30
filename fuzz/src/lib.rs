@@ -23,7 +23,7 @@ pub const ACCESS: [&str; 8] = [
     "open:/shop/*",
 ];
 
-/// Headers the README says no client can send to the upstream: frameworks read them in place of the request's own
+/// Headers the docs say no client can send to the upstream: frameworks read them in place of the request's own
 /// client address, host, path or method. Kept apart from nauth's own list, so a name dropped from that one fails.
 pub const NEVER_FORWARDED: [&str; 23] = [
     "authorization",

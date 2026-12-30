@@ -258,6 +258,27 @@ jobs:
           path: mutants.out
           if-no-files-found: ignore
 
+  # The documentation, built with `--strict` so that a broken link fails. `release-docs` publishes what a tag builds.
+  docs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - run: make docs
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          path: site
+
   # The sdist that PyPI gets and the package that crates.io gets, each checked to build from its own files alone.
   build-sdist:
     name: build sdist
@@ -337,7 +358,7 @@ jobs:
           name: pypi_files-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.manylinux || 'manylinux' }}
           path: dist
 
-  # Install each wheel the way the README says to, and run the binary in it.
+  # Install each wheel the way docs/install.md says to, and run the binary in it.
   test-builds:
     name: test build on ${{ matrix.name }}
     needs: [build]
@@ -416,7 +437,7 @@ jobs:
   # https://github.com/marketplace/actions/alls-green#why used for branch protection checks
   check:
     if: always()
-    needs: [lint, test, miri, fuzz, mutants, build-sdist]
+    needs: [lint, test, miri, fuzz, mutants, docs, build-sdist]
     runs-on: ubuntu-latest
     steps:
       - name: Decide whether the needed jobs succeeded or failed
@@ -504,3 +525,22 @@ jobs:
       - run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  release-docs:
+    name: publish the docs to GitHub Pages
+    needs: [check, release-pypi]
+    if: success() && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    permissions:
+      pages: write
+      id-token: write
+
+    steps:
+      # the artifact that the `docs` job uploaded
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deployment

@@ -56,7 +56,7 @@ Each of these has found at least one real bug in nauth.
 - **Is a secret in a log, span, error, `Debug` output, argument list or child's environment?**
 - **Do the tests still test it?** Found: after the key format changed, a property generated keys that could no longer
   parse, so it checked nothing, and a fuzz assertion would have failed on a valid key.
-- **Are the README, `known-security-issues.md` and docstrings still true?** A claim that the code does not keep is a
+- **Are `docs/`, the README, `known-security-issues.md` and docstrings still true?** A claim that the code does not keep is a
   finding: it is how several of the above were found.
 
 ## Compare with the catalog
@@ -93,7 +93,7 @@ Give each the questions above, and verify what they report yourself before repea
 
 - What `known-security-issues.md` lists, unless the change makes it worse or the entry is wrong.
 - `nauth serve` prints a `NAUTH_SECRET` that it has just generated. That is by design.
-- No rate limits: the README gives that to the load balancer.
+- No rate limits: `docs/usage/deployment.md` gives that to the load balancer.
 - A theoretical weakness with no request, state or deployment that reaches it. Put it under hardening, or leave it out.
 
 ## Report

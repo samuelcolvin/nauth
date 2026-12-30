@@ -1,6 +1,6 @@
 #:schema https://raw.githubusercontent.com/samuelcolvin/nauth/main/nauth.schema.json
 
-# Every setting nauth reads, with it's default value or a reasonable default value.
+# Every setting nauth reads, with its default value or a reasonable default value.
 #
 # In production leave secrets out and set the NAUTH_* variable that the warning names, in the environment or in
 # `env_file`

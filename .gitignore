@@ -10,3 +10,5 @@ __pycache__
 .env.nauth
 *nauth_key.json
 /nauth.toml
+/site
+/.cache
