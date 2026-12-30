@@ -3622,10 +3622,10 @@ url = "memory://"
                 ("aws_endpoint_url_s3", true, true),
                 ("google_bucket", true, true),
                 ("azure_storage_account_name", true, true),
-                ("aws_regoin", false, true),
+                ("aws_regions", false, true),
                 ("urls", false, false),
                 ("uri", false, false),
-                ("regoin", false, false),
+                ("regions", false, false),
                 ("Region", false, false),
                 ("gcp_bucket", false, false),
             ] {
