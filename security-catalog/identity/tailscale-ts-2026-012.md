@@ -18,7 +18,7 @@ summary: "libtailscale keyed passed descriptors by the sender fd so connections 
 libtailscale passed accepted connections to the embedding application over SCM_RIGHTS and kept their remote addresses in a table keyed by the sender's descriptor number. The receiver looked them up with its own number, which differs, so a connection could be reported with another connection's address. The copy path could also shut down an unrelated descriptor. The fix sends the address together with the descriptor.
 
 ## Relevance to nauth
-nauth takes the peer address straight from the accepted socket in src/server.rs handle() and uses it only for X-Forwarded-For in src/headers.rs, never for an access decision, except that with `upstream.behind_proxy` (commit 17c07a3) `server::from_the_proxy` answers 403 to a peer that is not the proxy, but for a `GET` of the JWKS from the same machine. Not applicable beyond that.
+nauth takes the peer address straight from the accepted socket in src/server.rs handle() and uses it only for X-Forwarded-For in src/headers.rs, never for an access decision, except that with `upstream.behind_proxy` (commits 17c07a3 and f186396) `server::route` answers 403 to a peer that is not the proxy (`server::from_the_proxy`), but for a `GET` of the JWKS from the same machine. Not applicable beyond that.
 
 ## References
 - https://tailscale.com/security-bulletins#ts-2026-012
