@@ -207,30 +207,49 @@ pub async fn raw(addr: SocketAddr, request: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Sends raw bytes and returns the first response, without waiting for nauth to close the connection as [`raw`] does.
-/// A `101` ends with its headers, and any other response with the body that they describe.
+/// Sends raw bytes and returns the first response, without waiting for nauth to close the connection as [`raw`] does,
+/// and without what follows the response. The response must be a `101` or have a `content-length`.
 pub async fn raw_response(addr: SocketAddr, request: &[u8]) -> String {
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     s.write_all(request).await.unwrap();
     let mut out = Vec::new();
-    let read = async { while !is_whole_response(&out) && s.read_buf(&mut out).await.unwrap() > 0 {} };
-    tokio::time::timeout(Duration::from_secs(5), read).await.expect("no whole response in 5 s");
-    String::from_utf8_lossy(&out).into_owned()
+    let read = async {
+        loop {
+            if let Some(end) = response_end(&out) {
+                break end;
+            }
+            assert!(s.read_buf(&mut out).await.unwrap() > 0, "closed before the end of the response");
+        }
+    };
+    let end = tokio::time::timeout(Duration::from_secs(5), read).await.expect("no whole response in 5 s");
+    String::from_utf8_lossy(&out[..end]).into_owned()
 }
 
-/// Whether these bytes hold the headers of a response and all of its body.
-fn is_whole_response(bytes: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
-    text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
-        let header = |name: &str| head.lines().find_map(|l| l.strip_prefix(name)).map(str::trim);
-        if status_line(head).contains(" 101 ") {
-            true
-        } else if header("transfer-encoding:") == Some("chunked") {
-            body.ends_with("0\r\n\r\n")
-        } else {
-            header("content-length:").is_some_and(|n| body.len() >= n.parse().unwrap())
-        }
-    })
+/// Where the first response in `bytes` ends, once all of it is there: after the headers of a `101`, and after the
+/// `content-length` of any other.
+fn response_end(bytes: &[u8]) -> Option<usize> {
+    let body = bytes.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let head = String::from_utf8_lossy(&bytes[..body]).to_ascii_lowercase();
+    let length = if status_line(&head).contains(" 101 ") {
+        0
+    } else {
+        let value = head.lines().find_map(|l| l.strip_prefix("content-length:"));
+        value.expect("the response has no content-length: use `raw`").trim().parse().unwrap()
+    };
+    (bytes.len() >= body + length).then_some(body + length)
+}
+
+/// The end is counted in bytes, also of a body that is not UTF-8, and leaves out what follows the response.
+#[test]
+fn response_ends() {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n\xff\xfe\xfd\xfc";
+    assert_eq!(response_end(response), Some(response.len()));
+    for cut in 0..response.len() {
+        assert_eq!(response_end(&response[..cut]), None, "{cut} bytes");
+    }
+    assert_eq!(response_end(&[response.as_slice(), b"more"].concat()), Some(response.len()));
+    let upgraded = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
+    assert_eq!(response_end(&[upgraded.as_slice(), b"\x81\x02hi"].concat()), Some(upgraded.len()));
 }
 
 /// The first line of a raw HTTP response, such as `HTTP/1.1 400 Bad Request`.

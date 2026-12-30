@@ -250,7 +250,7 @@ Each lists its own survivors in its summary.
    The test may be a unit test of a private function, and may check what a cache holds or how many requests go to the
    store.
 2. If no test can reach the difference, change the code so that one can, or so that the mutant is gone.
-   For example, `clock::within` compares an age with its limit in a function that a test calls with the exact limit,
+   For example, `clock::younger` compares an age with its limit in a function that a test calls with the exact limit,
    and a match arm that does the same as the last one can be removed.
    Do not weaken a security check to do this.
 3. Add a comment only if no test can be added: `mutants-equivalent` for a mutant that behaves the same for every input,
