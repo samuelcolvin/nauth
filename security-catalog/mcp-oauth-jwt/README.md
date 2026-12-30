@@ -1,20 +1,27 @@
 # MCP SDKs, OAuth servers and JWT, JOSE and SAML libraries
 
-The official MCP SDKs, FastMCP, oauthlib, Authlib, PyJWT, joserfc, fast-jwt, go-jose, samlify, Spring Authorization Server and others, published in 2026.
-Also scopes in any product and any year: what an OAuth server advertises, what a client asks for, what is granted and where it is enforced.
+The official MCP SDKs, FastMCP, oauthlib, Authlib, PyJWT, joserfc, fast-jwt, go-jose, samlify, Spring Authorization
+Server and others, published in 2026.
+Also scopes in any product and any year: what an OAuth server advertises, what a client asks for, what is granted and
+where it is enforced.
 
 ## What the check of nauth for scope faults found
 
 Pull request 46 tests that nauth advertises no scopes.
-Its branch was checked against each class of scope fault with requests to a running nauth, and no request got more access than it should.
-One weakness was not written down before: a client that asks for a scope gets a token for the whole site and is not told so.
+Its branch was checked against each class of scope fault with requests to a running nauth, and none of those requests
+got past a check that nauth makes.
+One weakness was not written down before: a client whose authorization request names a scope gets a token with no limit
+on paths or methods, and is not told so.
+A client credentials request that names a scope is refused.
 It is in [`known-security-issues.md`](../../known-security-issues.md).
 
 ## How the scope findings were gathered
 
-Found on 2026-12-30 by searching the CVEs of 2023 to 2026 from NVD, the OSV records of Go, npm, PyPI and crates.io for every year, CISA KEV, and the GitHub advisories since 2020 with CWE 201, 266, 269, 285, 346, 863 or 1220.
+Found on 2026-12-30 by searching the CVEs of 2023 to 2026 from NVD, the OSV records of Go, npm, PyPI and crates.io for
+every year, CISA KEV, and the GitHub advisories since 2020 with CWE 201, 266, 269, 285, 346, 863 or 1220.
 317 records matched the words for these faults, and 35 were kept, with three findings that have no CVE.
-Left out were the many findings on the device scopes of OpenClaw and the fine-grained tokens of GitLab, which repeat one fault.
+Left out were the many findings on the device scopes of OpenClaw and the fine-grained tokens of GitLab, which repeat one
+fault.
 Dates, scores and versions were compared with cve.org.
 CVEs before 2023 are here only when OSV or GitHub has them.
 The web was searched with four queries, so write-ups with no CVE are mostly missing.

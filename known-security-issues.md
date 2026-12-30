@@ -69,7 +69,8 @@ token and a 30-day refresh chain as themselves.**
 
 ## An OAuth client is not told that its scope was ignored
 
-nauth's OAuth tokens hold no scopes: an access token works on every path, for every method.
+nauth's OAuth tokens hold no scopes: nauth passes a request with an access token to the application whatever its path
+or method is, apart from the paths and methods that nauth never passes on.
 An authorization request that names a scope nauth does not know, such as `read`, is accepted, and the token response
 has no `scope`.
 RFC 6749 section 5.1 lets a client read that as having been given the scope it asked for.
