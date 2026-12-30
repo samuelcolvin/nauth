@@ -1269,7 +1269,8 @@ pub async fn run_server(
 /// when they have all stopped.
 type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<usize>>);
 
-/// Opens the store, reads the addresses of the proxy in front of nauth, loads the signing keys, starts the upstream's processes and builds the app.
+/// Opens the store, reads the addresses of the proxy in front of nauth, loads the signing keys, starts the upstream's
+/// processes and builds the app.
 async fn launch(
     mut config: Config,
     local: std::net::SocketAddr,

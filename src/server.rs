@@ -158,9 +158,9 @@ fn from_the_proxy<B>(config: &Config, req: &Request<B>, peer: SocketAddr) -> boo
     config.front.as_ref().is_none_or(|front| front.admits(ip) || (local && jwks))
 }
 
-/// Refuses a request that did not come through the proxy in front of nauth, checks the path and the host, then sends a reserved path to nauth's router and any other path to
-/// [`crate::auth::Auth::proxy`]. The JWKS is served whatever the host, because a subprocess fetches it from
-/// nauth's loopback address.
+/// Refuses a request that did not come through the proxy in front of nauth, and checks the path and the host. Then
+/// sends a reserved path to nauth's router and any other path to [`crate::auth::Auth::proxy`]. The JWKS is served
+/// whatever the host, because a subprocess fetches it from nauth's loopback address.
 async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response<Body> {
     if !from_the_proxy(&app.config, &req, peer) {
         // the address is in the trace and not in the answer, which a misconfigured proxy would pass to its clients
