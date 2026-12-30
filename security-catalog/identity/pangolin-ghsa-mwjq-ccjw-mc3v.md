@@ -20,7 +20,7 @@ Pangolin's AI gateway relied on headers that Traefik was supposed to stamp to de
 
 ## Relevance to nauth
 
-nauth deletes client X-Forwarded-* and Nauth-Jwt-Assertion in src/headers.rs and sets X-Forwarded-For from the socket peer. The deployment note matters too: the upstream run by src/upstream.rs should not be reachable except through nauth, or it must verify the signed JWT.
+nauth deletes client X-Forwarded-* and Nauth-Jwt-Assertion in src/headers.rs and sets X-Forwarded-For from the socket peer. With `upstream.behind_proxy` (commits 17c07a3 and f186396) the address is the one that the proxy in front gives, or that of the connection if the proxy's header is missing or invalid. The setting must name the right kind of proxy, or a client may choose that address (`known-security-issues.md`). `server::route` answers 403 to any peer that `server::from_the_proxy` does not accept, except for a `GET` of the JWKS from the same machine. The deployment note matters too: the upstream run by src/upstream.rs should not be reachable except through nauth, or it must verify the signed JWT.
 
 ## References
 

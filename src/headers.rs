@@ -13,6 +13,8 @@ use std::net::SocketAddr;
 
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 
+use crate::front::BehindProxy;
+
 pub const JWT_HEADER: &str = "nauth-jwt-assertion";
 pub const COOKIE_NAME: &str = "__Host-nauth";
 
@@ -532,6 +534,8 @@ pub struct Forwarding<'a> {
     pub proto: &'a str,
     pub host: &'a str,
     pub peer: SocketAddr,
+    /// `upstream.behind_proxy`: `peer` is that proxy, and one of its headers has the client's address
+    pub behind: Option<BehindProxy>,
     pub jwt: Option<&'a str>,
     pub traceparent: Option<&'a str>,
     /// keep `Connection: upgrade` and `Upgrade: websocket` for a WebSocket handshake
@@ -551,8 +555,10 @@ fn is_plain(name: &str) -> bool {
 /// `Forwarded`, `X-Forwarded-*`, the identity header, `traceparent`, `tracestate`, those in `OVERRIDES` and any
 /// name with a character other than a letter, a digit or `-`. Removes what `f.blocked` names, see [`Blocked`].
 /// Then sets `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For`, and the identity JWT and `traceparent`
-/// when `f` has them.
+/// when `f` has them. `X-Forwarded-For` is one address: the one that `f.behind` gives, or else `f.peer`.
 pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
+    // read before any header is removed
+    let client = f.behind.and_then(|proxy| proxy.client(headers));
     remove_hop_by_hop(headers);
     // may hold a nauth key the upstream must never see
     headers.remove(header::AUTHORIZATION);
@@ -577,6 +583,10 @@ pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
         headers.remove(k);
     }
     f.blocked.remove(headers);
+    if f.behind == Some(BehindProxy::Cloudflare) && client.is_none() {
+        // two of them, or no address: the application would not read the address that nauth sends
+        headers.remove("cf-connecting-ip");
+    }
     strip_session_cookie(headers);
 
     if let Ok(v) = HeaderValue::from_str(f.proto) {
@@ -585,7 +595,7 @@ pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     if let Ok(v) = HeaderValue::from_str(f.host) {
         headers.insert("x-forwarded-host", v);
     }
-    if let Ok(v) = HeaderValue::try_from(f.peer.ip().to_string()) {
+    if let Ok(v) = HeaderValue::try_from(client.unwrap_or(f.peer.ip()).to_string()) {
         headers.insert("x-forwarded-for", v);
     }
     if let Some(jwt) = f.jwt
@@ -684,6 +694,7 @@ mod tests {
             proto: "https",
             host: "app.example.com",
             peer: "10.0.0.1:5555".parse().unwrap(),
+            behind: None,
             jwt: Some("jwt.value.here"),
             traceparent: Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
             websocket: false,

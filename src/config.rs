@@ -16,6 +16,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::access::Access;
+use crate::front::{BehindProxy, Front};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -236,6 +237,12 @@ struct UpstreamFile {
     /// Pass WebSocket upgrades to the application.
     #[serde(default)]
     websockets: bool,
+    /// The proxy in front of nauth, whose header has the client's address. A request that does not come from it gets a
+    /// 403.
+    behind_proxy: Option<BehindProxy>,
+    /// The IP addresses and ranges that the proxy connects from. Every `behind_proxy` but `cloudflare` needs them,
+    /// whose default is the ranges that Cloudflare publishes.
+    proxy_addresses: Option<Vec<String>>,
     /// Remove the request headers of other proxies, platforms and frameworks that nauth has in its list. Default: true.
     block_known_headers: Option<bool>,
     /// Headers of that list to forward all the same: a whole name, or a prefix such as `cf-access-*`.
@@ -278,6 +285,20 @@ fn one_of<'de, D: serde::Deserializer<'de>, T: Words>(d: D) -> Result<T, D::Erro
         };
         serde::de::Error::custom(format!("wanted {listed}"))
     })
+}
+
+impl Words for BehindProxy {
+    const WORDS: &'static [(&'static str, Self)] = &[
+        ("cloudflare", Self::Cloudflare),
+        ("gcp-application-lb", Self::GcpApplicationLb),
+        ("x-forwarded-for", Self::XForwardedFor),
+    ];
+}
+
+impl<'de> Deserialize<'de> for BehindProxy {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        one_of(d)
+    }
 }
 
 /// `signup.mode`: who gets a user at their first sign-in.
@@ -1018,7 +1039,7 @@ pub(crate) fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 55] = [
+const ORDER: [&str; 57] = [
     "env_file",
     "secret",
     "site.url",
@@ -1028,6 +1049,8 @@ const ORDER: [&str; 55] = [
     "upstream.url",
     "upstream.command",
     "upstream.processes",
+    "upstream.behind_proxy",
+    "upstream.proxy_addresses",
     "upstream.block_known_headers",
     "upstream.allow_headers",
     "upstream.block_headers",
@@ -1393,6 +1416,8 @@ pub struct Config {
     /// `upstream.websockets`: whether a WebSocket upgrade is passed to the upstream. After the upgrade nauth
     /// copies bytes it does not read, so it is off unless the application needs it.
     pub websockets: bool,
+    /// `upstream.behind_proxy` and `upstream.proxy_addresses`: the proxy that every request must come through
+    pub front: Option<Front>,
     /// `upstream.block_known_headers`, `upstream.allow_headers` and `upstream.block_headers`: the request headers
     /// removed before forwarding, beyond those nauth always removes
     pub blocked: crate::headers::Blocked,
@@ -1449,6 +1474,7 @@ impl std::fmt::Debug for Config {
             .field("access", &self.access.entries())
             .field("upstream", &self.upstream)
             .field("websockets", &self.websockets)
+            .field("front", &self.front)
             .field("blocked", &self.blocked)
             .field("store_url", &self.store_url)
             .field("store_options", &self.store_options.iter().map(|(k, _)| k).collect::<Vec<_>>())
@@ -1550,8 +1576,15 @@ impl Config {
         let websockets = file.upstream.websockets;
         // on unless the file says false: the application may read another proxy's header without anyone knowing
         let known = file.upstream.block_known_headers.unwrap_or(true);
-        let blocked = crate::headers::Blocked::parse(known, &file.upstream.allow_headers, &file.upstream.block_headers)
-            .map_err(invalid)?;
+        let front =
+            Front::parse(file.upstream.behind_proxy, file.upstream.proxy_addresses.as_deref()).map_err(invalid)?;
+        let mut allowed = file.upstream.allow_headers.clone();
+        if file.upstream.behind_proxy == Some(BehindProxy::Cloudflare) {
+            // listed once when the file has them too
+            allowed.retain(|a| !crate::front::CLOUDFLARE_HEADERS.iter().any(|n| a.eq_ignore_ascii_case(n)));
+            allowed.extend(crate::front::CLOUDFLARE_HEADERS.map(str::to_string));
+        }
+        let blocked = crate::headers::Blocked::parse(known, &allowed, &file.upstream.block_headers).map_err(invalid)?;
         let upstream = resolve_upstream(file.upstream, over)?;
 
         let store_url = match &over.store {
@@ -1796,6 +1829,7 @@ impl Config {
             access,
             upstream,
             websockets,
+            front,
             blocked,
             store_url,
             store_options,
@@ -1853,6 +1887,9 @@ impl Config {
             }
             None => add("upstream", NOT_SET.to_string()),
         }
+        let front = self.front.as_ref();
+        add("upstream.behind_proxy", front.map_or(NOT_SET, |f| f.kind.name()).to_string());
+        add("upstream.proxy_addresses", front.map_or_else(|| NOT_SET.to_string(), Front::addresses));
         add("upstream.block_known_headers", self.blocked.known_blocked().to_string());
         add("upstream.allow_headers", list(&self.blocked.allowed()));
         add("upstream.block_headers", list(&self.blocked.more()));
@@ -2699,6 +2736,51 @@ url = "memory://"
             ("allow_headers = \"cf-visitor\"", "expected a sequence"),
             ("block_headers = \"x-tenant\"", "expected a sequence"),
             ("block_known_headers = \"no\"", "expected a boolean"),
+        ] {
+            let e = parse(bad, &none).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
+
+    /// `behind_proxy` and `proxy_addresses` are read whatever names the upstream, and `behind_proxy = "cloudflare"`
+    /// forwards the headers that Cloudflare always sets.
+    #[test]
+    fn behind_proxy() {
+        let parse = |upstream: &str, over: &Overrides| {
+            let text = MIN.replace("[upstream]\n", &format!("[upstream]\n{upstream}\n"));
+            Config::parse_with(&text, Path::new("nauth.toml"), &Env::default(), over)
+        };
+        let none = Overrides::default();
+        let shown = |c: &Config, name: &str| c.setup().into_iter().find(|s| s.name == name).unwrap().value;
+        let c = parse("", &none).unwrap();
+        assert_eq!(c.front, None);
+        assert_eq!(shown(&c, "upstream.behind_proxy"), NOT_SET);
+        assert_eq!(shown(&c, "upstream.proxy_addresses"), NOT_SET);
+
+        let over = Overrides { upstream: Some(vec!["http://127.0.0.1:7000".into()]), ..Overrides::default() };
+        for over in [&none, &over] {
+            let c = parse("behind_proxy = \"cloudflare\"\nallow_headers = [\"CF-Visitor\"]", over).unwrap();
+            assert_eq!(c.front.as_ref().unwrap().kind, BehindProxy::Cloudflare);
+            assert_eq!(c.blocked.allowed(), ["cf-connecting-ip", "cf-visitor"]);
+            assert_eq!(shown(&c, "upstream.behind_proxy"), "cloudflare");
+            assert_eq!(shown(&c, "upstream.proxy_addresses"), "the ranges Cloudflare publishes");
+        }
+        let c = parse("behind_proxy = \"x-forwarded-for\"\nproxy_addresses = [\"10.0.0.0/8\"]", &none).unwrap();
+        assert_eq!(c.blocked, crate::headers::Blocked::known());
+        assert_eq!(shown(&c, "upstream.proxy_addresses"), "10.0.0.0/8");
+        let c = parse("behind_proxy = \"gcp-application-lb\"\nproxy_addresses = [\"10.0.0.0/8\"]", &none).unwrap();
+        assert_eq!(c.front.as_ref().unwrap().kind, BehindProxy::GcpApplicationLb);
+        assert_eq!(c.blocked, crate::headers::Blocked::known());
+        assert_eq!(shown(&c, "upstream.behind_proxy"), "gcp-application-lb");
+        for (bad, why) in [
+            ("proxy_addresses = [\"10.0.0.0/8\"]", "upstream.proxy_addresses needs upstream.behind_proxy"),
+            ("proxy_addresses = []", "upstream.proxy_addresses needs upstream.behind_proxy"),
+            ("behind_proxy = \"x-forwarded-for\"", "needs upstream.proxy_addresses"),
+            ("behind_proxy = \"gcp-application-lb\"", "needs upstream.proxy_addresses"),
+            ("behind_proxy = \"nginx\"", "\"gcp-application-lb\""),
+            ("behind_proxy = true", "\"gcp-application-lb\""),
+            ("behind_proxy = \"cloudflare\"\nproxy_addresses = []", "is empty"),
+            ("behind_proxy = \"cloudflare\"\nproxy_addresses = [\"10.0.0.1/8\"]", "entry \"10.0.0.1/8\" has bits set"),
         ] {
             let e = parse(bad, &none).unwrap_err().to_string();
             assert!(e.contains(why), "{bad}: {e}");

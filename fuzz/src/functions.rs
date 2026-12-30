@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use http::{HeaderMap, HeaderName, HeaderValue, header};
 use nauth::crypto::{Purpose, Secrets};
+use nauth::front::BehindProxy;
 use nauth::headers::{
     Blocked, COOKIE_NAME, Forwarding, JWT_HEADER, session_cookie, split_auth_param, to_client, to_upstream,
 };
@@ -59,6 +60,7 @@ pub fn headers(request: &[u8], reply: &[u8]) {
         proto: "https",
         host: "app.example.com",
         peer: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        behind: None,
         jwt: Some("the.jwt"),
         traceparent: None,
         websocket: false,
@@ -82,6 +84,7 @@ pub fn headers(request: &[u8], reply: &[u8]) {
         _ => assert_eq!(read, None, "{sent:?}"),
     }
 
+    behind_proxy(&sent, &f);
     let mut h = sent;
     // every name that is never forwarded is sent, whatever the input holds
     let families = ["x-auth-request-email", "x-amzn-oidc-data", "x-ms-client-principal-name", "x-astro-path"];
@@ -112,6 +115,41 @@ pub fn headers(request: &[u8], reply: &[u8]) {
     to_client(&mut h, false);
     for v in h.get_all(header::SET_COOKIE) {
         assert!(!sets_nauth_cookie(v.as_bytes()), "{v:?} reached the browser");
+    }
+}
+
+/// Behind another proxy the upstream gets one `X-Forwarded-For`, which is an address, and never a client's address
+/// header that disagrees with it. What the proxy itself added is what counts, whatever the client sent before it.
+fn behind_proxy(sent: &HeaderMap, f: &Forwarding<'_>) {
+    static ALLOWED: std::sync::LazyLock<Blocked> = std::sync::LazyLock::new(|| {
+        Blocked::parse(true, &nauth::front::CLOUDFLARE_HEADERS.map(str::to_string), &[]).unwrap()
+    });
+    // what each proxy adds to the client's header, with 203.0.113.7 as the client's address
+    for (kind, blocked, added) in [
+        (BehindProxy::Cloudflare, &*ALLOWED, None),
+        (BehindProxy::GcpApplicationLb, f.blocked, Some("6.6.6.6,203.0.113.7,34.1.2.3")),
+        (BehindProxy::XForwardedFor, f.blocked, Some("6.6.6.6, 203.0.113.7")),
+    ] {
+        let f = Forwarding { behind: Some(kind), blocked, ..*f };
+        let mut h = sent.clone();
+        to_upstream(&mut h, &f);
+        let address = |h: &HeaderMap, name| -> std::net::IpAddr {
+            let values: Vec<_> = h.get_all(name).iter().collect();
+            assert_eq!(values.len(), 1, "{name}: {values:?}");
+            values[0].to_str().unwrap().trim().parse().unwrap()
+        };
+        let client = address(&h, "x-forwarded-for");
+        if h.contains_key("cf-connecting-ip") {
+            assert_eq!(kind, BehindProxy::Cloudflare, "{sent:?}");
+            assert_eq!(address(&h, "cf-connecting-ip"), client, "{sent:?}");
+        }
+        // a proxy that appends to the client's header
+        let mut h = sent.clone();
+        if let Some(added) = added {
+            h.append("x-forwarded-for", HeaderValue::from_static(added));
+            to_upstream(&mut h, &f);
+            assert_eq!(address(&h, "x-forwarded-for").to_string(), "203.0.113.7", "{sent:?}");
+        }
     }
 }
 

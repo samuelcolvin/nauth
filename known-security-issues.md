@@ -282,6 +282,36 @@ Listing only what is open has no such gap, because a path that no entry matches 
 **Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under an
 `open:` prefix reaches a private path.**
 
+## Anyone's Cloudflare account can reach a nauth that is behind Cloudflare
+
+With `upstream.behind_proxy = "cloudflare"` and no `upstream.proxy_addresses`, nauth answers only connections from
+Cloudflare's addresses, which all of Cloudflare's customers share.
+Someone can point their own Cloudflare zone, or a Worker, at the server.
+A Worker can send any `CF-Connecting-IP`, and nauth passes that address to the application.
+nauth's sign-in and its check of `Host` still apply.
+nauth does not verify the client certificate of Cloudflare's Authenticated Origin Pulls, because it does not serve
+HTTPS.
+
+**Potential impact: a request goes around the firewall and rate limits of the site's own Cloudflare account, and the
+application reads a client address that the sender chose.**
+
+## nauth cannot check that `behind_proxy` names the right proxy
+
+`upstream.behind_proxy` says which address of which header is the client's, and nauth cannot see a wrong setting:
+
+- `"x-forwarded-for"` sends the application the last address in the header.
+  An AWS Application Load Balancer whose `routing.http.xff_header_processing.mode` is `preserve` passes the header on as
+  the client sent it, so the client chooses that address.
+  The default, `append`, is right.
+- `"x-forwarded-for"` with Google Cloud's Application Load Balancer, which adds its own address last, sends the load
+  balancer's address for every client.
+- `"gcp-application-lb"` with a proxy that adds one address sends the address before it, which the client can choose.
+
+nauth's own decisions do not use the address.
+
+**Potential impact: with a wrong setting, an application that limits, blocks or records by address takes the client's
+word for its address, or treats all clients as one.**
+
 ## Headers that only a proxy should set are removed from lists
 
 nauth removes `Forwarded`, every `X-Forwarded-*` header, every header whose name has a character other than a
@@ -312,7 +342,8 @@ credential.**
 ## Recorded bodies can hold secrets
 
 `otel.record_http_bodies` records JSON and form bodies of nauth's requests to other services, and of their responses:
-Google, GitHub, the store, the service that gives nauth its store credentials, and the server of `pages.favicon`.
+Google, GitHub, the store, the service that gives nauth its store credentials, the server of `pages.favicon`, and
+Cloudflare for the list of its addresses.
 It is off by default, and does not record the bodies of requests to the application.
 nauth masks a JSON or form field only when its name matches the list in `outbound::sensitive`, so a secret in a field
 with another name is recorded.

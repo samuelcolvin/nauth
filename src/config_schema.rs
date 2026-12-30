@@ -38,12 +38,20 @@ schema!(SignupMode, words::<SignupMode>());
 schema!(ReadOrgs, words::<ReadOrgs>());
 schema!(IncomingTraceparent, words::<IncomingTraceparent>());
 schema!(Theme, words::<Theme>());
+schema!(BehindProxy, one_word_of::<BehindProxy>());
+
+/// The words of a setting that has none of them when it is left out.
+fn one_word_of<T: Words>() -> Schema {
+    let words: Vec<&str> = T::WORDS.iter().map(|(word, _)| *word).collect();
+    json_schema!({"type": "string", "enum": words})
+}
 
 /// The words of a setting, and the one it has when it is left out.
 fn words<T: Words + Default + PartialEq>() -> Schema {
-    let words: Vec<&str> = T::WORDS.iter().map(|(word, _)| *word).collect();
+    let mut schema = one_word_of::<T>();
     let default = T::WORDS.iter().find(|(_, value)| *value == T::default()).unwrap().0;
-    json_schema!({"type": "string", "enum": words, "default": default})
+    schema.insert("default".into(), default.into());
+    schema
 }
 
 // schemars serializes the value of a setting's `default` function
@@ -365,6 +373,7 @@ fn schema_agrees_with_the_parser() {
         ("login.github.read_orgs", &["off", "public", "all"]),
         ("otel.incoming_traceparent", &["ignore", "respect"]),
         ("pages.theme", &["light", "dark", "auto"]),
+        ("upstream.behind_proxy", &["cloudflare", "gcp-application-lb", "x-forwarded-for"]),
     ] {
         let client = if setting.starts_with("login") { "login.github.client_id = \"x\"\n" } else { "" };
         for word in words {
@@ -403,6 +412,8 @@ fn schema_agrees_with_the_parser() {
         "site.access = [1]",
         "upstream.command = \"uv run server.py\"",
         "upstream.websockets = \"true\"",
+        "upstream.proxy_addresses = \"10.0.0.0/8\"",
+        "upstream.proxy_addresses = [10]",
         "store.region = 1",
         "lifetimes.session = 60",
         "lifetimes.cache = 0",

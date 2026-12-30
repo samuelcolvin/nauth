@@ -89,6 +89,8 @@ A request goes through these steps:
 2. `server::route` checks the path (`path::check`) and the host.
    A reserved path goes to `endpoints::router`: sign-in (`login`), the OAuth server (`oauth`) and the admin API
    (`admin`).
+   With `upstream.behind_proxy`, `route` first refuses a connection that is not from the proxy in front (`front`),
+   except for a `GET` of the JWKS from this machine.
 3. Any other path goes to `auth::Auth::proxy`, which takes one credential from the bearer header, the `auth` query
    parameter or the session cookie, and validates it with `Auth::check`.
 4. With a valid credential, `identity::Signer` signs a short-lived RS256 JWT that says who the request is from.

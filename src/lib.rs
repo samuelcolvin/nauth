@@ -13,6 +13,7 @@ pub mod client_auth;
 pub mod config;
 pub mod crypto;
 pub mod endpoints;
+pub mod front;
 pub mod headers;
 pub mod identity;
 pub mod jwt;
