@@ -112,11 +112,13 @@ struct World {
     rt: tokio::runtime::Runtime,
     addr: std::net::SocketAddr,
     up: Arc<Upstream>,
-    /// the markers in the input and the keys that replace them: a token, a session, a link and a limited token of
-    /// `user`
+    /// the markers in the input and the keys that replace them: a token, a session and a link of `user`, and a limited
+    /// token of `limited`
     keys: [(&'static [u8], String); 4],
-    /// the id of the user the keys belong to
+    /// the id of the user the other keys belong to
     user: String,
+    /// the id of the limited token's user, by which the upstream's JWT tells the two tokens apart
+    limited: String,
     /// a token of another user, which the client is never given
     hidden: String,
     _dir: tempfile::TempDir,
@@ -134,7 +136,7 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let up = Arc::new(Upstream::default());
-    let (addr, keys, user, hidden) = rt.block_on(async {
+    let (addr, keys, user, limited, hidden) = rt.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up_addr = listener.local_addr().unwrap();
         let app = axum::Router::new().fallback(record).with_state(up.clone());
@@ -160,6 +162,7 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
             |email: &str| nauth::gateway::manage::NewUser { email: email.into(), active: true, ..Default::default() };
         let u = ops.create_user(new("ada@example.com")).await.unwrap();
         ops.create_user(new("bob@example.com")).await.unwrap();
+        let limited_user = ops.create_user(new("cleo@example.com")).await.unwrap().id;
         let paths = nauth::config::Paths::default();
         let limits = TokenLimits { link_max: Duration::from_secs(86_400), own_paths: &paths };
         let create = async |user: &str, new: NewToken<'_>| ops.create_token(user, new, &limits).await.unwrap().key;
@@ -167,7 +170,7 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
         let hidden = create("bob@example.com", named()).await;
         let token = create(&u.id, named()).await;
         let some = LIMITED_PATHS.map(String::from).to_vec();
-        let limited = create(&u.id, NewToken { paths: Some(some), ..named() }).await;
+        let limited = create(&limited_user, NewToken { paths: Some(some), ..named() }).await;
         let link = NewToken { link: Some("/doc"), ttl: Some(limits.link_max), ..NewToken::default() };
         let link = create(&u.id, link).await;
         let (session, held) = nauth::gateway::credentials::new_session(&ops, &u.id, None, Default::default()).unwrap();
@@ -177,10 +180,11 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
             addr,
             [(&b"@T@"[..], token), (&b"@S@"[..], session), (&b"@L@"[..], link), (&b"@P@"[..], limited)],
             u.id,
+            limited_user,
             hidden,
         )
     });
-    World { rt, addr, up, keys, user, hidden, _dir: dir }
+    World { rt, addr, up, keys, user, limited, hidden, _dir: dir }
 });
 
 /// What nauth answered, and whether its one place in the concurrency limit was free afterwards.
@@ -414,14 +418,17 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
     let claims = claims(jwt);
     assert_eq!(claims["iss"], SITE);
     assert_eq!(claims["aud"], SITE);
-    assert_eq!(claims["sub"], w.user.as_str(), "the identity is not the user whose keys the client has");
     let via = claims["nauth_via"].as_str().expect("nauth_via is a string").to_string();
+    let limited = via == "token" && claims["sub"] == w.limited.as_str();
+    assert!(limited || claims["sub"] == w.user.as_str(), "the identity is not a user whose keys the client has");
     let read = ["GET", "HEAD"].contains(&sent.method.as_str());
     let key = |mark: &[u8]| w.keys.iter().find(|(m, _)| *m == mark).map_or("", |(_, k)| k.as_str());
     match via.as_str() {
-        "token" if contains(input, key(b"@T@").as_bytes()) => {}
+        "token" if !limited => {
+            assert!(contains(input, key(b"@T@").as_bytes()), "a token's identity with no token sent");
+        }
         "token" => {
-            assert!(contains(input, key(b"@P@").as_bytes()), "a token's identity with no token sent");
+            assert!(contains(input, key(b"@P@").as_bytes()), "a limited token's identity with no such token sent");
             for (how, seen) in upstream_views(path) {
                 assert!(in_limited(&seen), "a token for {LIMITED_PATHS:?} was used for {target:?}; {how}: {seen:?}");
             }

@@ -39,6 +39,8 @@ pub fn new_session(ops: &Ops, user_id: &str, ttl: Option<Duration>, from: SignIn
 #[derive(Debug, Clone, Default)]
 pub struct Consent {
     pub user_id: String,
+    /// [`User::revocations`] in the record that the user's session was checked with
+    pub revocations: u64,
     /// the app's
     pub client_id: String,
     pub redirect_uri: String,
@@ -55,7 +57,7 @@ pub async fn start_grant(ops: &Ops, consent: Consent, ttl: Duration) -> Result<K
     let grant = Grant {
         id,
         client_id: consent.client_id,
-        revocations: ops.find_user(&consent.user_id).await?.revocations,
+        revocations: consent.revocations,
         user_id: consent.user_id,
         created: code.created,
         resource: consent.resource,

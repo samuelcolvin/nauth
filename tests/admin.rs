@@ -301,6 +301,22 @@ async fn sessions() {
     n.shutdown().await;
 }
 
+/// The name of a user is in a header of each request to the upstream, so an admin cannot give one of any length. The
+/// limit counts characters and not bytes.
+#[tokio::test]
+async fn names_are_not_too_long() {
+    let n = nauth_private(upstream().await, NO_CACHE).await;
+    let t = admin(&n, "ops", Access::ReadWrite).await;
+    for (length, status) in [(200, 201), (201, 400)] {
+        let name = "é".repeat(length);
+        let user = json!({"email": format!("u{length}@example.com"), "name": name});
+        assert_eq!(call(&n, &t, Method::POST, "/users", &[], user).await.0, status, "a user's, {length}");
+        let token = json!({"user": "u200@example.com", "send": "header", "name": name});
+        assert_eq!(call(&n, &t, Method::POST, "/tokens", &[], token).await.0, status, "a token's, {length}");
+    }
+    n.shutdown().await;
+}
+
 /// The key that `POST /keys/rotate` makes signs the next identity JWT, and the retired one stays in the JWKS.
 #[tokio::test]
 async fn keys() {

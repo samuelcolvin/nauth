@@ -50,6 +50,10 @@ pub const DEFAULT_LINK_TTL: Duration = Duration::from_hours(1);
 /// The most bytes of JSON in a token's `paths`, and in its `data`. The record is read for each request that uses it.
 const MOST_JSON: usize = 4096;
 
+/// The most characters in the name that an admin gives a user or a token. A user's name is in the identity JWT of each
+/// request, and an upstream refuses a request whose headers are too large.
+const MOST_NAME: usize = 200;
+
 /// A token to create. With `link` it is sent in the URL, and without it in the `Authorization` header.
 #[derive(Debug, Clone, Default)]
 pub struct NewToken<'a> {
@@ -85,6 +89,15 @@ fn too_long(value: &impl Serialize) -> bool {
     serde_json::to_string(value).is_ok_and(|json| json.len() > MOST_JSON)
 }
 
+/// Refuses a name of more than [`MOST_NAME`] characters.
+fn check_name(name: Option<&str>) -> Result<(), OpError> {
+    if name.is_some_and(|name| name.chars().count() > MOST_NAME) {
+        invalid(format!("a name must be at most {MOST_NAME} characters"))
+    } else {
+        Ok(())
+    }
+}
+
 /// Parses the paths of a new token. The error names the one that is malformed or that is for one of nauth's own paths.
 fn patterns(paths: &[String], own: &Paths) -> Result<Vec<Pattern>, OpError> {
     let parsed = paths.iter().map(|text| {
@@ -100,6 +113,7 @@ impl NewToken<'_> {
     /// its rule.
     fn checked(self, limits: &TokenLimits<'_>) -> Result<(Token, Option<Duration>), OpError> {
         let name = self.name.map(str::trim).filter(|name| !name.is_empty()).map(str::to_string);
+        check_name(name.as_deref())?;
         if self.paths.as_ref().is_some_and(Vec::is_empty) {
             return invalid("paths must name at least one path; /* is every path");
         }
@@ -385,11 +399,14 @@ impl Ops {
         u.ok_or_else(|| OpError::NotFound(format!("user {who}")))
     }
 
-    /// Creates a user with a new UUIDv7 id. Fails with `Conflict` if another user has the email.
+    /// Creates a user with a new UUIDv7 id. Fails with `Conflict` if another user has the email, and with `Invalid` if
+    /// the name is too long.
     ///
     /// The user record is written before the email index entry. So an entry always names a record that exists,
     /// unless a deletion stopped half way, and only such an entry is taken over.
     pub async fn create_user(&self, new: NewUser) -> Result<User, OpError> {
+        // not for a sign-in, which uses `create_user_with`: a long name at the provider must not lock its owner out
+        check_name(new.name.as_deref())?;
         self.create_user_with(new, |_| Ok(())).await
     }
 

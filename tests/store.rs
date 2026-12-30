@@ -366,7 +366,7 @@ mod ops {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use nauth::admin::admins::Access;
+    use nauth::admin::admins::{Access, Admin, ID_KIND};
     use nauth::admin::signing::PrivateKey;
     use nauth::crypto::Secrets;
     use nauth::gateway::credentials;
@@ -795,6 +795,15 @@ mod ops {
         assert_eq!(all.remove("ops").await.unwrap().id, ops_admin.id);
         assert!(matches!(all.remove("ops").await, Err(OpError::NotFound(_))));
         assert_eq!(all.remove(&other.id).await.unwrap().name, "other");
+        // two that were added at the same time: the name does not say which, and the id does
+        let twin = all.add("twin", Access::ReadOnly, key.public()).await.unwrap();
+        let id = o.secrets.new_id(ID_KIND).unwrap();
+        o.store.create(&Admin::path(&id), &Admin { id: id.clone(), ..twin.clone() }).await.unwrap();
+        let e = all.remove("twin").await.unwrap_err();
+        assert!(matches!(&e, OpError::Conflict(why) if why.contains(&id) && why.contains(&twin.id)), "{e:?}");
+        assert_eq!(all.list().await.unwrap().len(), 2);
+        assert_eq!(all.remove(&id).await.unwrap().id, id);
+        assert_eq!(all.remove("twin").await.unwrap().id, twin.id);
         assert_eq!(o.store.list("").await.unwrap(), Vec::<String>::new());
     }
 

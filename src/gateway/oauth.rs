@@ -550,8 +550,8 @@ pub async fn decide(
         );
     }
     // read from the store itself: a code must not be issued in a session that was revoked a moment ago
-    match signed_in(&s, &headers, true).await {
-        Some((id, sid)) if sid == req.session_id && id.user.id == req.user_id => {}
+    let user = match signed_in(&s, &headers, true).await {
+        Some((id, sid)) if sid == req.session_id && id.user.id == req.user_id => id.user,
         _ => {
             return s.pages.error(
                 StatusCode::FORBIDDEN,
@@ -559,7 +559,7 @@ pub async fn decide(
                 "You are no longer signed in as the person who was asked.",
             );
         }
-    }
+    };
     if f.decision != "allow" {
         return redirect_error(&s, &req.redirect_uri, req.state.as_deref(), "access_denied");
     }
@@ -568,7 +568,9 @@ pub async fn decide(
         return s.pages.error(StatusCode::BAD_REQUEST, "Cannot continue", "The application is no longer registered.");
     }
     let consent = Consent {
-        user_id: req.user_id.clone(),
+        user_id: user.id,
+        // of the record just checked, so that sign-outs since then end this grant too
+        revocations: user.revocations,
         client_id: req.client_id.clone(),
         redirect_uri: req.redirect_uri.clone(),
         code_challenge: req.code_challenge.clone(),

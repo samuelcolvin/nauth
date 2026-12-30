@@ -567,7 +567,7 @@ The last one prints `https://app.example.com/reports/q3.pdf?auth=nauth_link_...`
 - A token works until it is revoked unless `--expires` gives a lifetime.
   A link works for 1 hour, or for the lifetime in `--expires`, up to `lifetimes.link_max` (7 days by default).
   If `link_max` is under 1 hour, it is the default too.
-- A link works only for `GET` and `HEAD`.
+- A link works only for `GET` and `HEAD`, and cannot open a WebSocket.
   A token works for every method.
 - `--data` is JSON for the application, which gets it as `nauth_link` in the JWT.
 - nauth removes the `auth` parameter before forwarding, and a link's responses carry `Referrer-Policy: no-referrer`.
@@ -682,6 +682,7 @@ A request that no admin signed gets a 401, and a read-only admin gets a 403 for 
 `POST /auth/admin/tokens` takes `{"user", "send", "name", "page", "paths", "expires", "data"}`.
 `send` is `"header"` for a token, which needs a `name`, or `"url"` for a link, which needs the `page` that it opens.
 `paths` is a list, and `expires` a duration such as `"90d"`.
+The `name` of a user or a token has at most 200 characters.
 The answer has the `key`, the `token` as the list shows it, and for a link its `url`.
 
 `GET` on `users` and `tokens`, and on `sessions` without `user`, returns part of the listing:

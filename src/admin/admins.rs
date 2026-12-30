@@ -87,11 +87,28 @@ impl Admins {
         Ok(admins)
     }
 
-    /// Removes the admin with that name or id, and returns its record. A running nauth refuses it once the record that
-    /// it has cached is older than `lifetimes.cache`. What the admin created stays.
+    /// Removes the admin with that id or name, and returns its record. A running nauth refuses it once the record that
+    /// it has cached is older than `lifetimes.cache`. What the admin created stays. `Conflict` if several have the name,
+    /// which two [`Admins::add`] at the same time can cause: removing one would leave a key that still works.
     pub async fn remove(&self, name: &str) -> Result<Admin, OpError> {
-        let found = self.list().await?.into_iter().find(|admin| admin.name == name || admin.id == name);
-        let admin = found.ok_or_else(|| OpError::NotFound(format!("admin {name}")))?;
+        let all = self.list().await?;
+        let (by_id, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|admin| admin.id == name);
+        let mut found = by_id;
+        if found.is_empty() {
+            found.extend(others.into_iter().filter(|admin| admin.name == name));
+        }
+        let admin = match found.as_slice() {
+            [] => return Err(OpError::NotFound(format!("admin {name}"))),
+            [admin] => admin.clone(),
+            several => {
+                let ids: Vec<&str> = several.iter().map(|admin| admin.id.as_str()).collect();
+                return Err(OpError::Conflict(format!(
+                    "{} admins are named {name}; remove each by its id: {}",
+                    ids.len(),
+                    ids.join(", ")
+                )));
+            }
+        };
         self.store.delete(&Admin::path(&admin.id)).await?;
         Ok(admin)
     }

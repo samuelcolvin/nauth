@@ -242,7 +242,7 @@ impl Auth {
     /// unless the upstream set `Cache-Control` itself, and on a link's response unless the upstream's value
     /// already keeps it out of shared caches.
     /// Returns 403 for a cookie-authenticated unsafe method or WebSocket upgrade that the browser says came from
-    /// another origin.
+    /// another origin, and 401 for a link's WebSocket upgrade, as for a method that a link does not allow.
     ///
     /// # Arguments
     /// * `path_and_query` - the target to send, with the `auth` parameter removed
@@ -264,8 +264,13 @@ impl Auth {
         // SameSite=Lax still sends the cookie with a form post from a sibling subdomain, and a WebSocket is not
         // subject to CORS, so a page there could otherwise act on the application as the signed-in user
         let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+        let websocket = headers::is_websocket_upgrade(req.method(), req.headers());
+        if id.via == Via::Link && websocket {
+            // the handshake is a GET, but the holder could then send the application anything
+            return unauthorized(app, Some("invalid_token"));
+        }
         if source == Source::Cookie
-            && (unsafe_method || headers::is_websocket_upgrade(req.method(), req.headers()))
+            && (unsafe_method || websocket)
             && from_another_origin(req.headers(), &app.config.site.origin)
         {
             return plain(StatusCode::FORBIDDEN, "forbidden: a request from another origin");

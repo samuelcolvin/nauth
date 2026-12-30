@@ -47,6 +47,27 @@ async fn cookie_websocket_needs_same_origin() {
     n.shutdown().await;
 }
 
+/// A link is only for reading, and what its holder sends over a WebSocket could change something. A token can open one.
+#[tokio::test]
+async fn a_link_opens_no_websocket() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let n = nauth_private(upstream().await, "").await;
+    session(&n, "ada@example.com").await;
+    let link = new_link(&n.ops(), "ada@example.com", "/ws").await.key;
+    let url = format!("ws://127.0.0.1:{}/ws", n.addr.port());
+    match tokio_tungstenite::connect_async(format!("{url}?auth={link}")).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 401),
+        other => panic!("a link's WebSocket was not refused: {:?}", other.map(|(_, r)| r.status())),
+    }
+    // the page itself is allowed: the upstream refuses it, because it is no handshake
+    assert_eq!(client().get(n.url(&format!("/ws?auth={link}"))).send().await.unwrap().status(), 400);
+    let mut req = url.into_client_request().unwrap();
+    let token = new_token(&n.ops(), "ada@example.com").await.key;
+    req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    assert_eq!(tokio_tungstenite::connect_async(req).await.unwrap().1.status(), 101);
+    n.shutdown().await;
+}
+
 /// SameSite=Lax sends the cookie with a form post from a sibling subdomain, so a cookie-authenticated request that
 /// changes something must come from the site itself; one from no web page at all is let through.
 #[tokio::test]
