@@ -67,6 +67,18 @@ missing from the list is accepted.
 **Potential impact: a person who clicks Allow on a page they did not start gives the registering party an access
 token and a 30-day refresh chain as themselves.**
 
+## An OAuth client is not told that its scope was ignored
+
+nauth's OAuth tokens hold no scopes: an access token works on every path, for every method.
+An authorization request that names a scope nauth does not know, such as `read`, is accepted, and the token response
+has no `scope`.
+RFC 6749 section 5.1 lets a client read that as having been given the scope it asked for.
+The Allow page says that the client will act as the person, and does not say that it asked for less.
+A client credentials request that names a scope gets a 400.
+
+**Potential impact: a client that asked for less, and whoever relies on that, holds a token that can do everything the
+person can.**
+
 ## A script on the application's pages can open the consent page and click Allow
 
 The application's pages and nauth's Allow page have the same origin.
