@@ -1,6 +1,6 @@
 //! The routes of the gateway side: the JWKS, the pages' static files, sign-in and sign-out, and the OAuth server with
 //! its `/.well-known/` metadata. The handlers are in [`login`](crate::gateway::login) and
-//! [`oauth`](crate::gateway::oauth), apart from the few short ones defined here.
+//! [`oauth`], apart from the few short ones defined here.
 
 use std::sync::Arc;
 

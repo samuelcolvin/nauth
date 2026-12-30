@@ -309,6 +309,11 @@ async fn site_with(idp: &Idp, signup: &str, google: &str) -> Nauth {
 
 /// As [`site_with`], with `github` as further lines of `[login.github]`.
 async fn site_full(idp: &Idp, signup: &str, google: &str, github: &str) -> Nauth {
+    site_behind(idp, signup, google, github, "").await
+}
+
+/// As [`site_full`], with `front` as further lines of `[upstream]`.
+async fn site_behind(idp: &Idp, signup: &str, google: &str, github: &str, front: &str) -> Nauth {
     let up = upstream().await;
     let a = idp.addr;
     let extra = format!(
@@ -321,7 +326,7 @@ async fn site_full(idp: &Idp, signup: &str, google: &str, github: &str) -> Nauth
         ("NAUTH_GOOGLE_CLIENT_SECRET".to_string(), "the-secret".to_string()),
         ("NAUTH_GITHUB_CLIENT_SECRET".to_string(), "the-secret".to_string()),
     ]);
-    nauth_with(&format!("url = \"http://{up}\""), &["open:/public/*"], &extra, env).await
+    nauth_with(&format!("url = \"http://{up}\"\n{front}"), &["open:/public/*"], &extra, env).await
 }
 
 fn set_cookie(r: &reqwest::Response, name: &str) -> Option<String> {
@@ -488,6 +493,28 @@ async fn a_session_records_its_sign_in() {
         let has = |l: &str| l.contains("close") && l.contains(&path) && l.contains(&format!("session.id=\"{id}\""));
         assert!(log.lines().any(has), "the span of {path} has no {id}: {log}");
     }
+}
+
+/// With `upstream.behind_proxy` a session's address is the one that the proxy gives, or else the connection's.
+#[tokio::test]
+async fn a_session_records_the_address_from_the_proxy() {
+    let idp = idp().await;
+    let front = "behind_proxy = \"x-forwarded-for\"\nproxy_addresses = [\"127.0.0.1\"]";
+    let n = site_behind(&idp, "[signup]\nmode = \"open\"\n", "", "", front).await;
+    for (sent, kept) in [("6.6.6.6, 203.0.113.7", "203.0.113.7"), ("unknown", "127.0.0.1")] {
+        let start = client().get(n.url("/auth/login/google?next=%2F")).send().await.unwrap();
+        let headers = [("x-forwarded-for".parse().unwrap(), sent.parse().unwrap())].into_iter().collect();
+        let proxy = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .default_headers(headers)
+            .build()
+            .unwrap();
+        let session = provider_leg_as(&n, &idp, "google", ada(), &start, &proxy).await.session.unwrap();
+        let key = nauth::gateway::keys::Key::parse(&session).unwrap();
+        let (_, _, held) = nauth::gateway::credentials::session(&n.ops(), &key, true).await.unwrap().unwrap();
+        assert_eq!(held.sign_in.unwrap().address.as_deref(), Some(kept), "{sent}");
+    }
+    n.shutdown().await;
 }
 
 #[tokio::test]

@@ -372,7 +372,7 @@ mod ops {
     use nauth::gateway::credentials;
     use nauth::gateway::keys::Kind;
     use nauth::gateway::manage::*;
-    use nauth::gateway::model::{TOKEN_KIND, Token, index_path};
+    use nauth::gateway::model::{GRANT_KIND, TOKEN_KIND, Token, index_path};
     use nauth::reset::{SecretReset, reset_secret};
     use nauth::store::Store;
 
@@ -764,14 +764,21 @@ mod ops {
         let u = o.create_user(new("a@b.com")).await.unwrap();
         let (gone, kept) = (new_token(&o, &u.id).await.token.id, new_token(&o, &u.id).await.token.id);
         o.store.delete(&Token::path(&gone)).await.unwrap();
+        let code = issue(&o, Kind::Code, &u.id, "", None).await;
+        let of_grant = index_path(&u.id, GRANT_KIND, code.owner());
         let ids = tokens_of(&o, Some(&u.id)).await.into_iter().map(|t| t.id).collect::<Vec<_>>();
         assert_eq!(ids, std::slice::from_ref(&kept));
-        assert_eq!(o.store.list("index").await.unwrap().len(), 2);
+        assert_eq!(o.store.list("index").await.unwrap().len(), 3);
         // not a marker written today, whose record may be one that this listing did not see
         nauth::gateway::sweep::sweep(&o, nauth::clock::now(), 86400).await.unwrap();
-        assert_eq!(o.store.list("index").await.unwrap().len(), 2);
+        assert_eq!(o.store.list("index").await.unwrap().len(), 3);
         nauth::gateway::sweep::sweep(&o, nauth::clock::now(), 0).await.unwrap();
-        assert_eq!(o.store.list("index").await.unwrap(), [index_path(&u.id, TOKEN_KIND, &kept)]);
+        let kept = index_path(&u.id, TOKEN_KIND, &kept);
+        assert_eq!(o.store.list("index").await.unwrap(), [of_grant, kept.clone()]);
+        // and that of a grant
+        o.store.delete(&code.path()).await.unwrap();
+        nauth::gateway::sweep::sweep(&o, nauth::clock::now(), 0).await.unwrap();
+        assert_eq!(o.store.list("index").await.unwrap(), [kept]);
     }
 
     /// Creates, finds and removes admins, whose records are apart from everything of the gateway side.
@@ -1132,10 +1139,12 @@ mod sweep {
         for app in [mk(None), mk(Some(t + 3600))] {
             ops.store.create(&App::path(&app.client_id).unwrap(), &app).await.unwrap();
         }
-        assert_eq!(sweep(&ops, t + UNUSED_APP, 0).await.unwrap().apps, 0);
-        assert_eq!(sweep(&ops, t + UNUSED_APP + 1, 0).await.unwrap().apps, 1);
-        assert_eq!(sweep(&ops, t + 3600 + IDLE_APP, 0).await.unwrap().apps, 0);
-        assert_eq!(sweep(&ops, t + 3600 + IDLE_APP + 1, 0).await.unwrap().apps, 1);
+        // a day unused, and 30 days after the last token expired
+        let (unused, idle) = (86_400, 2_592_000);
+        assert_eq!(sweep(&ops, t + unused, 0).await.unwrap().apps, 0);
+        assert_eq!(sweep(&ops, t + unused + 1, 0).await.unwrap().apps, 1);
+        assert_eq!(sweep(&ops, t + 3600 + idle, 0).await.unwrap().apps, 0);
+        assert_eq!(sweep(&ops, t + 3600 + idle + 1, 0).await.unwrap().apps, 1);
     }
 
     /// `run` first sweeps between 60 and 315 seconds after it starts, and returns when `stop` is canceled. Of several

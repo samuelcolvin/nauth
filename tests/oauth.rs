@@ -1023,6 +1023,13 @@ async fn revoking_sessions_ends_a_code_not_yet_exchanged() {
     let (status, body) = exchange(&n, &client_id, &code, &verifier).await;
     assert_eq!(status, 400);
     assert_eq!(body["error"], "invalid_grant");
+    // the person signs in and allows the client again, and that grant works
+    let id = n.ops().find_user("ada@example.com").await.unwrap().id;
+    let s = issue(&n.ops(), Kind::Session, &id, "", None).await.reveal().to_string();
+    let code = code_for(&n, &client_id, &challenge, &s).await;
+    let (status, body) = exchange(&n, &client_id, &code, &verifier).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(status_with(&n, "/x", body["access_token"].as_str().unwrap()).await, 200);
     n.shutdown().await;
 }
 

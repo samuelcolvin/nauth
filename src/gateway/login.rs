@@ -600,7 +600,8 @@ pub struct Callback {
 /// not it succeeded.
 ///
 /// # Arguments
-/// * `peer` - the address the request came from, which the session's record keeps
+/// * `peer` - the address of the connection, which the session's record keeps unless `upstream.behind_proxy` gives the
+///   browser's
 pub async fn callback(
     s: &Shared,
     method: Method,
@@ -622,15 +623,15 @@ pub async fn callback(
 }
 
 /// What the record of a new session says about the sign-in: the provider, the start of the browser's `User-Agent`
-/// without control characters, and the address of the peer.
-pub fn sign_in(method: Method, headers: &HeaderMap, peer: std::net::IpAddr) -> SignIn {
+/// without control characters, and its address.
+pub fn sign_in(method: Method, headers: &HeaderMap, client: std::net::IpAddr) -> SignIn {
     let agent = headers.get(header::USER_AGENT).map(|v| String::from_utf8_lossy(v.as_bytes()));
     let agent = agent.map(|a| a.chars().filter(|c| !c.is_control()).take(USER_AGENT_LEN).collect::<String>());
     SignIn {
         method: method.slug().into(),
         user_agent: agent.filter(|a| !a.is_empty()),
         // an IPv4 client of a listener on every IPv6 address
-        address: Some(peer.to_canonical().to_string()),
+        address: Some(client.to_canonical().to_string()),
     }
 }
 
@@ -687,7 +688,8 @@ async fn callback_inner(
         }
     };
     let tokens = tokens.ok().and_then(|t| ProviderTokens::from_response(method, &t));
-    let from = sign_in(method, headers, peer);
+    let client = s.config.front.as_ref().and_then(|front| front.kind.client(headers));
+    let from = sign_in(method, headers, client.unwrap_or(peer));
     let (user, session) = match admit(&s.auth.ops, &s.config, method, &v, tokens.as_ref(), &from).await {
         Ok(Admitted { user, session: Some(session) }) => (user, session),
         // Google gives a refresh token at the first consent only, and nauth holds none that it accepts

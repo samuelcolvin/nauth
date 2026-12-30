@@ -76,7 +76,7 @@ pub struct SignIn {
     /// the `User-Agent` header, cut to [`USER_AGENT_LEN`] characters
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
-    /// the IP address that the request came from, which is that of a proxy in front of nauth if there is one
+    /// the browser's IP address, or that of a proxy in front of nauth which `upstream.behind_proxy` does not name
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
 }

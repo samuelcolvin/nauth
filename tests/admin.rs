@@ -314,12 +314,16 @@ async fn keys() {
         v["keys"].as_array().unwrap().len()
     };
     let before = jwks().await;
-    let (st, rotated) = call(&n, &t, Method::POST, "/keys/rotate", &[], Value::Null).await;
+    let (st, mut rotated) = call(&n, &t, Method::POST, "/keys/rotate", &[], Value::Null).await;
     assert_eq!((st, jwks().await), (200, before + 1));
+    // the list shows the key that signs first, also when several were made in one second
+    for _ in 0..3 {
+        rotated = call(&n, &t, Method::POST, "/keys/rotate", &[], Value::Null).await.1;
+        let (_, list) = call(&n, &t, Method::GET, "/keys", &[], Value::Null).await;
+        assert_eq!(list[0]["kid"], rotated["kid"]);
+    }
     let echo: Value = client().get(n.url("/x")).bearer_auth(&key).send().await.unwrap().json().await.unwrap();
     let jwt = echo["headers"]["nauth-jwt-assertion"][0].as_str().unwrap();
     assert_eq!(nauth::jwt::decode_header(jwt).unwrap().kid.unwrap(), rotated["kid"].as_str().unwrap());
-    let (_, list) = call(&n, &t, Method::GET, "/keys", &[], Value::Null).await;
-    assert_eq!(list[0]["kid"], rotated["kid"]);
     n.shutdown().await;
 }

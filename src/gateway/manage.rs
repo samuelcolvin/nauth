@@ -817,7 +817,8 @@ impl Ops {
     /// The keys that sign the identity JWT, newest first.
     pub async fn signing_keys(&self) -> Result<Vec<SigningKeyInfo>, OpError> {
         let mut keys = self.store.get::<SigningKeys>(SigningKeys::PATH).await?.unwrap_or_default().keys;
-        keys.sort_by_key(|key| std::cmp::Reverse(key.created));
+        // the key that signs comes first, also when it was made in the same second as the one it replaced
+        keys.sort_by_key(|key| (key.retire_after.is_some(), std::cmp::Reverse(key.created)));
         let info =
             |key: SigningKey| SigningKeyInfo { kid: key.kid, created: key.created, retire_after: key.retire_after };
         Ok(keys.into_iter().map(info).collect())

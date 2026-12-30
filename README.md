@@ -303,7 +303,8 @@ The ids of OAuth apps and of admins carry the same tag.
 Each place accepts only its own kinds: a link does not work as a bearer token, and a token does not work in a URL.
 
 A session's record says how it was made: the provider, the `User-Agent` header (its first 200 characters) and the IP
-address that the sign-in came from, which is a proxy's address when nauth is behind one.
+address of the browser.
+Behind a proxy that `upstream.behind_proxy` does not name, the address is the proxy's.
 Those are personal data, which anyone who can read the store and every admin can see.
 They are deleted with the session: when it is ended, or at the user's next sign-in after it has expired.
 
