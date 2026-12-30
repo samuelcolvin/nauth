@@ -18,7 +18,7 @@ summary: "Logto SAML SSO connector did not check the assertion audience, so an a
 Logto's SAML enterprise SSO connector relied on samlify for signature, issuer and time checks, but samlify leaves audience, recipient, destination and InResponseTo to the caller, and Logto did not check them. An assertion the identity provider signed for a different service provider was accepted, and Logto signed in as whichever user it named.
 
 ## Relevance to nauth
-nauth has no SAML, but the sign-in side has the same audience question for OIDC: the Google id_token check in src/login.rs sets audience to the configured client_id, pins RS256, checks issuer, requires exp/iss/aud/sub and compares the nonce. That matches what was missing here; keep those checks if the validation code changes.
+nauth has no SAML, but the sign-in side has the same audience question for OIDC: the Google id_token check in src/gateway/login.rs sets audience to the configured client_id, pins RS256, checks issuer, requires exp/iss/aud/sub and compares the nonce. That matches what was missing here; keep those checks if the validation code changes.
 
 ## References
 - https://github.com/logto-io/logto/security/advisories/GHSA-c475-vw46-2r98

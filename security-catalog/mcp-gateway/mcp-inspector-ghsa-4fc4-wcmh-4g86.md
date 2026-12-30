@@ -18,7 +18,7 @@ summary: "A malicious OAuth callback could switch the Inspector from HTTP to std
 The Inspector's OAuth callback page restored connection settings from parameters a malicious server could influence, including the transport and command, so completing an OAuth flow could launch an arbitrary local process.
 
 ## Relevance to nauth
-Client/developer-tool issue; nauth is the server side. Lesson for nauth's own callbacks (src/login.rs): restore only server-side state keyed by the sealed state cookie, never configuration from callback parameters.
+Client/developer-tool issue; nauth is the server side. Lesson for nauth's own callbacks (src/gateway/login.rs): restore only server-side state keyed by the sealed state cookie, never configuration from callback parameters.
 
 ## References
 - https://github.com/modelcontextprotocol/inspector/security/advisories/GHSA-4fc4-wcmh-4g86

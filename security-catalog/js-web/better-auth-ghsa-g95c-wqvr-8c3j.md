@@ -18,7 +18,7 @@ summary: "better-auth: Admin roles with user:update can change another user's ph
 The admin update-user endpoint requires a separate permission to change a user's email address, but not to change their phone number. A role allowed to edit user profiles could set another user's phone number and mark it as verified.
 
 ## Relevance to nauth
-This is the same class of logic nauth implements itself for Google/GitHub sign-in, sessions and OAuth 2.1 (src/login.rs, src/oauth.rs, src/auth.rs), so it is a useful checklist item for nauth's own code rather than something nauth mitigates for the app.
+This is the same class of logic nauth implements itself for Google/GitHub sign-in, sessions and OAuth 2.1 (src/gateway/login.rs, src/gateway/oauth.rs, src/gateway/auth.rs), so it is a useful checklist item for nauth's own code rather than something nauth mitigates for the app.
 
 ## References
 - https://github.com/better-auth/better-auth/security/advisories/GHSA-g95c-wqvr-8c3j

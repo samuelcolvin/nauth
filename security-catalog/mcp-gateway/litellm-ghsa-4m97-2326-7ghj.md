@@ -18,7 +18,7 @@ summary: "The x-litellm-mcp-debug header disclosed upstream MCP server URLs to u
 Any caller sending x-litellm-mcp-debug: true got diagnostic response headers including the full configured upstream URL, which can contain credentials or internal hostnames.
 
 ## Relevance to nauth
-Check nauth adds no debug headers revealing the upstream address or internal state, and that upstream error pages do not leak it (src/proxy.rs error responses).
+Check nauth adds no debug headers revealing the upstream address or internal state, and that upstream error pages do not leak it (src/gateway/proxy.rs error responses).
 
 ## References
 - https://github.com/BerriAI/litellm/security/advisories/GHSA-4m97-2326-7ghj

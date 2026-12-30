@@ -18,7 +18,7 @@ summary: "Any NTLM/Negotiate Authorization header allocates a per-connection bac
 From v2.11.58 and v3.7.14, Traefik allocated a dedicated backend transport for a client connection as soon as a request carried Authorization with the NTLM or Negotiate scheme, with no valid credential or backend challenge needed. The transport, its idle backend connection and goroutines were not freed when the client disconnected, and FastProxy had the same pattern. An unauthenticated client opening many short connections could exhaust memory, file descriptors and backend connections, whether or not NTLM backends were configured.
 
 ## Relevance to nauth
-nauth allocates no per-connection upstream state based on client headers; src/proxy.rs uses one shared hyper client. The general rule (no per-client allocation that outlives the client, keyed on unauthenticated input) holds today.
+nauth allocates no per-connection upstream state based on client headers; src/gateway/proxy.rs uses one shared hyper client. The general rule (no per-client allocation that outlives the client, keyed on unauthenticated input) holds today.
 
 ## References
 - https://github.com/traefik/traefik/security/advisories/GHSA-xv5x-242w-7hf7

@@ -20,7 +20,7 @@ SuperTokens Core's dashboard and email-password sign-in only ran the password ha
 
 ## Relevance to nauth
 
-nauth has no passwords; sign-in is delegated to Google/GitHub. Its credential check in src/auth.rs check() returns None for every failure and compares HMACs in constant time via src/crypto.rs, though an unknown key id returns after a store miss without an HMAC, which only reveals whether a random id exists.
+nauth has no passwords; sign-in is delegated to Google/GitHub. Its credential check in src/gateway/auth.rs check() returns None for every failure and compares HMACs in constant time via src/crypto.rs, though an unknown key id returns after a store miss without an HMAC, which only reveals whether a random id exists.
 
 ## References
 

@@ -20,7 +20,7 @@ SuperTokens Core's WebAuthn recovery-token endpoints loaded the target user with
 
 ## Relevance to nauth
 
-nauth has no tenants and no account recovery; not applicable beyond the general rule in src/admin.rs and src/ops.rs that the admin API acts on one site.
+nauth has no tenants and no account recovery; not applicable beyond the general rule in src/admin/api.rs and src/gateway/manage.rs that the admin API acts on one site.
 
 ## References
 

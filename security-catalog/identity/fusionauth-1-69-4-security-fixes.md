@@ -18,7 +18,7 @@ summary: "FusionAuth 1.69.4 fixed several undisclosed vulnerabilities that could
 FusionAuth 1.69.4 is a security-only release. The notes say it fixes multiple vulnerabilities that could cause account takeover, privilege escalation, authentication bypass or exposure of sensitive information, that there is no evidence of exploitation, and that all customers should update as soon as possible. No technical details are given.
 
 ## Relevance to nauth
-No details are published, so there is nothing specific to compare. The classes named (account takeover, auth bypass) map to src/login.rs admit() and the callback state handling, and src/oauth.rs.
+No details are published, so there is nothing specific to compare. The classes named (account takeover, auth bypass) map to src/gateway/login.rs admit() and the callback state handling, and src/gateway/oauth.rs.
 
 ## References
 - https://fusionauth.io/docs/release-notes

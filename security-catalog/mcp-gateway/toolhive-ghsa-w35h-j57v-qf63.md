@@ -18,7 +18,7 @@ summary: "DCR requests with inline jwks containing RSA private keys exhausted CP
 The registration endpoint decoded whole inline JWK sets, including expensive private key validation, for unauthenticated requests.
 
 ## Relevance to nauth
-nauth ignores jwks in DCR and registers public clients only (src/oauth.rs register). No action needed.
+nauth ignores jwks in DCR and registers public clients only (src/gateway/oauth.rs register). No action needed.
 
 ## References
 - https://github.com/stacklok/toolhive/security/advisories/GHSA-w35h-j57v-qf63

@@ -20,7 +20,7 @@ SuperTokens Core's bulk import APIs built error messages from objects whose stri
 
 ## Relevance to nauth
 
-The pattern to watch in nauth is secrets reaching tracing output via Debug/Display of structs or error strings. Credentials are only stored as HMACs (src/keys.rs, src/crypto.rs), config Debug is tested to hide secrets (src/config.rs debug_has_no_secrets), and logging calls in src/oauth.rs, src/login.rs and src/admin.rs log ids and errors, but provider error strings from exchange() in src/login.rs and store errors are logged verbatim and are worth checking for request bodies.
+The pattern to watch in nauth is secrets reaching tracing output via Debug/Display of structs or error strings. Credentials are only stored as HMACs (src/gateway/keys.rs, src/crypto.rs), config Debug is tested to hide secrets (src/config.rs debug_has_no_secrets), and logging calls in src/gateway/oauth.rs, src/gateway/login.rs and src/admin/api.rs log ids and errors, but provider error strings from exchange() in src/gateway/login.rs and store errors are logged verbatim and are worth checking for request bodies.
 
 ## References
 

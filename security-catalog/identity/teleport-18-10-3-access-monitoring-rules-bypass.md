@@ -18,7 +18,7 @@ summary: "Teleport Access Monitoring Rules ignored constrained requested resourc
 Access Monitoring Rules evaluate access requests against resource label conditions to auto-deny, notify or auto-approve. Constrained requested resources were left out of that evaluation, so those requests could miss deny and notification rules and be judged only by the remaining auto-approve rules. Fixed in 18.10.3, announced in 18.10.7.
 
 ## Relevance to nauth
-Not applicable: nauth has no access requests or approval workflows; admin actions are a single role in src/admin.rs.
+Not applicable: nauth has no access requests or approval workflows; admin actions are a single role in src/admin/api.rs.
 
 ## References
 - https://goteleport.com/docs/changelog/

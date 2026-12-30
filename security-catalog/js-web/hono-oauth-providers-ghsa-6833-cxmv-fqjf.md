@@ -18,7 +18,7 @@ summary: "OAuth state and PKCE code verifier are generated with Math.random()"
 Every provider generated the OAuth state parameter with Math.random(), and the X (Twitter) provider generated its PKCE code_verifier the same way. Math.random() is not a cryptographically secure pseudorandom number generator, so neither value is unpredictable.
 
 ## Relevance to nauth
-This is the same class of logic nauth implements itself for Google/GitHub sign-in, sessions and OAuth 2.1 (src/login.rs, src/oauth.rs, src/auth.rs), so it is a useful checklist item for nauth's own code rather than something nauth mitigates for the app.
+This is the same class of logic nauth implements itself for Google/GitHub sign-in, sessions and OAuth 2.1 (src/gateway/login.rs, src/gateway/oauth.rs, src/gateway/auth.rs), so it is a useful checklist item for nauth's own code rather than something nauth mitigates for the app.
 
 ## References
 - https://github.com/honojs/middleware/security/advisories/GHSA-6833-cxmv-fqjf

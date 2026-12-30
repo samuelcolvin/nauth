@@ -18,7 +18,7 @@ summary: "The xDS server picked a snapshot by client-supplied node.Cluster witho
 In GatewayNamespaceMode, TokenReview checked only that node.Id matched the token's pod name, while the snapshot cache selected a configuration by node.Cluster, which the client supplies freely. A tenant could set node.Cluster to a victim gateway's key and receive its full snapshot, including TLS private keys and OIDC client secrets.
 
 ## Relevance to nauth
-Control-plane issue. The general lesson, authorize on the field you actually use to select data, matches nauth's per-user record lookups in src/store.rs and src/oauth.rs, which key on the authenticated identity. Low relevance.
+Control-plane issue. The general lesson, authorize on the field you actually use to select data, matches nauth's per-user record lookups in src/store.rs and src/gateway/oauth.rs, which key on the authenticated identity. Low relevance.
 
 ## References
 - https://github.com/envoyproxy/gateway/security/advisories/GHSA-f4q8-qv6f-hp9j

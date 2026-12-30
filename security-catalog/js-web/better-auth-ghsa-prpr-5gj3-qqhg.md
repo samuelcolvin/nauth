@@ -18,7 +18,7 @@ summary: "@better-auth/sso: Four SSO flaws let an attacker sign in as another us
 The SSO plugin can trust a sign-in for an identity it should not trust. Four separate flaws cause this: in domain verification, in deleting SSO providers, in SAML sign-in, and in SAML single logout. Each one lets an attacker sign in as another user, and one upgrade fixes all four.
 
 ## Relevance to nauth
-This is the same class of logic nauth implements itself for Google/GitHub sign-in, sessions and OAuth 2.1 (src/login.rs, src/oauth.rs, src/auth.rs), so it is a useful checklist item for nauth's own code rather than something nauth mitigates for the app.
+This is the same class of logic nauth implements itself for Google/GitHub sign-in, sessions and OAuth 2.1 (src/gateway/login.rs, src/gateway/oauth.rs, src/gateway/auth.rs), so it is a useful checklist item for nauth's own code rather than something nauth mitigates for the app.
 
 ## References
 - https://github.com/better-auth/better-auth/security/advisories/GHSA-prpr-5gj3-qqhg

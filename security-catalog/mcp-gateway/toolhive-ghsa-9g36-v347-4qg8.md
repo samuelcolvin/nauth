@@ -18,7 +18,7 @@ summary: "Every authorize request stored a pending authorization with no cap."
 Unauthenticated GET /oauth/authorize requests naming a valid client and redirect URI each stored server-side state, allowing memory exhaustion.
 
 ## Relevance to nauth
-nauth seals pending authorization state into the consent form rather than storing it (ConsentRequest in src/oauth.rs). No action needed.
+nauth seals pending authorization state into the consent form rather than storing it (ConsentRequest in src/gateway/oauth.rs). No action needed.
 
 ## References
 - https://github.com/stacklok/toolhive/security/advisories/GHSA-9g36-v347-4qg8

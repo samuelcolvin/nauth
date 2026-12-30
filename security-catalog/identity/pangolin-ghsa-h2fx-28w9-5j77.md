@@ -20,7 +20,7 @@ Pangolin let a holder of setApiKeyActions grant any action to an API key and a h
 
 ## Relevance to nauth
 
-nauth has one admin role and no delegated permissions (src/admin.rs, src/ops.rs). Not applicable.
+nauth has one admin role and no delegated permissions (src/admin/api.rs, src/gateway/manage.rs). Not applicable.
 
 ## References
 

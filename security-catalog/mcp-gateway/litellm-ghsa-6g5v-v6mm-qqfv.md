@@ -18,7 +18,7 @@ summary: "A mixed-case form Content-Type let any virtual key bypass request body
 LiteLLM's body checks keyed on a lower-case form content type. Sending the same type in mixed case skipped them while the body was still parsed, letting a key holder set parameters that exposed the proxy's provider credentials.
 
 ## Relevance to nauth
-nauth's token and register endpoints parse forms and JSON directly (src/oauth.rs parse_form). Check content-type handling there is case-insensitive or irrelevant to security decisions.
+nauth's token and register endpoints parse forms and JSON directly (src/gateway/oauth.rs parse_form). Check content-type handling there is case-insensitive or irrelevant to security decisions.
 
 ## References
 - https://github.com/BerriAI/litellm/security/advisories/GHSA-6g5v-v6mm-qqfv

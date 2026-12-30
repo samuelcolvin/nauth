@@ -20,7 +20,7 @@ The core-config API used by the user management dashboard returned each configur
 
 ## Relevance to nauth
 
-nauth's admin API (src/admin.rs, src/ops.rs) has a single admin role; check that no endpoint returns config or secrets such as NAUTH_SECRET, provider client secrets, store keys or the Logfire token, and that signing key listings expose only public JWKs. Config Debug already redacts secrets (test in src/config.rs).
+nauth's admin API (src/admin/api.rs, src/gateway/manage.rs) has a single admin role; check that no endpoint returns config or secrets such as NAUTH_SECRET, provider client secrets, store keys or the Logfire token, and that signing key listings expose only public JWKs. Config Debug already redacts secrets (test in src/config.rs).
 
 ## References
 

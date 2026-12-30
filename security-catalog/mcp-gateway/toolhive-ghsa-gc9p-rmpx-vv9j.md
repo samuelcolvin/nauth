@@ -18,7 +18,7 @@ summary: "Workloads created through the API with OIDC configured ran unauthentic
 The API path that created workloads passed a nil authentication configuration to the middleware, which then allowed everything, although the workload appeared to have OIDC enabled.
 
 ## Relevance to nauth
-Same lesson as Docker MCP Gateway CVE-2026-76092: a missing auth configuration must be a startup error, never pass-through. Check how src/auth.rs behaves if no login method or no users are configured.
+Same lesson as Docker MCP Gateway CVE-2026-76092: a missing auth configuration must be a startup error, never pass-through. Check how src/gateway/auth.rs behaves if no login method or no users are configured.
 
 ## References
 - https://github.com/stacklok/toolhive/security/advisories/GHSA-gc9p-rmpx-vv9j

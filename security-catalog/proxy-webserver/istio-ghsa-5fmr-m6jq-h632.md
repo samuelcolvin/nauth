@@ -18,7 +18,7 @@ summary: "Earlier CLUSTER_ID fix only applied to JWT-authenticated xDS callers, 
 The fix for GHSA-gf6w-6mxv-5fj4 compared the claimed CLUSTER_ID with the authenticated cluster only when istiod had authenticated the xDS caller with a JWT. Callers authenticated by client certificate, XFCC header or OIDC never set an authenticated cluster, so the check returned early. A workload with a valid certificate from its own cluster could claim another cluster in its node metadata and receive that cluster's kubernetes:// secrets over SDS.
 
 ## Relevance to nauth
-This is a multicluster control-plane bug, but the pattern applies: a client-supplied identity field used for authorization without being bound to the authenticated credential, with the check skipped on some authentication paths. In nauth, src/auth.rs and src/server.rs derive identity only from a verified session cookie, key or OAuth token, not from client-supplied headers. Low relevance.
+This is a multicluster control-plane bug, but the pattern applies: a client-supplied identity field used for authorization without being bound to the authenticated credential, with the check skipped on some authentication paths. In nauth, src/gateway/auth.rs and src/server.rs derive identity only from a verified session cookie, key or OAuth token, not from client-supplied headers. Low relevance.
 
 ## References
 - https://github.com/istio/istio/security/advisories/GHSA-5fmr-m6jq-h632

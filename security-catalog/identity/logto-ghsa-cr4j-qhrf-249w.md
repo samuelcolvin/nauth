@@ -18,7 +18,7 @@ summary: "@logto/tunnel sized a read buffer from the unclamped Range end, so one
 The tunnel's static file handler allocated a buffer from the requested Range end without limiting it to the file size and passed its length to a native read. A length above the 32-bit signed limit failed a native assertion, which JavaScript cannot catch, and the process aborted. One GET with a large Range killed the tunnel.
 
 ## Relevance to nauth
-nauth does not serve files or handle Range itself; it streams the upstream response through src/proxy.rs and passes Range on. Does not apply.
+nauth does not serve files or handle Range itself; it streams the upstream response through src/gateway/proxy.rs and passes Range on. Does not apply.
 
 ## References
 - https://github.com/logto-io/logto/security/advisories/GHSA-cr4j-qhrf-249w

@@ -18,7 +18,7 @@ summary: "The MCP authorization filter evaluated scopes and claims from unverifi
 Authorization rules were installed whenever configured, even if OAuth token validation was not, and the filter parsed claims with ParseUnverified. Anonymous callers could send forged unsigned tokens with whatever scopes the rules wanted. Tracked in the Go database as GO-2026-7120.
 
 ## Relevance to nauth
-Relevant pattern: never read claims before verifying. nauth's bearer tokens are opaque and looked up in the store; the Google ID token path in src/login.rs must verify the signature and kid before using claims. Worth checking.
+Relevant pattern: never read claims before verifying. nauth's bearer tokens are opaque and looked up in the store; the Google ID token path in src/gateway/login.rs must verify the signature and kid before using claims. Worth checking.
 
 ## References
 - https://github.com/theagentrouter/agent-router/security/advisories/GHSA-q522-4f3c-h4g8

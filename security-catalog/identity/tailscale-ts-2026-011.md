@@ -18,7 +18,7 @@ summary: "4via6 subnet routers forwarded to loopback, link-local and metadata ad
 Subnet routers using 4via6 extracted the embedded IPv4 address and forwarded traffic without checking what kind of address it was. A peer with ACL access could reach loopback services on the router and, in the cloud, the instance metadata endpoint with its credentials. The fix refuses loopback, link-local, multicast and broadcast destinations.
 
 ## Relevance to nauth
-nauth forwards only to the configured upstream and never to a client-chosen address, so there is no SSRF surface of this kind. Outbound fetches in src/login.rs go only to fixed Google/GitHub endpoints.
+nauth forwards only to the configured upstream and never to a client-chosen address, so there is no SSRF surface of this kind. Outbound fetches in src/gateway/login.rs go only to fixed Google/GitHub endpoints.
 
 ## References
 - https://tailscale.com/security-bulletins#ts-2026-011

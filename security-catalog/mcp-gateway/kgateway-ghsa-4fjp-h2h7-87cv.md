@@ -18,7 +18,7 @@ summary: "The body transformation filter passed the final HTTP/2 DATA frame thro
 When a policy replaced a request or response body, the filter rewrote only the buffered part and forwarded the last DATA frame as-is, letting clients or upstreams smuggle original content past the transformation.
 
 ## Relevance to nauth
-nauth streams bodies without transformation, so this exact bug cannot occur; any future body inspection in src/proxy.rs must handle the end-of-stream frame and trailers.
+nauth streams bodies without transformation, so this exact bug cannot occur; any future body inspection in src/gateway/proxy.rs must handle the end-of-stream frame and trailers.
 
 ## References
 - https://github.com/kgateway-dev/kgateway/security/advisories/GHSA-4fjp-h2h7-87cv

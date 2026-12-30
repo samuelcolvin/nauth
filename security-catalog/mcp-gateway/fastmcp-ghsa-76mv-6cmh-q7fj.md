@@ -18,7 +18,7 @@ summary: "MultiAuth discarded which provider authenticated a token and merged se
 Tokens from independent providers were treated alike after validation, so state keyed on claims could be shared between users of different providers.
 
 ## Relevance to nauth
-See GHSA-4wv4-fj64-gpmg; check nauth keeps credential kinds separate (session, token, oauth, link) when deriving identity (src/auth.rs nauth_via).
+See GHSA-4wv4-fj64-gpmg; check nauth keeps credential kinds separate (session, token, oauth, link) when deriving identity (src/gateway/auth.rs nauth_via).
 
 ## References
 - https://github.com/PrefectHQ/fastmcp/security/advisories/GHSA-76mv-6cmh-q7fj

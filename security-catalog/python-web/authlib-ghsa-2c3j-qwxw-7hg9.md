@@ -18,7 +18,7 @@ summary: "OAuth2Client.fetch_token(authorization_response=...) skips the state c
 OAuth2Client.fetch_token(authorization_response=...) skipped the state check when the callback had no code and fell back to client_credentials, allowing login CSRF in the low-level client flow.
 
 ## Relevance to nauth
-nauth implements its own OAuth 2.1 server and OIDC client in Rust (src/oauth.rs, src/login.rs) rather than Authlib, so this is a same-bug-class check rather than an exposure.
+nauth implements its own OAuth 2.1 server and OIDC client in Rust (src/gateway/oauth.rs, src/gateway/login.rs) rather than Authlib, so this is a same-bug-class check rather than an exposure.
 
 ## References
 - https://github.com/authlib/authlib/security/advisories/GHSA-2c3j-qwxw-7hg9

@@ -20,7 +20,7 @@ Pangolin's unauthenticated quick-start endpoint for remote exit nodes accepted a
 
 ## Relevance to nauth
 
-nauth has no node registration or hybrid control plane, and its credentials are random secrets verified by HMAC (src/keys.rs, src/crypto.rs). Not applicable.
+nauth has no node registration or hybrid control plane, and its credentials are random secrets verified by HMAC (src/gateway/keys.rs, src/crypto.rs). Not applicable.
 
 ## References
 

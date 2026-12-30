@@ -18,7 +18,7 @@ summary: "The unbounded CIMD document cache and client store let unauthenticated
 Client ID Metadata Document fetches were triggered from public endpoints and cached without limits, and registered clients were stored without caps.
 
 ## Relevance to nauth
-nauth caps registered clients (limits.registered_clients) and rate-limits /register (src/oauth.rs register). It has no CIMD support. Check the cap also bounds storage per request (redirect_uris max 10, metadata strings max 500 chars, which nauth enforces).
+nauth caps registered clients (limits.registered_clients) and rate-limits /register (src/gateway/oauth.rs register). It has no CIMD support. Check the cap also bounds storage per request (redirect_uris max 10, metadata strings max 500 chars, which nauth enforces).
 
 ## References
 - https://github.com/PrefectHQ/fastmcp/security/advisories/GHSA-2qh8-g8rv-3mx5

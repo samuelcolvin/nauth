@@ -18,7 +18,7 @@ summary: "Inbound OAuth clients could approve their own authorization requests."
 The exposed OAuth server let the client itself complete the approval step, so any client could obtain access to configured MCP capabilities without a user consenting.
 
 ## Relevance to nauth
-Directly relevant: nauth's consent approval requires a signed-in user's session cookie, a same-origin POST and a sealed request bound to that session and user (src/oauth.rs around lines 392-417). A client cannot approve without the user's browser. Keep that binding.
+Directly relevant: nauth's consent approval requires a signed-in user's session cookie, a same-origin POST and a sealed request bound to that session and user (src/gateway/oauth.rs around lines 392-417). A client cannot approve without the user's browser. Keep that binding.
 
 ## References
 - https://github.com/1mcp-app/agent/security/advisories/GHSA-cr93-4jfr-5pxr

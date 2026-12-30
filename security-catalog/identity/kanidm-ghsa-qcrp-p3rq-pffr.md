@@ -18,7 +18,7 @@ summary: "A deeply nested LDAP filter overflowed kanidm's BER decoder stack and 
 Kanidm's LDAP listener decoded each request with the lber BER parser, whose recursive descent has no depth limit, before any bind or filter-depth check ran. One anonymous SearchRequest with a few thousand nested AND tags overflowed the stack and aborted kanidmd, taking HTTPS and OIDC down with it. It only applies when the LDAP interface is enabled.
 
 ## Relevance to nauth
-nauth has no LDAP. The pre-auth recursion concern applies to any JSON or filter parsing on unauthenticated endpoints, such as DCR registration bodies in src/oauth.rs; serde_json has a default recursion limit, which covers those.
+nauth has no LDAP. The pre-auth recursion concern applies to any JSON or filter parsing on unauthenticated endpoints, such as DCR registration bodies in src/gateway/oauth.rs; serde_json has a default recursion limit, which covers those.
 
 ## References
 - https://github.com/kanidm/kanidm/security/advisories/GHSA-qcrp-p3rq-pffr

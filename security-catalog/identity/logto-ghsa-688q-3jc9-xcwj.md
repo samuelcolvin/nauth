@@ -18,7 +18,7 @@ summary: "With Client ID Metadata Documents on, Logto fetched sector_identifier_
 When Client ID Metadata Document support was on, anyone could name an HTTPS metadata URL as client_id in an unauthenticated authorization request. That document was size-limited, but the sector_identifier_uri and jwks_uri it pointed to were fetched with no body limit. An attacker-controlled server could return an enormous response and drive the process out of memory.
 
 ## Relevance to nauth
-nauth does not fetch client metadata or client jwks_uri; DCR in src/oauth.rs takes a request body and never dereferences client URLs. It does read provider responses (JWKS in `find()`, token and user responses in src/login.rs) with reqwest `.json()` and no explicit cap; those are fixed Google and GitHub endpoints, so the risk is small, but pre-auth bodies such as register and token should stay under a size limit.
+nauth does not fetch client metadata or client jwks_uri; DCR in src/gateway/oauth.rs takes a request body and never dereferences client URLs. It does read provider responses (JWKS in `find()`, token and user responses in src/gateway/login.rs) with reqwest `.json()` and no explicit cap; those are fixed Google and GitHub endpoints, so the risk is small, but pre-auth bodies such as register and token should stay under a size limit.
 
 ## References
 - https://github.com/logto-io/logto/security/advisories/GHSA-688q-3jc9-xcwj

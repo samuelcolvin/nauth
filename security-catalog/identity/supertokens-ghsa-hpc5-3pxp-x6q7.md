@@ -20,7 +20,7 @@ supertokens-golang read the access token header's typ field with an unchecked ty
 
 ## Relevance to nauth
 
-The Rust analogue is a panic (unwrap, indexing, slicing on char boundaries) while parsing untrusted credentials before authentication. Check Key::parse in src/keys.rs, bearer() and split_auth_param in src/auth.rs/src/headers.rs, cookie parsing in src/login.rs read_cookie and basic() in src/oauth.rs for any unwrap or byte slicing on attacker input; hyper would contain a panic to one connection task, but it is still worth avoiding.
+The Rust analogue is a panic (unwrap, indexing, slicing on char boundaries) while parsing untrusted credentials before authentication. Check Key::parse in src/gateway/keys.rs, bearer() and split_auth_param in src/gateway/auth.rs/src/headers.rs, cookie parsing in src/gateway/login.rs read_cookie and basic() in src/gateway/oauth.rs for any unwrap or byte slicing on attacker input; hyper would contain a panic to one connection task, but it is still worth avoiding.
 
 ## References
 

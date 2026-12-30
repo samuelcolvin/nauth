@@ -18,7 +18,7 @@ summary: "Switching a Logto interaction from sign-in to register after identific
 Logto kept the identified user when an interaction's event changed from sign-in to registration. The registration path did not require the second factor, so an attacker with a first factor could identify as the victim, switch the event, and finish without MFA. The fix discards the identified user and staged factors when the event changes.
 
 ## Relevance to nauth
-nauth has no MFA or multi-step interactions; sign-in is a single provider round trip in src/login.rs. Does not apply.
+nauth has no MFA or multi-step interactions; sign-in is a single provider round trip in src/gateway/login.rs. Does not apply.
 
 ## References
 - https://github.com/logto-io/logto/security/advisories/GHSA-m7px-7mj4-gj53

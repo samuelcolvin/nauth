@@ -20,7 +20,7 @@ SuperTokens Core's WebAuthn registration stored the credential id from the clien
 
 ## Relevance to nauth
 
-nauth has no WebAuthn. The broader rule, that identity must come from the exact record that was verified, holds in src/auth.rs check(): the record loaded by key id is the one whose HMAC is verified and whose user_id is used.
+nauth has no WebAuthn. The broader rule, that identity must come from the exact record that was verified, holds in src/gateway/auth.rs check(): the record loaded by key id is the one whose HMAC is verified and whose user_id is used.
 
 ## References
 

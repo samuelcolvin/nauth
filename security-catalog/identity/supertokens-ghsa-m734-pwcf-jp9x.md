@@ -20,7 +20,7 @@ On a multi-app SuperTokens Core sharing one Hydra instance, the four endpoints t
 
 ## Relevance to nauth
 
-nauth implements its own authorize and consent flow in src/oauth.rs; decide() should bind the consent decision to the signed-in user's session and the specific pending request (client, redirect_uri, PKCE challenge, resource) and require same_origin(). It has no multi-app split, so the cross-app aspect does not apply.
+nauth implements its own authorize and consent flow in src/gateway/oauth.rs; decide() should bind the consent decision to the signed-in user's session and the specific pending request (client, redirect_uri, PKCE challenge, resource) and require same_origin(). It has no multi-app split, so the cross-app aspect does not apply.
 
 ## References
 

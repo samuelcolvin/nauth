@@ -18,7 +18,7 @@ summary: "Attackers reached Composio auxiliary systems via an employee Gmail OAu
 Composio, a hosted tool and MCP integration platform, disclosed an incident on 2026-05-21. Its update says the attacker compromised employee Gmail OAuth tokens and used magic-link sign-in to reach auxiliary systems; an auxiliary cache likely accessed held 5,241 API keys, and about 5,001 GitHub connections were affected. Reports say customers had to rotate keys and reconnect integrations.
 
 ## Relevance to nauth
-Two lessons: email magic-link sign-in makes mailbox access equal account access, and stored refresh tokens are a high-value target. nauth stores only hashes of its own tokens (src/oauth.rs) and holds no upstream OAuth tokens; keep it that way, and keep NAUTH_SECRET and the token store separate from caches.
+Two lessons: email magic-link sign-in makes mailbox access equal account access, and stored refresh tokens are a high-value target. nauth stores only hashes of its own tokens (src/gateway/oauth.rs) and holds no upstream OAuth tokens; keep it that way, and keep NAUTH_SECRET and the token store separate from caches.
 
 ## References
 - https://composio.dev/blog/composio-may-2026-security-incident

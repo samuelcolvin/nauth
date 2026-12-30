@@ -18,7 +18,7 @@ summary: "CORS allow_origin_patterns were unanchored regexes, so attacker origin
 Each pattern was compiled without ^ and $ and matched anywhere in the Origin header, so https://example.com.attacker.tld matched a pattern for example.com.
 
 ## Relevance to nauth
-nauth compares Origin exactly against site.origin in same_origin() (src/login.rs). Keep exact comparisons; no action needed.
+nauth compares Origin exactly against site.origin in same_origin() (src/gateway/login.rs). Keep exact comparisons; no action needed.
 
 ## References
 - https://github.com/higress-group/higress/security/advisories/GHSA-36ph-2f82-fmrj

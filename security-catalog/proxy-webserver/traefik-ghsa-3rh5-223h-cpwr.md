@@ -18,7 +18,7 @@ summary: "Compress middleware Brotli writer holds megabytes of state per in-flig
 Brotli compression, on by default and chosen by any client sending Accept-Encoding: br, kept several megabytes of writer state per response until the response finished, growing with response size. An unauthenticated client could hold many compressed responses open, for example as streams on one HTTP/2 connection, and run Traefik out of memory. This is the Brotli counterpart of the zstd issue GHSA-x5pf-cqh3-2gv8.
 
 ## Relevance to nauth
-nauth does not compress responses; bodies are streamed through unchanged (src/proxy.rs). The adjacent concern, per-response memory held while a slow client reads, is bounded by limits.concurrency (permit held until the body ends, src/server.rs).
+nauth does not compress responses; bodies are streamed through unchanged (src/gateway/proxy.rs). The adjacent concern, per-response memory held while a slow client reads, is bounded by limits.concurrency (permit held until the body ends, src/server.rs).
 
 ## References
 - https://github.com/traefik/traefik/security/advisories/GHSA-3rh5-223h-cpwr

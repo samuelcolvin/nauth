@@ -18,7 +18,7 @@ summary: "thv run discovered the authorization server from metadata the remote M
 As a client, ToolHive trusted the remote server's protected resource metadata to name the authorization server, so a malicious server could point at another service's AS and receive tokens or codes meant for it.
 
 ## Relevance to nauth
-Client-side issue. nauth includes iss in authorization responses (src/oauth.rs adds iss to redirects), which helps clients defend against mix-up (RFC 9207).
+Client-side issue. nauth includes iss in authorization responses (src/gateway/oauth.rs adds iss to redirects), which helps clients defend against mix-up (RFC 9207).
 
 ## References
 - https://github.com/stacklok/toolhive/security/advisories/GHSA-5fxr-h2mc-549g

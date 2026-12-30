@@ -20,7 +20,7 @@ supertokens-golang's session FetchAndSetClaim always built claims for the tenant
 
 ## Relevance to nauth
 
-nauth has no tenants or roles beyond a single admin role. The identity JWT built in src/identity.rs from the credential's user should be checked to use the live user record rather than defaults, which it does through auth.rs check().
+nauth has no tenants or roles beyond a single admin role. The identity JWT built in src/gateway/identity.rs from the credential's user should be checked to use the live user record rather than defaults, which it does through auth.rs check().
 
 ## References
 

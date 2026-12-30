@@ -18,7 +18,7 @@ summary: "Teleport did not validate AWS database endpoints for DynamoDB, OpenSea
 For AWS-hosted database access, Teleport did not check that the configured connection endpoint really belonged to AWS. Someone able to edit Teleport configuration could point the endpoint at their own domain and receive requests signed with the database access credentials. Announced in 18.7.6 (rated medium).
 
 ## Relevance to nauth
-Not applicable: nauth makes outbound requests only to Google and GitHub endpoints fixed in src/login.rs and to its object store; none of these URLs is taken from requests or admin API input.
+Not applicable: nauth makes outbound requests only to Google and GitHub endpoints fixed in src/gateway/login.rs and to its object store; none of these URLs is taken from requests or admin API input.
 
 ## References
 - https://goteleport.com/docs/changelog/

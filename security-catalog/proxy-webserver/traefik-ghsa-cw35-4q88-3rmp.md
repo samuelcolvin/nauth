@@ -18,7 +18,7 @@ summary: "Connection-scoped NTLM/Kerberos round tripper not keyed by service, so
 The dedicated round tripper Traefik kept per client connection for NTLM/Negotiate backends carried the full transport config, including TLS client settings, but the slot was shared across all ServersTransports. Once armed by one service, it was reused for later requests on that client connection to other services, so their backend connections used the first service's root CAs, server name and verification, and presented its client certificate. A client could arm the slot with a request to one service and then hit another on the same keep-alive connection.
 
 ## Relevance to nauth
-nauth has one upstream connection type (plain HTTP to a local child or configured upstream, src/proxy.rs and src/upstream.rs) and no per-service TLS client config, so there is no analogue.
+nauth has one upstream connection type (plain HTTP to a local child or configured upstream, src/gateway/proxy.rs and src/upstream.rs) and no per-service TLS client config, so there is no analogue.
 
 ## References
 - https://github.com/traefik/traefik/security/advisories/GHSA-cw35-4q88-3rmp
