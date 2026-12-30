@@ -4,8 +4,10 @@ This file gives agents the commands, architecture and rules for working in this 
 Keep it up to date when its guidance becomes stale.
 
 nauth is a reverse proxy that signs people in before they reach one web application.
-[`README.md`](README.md) is the user documentation: the configuration, the credentials, the HTTP endpoints and the CLI.
-Read it before changing behavior, and update it in the same change.
+[`docs.md`](docs.md) is the user documentation: the configuration, the credentials, the HTTP endpoints and the CLI.
+[`README.md`](README.md) is a short introduction for people.
+Its links are absolute because PyPI and crates.io show it.
+Read `docs.md` before changing behavior, and update it in the same change.
 
 ## Two sides: admin and gateway
 

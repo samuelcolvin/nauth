@@ -337,7 +337,7 @@ jobs:
           name: pypi_files-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.manylinux || 'manylinux' }}
           path: dist
 
-  # Install each wheel the way the README says to, and run the binary in it.
+  # Install each wheel the way docs.md says to, and run the binary in it.
   test-builds:
     name: test build on ${{ matrix.name }}
     needs: [build]

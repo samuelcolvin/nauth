@@ -1,6 +1,6 @@
 #:schema https://raw.githubusercontent.com/samuelcolvin/nauth/main/nauth.schema.json
 
-# An example configuration; see the README for every setting.
+# An example configuration; see nauth.full.toml for every setting.
 [site]
 url = "http://localhost:8080"
 listen = "127.0.0.1:8080"

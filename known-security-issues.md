@@ -40,7 +40,7 @@ An idle HTTP/1 connection is closed after `limits.header_timeout`, but an idle H
 answers pings stays open, and an open WebSocket has no idle timeout.
 WebSockets are passed on only with `upstream.websockets`, and open ones count against `limits.concurrency`.
 nauth also has no rate limits on any endpoint.
-The README says to put connection and rate limits in the load balancer or CDN.
+[`docs.md`](docs.md) says to put connection and rate limits in the load balancer or CDN.
 
 **Potential impact: exposed without a load balancer, nauth can be made to run out of file descriptors or memory, or
 have its WebSocket places filled, by one client.**
