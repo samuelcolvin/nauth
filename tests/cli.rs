@@ -62,10 +62,12 @@ fn unknown_subcommand_suggestions() {
 /// Every subcommand and every argument has help text.
 #[test]
 fn every_command_and_argument_is_documented() {
+    fn blank(text: Option<&clap::builder::StyledStr>) -> bool {
+        text.is_none_or(|text| text.to_string().trim().is_empty())
+    }
     fn undocumented(command: &clap::Command, path: &str) -> Vec<String> {
-        let args =
-            command.get_arguments().filter(|a| a.get_help().is_none()).map(|a| format!("{path} <{}>", a.get_id()));
-        let about = command.get_about().is_none().then(|| path.to_owned());
+        let args = command.get_arguments().filter(|a| blank(a.get_help())).map(|a| format!("{path} <{}>", a.get_id()));
+        let about = blank(command.get_about()).then(|| path.to_owned());
         let nested = command.get_subcommands().flat_map(|c| undocumented(c, &format!("{path} {}", c.get_name())));
         about.into_iter().chain(args).chain(nested).collect()
     }

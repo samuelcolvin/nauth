@@ -13,7 +13,7 @@ use nauth::model::{ClientKind, Cred};
 use nauth::ops::{Created, Listing, NewCred};
 use reqwest::Method;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -137,11 +137,15 @@ async fn each_change_is_logged_once() {
     let mut connection = tokio::net::TcpStream::connect(n.addr).await.unwrap();
     let request = format!(
         "PATCH /auth/admin{user} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {t}\r\n\
-         Content-Type: application/json\r\nContent-Length: 16\r\n\r\n{{\"active\":false}}",
+         Content-Type: application/json\r\nContent-Length: 16\r\nExpect: 100-continue\r\n\r\n",
         n.addr
     );
     connection.write_all(request.as_bytes()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // the server asks for the body once the change's own task reads it
+    let mut answer = [0; 25];
+    connection.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 100 Continue\r\n\r\n");
+    connection.write_all(b"{\"active\":false}").await.unwrap();
     drop(connection);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(ops.find_user(&ada).await.unwrap().active, "the change waits for the lock");
@@ -175,6 +179,23 @@ async fn each_change_is_logged_once() {
     assert!(!ops.find_user(&ada).await.unwrap().active);
     std::fs::remove_dir_all(&record).unwrap();
     logged();
+
+    // a user whose record cannot be read: each change is recorded as failed, and without the email that named the user
+    let (record, aside) = (store.join(format!("users/{ada}.json")), n.dir.path().join("user"));
+    std::fs::rename(&record, &aside).unwrap();
+    std::fs::write(&record, "{").unwrap();
+    for (method, path, change) in [
+        (Method::PATCH, by_email, "deactivate user"),
+        (Method::DELETE, by_email, "delete user"),
+        (Method::DELETE, "/sessions?user=ada@example.com", "revoke sessions"),
+    ] {
+        assert_eq!(call(t, method, path, json!({"active": false})).await.0, 500, "{change}");
+        let (_, text) = logged();
+        assert!(text.contains(&format!("may be partly made {by} change=\"{change}\"")), "{text}");
+        assert!(!text.contains("ada@"), "{text}");
+    }
+    std::fs::remove_file(&record).unwrap();
+    std::fs::rename(&aside, &record).unwrap();
 
     // links that cannot be stored, because a file is where their directory was: only the admin's is recorded
     call(t, Method::PATCH, &user, json!({"active": true})).await;

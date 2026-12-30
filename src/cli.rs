@@ -241,7 +241,7 @@ pub enum UsersCmd {
         /// The user's id or email
         user: String,
     },
-    /// Let an inactive user sign in; the credentials that deactivating revoked stay revoked
+    /// Let an inactive user sign in; credentials revoked by deactivation stay revoked
     Activate {
         /// The user's id or email
         user: String,

@@ -248,7 +248,7 @@ pub async fn change_user(
     let change = if b.active { "activate user" } else { "deactivate user" };
     let id = match s.auth.ops.current_user(&q.user).await {
         Ok(u) => u.id,
-        Err(e) => return op_error(&e),
+        Err(e) => return change_error(&by, change, None, &e),
     };
     match s.auth.ops.set_active(&id, b.active).await {
         Ok(u) => {
@@ -264,7 +264,7 @@ pub async fn delete_user(State(s): State<Shared>, h: HeaderMap, Query(q): Query<
     let by = admin!(s, h);
     let id = match s.auth.ops.current_user(&q.user).await {
         Ok(u) => u.id,
-        Err(e) => return op_error(&e),
+        Err(e) => return change_error(&by, "delete user", None, &e),
     };
     match s.auth.ops.delete_user(&id).await {
         Ok(()) => {
@@ -435,7 +435,7 @@ pub async fn revoke_sessions(State(s): State<Shared>, h: HeaderMap, Query(q): Qu
     let by = admin!(s, h);
     let user = match s.auth.ops.current_user(&q.user).await {
         Ok(u) => u.id,
-        Err(e) => return op_error(&e),
+        Err(e) => return change_error(&by, "revoke sessions", None, &e),
     };
     match s.auth.ops.revoke_sessions(&user).await {
         Ok(n) => {
