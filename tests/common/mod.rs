@@ -203,13 +203,12 @@ pub fn status_line(resp: &str) -> &str {
 /// The `client_id` of a new admin with this name, and its private key.
 pub async fn admin(n: &Nauth, name: &str) -> (String, nauth::assertion::PrivateKey) {
     let key = nauth::assertion::PrivateKey::generate().unwrap();
-    let scopes = vec![nauth::model::SCOPE_ADMIN.into()];
     let ops = n.ops();
-    let c = ops.create_key_client(nauth::model::ClientKind::Admin, name, scopes, key.public()).await.unwrap();
+    let c = ops.create_key_client(nauth::model::ClientKind::Admin, name, vec![], key.public()).await.unwrap();
     (c.client_id, key)
 }
 
-/// An access token for the client with this private key.
+/// A token for the admin API, for the admin or `nauth:links` client with this private key.
 pub async fn token_with_key(n: &Nauth, client_id: &str, key: &nauth::assertion::PrivateKey) -> String {
     let signed = key.sign(client_id, &n.origin, nauth::model::now()).unwrap();
     let form = [
@@ -217,7 +216,7 @@ pub async fn token_with_key(n: &Nauth, client_id: &str, key: &nauth::assertion::
         ("client_assertion_type", nauth::assertion::TYPE),
         ("client_assertion", &signed),
     ];
-    let r = client().post(n.url("/auth/login/oauth/token")).form(&form).send().await.unwrap();
+    let r = client().post(n.url("/auth/admin/token")).form(&form).send().await.unwrap();
     assert_eq!(r.status(), 200);
     let v: serde_json::Value = r.json().await.unwrap();
     v["access_token"].as_str().unwrap().to_string()

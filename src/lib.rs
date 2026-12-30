@@ -9,6 +9,7 @@ pub mod assertion;
 pub mod auth;
 pub mod cli;
 pub mod client;
+pub mod client_auth;
 pub mod config;
 pub mod crypto;
 pub mod endpoints;

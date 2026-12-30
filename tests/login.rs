@@ -862,7 +862,7 @@ async fn configured_paths() {
     assert_eq!(r.headers()["location"], "/signin?signed_out");
     let r = client().get(n.url("/api/nauth-admin/tokens")).bearer_auth(&token).send().await.unwrap();
     assert_eq!(r.status(), 401, "a user's token is no admin token");
-    assert!(r.text().await.unwrap().contains("nauth:admin"));
+    assert!(r.text().await.unwrap().contains("admin API"));
 
     // the default paths belong to the application now
     for (method, path) in [

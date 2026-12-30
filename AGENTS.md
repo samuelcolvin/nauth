@@ -24,7 +24,8 @@ Risks to consider in every change:
   no longer passes the rule
 - nauth and the upstream reading the same path, query, header or cookie differently
 - a client setting a header that only nauth may set: the identity JWT, `X-Forwarded-*`, method and URL overrides
-- a credential of one kind accepted where only another is allowed, such as a link used as a bearer token
+- a credential of one kind accepted where only another is allowed, such as a link used as a bearer token, or an admin's
+  token used for the application
 - a key that works for a user whom no sign-in provider confirms any more, or a provider's outage read as a refusal
 - a secret in a log line, a span attribute, an error message, a `Debug` output or a child's environment
 - a redirect to another site, from `next` or an OAuth redirect URI
@@ -116,6 +117,13 @@ The secret is the last 43, and the key's own id the 32 before it.
 The id of a session begins with the user's id, and that of an OAuth key with the grant's id.
 The store holds an HMAC of the secret, never the secret, and every key in `crypto::Secrets` is derived from
 `NAUTH_SECRET`.
+An access token for the admin API has a kind of its own (`Kind::Admin`), which `auth::Source` accepts from nowhere and
+only `admin::caller` checks.
+Its record names the client, and the client's record says what it may do: an admin everything, and a `nauth:links`
+client only create links.
+`client_auth::authenticate` serves both token endpoints, `{paths.admin}/token` and the OAuth server's, and refuses a
+client at the one that is not its own (`Client::for_admin_api`).
+Keep the two apart: no token, client or endpoint of one may work for the other (`tests/admin_boundary.rs`).
 An id carries a tag that only this `NAUTH_SECRET` can make, for the kind and the user or grant, so an id nauth did not
 issue is refused without reading the store.
 

@@ -388,9 +388,7 @@ mod ops {
         let cred = Cred { user_id: Some(ada.id.clone()), ..Cred::default() };
         let session = old.issue(Kind::Session, cred, Some(Duration::from_secs(60))).await.unwrap();
         old.create_cred("ada@example.com", NewCred::Token { name: "ci", ttl: None }).await.unwrap();
-        old.create_key_client(ClientKind::Admin, "root", vec!["nauth:admin".into()], crate::public_key())
-            .await
-            .unwrap();
+        old.create_key_client(ClientKind::Admin, "root", vec![], crate::public_key()).await.unwrap();
         let minute = Duration::from_secs(60);
         nauth::identity::rotate(&old.store, &old.secrets, minute, minute).await.unwrap();
         // tokens of a sign-in, which only the old secret opens
@@ -767,7 +765,7 @@ mod ops {
     #[tokio::test]
     async fn listing_of_clients() {
         let o = ops();
-        o.create_key_client(ClientKind::Admin, "ops", vec!["nauth:admin".into()], crate::public_key()).await.unwrap();
+        o.create_key_client(ClientKind::Admin, "ops", vec![], crate::public_key()).await.unwrap();
         let svc = o.create_client("svc", vec![]).await.unwrap().record.client_id;
         let ids = |p: Page<nauth::model::Client>| p.items.into_iter().map(|c| c.client_id).collect::<Vec<_>>();
         assert_eq!(ids(o.page_of_clients(&Listing::default()).await.unwrap()), [svc]);
@@ -1001,10 +999,7 @@ mod ops {
     #[tokio::test]
     async fn clients() {
         let o = ops();
-        let c = o
-            .create_key_client(ClientKind::Admin, "ops", vec![nauth::model::SCOPE_ADMIN.into()], crate::public_key())
-            .await
-            .unwrap();
+        let c = o.create_key_client(ClientKind::Admin, "ops", vec![], crate::public_key()).await.unwrap();
         assert!(c.secret_hash.is_none() && !o.client_secret_ok(&c, "nauth_secret_x.y"));
         let svc = o.create_client("ops", vec![]).await.unwrap();
         assert!(svc.key.starts_with("nauth_secret_"));
@@ -1016,7 +1011,9 @@ mod ops {
             o.create_key_client(ClientKind::Admin, "ops", vec![], crate::public_key()).await,
             Err(OpError::Conflict(_))
         ));
-        assert!(o.create_client("x", vec!["openid".into()]).await.is_err());
+        for scope in ["openid", "nauth:admin"] {
+            assert!(o.create_client("x", vec![scope.into()]).await.is_err(), "{scope}");
+        }
         assert_eq!(o.find_admin("ops").await.unwrap().client_id, c.client_id);
         o.delete_client(&c.client_id).await.unwrap();
         assert!(o.find_admin("ops").await.is_err());

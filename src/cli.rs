@@ -116,7 +116,7 @@ pub enum RemoteCommand {
 // Not a doc comment: clap would show it as the description of a command that has none of its own.
 #[derive(Debug, clap::Args)]
 pub struct Remote<C: Subcommand> {
-    /// The admin key that `nauth admins add` wrote [default: nauth_key.json in the working directory]
+    /// The admin key that `nauth admins add` wrote [default: .nauth_key.json in the working directory]
     #[arg(long, global = true, value_name = "PATH")]
     pub key_file: Option<PathBuf>,
     #[command(subcommand)]
@@ -1036,8 +1036,7 @@ async fn add_admin(config: &Config, o: &Ops, name: &str, path: &Path) -> Result<
     let private = PrivateKey::generate().map_err(other)?;
     let pem = private.to_pem().map_err(other)?;
     let mut file = if path == Path::new("-") { None } else { Some(NewKeyFile::create(path).map_err(other)?) };
-    let scopes = vec![crate::model::SCOPE_ADMIN.to_string()];
-    let created = match o.create_key_client(ClientKind::Admin, name, scopes, private.public()).await {
+    let created = match o.create_key_client(ClientKind::Admin, name, vec![], private.public()).await {
         Ok(created) => created,
         Err(e) => {
             if let Some(file) = file {
@@ -1048,7 +1047,6 @@ async fn add_admin(config: &Config, o: &Ops, name: &str, path: &Path) -> Result<
     };
     let key = KeyFile {
         url: url.clone(),
-        oauth_path: config.paths.oauth(),
         admin_path: config.paths.admin.clone(),
         name: created.name,
         client_id: created.client_id,

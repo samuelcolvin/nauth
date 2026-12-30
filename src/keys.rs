@@ -1,8 +1,8 @@
 //! The format of every credential nauth issues: `nauth_<kind>_<id><secret>`.
 //!
 //! This module generates a key, parses one a client presents, and gives the store path of its record.
-//! The secret is the last 43 letters and digits, and the id the ones before it, with nothing between. A token's or a
-//! link's id is 32 characters and names the key's own record. A session is kept in its user's record and the codes
+//! The secret is the last 43 letters and digits, and the id the ones before it, with nothing between. A token's, a
+//! link's or an admin token's id is 32 characters and names the key's own record. A session is kept in its user's record and the codes
 //! and tokens of an OAuth grant in the grant's, so their ids begin with the owner: the user's id in 22 characters, or
 //! the grant's id in 32. The kind is the only part with its own separator.
 
@@ -30,13 +30,15 @@ pub enum Kind {
     Refresh,
     Code,
     Link,
+    /// an access token for the admin API, which the proxy never accepts
+    Admin,
     /// an OAuth client secret; the client's record is `clients/<client_id>.json`
     Secret,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] =
-        [Kind::Session, Kind::Token, Kind::Access, Kind::Refresh, Kind::Code, Kind::Link, Kind::Secret];
+    pub const ALL: [Kind; 8] =
+        [Kind::Session, Kind::Token, Kind::Access, Kind::Refresh, Kind::Code, Kind::Link, Kind::Admin, Kind::Secret];
 
     /// The kind as written in a key and in store paths, such as `session`.
     pub fn as_str(self) -> &'static str {
@@ -47,6 +49,7 @@ impl Kind {
             Kind::Refresh => "refresh",
             Kind::Code => "code",
             Kind::Link => "link",
+            Kind::Admin => "admin",
             Kind::Secret => "secret",
         }
     }
@@ -62,7 +65,7 @@ impl Kind {
         match self {
             Kind::Session => UUID_TEXT_LEN,
             Kind::Access | Kind::Refresh | Kind::Code => ID_LEN,
-            Kind::Token | Kind::Link | Kind::Secret => 0,
+            Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => 0,
         }
     }
 
@@ -216,7 +219,7 @@ pub fn record_path(kind: Kind, id: &str) -> String {
         // an id that nauth issued always names a user
         Kind::Session => User::path(&session_user(id).unwrap_or_default()),
         Kind::Access | Kind::Refresh | Kind::Code => Grant::path(id.get(..ID_LEN).unwrap_or_default()),
-        Kind::Token | Kind::Link | Kind::Secret => format!("cred/{kind}/{id}.json"),
+        Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => format!("cred/{kind}/{id}.json"),
     }
 }
 

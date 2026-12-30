@@ -472,7 +472,7 @@ mod keys {
             let owner = match kind {
                 Kind::Session => 22,
                 Kind::Access | Kind::Refresh | Kind::Code => ID_LEN,
-                Kind::Token | Kind::Link | Kind::Secret => 0,
+                Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => 0,
             };
             assert_eq!((k.owner().len(), k.own_id().len(), rest.len()), (owner, ID_LEN, owner + ID_LEN + SECRET_LEN));
             assert!(rest.bytes().all(|b| b.is_ascii_alphanumeric()), "{rest}");
@@ -486,7 +486,7 @@ mod keys {
             let path = match kind {
                 Kind::Session => format!("users/{}.json", session_user(&k.id).unwrap()),
                 Kind::Access | Kind::Refresh | Kind::Code => format!("grants/{}.json", k.owner()),
-                Kind::Token | Kind::Link | Kind::Secret => format!("cred/{kind}/{}.json", k.id),
+                Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => format!("cred/{kind}/{}.json", k.id),
             };
             assert_eq!(p.path(), path);
         }
@@ -878,13 +878,7 @@ mod identity {
         let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
         let iss = "https://app.example.com";
         let s = Signer::load(store.clone(), secrets.clone(), iss.into(), Duration::from_secs(60)).await.unwrap();
-        let id = Identity {
-            user: Some(user()),
-            client_id: "nauth-session".into(),
-            via: Via::Session,
-            link: None,
-            scopes: vec![],
-        };
+        let id = Identity { user: Some(user()), client_id: "nauth-session".into(), via: Via::Session, link: None };
         let t = s.sign(&id).await.unwrap();
         let header = decode_header(&t).unwrap();
         assert_eq!(header.typ.as_deref(), Some("at+jwt"));
@@ -924,7 +918,7 @@ mod identity {
         let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
         let minute = Duration::from_secs(60);
         let s = Signer::load(store.clone(), secrets.clone(), "https://a".into(), minute).await.unwrap();
-        let id = Identity { user: None, client_id: "c".into(), via: Via::Oauth, link: None, scopes: vec![] };
+        let id = Identity { user: None, client_id: "c".into(), via: Via::Oauth, link: None };
         let kid = async || decode_header(&s.sign(&id).await.unwrap()).unwrap().kid.unwrap();
         tokio::time::sleep(ttl).await;
         let (first, reads) = (kid().await, store.reads());
@@ -994,8 +988,7 @@ mod identity {
         let secrets = Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap());
         let s =
             Signer::load(Store::memory(), secrets, "https://a.example".into(), Duration::from_secs(60)).await.unwrap();
-        let id =
-            Identity { user: None, client_id: "nauth_client_x".into(), via: Via::Oauth, link: None, scopes: vec![] };
+        let id = Identity { user: None, client_id: "nauth_client_x".into(), via: Via::Oauth, link: None };
         let c = verify(&s.jwks().await, &s.sign(&id).await.unwrap(), "https://a.example");
         assert_eq!(c["sub"], "nauth_client_x");
         assert!(c.get("email").is_none());

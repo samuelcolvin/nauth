@@ -519,58 +519,41 @@ async fn admin_token(n: &Nauth) -> String {
 async fn client_credentials_rules() {
     let up = upstream().await;
     let n = nauth_private(up, "").await;
-    let c = n.ops().create_client("app", vec!["nauth:links".into()]).await.unwrap();
+    let c = n.ops().create_client("app", vec![]).await.unwrap();
     let id = c.record.client_id.clone();
-    // secret in the body works too
-    let (st, v) =
-        token(&n, &[("grant_type", "client_credentials"), ("client_id", &id), ("client_secret", &c.key)]).await;
-    assert_eq!(st, 200);
-    assert_eq!(v["scope"], "nauth:links");
-    assert!(v.get("refresh_token").is_none());
-    // a scoped token is not for the upstream
-    assert_eq!(status_with(&n, "/x", v["access_token"].as_str().unwrap()).await, 401);
-    // wrong secret, missing secret, asking for a scope it lacks
-    let (st, v) = token(
-        &n,
-        &[
-            ("grant_type", "client_credentials"),
-            ("client_id", &id),
-            ("client_secret", "nauth_secret_AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-        ],
-    )
-    .await;
-    assert_eq!((st, v["error"].as_str()), (401, Some("invalid_client")));
-    let (st, _) = token(&n, &[("grant_type", "client_credentials"), ("client_id", &id)]).await;
-    assert_eq!(st, 401);
-    let (st, v) = token(
-        &n,
-        &[
-            ("grant_type", "client_credentials"),
-            ("client_id", &id),
-            ("client_secret", &c.key),
-            ("scope", "nauth:admin"),
-        ],
-    )
-    .await;
-    assert_eq!((st, v["error"].as_str()), (400, Some("invalid_scope")));
-    // an empty scope would be an unscoped token, which the proxy forwards as a service identity
-    let (st, v) = token(
-        &n,
-        &[("grant_type", "client_credentials"), ("client_id", &id), ("client_secret", &c.key), ("scope", "")],
-    )
-    .await;
-    assert_eq!((st, v["error"].as_str()), (400, Some("invalid_scope")));
+    let with = |extra: &[(&'static str, &str)]| {
+        let form = [("grant_type", "client_credentials"), ("client_id", &id), ("client_secret", &c.key)];
+        let form = form.iter().filter(|(name, _)| !extra.iter().any(|(other, _)| other == name));
+        form.chain(extra).map(|(name, value)| (*name, value.to_string())).collect::<Vec<_>>()
+    };
+    let ask = async |extra: &[(&'static str, &str)]| {
+        let r = client().post(n.url("/auth/login/oauth/token")).form(&with(extra)).send().await.unwrap();
+        let status = r.status().as_u16();
+        let body: Value = r.json().await.unwrap();
+        (status, body["error"].as_str().map(str::to_string), body)
+    };
+    // secret in the body works too, and an empty scope asks for nothing
+    for extra in [&[][..], &[("scope", "")]] {
+        let (st, _, v) = ask(extra).await;
+        assert_eq!(st, 200, "{v}");
+        assert!(v.get("refresh_token").is_none() && v.get("scope").is_none(), "{v}");
+        assert_eq!(status_with(&n, "/x", v["access_token"].as_str().unwrap()).await, 200);
+    }
+    // wrong secret, missing secret, asking for a scope, the code grant
+    for (extra, want) in [
+        (&[("client_secret", "nauth_secret_AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAA")][..], (401, "invalid_client")),
+        (&[("client_secret", "")], (401, "invalid_client")),
+        (&[("scope", "nauth:admin")], (400, "invalid_scope")),
+        (&[("scope", "openid")], (400, "invalid_scope")),
+        (&[("grant_type", "authorization_code"), ("code", "x")], (400, "unauthorized_client")),
+    ] {
+        let (st, error, _) = ask(extra).await;
+        assert_eq!((st, error.as_deref()), (want.0, Some(want.1)), "{extra:?}");
+    }
     // a registered (public) client cannot use the grant
     let public = register(&n).await;
     let (st, _) = token(&n, &[("grant_type", "client_credentials"), ("client_id", &public)]).await;
     assert_eq!(st, 400);
-    // nor the code grant for a service client
-    let (st, v) = token(
-        &n,
-        &[("grant_type", "authorization_code"), ("client_id", &id), ("client_secret", &c.key), ("code", "x")],
-    )
-    .await;
-    assert_eq!((st, v["error"].as_str()), (400, Some("unauthorized_client")));
     n.shutdown().await;
 }
 
@@ -687,7 +670,7 @@ async fn admin_api() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 400, "nauth:admin only through `nauth admins`");
+    assert_eq!(r.status(), 400, "an admin is made only with `nauth admins`");
     let c: Value = api(reqwest::Method::POST, "/auth/admin/clients")
         .json(&json!({"name": "app", "scopes": ["nauth:links"]}))
         .send()
@@ -696,15 +679,12 @@ async fn admin_api() {
         .json()
         .await
         .unwrap();
-    let (_, lt) = token(
-        &n,
-        &[
-            ("grant_type", "client_credentials"),
-            ("client_id", c["client_id"].as_str().unwrap()),
-            ("client_secret", c["client_secret"].as_str().unwrap()),
-        ],
-    )
-    .await;
+    let r = client()
+        .post(n.url("/auth/admin/token"))
+        .basic_auth(c["client_id"].as_str().unwrap(), c["client_secret"].as_str())
+        .form(&[("grant_type", "client_credentials")])
+        .send();
+    let lt: Value = r.await.unwrap().json().await.unwrap();
     let links_token = lt["access_token"].as_str().unwrap().to_string();
     assert_eq!(status_with(&n, "/auth/admin/tokens", &links_token).await, 403);
     let r = client()
@@ -835,7 +815,7 @@ async fn token_endpoint_client_authentication() {
     assert_eq!(status, 200);
 
     // Basic credentials and a different client_id in the body
-    let admin = n.ops().create_client("ops", vec!["nauth:links".into()]).await.unwrap();
+    let admin = n.ops().create_client("svc", vec![]).await.unwrap();
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", admin.record.client_id, admin.key));
     for (body_id, want) in [(admin.record.client_id.as_str(), 200), (public.as_str(), 401)] {
         let r = client()
@@ -1370,11 +1350,11 @@ async fn largest_registration_fits_the_body_limit() {
 #[tokio::test]
 async fn clients_with_a_key() {
     use nauth::assertion::{PrivateKey, TYPE};
-    use nauth::model::{Client, ClientKind, now};
+    use nauth::model::{ClientKind, now};
     let n = nauth_private(upstream().await, NO_CACHE).await;
     let ops = n.ops();
     let key = PrivateKey::generate().unwrap();
-    let c = ops.create_key_client(ClientKind::Service, "app", vec!["nauth:links".into()], key.public()).await.unwrap();
+    let c = ops.create_key_client(ClientKind::Service, "app", vec![], key.public()).await.unwrap();
     let id = c.client_id.as_str();
     let grant = ("grant_type", "client_credentials");
     let sign = |audience: &str, at: i64| key.sign(id, audience, at).unwrap();
@@ -1385,11 +1365,11 @@ async fn clients_with_a_key() {
         let signed = sign(audience, now());
         let form = [grant, ("client_assertion_type", TYPE), ("client_assertion", &signed)];
         let (st, v) = token(&n, &form).await;
-        assert_eq!((st, &v["scope"]), (200, &json!("nauth:links")), "{audience}: {v}");
+        assert_eq!(st, 200, "{audience}: {v}");
         assert_eq!(token(&n, &[&form[..], &[("client_id", id)]].concat()).await.0, 200, "with its id");
     }
 
-    let secret = ops.create_client("secret", vec!["nauth:links".into()]).await.unwrap();
+    let secret = ops.create_client("secret", vec![]).await.unwrap();
     let secret_id = secret.record.client_id.as_str();
     let public = register(&n).await;
     let other = PrivateKey::generate().unwrap();
@@ -1417,7 +1397,9 @@ async fn clients_with_a_key() {
         ("another type", vec![("client_assertion", good()), ("client_assertion_type", format!("{TYPE}x"))]),
     ];
     // the same rules at both endpoints
-    let live = token_with_key(&n, id, &key).await;
+    let form = and(assertion(good()), "grant_type", "client_credentials");
+    let r = client().post(&endpoint).form(&form).send().await.unwrap();
+    let live = r.json::<Value>().await.unwrap()["access_token"].as_str().unwrap().to_string();
     for path in ["/auth/login/oauth/token", "/auth/login/oauth/revoke"] {
         for (why, form) in &refused {
             let form = and(and(form.clone(), "grant_type", "client_credentials"), "token", &live);
@@ -1430,19 +1412,10 @@ async fn clients_with_a_key() {
         let r = client().post(n.url(path)).basic_auth(secret_id, Some(&secret.key)).form(&form).send().await.unwrap();
         assert_eq!(r.status(), 401, "{path}");
     }
-    assert_eq!(status_with(&n, "/auth/admin/users", &live).await, 403, "the token is still live");
+    assert_eq!(status_with(&n, "/x", &live).await, 200, "the token is still live");
     let form = and(assertion(good()), "token", &live);
     assert_eq!(client().post(n.url("/auth/login/oauth/revoke")).form(&form).send().await.unwrap().status(), 200);
-    assert_eq!(status_with(&n, "/auth/admin/users", &live).await, 401);
+    assert_eq!(status_with(&n, "/x", &live).await, 401);
 
-    // an admin's record that has a secret, as nauth once made them
-    let old = ops.create_client("old", vec!["nauth:admin".into()]).await.unwrap();
-    let old_id = old.record.client_id.clone();
-    let form = [grant, ("client_id", &old_id), ("client_secret", &old.key)];
-    assert_eq!(token(&n, &form).await.0, 200, "a service client");
-    let path = Client::path(&old_id);
-    let (_, version) = ops.store.get_fresh::<Client>(&path).await.unwrap().unwrap();
-    ops.store.update(&path, &Client { kind: ClientKind::Admin, ..old.record.clone() }, version).await.unwrap();
-    assert_eq!(token(&n, &form).await.0, 401, "an admin");
     n.shutdown().await;
 }

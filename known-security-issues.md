@@ -150,7 +150,10 @@ the site, can also read those details at GitHub until the person withdraws nauth
 
 ## An admin key is a file that does not expire
 
-`nauth admins add` writes the admin's private key to `nauth_key.json`, not encrypted and readable by its owner.
+`nauth admins add` writes the admin's private key to `.nauth_key.json`, not encrypted and readable by its owner.
+The default is the working directory.
+The application that `nauth serve` starts there runs as the same user and can read the file, and one that serves its
+own directory could publish it.
 It works until `nauth admins remove`.
 The holder can create a token without an expiry for any user, and add a user, who can then sign in whatever
 `signup.mode` says.

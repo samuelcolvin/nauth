@@ -20,7 +20,7 @@ Each admin handler names the action it authorizes. The service account list name
 Mechanism: GET /rustfs/admin/v3/list-service-accounts?user=<other> is checked against AdminAction::UpdateServiceAccountAdminAction in rustfs/src/admin/handlers/service_account.rs.
 
 ## Relevance to nauth
-Every route under `paths.admin` has the `admin::authenticate` middleware, and each handler then checks its own scope. A session, a user's token, a user's access token that holds `nauth:admin`, and no token got a 401 on every route. The admin token was refused in `?auth=` and in the cookie. `/auth/%61dmin/users`, `/AUTH/admin/users` and `/auth/admin;x/users` are not the API: they need a credential for the application like any other path. `X-HTTP-Method-Override` did nothing. Checked with requests to a running nauth. Checked at commit 5312b6e.
+Every route under `paths.admin` has the `admin::authenticate` middleware, and each handler then checks what the caller may do. A session, a user's token, a user's access token from an admin's client, and no token got a 401 on every route. The admin token was refused in `?auth=` and in the cookie. `/auth/%61dmin/users`, `/AUTH/admin/users` and `/auth/admin;x/users` are not the API: they need a credential for the application like any other path. `X-HTTP-Method-Override` did nothing. Checked with requests to a running nauth. Checked at commit 5312b6e.
 
 ## References
 - https://github.com/rustfs/rustfs/security/advisories/GHSA-mm2q-qcmx-gw4w

@@ -2,13 +2,14 @@
 //! sessions, links and signing keys. Admins are managed only with `nauth admins`, so an admin's token cannot create an
 //! admin.
 //!
-//! Requests and responses are JSON. Every endpoint requires an access token from the client credentials grant
-//! with the `nauth:admin` scope, except creating a link, which `nauth:links` also allows.
+//! Requests and responses are JSON. [`token`] gives an admin, or a client with the `nauth:links` scope, an access token
+//! of a kind that only this API accepts ([`Kind::Admin`]), and the other endpoints require one. The client's record says
+//! what it may do: an admin everything, and a `nauth:links` client only create links.
 //! Each handler calls [`crate::ops::Ops`]. The `nauth` command line is a client of this API ([`crate::client`]).
 //! Each change that an admin makes is recorded in the traces. It runs as a task of its own ([`authenticate`]), so a
 //! client that disconnects does not stop it half way.
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use http::{HeaderMap, Response, StatusCode};
@@ -16,11 +17,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::Instrument as _;
 
-use crate::auth::Source;
+use crate::client_auth::{self, Endpoint, json_response, oauth_error};
 use crate::endpoints::Shared;
-use crate::identity::{Identity, Via};
-use crate::keys::Kind;
-use crate::model::{ClientKind, PublicKey, SCOPE_ADMIN, SCOPE_LINKS, User};
+use crate::keys::{Key, Kind};
+use crate::model::{Client, ClientKind, Cred, PublicKey, SCOPE_LINKS, User, now, secs};
 use crate::ops::{Listing, NewCred, NewUser, OpError, PAGE_SIZE, Start};
 
 type R = Response<Body>;
@@ -58,35 +58,121 @@ fn created(v: impl serde::Serialize) -> R {
     r
 }
 
-/// The caller, who must hold an access token from the client credentials grant with one of `scopes`.
-/// The error is the response to send: 401 for a missing or invalid token, 403 for a token without the scope.
-pub async fn caller(s: &Shared, headers: &HeaderMap, scopes: &[&str]) -> Result<Identity, R> {
-    let unauthorized = || {
-        let mut r = error(StatusCode::UNAUTHORIZED, "an access token with the nauth:admin scope is required");
-        r.headers_mut()
-            .insert(http::header::WWW_AUTHENTICATE, http::HeaderValue::from_static("Bearer error=\"invalid_token\""));
-        r
-    };
-    let Some(token) = crate::auth::bearer(headers) else { return Err(unauthorized()) };
-    let Some(id) = s.auth.check(token, Source::Bearer, &s.config.paths.admin, &http::Method::GET).await else {
-        return Err(unauthorized());
-    };
-    if id.via != Via::Oauth || id.user.is_some() {
-        return Err(unauthorized());
-    }
-    if !id.scopes.iter().any(|h| scopes.contains(&h.as_str())) {
-        return Err(error(StatusCode::FORBIDDEN, "the token does not have the scope this needs"));
-    }
-    Ok(id)
+/// The least that a caller must be allowed to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Needs {
+    /// everything, which only an admin may
+    Admin,
+    /// to create links, which a `nauth:links` client may too
+    Links,
 }
 
-/// Middleware for every admin route: answers 401 or 403 to a request without a valid token holding `nauth:admin`
-/// or `nauth:links`, before the request body is read. Each handler then checks the scope it needs.
+/// The client that holds the presented admin token.
+pub struct Caller {
+    client: Client,
+    /// the token's id
+    token_id: String,
+}
+
+impl Caller {
+    /// Whether the caller is an admin, and not a client that may only create links.
+    fn is_admin(&self) -> bool {
+        self.client.kind == ClientKind::Admin
+    }
+}
+
+/// The client whose admin token is in the `Authorization` header. `None` is no token or an invalid one, whatever the
+/// reason. This is the only check of an admin token: [`crate::auth::Auth`] accepts none.
+async fn holder(s: &Shared, headers: &HeaderMap) -> Option<Caller> {
+    let key = crate::auth::bearer(headers).and_then(Key::parse).filter(|key| key.kind == Kind::Admin)?;
+    let ops = &s.auth.ops;
+    let read = async {
+        let cred = ops.presented(&key, false).await?.map(|p| p.cred).filter(|cred| !cred.expired(now()));
+        // the client must still exist: removing it ends its tokens
+        match cred.and_then(|cred| cred.client_id) {
+            Some(id) => ops.client(&id).await,
+            None => Ok(None),
+        }
+    };
+    match read.await {
+        Ok(client) => client.filter(Client::for_admin_api).map(|client| Caller { client, token_id: key.id }),
+        Err(e) => {
+            tracing::error!(error = %e, "reading an admin token failed");
+            None
+        }
+    }
+}
+
+/// The caller, who must hold an admin token and be allowed what `needs` says.
+/// The error is the response to send: 401 for a missing or invalid token, 403 for a client that may not do this.
+pub async fn caller(s: &Shared, headers: &HeaderMap, needs: Needs) -> Result<Caller, R> {
+    match holder(s, headers).await {
+        None => {
+            let mut r = error(StatusCode::UNAUTHORIZED, "an access token for the admin API is required");
+            let challenge = http::HeaderValue::from_static("Bearer error=\"invalid_token\"");
+            r.headers_mut().insert(http::header::WWW_AUTHENTICATE, challenge);
+            Err(r)
+        }
+        Some(by) if by.is_admin() || (needs == Needs::Links && by.client.scopes.iter().any(|x| x == SCOPE_LINKS)) => {
+            Ok(by)
+        }
+        Some(_) => Err(error(StatusCode::FORBIDDEN, "the client is not allowed to do this")),
+    }
+}
+
+/// `POST {admin}/token`: gives an admin or a `nauth:links` client an access token for this API, with the
+/// `client_credentials` grant. A client of the OAuth server gets none here, and these clients get none there.
+pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> R {
+    let form = match client_auth::parse_form(&body) {
+        Ok(form) => form,
+        Err(r) => return r,
+    };
+    let client = match client_auth::authenticate(&s, &headers, &form, Endpoint::Admin).await {
+        Ok(caller) => caller.client,
+        Err(r) => return r,
+    };
+    let refused = |error, why| oauth_error(StatusCode::BAD_REQUEST, error, why);
+    match form.get("grant_type").map(String::as_str) {
+        Some("client_credentials") if form.get("scope").is_some_and(|scope| !scope.trim().is_empty()) => {
+            refused("invalid_scope", "a token has no scopes: the client's record says what it may do")
+        }
+        Some("client_credentials") => {
+            let ttl = s.config.lifetimes.access_token;
+            let cred = Cred { client_id: Some(client.client_id), ..Cred::default() };
+            match s.auth.ops.issue(Kind::Admin, cred, Some(ttl)).await {
+                Ok(key) => json_response(
+                    StatusCode::OK,
+                    &json!({"access_token": key.reveal().as_str(), "token_type": "Bearer", "expires_in": secs(ttl)}),
+                ),
+                Err(e) => {
+                    tracing::error!(error = %e, "issuing an admin token failed");
+                    oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error")
+                }
+            }
+        }
+        Some(_) => refused("unsupported_grant_type", "only client_credentials is supported here"),
+        None => refused("invalid_request", "grant_type is required"),
+    }
+}
+
+/// `DELETE {admin}/token`: ends the token that the request is made with.
+pub async fn end_token(State(s): State<Shared>, h: HeaderMap) -> R {
+    match caller(&s, &h, Needs::Links).await {
+        Ok(by) => match s.auth.ops.revoke(Kind::Admin, &by.token_id).await {
+            Ok(_) => StatusCode::NO_CONTENT.into_response(),
+            Err(e) => op_error(&e),
+        },
+        Err(r) => r,
+    }
+}
+
+/// Middleware for every admin route: answers 401 or 403 to a request without a valid admin token, before the
+/// request body is read. Each handler then checks what the caller may do.
 ///
 /// Any request but a `GET` runs as a task of its own. The server drops the future of a request whose client has gone,
 /// which would leave a change half made and not logged, such as a user who is inactive and whose tokens still exist.
 pub async fn authenticate(State(s): State<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> R {
-    match caller(&s, req.headers(), &[SCOPE_ADMIN, SCOPE_LINKS]).await {
+    match caller(&s, req.headers(), Needs::Links).await {
         // mutants-equivalent: `req.method() == http::Method::GET with false` a read answers the same from its own task
         Ok(_) if req.method() == http::Method::GET => next.run(req).await,
         Ok(_) => match tokio::spawn(next.run(req).instrument(tracing::Span::current())).await {
@@ -103,10 +189,10 @@ pub async fn authenticate(State(s): State<Shared>, req: axum::extract::Request, 
     }
 }
 
-/// The [`Identity`] of the calling admin. Returns from the handler with a 401 or 403 when there is none.
+/// The [`Caller`], who must be an admin. Returns from the handler with a 401 or 403 when there is none.
 macro_rules! admin {
     ($s:expr, $h:expr) => {
-        match caller(&$s, &$h, &[SCOPE_ADMIN]).await {
+        match caller(&$s, &$h, Needs::Admin).await {
             Ok(id) => id,
             Err(r) => return r,
         }
@@ -120,19 +206,19 @@ macro_rules! admin {
 /// * `change` - what was done, such as `create token`
 /// * `id` - the id of what was changed
 /// * `user` - the id of the user who holds it, where the caller knows it
-fn log_change(by: &Identity, change: &'static str, id: &str, user: Option<&str>) {
-    tracing::info!(admin = %by.client_id, change, id, user, "an admin made a change");
+fn log_change(by: &Caller, change: &'static str, id: &str, user: Option<&str>) {
+    tracing::info!(admin = %by.client.client_id, change, id, user, "an admin made a change");
 }
 
 /// Records that a change failed after it may have been partly made. Like [`log_change`] it holds ids only, so `id` is
 /// `None` when the request named the user by email.
-fn log_failure(by: &Identity, change: &'static str, id: Option<&str>) {
-    tracing::warn!(admin = %by.client_id, change, id, "an admin's change failed and may be partly made");
+fn log_failure(by: &Caller, change: &'static str, id: Option<&str>) {
+    tracing::warn!(admin = %by.client.client_id, change, id, "an admin's change failed and may be partly made");
 }
 
 /// [`op_error`] for a change, which is also recorded when the store failed. The other errors are given before anything
 /// is changed.
-fn change_error(by: &Identity, change: &'static str, id: Option<&str>, e: &OpError) -> R {
+fn change_error(by: &Caller, change: &'static str, id: Option<&str>, e: &OpError) -> R {
     if matches!(e, OpError::Store(_) | OpError::Crypto(_)) {
         log_failure(by, change, id);
     }
@@ -321,7 +407,7 @@ async fn list_kind(s: &Shared, kind: Kind, mut q: ListQuery) -> R {
 }
 
 /// The response for a revocation, which is logged as `change`: 204, or 404 if there was nothing with that id.
-fn revoked(by: &Identity, change: &'static str, id: &str, result: Result<bool, OpError>) -> R {
+fn revoked(by: &Caller, change: &'static str, id: &str, result: Result<bool, OpError>) -> R {
     match result {
         Ok(true) => {
             log_change(by, change, id, None);
@@ -341,7 +427,7 @@ pub async fn revoke_token(State(s): State<Shared>, h: HeaderMap, Path(id): Path<
 // ---- clients ----
 
 /// A client as the API returns it, without the hash of its secret.
-fn client_json(c: &crate::model::Client) -> Value {
+fn client_json(c: &Client) -> Value {
     json!({
         "client_id": c.client_id, "kind": c.kind, "name": c.name, "scopes": c.scopes,
         "redirect_uris": c.redirect_uris, "created": c.created, "last_token_expires": c.last_token_expires,
@@ -381,7 +467,6 @@ pub struct NewClient {
 pub async fn create_client(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewClient>) -> R {
     let by = admin!(s, h);
     if b.scopes.iter().any(|x| x != SCOPE_LINKS) {
-        // nauth:admin is given only by `nauth admins add`
         error(
             StatusCode::BAD_REQUEST,
             "a service client may hold only nauth:links; create an admin with `nauth admins add`",
@@ -483,7 +568,7 @@ pub struct NewLink {
 /// Creating a link is the one thing a `nauth:links` token may do: it is how the application makes them, perhaps on
 /// every page view, so only an admin's are logged.
 pub async fn create_link(State(s): State<Shared>, h: HeaderMap, axum::Json(b): axum::Json<NewLink>) -> R {
-    let by = match caller(&s, &h, &[SCOPE_ADMIN, SCOPE_LINKS]).await {
+    let by = match caller(&s, &h, Needs::Links).await {
         Ok(by) => by,
         Err(r) => return r,
     };
@@ -500,7 +585,7 @@ pub async fn create_link(State(s): State<Shared>, h: HeaderMap, axum::Json(b): a
         max: s.config.lifetimes.link_max,
         paths: &s.config.paths,
     });
-    let by_admin = by.scopes.iter().any(|scope| scope == SCOPE_ADMIN);
+    let by_admin = by.is_admin();
     match s.auth.ops.create_cred(&b.user, new).await {
         Ok(c) => {
             if by_admin {

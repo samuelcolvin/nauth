@@ -8,5 +8,5 @@ __pycache__
 /dist
 /ignore.*
 .env.nauth
-nauth_key.json
+*nauth_key.json
 /nauth.toml

@@ -38,7 +38,7 @@ async fn each_change_is_logged_once() {
     let ops = n.ops();
     let token = async |c: &Created<nauth::model::Client>| {
         let r = client()
-            .post(n.url("/auth/login/oauth/token"))
+            .post(n.url("/auth/admin/token"))
             .basic_auth(&c.record.client_id, Some(&c.key))
             .form(&[("grant_type", "client_credentials")])
             .send();

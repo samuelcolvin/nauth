@@ -77,17 +77,17 @@ async fn with_key() -> (Nauth, tempfile::TempDir) {
 #[tokio::test]
 async fn admins_add_writes_a_key_file() {
     let (n, dir) = with_key().await;
-    let path = dir.path().join("nauth_key.json");
+    let path = dir.path().join(".nauth_key.json");
     let text = std::fs::read_to_string(&path).unwrap();
     let key: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!((&key["url"], &key["name"]), (&json!(n.origin), &json!("ops")));
-    assert_eq!((&key["oauth_path"], &key["admin_path"]), (&json!("/auth/login/oauth"), &json!("/auth/admin")));
+    assert_eq!(key["admin_path"], "/auth/admin");
     let count = async || n.ops().list_clients().await.unwrap().len();
 
     // a file that is there is kept, and no admin is made for it
     let o = admins(&n, dir.path(), &["add", "second"]).await;
-    refused(&o, "nauth_key.json already exists");
+    refused(&o, ".nauth_key.json already exists");
     assert_eq!((std::fs::read_to_string(&path).unwrap(), count().await), (text, 1));
     // a name that is taken leaves no file
     let o = admins(&n, dir.path(), &["add", "ops", "--key-file", "other.json"]).await;
@@ -115,7 +115,7 @@ async fn admins_add_writes_a_key_file() {
     let third = printed(&admins(&n, dir.path(), &["add", "third", "--key-file", "-"]).await);
     assert!(!dir.path().join("-").exists());
     std::fs::write(dir.path().join("third.json"), third.to_string()).unwrap();
-    for file in ["nauth_key.json", "other.json", "third.json"] {
+    for file in [".nauth_key.json", "other.json", "third.json"] {
         let o = remote(dir.path(), &["users", "list", "--key-file", file, "--json"]).await;
         assert_eq!((o.status.code(), out(&o).trim()), (Some(0), "[]"), "{file}: {}", err(&o));
         // only the last was written by something that does not know it is a secret
@@ -273,11 +273,11 @@ async fn configuration_is_not_read() {
 #[tokio::test]
 async fn key_files_that_are_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("nauth_key.json");
+    let path = dir.path().join(".nauth_key.json");
     let list = async || remote(dir.path(), &["users", "list"]).await;
-    refused(&list().await, "there is no admin key at nauth_key.json; create one with `nauth admins add NAME`");
+    refused(&list().await, "there is no admin key at .nauth_key.json; create one with `nauth admins add NAME`");
     let key = json!({
-        "url": "https://app.example.com", "oauth_path": "/auth/login/oauth", "admin_path": "/auth/admin", "name": "ops",
+        "url": "https://app.example.com", "admin_path": "/auth/admin", "name": "ops",
         "client_id": "nauth_client_x", "private_key": PEM.as_str(),
     });
     let with = |field: &str, value: &str| {
@@ -292,7 +292,9 @@ async fn key_files_that_are_refused() {
         (with("private_key", "zzqq"), "private_key is not a PEM private key"),
         (with("url", "http://app.example.com"), "must be https"),
         (with("url", "https://app.example.com/x"), "must be an origin"),
-        (with("oauth_path", "@evil.example.com"), "is not a path"),
+        (with("admin_path", "@evil.example.com"), "is not a path"),
+        // the files of an earlier version had this
+        (with("oauth_path", "/auth/login/oauth"), "is not an admin key"),
         (with("admin_path", "/a/../b"), "is not a path"),
         (with("admin_path", "/a?b"), "is not a path"),
     ] {
@@ -303,7 +305,7 @@ async fn key_files_that_are_refused() {
     }
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    refused(&list().await, "cannot read nauth_key.json");
+    refused(&list().await, "cannot read .nauth_key.json");
 }
 
 /// The method and URL of each request that a [`fake`] server got.
@@ -319,9 +321,9 @@ where
     let app = Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
         let request = format!("{method} {uri}");
         requests.lock().unwrap().push(request.clone());
-        let r = match uri.path() {
-            "/o/token" => axum::Json(json!({"access_token": "t", "expires_in": 3600})).into_response(),
-            "/o/revoke" => axum::Json(json!({})).into_response(),
+        let r = match request.as_str() {
+            "POST /a/token" => axum::Json(json!({"access_token": "t", "expires_in": 3600})).into_response(),
+            "DELETE /a/token" => StatusCode::NO_CONTENT.into_response(),
             _ => answer(&request),
         };
         std::future::ready(r)
@@ -330,7 +332,7 @@ where
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let dir = tempfile::tempdir().unwrap();
-    write_key(dir.path(), &url, "/o");
+    write_key(dir.path(), &url, "/a");
     (seen, dir)
 }
 
@@ -338,12 +340,12 @@ where
 static PEM: LazyLock<String> = LazyLock::new(|| PrivateKey::generate().unwrap().to_pem().unwrap().to_string());
 
 /// Writes a key file that only its owner can read.
-fn write_key(dir: &Path, url: &str, oauth_path: &str) {
+fn write_key(dir: &Path, url: &str, admin_path: &str) {
     let key = json!({
-        "url": url, "oauth_path": oauth_path, "admin_path": "/a", "name": "ops", "client_id": "c",
+        "url": url, "admin_path": admin_path, "name": "ops", "client_id": "c",
         "private_key": PEM.as_str(),
     });
-    let path = dir.join("nauth_key.json");
+    let path = dir.join(".nauth_key.json");
     std::fs::write(&path, key.to_string()).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
@@ -359,7 +361,7 @@ async fn a_secret_is_not_sent_in_a_url() {
     assert!(remote(dir.path(), &["links", "revoke", &link.reveal()]).await.status.success());
     let sent = std::mem::take(&mut *seen.lock().unwrap());
     let want = [format!("DELETE /a/tokens/{}", token.id), format!("DELETE /a/links/{}", link.id)];
-    let around = |request: &str| ["POST /o/token".to_string(), request.to_string(), "POST /o/revoke".to_string()];
+    let around = |request: &str| ["POST /a/token".to_string(), request.to_string(), "DELETE /a/token".to_string()];
     assert_eq!(sent, [around(&want[0]), around(&want[1])].concat());
 
     let cut = &token.reveal()[..80];
@@ -376,7 +378,7 @@ async fn a_secret_is_not_sent_in_a_url() {
     }
     // the token is revoked although the command failed
     let sent = seen.lock().unwrap().clone();
-    assert_eq!(sent, ["POST /o/token", "POST /o/revoke"].repeat(5));
+    assert_eq!(sent, ["POST /a/token", "DELETE /a/token"].repeat(5));
 }
 
 /// When a later part of the listing fails, or does not come after the one before it, nothing is printed.
@@ -418,11 +420,11 @@ async fn answers_that_are_not_nauths() {
     assert!(!seen.lock().unwrap().iter().any(|r| r.contains("elsewhere")));
 
     // the token endpoint: not there, and no server at all
-    let key = std::fs::read_to_string(dir.path().join("nauth_key.json")).unwrap();
+    let key = std::fs::read_to_string(dir.path().join(".nauth_key.json")).unwrap();
     let url = serde_json::from_str::<Value>(&key).unwrap()["url"].as_str().unwrap().to_string();
     write_key(dir.path(), &url, "/p");
     refused(&remote(dir.path(), &["users", "list"]).await, "answered 307");
-    write_key(dir.path(), "http://127.0.0.1:1", "/o");
+    write_key(dir.path(), "http://127.0.0.1:1", "/a");
     let o = remote(dir.path(), &["users", "remove", "a@b.com"]).await;
     refused(&o, "http://127.0.0.1:1: ");
     assert!(!err(&o).contains("may have been made"), "{}", err(&o));
@@ -445,14 +447,14 @@ async fn answers_of_the_token_endpoint() {
         (500, json!({"access_token": "t"}), "answered 500 Internal Server Error, and not as"),
         (200, json!({"access_token": "t", "error": "server_error"}), "gave no access token: \"server_error\""),
         (503, json!({"error": "temporarily_unavailable"}), "gave no access token: \"temporarily_unavailable\""),
-        (401, json!({"error": "invalid_client"}), "refused the key in nauth_key.json"),
-        (400, json!({"error": "unauthorized_client"}), "refused the key in nauth_key.json"),
+        (401, json!({"error": "invalid_client"}), "refused the key in .nauth_key.json"),
+        (400, json!({"error": "unauthorized_client"}), "refused the key in .nauth_key.json"),
     ] {
         let answer = move |_: &str| (StatusCode::from_u16(status).unwrap(), axum::Json(body.clone())).into_response();
         let (seen, dir) = fake(answer).await;
-        let key = std::fs::read_to_string(dir.path().join("nauth_key.json")).unwrap();
+        let key = std::fs::read_to_string(dir.path().join(".nauth_key.json")).unwrap();
         let url = serde_json::from_str::<Value>(&key).unwrap()["url"].as_str().unwrap().to_string();
-        // the fake server gives a token only under /o
+        // the fake server gives a token only under /a
         write_key(dir.path(), &url, "/p");
         refused(&remote(dir.path(), &["users", "list"]).await, want);
         assert_eq!(*seen.lock().unwrap(), ["POST /p/token"], "{want}");
@@ -470,14 +472,14 @@ async fn no_answer_to_a_change() {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = vec![0; 4096];
             let len = stream.read(&mut request).await.unwrap();
-            if request[..len].starts_with(b"POST /o/token") {
+            if request[..len].starts_with(b"POST /a/token") {
                 let head = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 21\r\n\r\n";
                 stream.write_all(format!("{head}{{\"access_token\": \"t\"}}").as_bytes()).await.unwrap();
             }
         }
     });
     let dir = tempfile::tempdir().unwrap();
-    write_key(dir.path(), &url, "/o");
+    write_key(dir.path(), &url, "/a");
     let o = remote(dir.path(), &["users", "remove", "a@b.com"]).await;
     refused(&o, "the change may have been made");
     assert!(err(&o).contains("the access token of this command was not revoked"), "{}", err(&o));
@@ -520,16 +522,16 @@ async fn a_wrong_server_gets_nothing_to_use() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let path = dir.path().join("nauth_key.json");
+    let path = dir.path().join(".nauth_key.json");
     let mut key: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     key["url"] = json!(url);
     std::fs::write(&path, key.to_string()).unwrap();
-    refused(&remote(dir.path(), &["users", "list"]).await, "refused the key in nauth_key.json");
+    refused(&remote(dir.path(), &["users", "list"]).await, "refused the key in .nauth_key.json");
 
     let (headers, form) = got.lock().unwrap().pop().unwrap();
     assert!(!headers.contains("authorization") && !form.contains("PRIVATE"), "{headers} {form}");
     let replayed = client()
-        .post(n.url("/auth/login/oauth/token"))
+        .post(n.url("/auth/admin/token"))
         .header("content-type", "application/x-www-form-urlencoded")
         .body(form)
         .send()
@@ -554,7 +556,7 @@ async fn a_client_with_a_private_key() {
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     let key = PrivateKey::from_pem(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let token = token_with_key(&n, made["client_id"].as_str().unwrap(), &key).await;
-    assert!(token.starts_with("nauth_access_"), "{token}");
+    assert!(token.starts_with("nauth_admin_"), "{token}");
 
     // no client is made when the file cannot be, and no file is left when the client cannot be
     let clients = async || n.ops().list_clients().await.unwrap().len();
@@ -568,7 +570,7 @@ async fn a_client_with_a_private_key() {
     let mut public = json!(key.public());
     public["e"] = json!("AQ");
     let admin_key: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.path().join("nauth_key.json")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join(".nauth_key.json")).unwrap()).unwrap();
     let admin = PrivateKey::from_pem(admin_key["private_key"].as_str().unwrap()).unwrap();
     let token = token_with_key(&n, admin_key["client_id"].as_str().unwrap(), &admin).await;
     let r = client()

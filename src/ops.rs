@@ -144,8 +144,6 @@ pub struct CredInfo {
     pub created: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires: Option<i64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -167,7 +165,6 @@ impl CredInfo {
             name: c.name.clone(),
             created: c.created,
             expires: c.expires,
-            scopes: c.scopes.clone(),
             path: c.path.clone(),
             prefix: c.prefix,
             methods: c.methods.clone(),
@@ -635,7 +632,7 @@ impl Ops {
     }
 
     /// Creates a key and stores it: a session in its user's record, an OAuth code or token in the record of a new
-    /// grant, and a token or a link in a record of its own.
+    /// grant, and a token, a link or an admin token in a record of its own.
     ///
     /// # Arguments
     /// * `kind` - the kind of key
@@ -653,7 +650,7 @@ impl Ops {
                 Ok(key)
             }
             Kind::Code | Kind::Access | Kind::Refresh => self.issue_grant(kind, cred, ttl).await,
-            Kind::Token | Kind::Link | Kind::Secret => {
+            Kind::Token | Kind::Link | Kind::Admin | Kind::Secret => {
                 let key = Key::generate(kind, &self.secrets)?;
                 let held = self.held(&key, ttl);
                 cred.kind = kind.as_str().to_string();
@@ -685,7 +682,6 @@ impl Ops {
             user_id: cred.user_id,
             revocations,
             created: held.created,
-            scopes: cred.scopes,
             resource: cred.resource,
             ..Grant::default()
         };
@@ -726,16 +722,11 @@ impl Ops {
                 let read = self.holding(&path, own_id, fresh, |g: &Grant| g.access.contains_key(own_id)).await?;
                 read.map(|(mut grant, _)| {
                     let held = grant.access.remove(own_id).unwrap_or_default();
-                    let cred = Cred {
-                        client_id: Some(grant.client_id),
-                        scopes: grant.scopes,
-                        user_id: grant.user_id,
-                        ..Cred::default()
-                    };
+                    let cred = Cred { client_id: Some(grant.client_id), user_id: grant.user_id, ..Cred::default() };
                     Presented { cred: with(cred, key.kind, held), revocations: Some(grant.revocations), user: None }
                 })
             }
-            Kind::Token | Kind::Link => {
+            Kind::Token | Kind::Link | Kind::Admin => {
                 let read = if fresh {
                     self.store.get_fresh::<Cred>(&path).await?.map(|(cred, _)| cred)
                 } else {
@@ -768,8 +759,8 @@ impl Ops {
         self.secrets.verify_secret(key.kind.as_str(), &key.id, &key.secret, hash)
     }
 
-    /// Ends a session, or deletes a token or a link. Returns false if `id` was not issued under this `NAUTH_SECRET`,
-    /// or the key is already gone.
+    /// Ends a session, or deletes a token, a link or an admin token. Returns false if `id` was not issued under this
+    /// `NAUTH_SECRET`, or the key is already gone.
     pub async fn revoke(&self, kind: Kind, id: &str) -> Result<bool, OpError> {
         if !kind.issued(&self.secrets, id) {
             return Ok(false);
@@ -780,7 +771,7 @@ impl Ops {
                 Some(read) => self.end_session(read, id).await,
                 None => Ok(false),
             },
-            Kind::Token | Kind::Link => {
+            Kind::Token | Kind::Link | Kind::Admin => {
                 let Some((cred, _)) = self.store.get_fresh::<Cred>(&path).await? else { return Ok(false) };
                 let markers: Vec<String> = cred.user_id.iter().map(|user| index_path(user, kind, id)).collect();
                 self.store.delete_indexed(&path, &markers).await?;
@@ -991,7 +982,7 @@ impl Ops {
         }
     }
 
-    /// Creates a service client with a secret, shown once. `scopes` may hold only `nauth:admin` and `nauth:links`.
+    /// Creates a service client with a secret, shown once. `scopes` may hold only `nauth:links`.
     pub async fn create_client(&self, name: &str, scopes: Vec<String>) -> Result<Created<Client>, OpError> {
         let secret = Key::generate(Kind::Secret, &self.secrets)?;
         let mut client = self.new_client(ClientKind::Service, name, scopes)?;
@@ -1028,7 +1019,7 @@ impl Ops {
     fn new_client(&self, kind: ClientKind, name: &str, scopes: Vec<String>) -> Result<Client, OpError> {
         if name.trim().is_empty() {
             Err(OpError::Invalid("a client needs a name".into()))
-        } else if let Some(s) = scopes.iter().find(|s| !crate::model::SCOPES.contains(&s.as_str())) {
+        } else if let Some(s) = scopes.iter().find(|s| *s != crate::model::SCOPE_LINKS) {
             Err(OpError::Invalid(format!("unknown scope {s}")))
         } else {
             Ok(Client {

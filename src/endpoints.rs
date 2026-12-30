@@ -92,6 +92,7 @@ pub fn router(shared: Shared) -> Router {
     let oauth = shared.config.paths.oauth();
     let crate::config::Paths { login, admin, logout, static_files } = shared.config.paths.clone();
     let users = get(admin::list_users).post(admin::create_user).patch(admin::change_user).delete(admin::delete_user);
+    let admin_token = format!("{admin}/token");
     let admin_api = Router::new()
         .route(&format!("{admin}/users"), users)
         .route(&format!("{admin}/tokens"), get(admin::list_tokens).post(admin::create_token))
@@ -122,6 +123,8 @@ pub fn router(shared: Shared) -> Router {
         .route(&format!("{oauth}/token"), post(oauth::token))
         .route(&format!("{oauth}/register"), post(oauth::register))
         .route(&format!("{oauth}/revoke"), post(oauth::revoke))
+        // outside the admin API's middleware, because a client has no token yet
+        .route(&admin_token, post(admin::token).delete(admin::end_token))
         .merge(admin_api)
         .fallback(not_found)
         .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))

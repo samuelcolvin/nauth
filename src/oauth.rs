@@ -4,7 +4,8 @@
 //! shows the consent page, [`decide`] issues the code, and [`token`] exchanges it for an access token and a
 //! refresh token. All of them are kept in one record, the [`Grant`]: exchanging one is a conditional write to it, so a
 //! code or a refresh token works once, and presenting a used one deletes the grant with every token in it.
-//! A client created by an admin has a secret and uses the client credentials grant.
+//! A service client has a secret or a key and uses the client credentials grant. An admin, and a client that may only
+//! create links, get their tokens from the admin API instead ([`crate::admin::token`]).
 //! The discovery metadata (RFC 8414, RFC 9728) and revocation (RFC 7009) are here too.
 
 use std::collections::BTreeMap;
@@ -18,8 +19,8 @@ use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::assertion;
 use crate::auth::Source;
+use crate::client_auth::{AUTH_METHODS, Caller, Endpoint, authenticate, json_response, oauth_error, parse_form};
 use crate::crypto::{Purpose, pkce_challenge};
 use crate::endpoints::Shared;
 use crate::keys::{Key, Kind};
@@ -71,25 +72,10 @@ impl Registrations {
     }
 }
 
-/// A JSON response with `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 section 5.1).
-fn json_response(status: StatusCode, v: &Value) -> Response<Body> {
-    let mut r = (status, axum::Json(v)).into_response();
-    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    r.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    r
-}
-
-/// An OAuth error response: a JSON body with `error` and `error_description`.
-fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response<Body> {
-    json_response(status, &json!({"error": error, "error_description": description}))
-}
-
 // ---- discovery ----
 
-/// How a client may authenticate at the token and revocation endpoints. Only the method it was created with works.
-const AUTH_METHODS: [&str; 4] = ["none", "client_secret_basic", "client_secret_post", "private_key_jwt"];
-
 /// The authorization server metadata (RFC 8414) for a site at `origin` with its endpoints at `paths`.
+/// It has no `scopes_supported`: an MCP client asks for every scope listed there, and nauth's own are not for one.
 pub fn authorization_server_metadata(origin: &str, paths: &crate::config::Paths) -> Value {
     let (oauth, jwks) = (paths.oauth(), crate::path::JWKS);
     json!({
@@ -108,7 +94,6 @@ pub fn authorization_server_metadata(origin: &str, paths: &crate::config::Paths)
         "revocation_endpoint_auth_methods_supported": AUTH_METHODS,
         "revocation_endpoint_auth_signing_alg_values_supported": ["RS256"],
         "authorization_response_iss_parameter_supported": true,
-        "scopes_supported": crate::model::SCOPES,
     })
 }
 
@@ -554,90 +539,6 @@ pub async fn decide(
 
 // ---- token ----
 
-/// How the caller identified itself at the token or revocation endpoint.
-struct Caller {
-    client: Client,
-    authenticated: bool,
-}
-
-/// The client id and secret from `Authorization: Basic`, each percent-decoded (RFC 6749 section 2.3.1).
-fn basic(headers: &HeaderMap) -> Option<(String, String)> {
-    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, b) = v.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("basic") {
-        return None;
-    }
-    let raw = base64::engine::general_purpose::STANDARD.decode(b.trim()).ok()?;
-    let s = String::from_utf8(raw).ok()?;
-    let (id, secret) = s.split_once(':')?;
-    let dec = |x: &str| percent_encoding::percent_decode_str(x).decode_utf8().ok().map(std::borrow::Cow::into_owned);
-    Some((dec(id)?, dec(secret)?))
-}
-
-/// Finds the client. A client with a secret must present it, one with a key must sign an assertion, and a public one
-/// only names itself. The id and secret come from `Authorization: Basic` or from the form, and the assertion from the form.
-/// A request that has both a secret and an assertion is refused. The error is a 401 `invalid_client` response.
-async fn caller(s: &Shared, headers: &HeaderMap, form: &BTreeMap<String, String>) -> Result<Caller, Response<Body>> {
-    let invalid = || {
-        let mut r = oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "client authentication failed");
-        r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"nauth\""));
-        r
-    };
-    let basic = basic(headers);
-    let assertion = match (form.get("client_assertion_type"), form.get("client_assertion")) {
-        (None, None) => None,
-        (Some(kind), Some(jwt))
-            if kind == assertion::TYPE && basic.is_none() && !form.contains_key("client_secret") =>
-        {
-            Some(jwt)
-        }
-        _ => return Err(invalid()),
-    };
-    // the form may leave out the client's id when it has an assertion (RFC 7521 section 4.2)
-    let signed_id = assertion.and_then(|jwt| assertion::claimed_client(jwt));
-    let (client_id, secret) = match (basic, form.get("client_id").or(signed_id.as_ref())) {
-        (Some((id, secret)), body_id) => {
-            if body_id.is_some_and(|b| *b != id) {
-                return Err(invalid());
-            }
-            (id, Some(secret))
-        }
-        (None, Some(id)) => (id.clone(), form.get("client_secret").cloned()),
-        (None, None) => return Err(invalid()),
-    };
-    let Ok(Some(client)) = s.auth.ops.client(&client_id).await else { return Err(invalid()) };
-    let authenticated = match (&client.secret_hash, secret) {
-        _ if client.public_key.is_some() || assertion.is_some() => {
-            let (origin, paths) = (&s.config.site.origin, &s.config.paths);
-            // the issuer, also as a URL library writes it, or the token endpoint, which older clients name
-            let audiences = [origin.as_str(), &format!("{origin}/"), &format!("{origin}{}/token", paths.oauth())];
-            let signed = client.public_key.as_ref().zip(assertion).is_some_and(|(key, jwt)| {
-                // the id in the form, if any, is then the one that is signed
-                assertion::verify(jwt, &client.client_id, key, &audiences, now())
-            });
-            if !signed {
-                return Err(invalid());
-            }
-            true
-        }
-        // an admin's record from before admins had keys
-        (Some(_), _) if client.kind == ClientKind::Admin => return Err(invalid()),
-        (Some(_), Some(sec)) => {
-            if !s.auth.ops.client_secret_ok(&client, &sec) {
-                return Err(invalid());
-            }
-            true
-        }
-        // a confidential client that sent no secret
-        (Some(_), None) => return Err(invalid()),
-        // a public client has no secret (claude.ai, which asks for client_secret_post, sends none), so one
-        // that sends a secret is refused rather than pretended to be checked
-        (None, Some(sec)) if !sec.is_empty() => return Err(invalid()),
-        (None, _) => false,
-    };
-    Ok(Caller { client, authenticated })
-}
-
 /// What a grant's record says about a code or refresh token that nauth issued for it.
 #[derive(Debug, PartialEq, Eq)]
 enum Standing {
@@ -806,18 +707,6 @@ async fn note_token(s: &Shared, client: &Client, expires: i64) {
     }
 }
 
-/// Parses a form-encoded body. A parameter sent twice is a 400 `invalid_request`.
-fn parse_form(body: &[u8]) -> Result<BTreeMap<String, String>, Response<Body>> {
-    let mut out = BTreeMap::new();
-    for (k, v) in url::form_urlencoded::parse(body) {
-        // a parameter sent twice is an error (RFC 6749 section 3.2)
-        if out.insert(k.into_owned(), v.into_owned()).is_some() {
-            return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "a parameter was sent more than once"));
-        }
-    }
-    Ok(out)
-}
-
 /// `POST {paths.login}/oauth/token`: the `authorization_code`, `refresh_token` and `client_credentials` grants.
 /// A code or a refresh token is used once, and presenting a used one deletes its grant.
 pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Response<Body> {
@@ -825,7 +714,7 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
         Ok(f) => f,
         Err(r) => return r,
     };
-    let caller = match caller(&s, &headers, &form).await {
+    let caller = match authenticate(&s, &headers, &form, Endpoint::Oauth).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -843,36 +732,18 @@ pub async fn token(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> 
                     "only a client with a secret or a key may use this grant",
                 );
             }
-            let scopes: Vec<String> = match form.get("scope") {
-                Some(sc) => {
-                    let asked: Vec<String> = sc.split(' ').filter(|x| !x.is_empty()).map(str::to_string).collect();
-                    // an empty scope would be a token with none, which the proxy accepts as a service identity: a
-                    // client that holds scopes only ever gets tokens limited to them
-                    if asked.iter().any(|a| !caller.client.scopes.contains(a))
-                        || (asked.is_empty() && !caller.client.scopes.is_empty())
-                    {
-                        return oauth_error(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_scope",
-                            "the client does not hold that scope",
-                        );
-                    }
-                    asked
-                }
-                None => caller.client.scopes.clone(),
-            };
+            if form.get("scope").is_some_and(|scope| !scope.trim().is_empty()) {
+                return oauth_error(StatusCode::BAD_REQUEST, "invalid_scope", "nauth's tokens have no scopes");
+            }
             let ttl = s.config.lifetimes.access_token;
-            let cred =
-                Cred { client_id: Some(caller.client.client_id.clone()), scopes: scopes.clone(), ..Cred::default() };
+            let cred = Cred { client_id: Some(caller.client.client_id.clone()), ..Cred::default() };
             let Ok(access) = s.auth.ops.issue(Kind::Access, cred, Some(ttl)).await else {
                 return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal error");
             };
-            let mut out =
-                json!({"access_token": access.reveal().as_str(), "token_type": "Bearer", "expires_in": secs(ttl)});
-            if !scopes.is_empty() {
-                out["scope"] = json!(scopes.join(" "));
-            }
-            json_response(StatusCode::OK, &out)
+            json_response(
+                StatusCode::OK,
+                &json!({"access_token": access.reveal().as_str(), "token_type": "Bearer", "expires_in": secs(ttl)}),
+            )
         }
         Some(_) => oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type", "not a grant nauth supports"),
         None => oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "grant_type is required"),
@@ -888,7 +759,7 @@ pub async fn revoke(State(s): State<Shared>, headers: HeaderMap, body: Bytes) ->
         Ok(f) => f,
         Err(r) => return r,
     };
-    let caller = match caller(&s, &headers, &form).await {
+    let caller = match authenticate(&s, &headers, &form, Endpoint::Oauth).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -1032,16 +903,6 @@ mod tests {
         ] {
             assert!(!redirect_uri_ok(bad), "{bad}");
         }
-    }
-
-    #[test]
-    fn basic_auth() {
-        let mut h = HeaderMap::new();
-        let v = base64::engine::general_purpose::STANDARD.encode("nauth_client_x:nauth_secret_y%2Ez");
-        h.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Basic {v}")).unwrap());
-        assert_eq!(basic(&h), Some(("nauth_client_x".into(), "nauth_secret_y.z".into())));
-        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
-        assert_eq!(basic(&h), None);
     }
 
     #[test]

@@ -11,10 +11,14 @@ use serde_json::{Value, json};
 
 const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
 
-/// An access token of a new client with this scope.
-async fn token(n: &Nauth, kind: ClientKind, scope: &str) -> String {
+/// A token of a new client of this kind, with these scopes.
+async fn token(n: &Nauth, kind: ClientKind, scopes: &[&str]) -> String {
     let key = nauth::assertion::PrivateKey::generate().unwrap();
-    let c = n.ops().create_key_client(kind, scope, vec![scope.into()], key.public()).await.unwrap();
+    let c = n
+        .ops()
+        .create_key_client(kind, "c", scopes.iter().map(ToString::to_string).collect(), key.public())
+        .await
+        .unwrap();
     token_with_key(n, &c.client_id, &key).await
 }
 
@@ -36,7 +40,7 @@ async fn call(n: &Nauth, token: &str, method: Method, path: &str, query: &[(&str
 async fn users() {
     let up = upstream().await;
     let n = nauth_private(up, NO_CACHE).await;
-    let t = token(&n, ClientKind::Admin, "nauth:admin").await;
+    let t = token(&n, ClientKind::Admin, &[]).await;
     // characters that a path or a query could be read differently with
     let email = "a/b+c&d%2f@example.com";
     let (st, made) = call(&n, &t, Method::POST, "/users", &[], json!({"email": email, "name": "Ada"})).await;
@@ -97,7 +101,7 @@ async fn users() {
 async fn users_are_shown_without_secrets() {
     let up = upstream().await;
     let n = nauth_private(up, NO_CACHE).await;
-    let t = token(&n, ClientKind::Admin, "nauth:admin").await;
+    let t = token(&n, ClientKind::Admin, &[]).await;
     let ops = n.ops();
     let u = ops
         .create_user_with(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }, |u| {
@@ -132,7 +136,7 @@ async fn user_endpoints_need_an_admin() {
     let ops = n.ops();
     ops.create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
     let user = ops.create_cred("ada@example.com", NewCred::Token { name: "x", ttl: None }).await.unwrap().key;
-    let links = token(&n, ClientKind::Service, "nauth:links").await;
+    let links = token(&n, ClientKind::Service, &["nauth:links"]).await;
     let ada = [("user", "ada@example.com")];
     for (t, want) in [("", 401), (user.as_str(), 401), (links.as_str(), 403)] {
         for (method, query, body) in [
@@ -153,7 +157,7 @@ async fn user_endpoints_need_an_admin() {
 async fn pages() {
     let up = upstream().await;
     let n = nauth_private(up, NO_CACHE).await;
-    let t = token(&n, ClientKind::Admin, "nauth:admin").await;
+    let t = token(&n, ClientKind::Admin, &[]).await;
     let ops = n.ops();
     for i in 0..53 {
         let email = format!("u{i}@example.com");

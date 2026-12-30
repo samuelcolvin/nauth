@@ -16,7 +16,7 @@ use crate::outbound::Http;
 use crate::table::printable;
 
 /// The key file when `--key-file` is not given, in the working directory.
-pub const DEFAULT_KEY_FILE: &str = "nauth_key.json";
+pub const DEFAULT_KEY_FILE: &str = ".nauth_key.json";
 
 /// The most records that the API gives at once, which `--all` asks for.
 const MOST: &str = "500";
@@ -47,8 +47,6 @@ fn fail(text: impl Into<String>) -> ClientError {
 pub struct KeyFile {
     /// the site's origin. nauth answers no other host, so this cannot be an internal address.
     pub url: String,
-    /// the prefix of the token and revocation endpoints, which depends on `paths.login`
-    pub oauth_path: String,
     /// `paths.admin`
     pub admin_path: String,
     /// the admin's name, for people
@@ -113,11 +111,9 @@ impl KeyFile {
         let private =
             PrivateKey::from_pem(&key.private_key).map_err(|e| fail(format!("{shown}: private_key is {e}")))?;
         check_origin(&key.url).map_err(|e| fail(format!("{shown}: {e}")))?;
-        for prefix in [&key.oauth_path, &key.admin_path] {
-            // without this, a path such as `@example.com` would make the host a part of the URL's credentials
-            if crate::path::check(prefix).is_err() || prefix.contains(['?', '#']) {
-                return Err(fail(format!("{shown}: {prefix:?} is not a path")));
-            }
+        // without this, a path such as `@example.com` would make the host a part of the URL's credentials
+        if crate::path::check(&key.admin_path).is_err() || key.admin_path.contains(['?', '#']) {
+            return Err(fail(format!("{shown}: {:?} is not a path", key.admin_path)));
         }
         if readable_by_others(path) {
             crate::cli::err(&format!(
@@ -206,7 +202,7 @@ impl Client {
             file: path.display().to_string(),
             token: Zeroizing::new(String::new()),
         };
-        let (status, body) = out.oauth("token", &[("grant_type", "client_credentials")]).await?;
+        let (status, body) = out.request_token().await?;
         let error = body["error"].as_str().map(str::to_string);
         out.token = match (serde_json::from_value::<Issued>(body), error.as_deref()) {
             (Ok(issued), None) if status == StatusCode::OK => Zeroizing::new(issued.access_token),
@@ -222,13 +218,17 @@ impl Client {
         Ok(out)
     }
 
-    /// Posts `form` to an OAuth endpoint with a new assertion, and returns the status and the JSON body. The assertion
-    /// names the site that the key file does, so if that is another server, the real one refuses it.
-    async fn oauth(&self, endpoint: &str, form: &[(&str, &str)]) -> Result<(StatusCode, Value), ClientError> {
-        let url = format!("{}{}/{endpoint}", self.key.url, self.key.oauth_path);
+    /// Asks for an access token with a new assertion, and returns the status and the JSON body. The assertion names the
+    /// site that the key file does, so if that is another server, the real one refuses it.
+    async fn request_token(&self) -> Result<(StatusCode, Value), ClientError> {
+        let url = format!("{}{}/token", self.key.url, self.key.admin_path);
         let signed = self.private.sign(&self.key.client_id, &self.key.url, crate::model::now()).map_err(fail)?;
-        let client = [("client_assertion_type", assertion::TYPE), ("client_assertion", &signed)];
-        let request = self.http.post(&url).form(&[form, &client].concat());
+        let form = [
+            ("grant_type", "client_credentials"),
+            ("client_assertion_type", assertion::TYPE),
+            ("client_assertion", &signed),
+        ];
+        let request = self.http.post(&url).form(&form);
         self.answer(request, false).await
     }
 
@@ -341,9 +341,10 @@ impl Client {
     /// Revokes the access token, which would otherwise work for an hour and stay in the store until the next sweep.
     /// A failure is a warning, since what the command did is done.
     pub async fn close(self) {
-        let revoked = self.oauth("revoke", &[("token", self.token.as_str())]).await;
-        let why = match revoked {
-            Ok((StatusCode::OK, _)) => return,
+        let url = format!("{}{}/token", self.key.url, self.key.admin_path);
+        let request = self.http.request(Method::DELETE, &url).bearer_auth(self.token.as_str());
+        let why = match self.answer(request, false).await {
+            Ok((StatusCode::NO_CONTENT, _)) => return,
             Ok((status, _)) => status.to_string(),
             Err(e) => e.to_string(),
         };
@@ -405,7 +406,6 @@ mod tests {
     fn debug_hides_the_private_key() {
         let key = KeyFile {
             url: "https://app.example.com".into(),
-            oauth_path: "/auth/login/oauth".into(),
             admin_path: "/auth/admin".into(),
             name: "ops".into(),
             client_id: "nauth_client_x".into(),
