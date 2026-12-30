@@ -57,8 +57,6 @@ Findings on the same faults from earlier searches are in `proxy-webserver`, `pyt
   The default trusted proxies were all private addresses, which could send client certificate headers.
 - **[CVE-2026-48772](proxysql-cve-2026-48772.md)**: ProxySQL (critical severity, 2026-06-19, client address missing or not an address).
   PROXY UNKNOWN says that the address is not known, and ProxySQL read the addresses that followed it.
-- **[CVE-2026-57216](rabbitmq-loopback-users-cve-2026-57216.md)**: RabbitMQ (loopback users) (critical severity, 2026-07-10, proxy's address used as the client's).
-  Behind a PROXY protocol frontend the guest user could sign in remotely, because the socket was on loopback.
 - **[CVE-2026-53791](rsync-daemon-cve-2026-53791.md)**: rsync daemon (critical severity, 2026-08-13, client address header accepted from any sender).
   A client that connected directly could send a PROXY protocol header and pass hosts allow.
 - **[CVE-2026-111691](wimoor-cve-2026-111691.md)**: WIMOOR (critical severity, 2026-10-16, identity header taken from the client).
@@ -163,6 +161,8 @@ Findings on the same faults from earlier searches are in `proxy-webserver`, `pyt
   The trusted proxies were regular expressions with no start anchor, so public ranges were trusted.
 - **[CVE-2026-85562](powerdns-dnsdist-cve-2026-85562.md)**: PowerDNS DNSdist (medium severity, 2026-11-27, wrong entry of a forwarded header read).
   DNS over HTTPS used the first X-Forwarded-For header, and a proxy that appends adds the last.
+- **[CVE-2026-57216](rabbitmq-loopback-users-cve-2026-57216.md)**: RabbitMQ (loopback users) (medium severity, 2026-07-10, proxy's address used as the client's).
+  Behind a PROXY protocol frontend the guest user could sign in remotely, because the socket was on loopback.
 - **[CVE-2026-151177](s-ui-cve-2026-151177.md)**: S-UI (medium severity, 2026-12-14, client address header accepted from any sender).
   Peers in private ranges were trusted as proxies, so anyone on the network could avoid the login lockout.
 - **[CVE-2026-142308](speedtest-tracker-ipv6-ranges-cve-2026-142308.md)**: Speedtest Tracker (IPv6 ranges) (medium severity, 2026-12-02, trusted range parsed or compared wrongly).
