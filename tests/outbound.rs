@@ -1,6 +1,6 @@
 //! The spans of the requests nauth sends, as an OpenTelemetry exporter gets them.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

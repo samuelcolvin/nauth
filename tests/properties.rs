@@ -10,6 +10,7 @@ use nauth::front::BehindProxy;
 use nauth::headers::{Blocked, COOKIE_NAME, Forwarding, split_auth_param, to_client, to_upstream};
 use percent_encoding::percent_decode_str;
 use proptest::prelude::*;
+use proptest::test_runner::FileFailurePersistence;
 
 /// Strings built from pieces that matter to the parsers, so the generator reaches the interesting cases.
 fn pieces(set: &'static [&'static str], max: usize) -> impl Strategy<Value = String> {
@@ -270,6 +271,9 @@ proptest! {
     // PROPTEST_CASES=500000 for a long run
     #![proptest_config(ProptestConfig {
         cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000),
+        // the seeds of past failures are in tests/properties.proptest-regressions; by default proptest would look for
+        // them outside `tests/`, because of tests/main.rs
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
         ..ProptestConfig::default()
     })]
 

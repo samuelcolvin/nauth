@@ -3,7 +3,7 @@
 //! The modules at the end test `keys`, `crypto`, `jwt` and `identity` through their public functions, with no nauth
 //! running. They call aws-lc, which miri cannot run, and `make miri` runs only the tests in `src`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use nauth::gateway::keys::Kind;

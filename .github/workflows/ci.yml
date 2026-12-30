@@ -184,7 +184,7 @@ jobs:
       - run: make fuzz TIME=300
 
   # Mutation testing of the lines of src that a pull request changes, see "Mutation testing" in AGENTS.md. `check`
-  # needs it: a mutant that survives gets a test, or a comment on its line that says why no test can catch it.
+  # needs it: a mutant that survives gets a test, or a comment on its line only if no test can catch it.
   mutants:
     name: mutants in the diff (${{ matrix.shard }})
     if: github.event_name == 'pull_request'

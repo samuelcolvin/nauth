@@ -79,7 +79,9 @@ If the change is in an area with few findings, say so and suggest the `update-se
 Reading finds candidates; a request shows whether they are real.
 Write a temporary test that uses `tests/common/mod.rs`: `nauth_with` starts a real nauth before a test upstream, and
 `raw` sends exact bytes, which `reqwest` and `curl` would normalize.
-Run it alone with `cargo nextest run --test NAME`, then delete it, or keep it as the regression test if asked to fix.
+A new file in `tests/` needs a `mod` line in `tests/main.rs`.
+Run it alone with `cargo nextest run -E 'test(/^NAME::/)'`, then delete it, or keep it as the regression test if asked
+to fix.
 When a dependency decides the outcome, read its source at the version in `Cargo.lock` under `~/.cargo/registry/src`.
 To check a filter, also send the control case that must pass, so that a refusal is known to come from that filter.
 

@@ -1,7 +1,7 @@
 //! What nauth logs of the changes that admins make. One test in its own binary, because it owns the global log
 //! subscriber.
 
-mod common;
+use crate::common;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};

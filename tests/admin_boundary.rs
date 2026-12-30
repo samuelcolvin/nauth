@@ -1,7 +1,7 @@
 //! The boundary between the admin side and the gateway side, and between a read-only admin and the rest: no credential
 //! of one works at the other, and a read-only admin changes nothing.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

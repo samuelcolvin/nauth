@@ -1,6 +1,6 @@
 //! The OAuth server as an MCP client uses it.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

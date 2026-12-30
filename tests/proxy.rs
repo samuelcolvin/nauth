@@ -1,6 +1,6 @@
 //! The proxy with no authentication. Paths, headers, streaming, WebSockets, subprocesses, limits.
 
-mod common;
+use crate::common;
 
 use std::time::{Duration, Instant};
 
@@ -300,7 +300,7 @@ async fn websocket_refused_unless_enabled() {
             "GET /ws HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
         );
-        let r = raw(n.addr, c.as_bytes()).await;
+        let r = raw_response(n.addr, c.as_bytes()).await;
         let expected = if allowed { "101" } else { "403" };
         assert!(status_line(&r).contains(expected), "{setting:?}: {r}");
         // a request that asks for no upgrade is not affected
@@ -353,7 +353,7 @@ async fn only_websocket_upgrades() {
             "GET /echo HTTP/1.1\r\nHost: {host}\r\nConnection: {connection}\r\nUpgrade: {upgrade}\r\n\
              HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n\r\n"
         );
-        let r = raw(n.addr, c.as_bytes()).await;
+        let r = raw_response(n.addr, c.as_bytes()).await;
         assert!(status_line(&r).contains("200"), "{upgrade}: {r}");
         let lower = r.to_ascii_lowercase();
         assert!(!lower.contains("\"upgrade\""), "{upgrade} reached the upstream: {r}");

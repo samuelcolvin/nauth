@@ -93,7 +93,7 @@ make all             # lint and test
 make help            # list every recipe; `make` alone does the same
 
 cargo nextest run -E 'test(mcp_client_flow)'        # tests whose name contains the text
-cargo nextest run --test oauth                      # one integration test file
+cargo nextest run -E 'test(/^oauth::/)'              # one integration test file, here tests/oauth.rs
 cargo nextest run --lib path::                      # the unit tests of one module
 
 make miri            # the unit tests under miri; needs nightly with the miri component
@@ -201,7 +201,11 @@ Include a regression test with every behavior change.
 - A test that needs a private item stays in a `mod tests` at the end of the module it tests.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
-  nineteen.
+  twenty-five.
+- The files in `tests/` are modules of one binary, `tests/main.rs`, so that a change to `src` compiles and links the
+  tests once.
+  Add a `mod` line there for a new file; a test fails without it.
+  Run them with nextest and not `cargo test`: several install a global tracing subscriber, so each needs its own process.
 - The other tests in `tests/` start a real nauth on a loopback port in front of a test upstream, using the helpers
   in `tests/common/mod.rs`.
 - `tests/properties.rs` holds proptest properties, and `fuzz/` the one cargo-fuzz target, `nauth`.
@@ -231,6 +235,9 @@ make mutants                                   # the whole crate, which takes ho
 
 The recipes call `scripts/mutants.py`, whose header lists the environment variables it reads.
 Settings are in `.cargo/mutants.toml`.
+The order of the tests is in `[profile.mutants]` of `.config/nextest.toml`: the first test that fails ends the run for
+a mutant, so the test files that take milliseconds go first, and those that wait for timeouts last.
+List a new test file there if its tests are quick, or if they are slow.
 Add `ARGS=--in-place` to test one mutant at a time in this tree instead of four at a time in copies of it; the
 copies each compile every dependency first.
 Results go to `mutants.out/`: the survivors and timeouts that no comment accounts for are in `unexplained.txt` and
@@ -240,12 +247,16 @@ The `mutants` job in CI runs `make mutants-diff` on a pull request that changes 
 Each lists its own survivors in its summary.
 `check` needs it, so a survivor that no comment accounts for blocks the merge. Treat it as a missing test:
 
-1. If the survivor changes behavior a caller could see, write a test that fails with the mutant, then rerun that
-   mutant with `-F` to confirm the test catches it.
-2. If it changes nothing a caller could see, say so in a `mutants-equivalent` comment on the line.
-   Do not write a test that pins an internal detail to kill a mutant.
-3. A mutant that makes a loop run for ever times out, which counts as caught once a `mutants-timeout` comment on
-   the line says so.
+1. Write a test that fails with the mutant.
+   The test may be a unit test of a private function, and may check what a cache holds or how many requests go to the
+   store.
+2. If no test can reach the difference, change the code so that one can, or so that the mutant is gone.
+   For example, `clock::younger` compares an age with its limit in a function that a test calls with the exact limit,
+   and a match arm that does the same as the last one can be removed.
+   Do not weaken a security check to do this.
+3. Add a comment only if no test can be added: `mutants-equivalent` for a mutant that behaves the same for every input,
+   and `mutants-timeout` for one that makes a loop run for ever, which only the timeout can catch.
+   The reason in the comment says why no test can catch the mutant.
 
 ```rust
 // mutants-equivalent: `+ with *` the sum is only a capacity

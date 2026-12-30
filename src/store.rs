@@ -20,6 +20,8 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::clock::within;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("already exists")]
@@ -323,8 +325,6 @@ impl Store {
     ) -> Result<Self, StoreError> {
         let parsed = url::Url::parse(url).map_err(|e| StoreError::Config(format!("{url}: {e}")))?;
         let (inner, local): (Arc<dyn ObjectStore>, Option<std::path::PathBuf>) = match parsed.scheme() {
-            // mutants-equivalent: `delete match arm "memory"` the last arm opens one too
-            "memory" => (Arc::new(object_store::memory::InMemory::new()), None),
             "file" => {
                 let dir = parsed.to_file_path().map_err(|()| StoreError::Config(format!("{url}: not a path")))?;
                 // a directory nauth creates is for its user only: the records hold email addresses, the hashes of
@@ -384,8 +384,7 @@ impl Store {
         }
         let mut found = self.cache();
         if found.len() >= CACHE_ENTRIES && !found.contains_key(path) {
-            // mutants-equivalent: `< with <=` differs only for a record that is exactly as old as the cache's limit
-            found.retain(|_, entry| entry.as_of.elapsed() < self.ttl);
+            found.retain(|_, entry| within(entry.as_of, self.ttl));
             if found.len() >= CACHE_ENTRIES {
                 found.clear();
             }
@@ -403,8 +402,7 @@ impl Store {
         match self.cache().get_mut(path) {
             Some(entry) => {
                 entry.used = Instant::now();
-                // mutants-equivalent: `< with <=` differs only for a record that is exactly as old as the cache's limit
-                if entry.as_of.elapsed() < self.ttl {
+                if within(entry.as_of, self.ttl) {
                     Cached::Fresh(entry.bytes.clone(), entry.version.clone())
                 } else {
                     Cached::Stale
@@ -416,8 +414,7 @@ impl Store {
 
     /// How many cached records were used lately, which is how many reads one listing can save.
     fn in_use(&self) -> usize {
-        // mutants-equivalent: `< with <=` differs only for a record last used exactly that long ago
-        self.cache().values().filter(|entry| entry.used.elapsed() < 2 * self.ttl).count()
+        self.cache().values().filter(|entry| within(entry.used, 2 * self.ttl)).count()
     }
 
     /// Lists the store to learn which cached records are still current, drops the others, and returns. It does
@@ -426,9 +423,7 @@ impl Store {
     async fn revalidate(&self, path: &str) {
         let mut listing = self.listing.lock().await;
         // another request may have listed the store while this one waited
-        // mutants-equivalent: `< with <=` differs only for a listing that failed exactly that long ago
-        if matches!(self.cached(path), Cached::Fresh(..)) || listing.failed.is_some_and(|at| at.elapsed() < MISSING_TTL)
-        {
+        if matches!(self.cached(path), Cached::Fresh(..)) || listing.failed.is_some_and(|at| within(at, MISSING_TTL)) {
             return;
         }
         let most = self.in_use().saturating_sub(1).min(MAX_PAGES);
@@ -662,7 +657,6 @@ impl Store {
                 self.inner.put_opts(&location, payload, PutOptions::from(mode)).await
             }
         };
-        // mutants-equivalent: `&& with ||` also caches markers, which nothing reads
         let version = r.as_ref().ok().filter(|r| !bytes.is_empty() && (r.e_tag.is_some() || r.version.is_some()));
         let version = version.map(|r| self.version(&bytes, r.e_tag.clone(), r.version.clone()));
         writing.record = version.map(|v| (bytes, v));
@@ -1022,6 +1016,16 @@ mod tests {
         let long = Duration::from_secs(90);
         let (a, b) = tokio::join!(s.probe_within(long), s.probe_within(long));
         a.and(b).unwrap();
+    }
+
+    /// The cache holds a record that was just written, and not an empty marker, of which there can be one per token.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot open the socket of a tokio runtime")]
+    async fn a_marker_is_not_cached() {
+        let s = Store::memory();
+        s.create("a.json", &1).await.unwrap();
+        s.create_marker("index/a").await.unwrap();
+        assert_eq!(s.cache().keys().collect::<Vec<_>>(), ["a.json"]);
     }
 
     /// A write is kept in the cache unless another of the same path overlapped it: that one may be the later of the

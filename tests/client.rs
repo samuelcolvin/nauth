@@ -1,7 +1,7 @@
 //! The commands that call the admin API: the real binary against a real nauth, or against a server that answers
 //! wrongly.
 
-mod common;
+use crate::common;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;

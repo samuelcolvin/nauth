@@ -126,7 +126,6 @@ async fn sweep_app(ops: &Ops, path: &str, at: i64) -> Result<usize, OpError> {
 /// claim is the first.
 async fn claim(ops: &Ops, at: i64) -> Result<bool, StoreError> {
     let written = match ops.store.get_fresh::<Claim>(CLAIM).await? {
-        // mutants-equivalent: `< with <=` differs only for a sweep that began exactly 23 hours ago
         Some((last, _)) if at.saturating_sub(last.at) < crate::clock::secs(EVERY) - 3600 => return Ok(false),
         Some((_, version)) => ops.store.update(CLAIM, &Claim { at }, version).await,
         None => ops.store.create(CLAIM, &Claim { at }).await,
@@ -159,6 +158,25 @@ pub async fn run(ops: Ops, stop: tokio_util::sync::CancellationToken) {
                 Err(e) => tracing::warn!(error = %e, "the sweep failed"),
             },
             () = stop.cancelled() => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// One instance sweeps, and the next sweep may begin 23 hours after it began, and not a second sooner.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    async fn a_sweep_is_claimed_once_a_day() {
+        let secrets = Arc::new(crate::crypto::Secrets::new(crate::cli::TEST_SECRET).unwrap());
+        let ops = Ops::new(crate::store::Store::memory(), secrets);
+        let (start, hour) = (1_000_000, 3600);
+        for (at, claimed) in [(0, true), (0, false), (23 * hour - 1, false), (23 * hour, true), (24 * hour, false)] {
+            assert_eq!(claim(&ops, start + at).await.unwrap(), claimed, "{at} seconds after the first");
         }
     }
 }

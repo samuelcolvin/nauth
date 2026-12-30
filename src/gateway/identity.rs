@@ -251,7 +251,6 @@ impl Signer {
     async fn current(&self) -> KeySet {
         let set = self.set.read().unwrap_or_else(PoisonError::into_inner).clone();
         let newer = match self.store.read(SigningKeys::PATH).await {
-            // mutants-equivalent: `version == set.version with false` opens the same keys again
             Ok(Some((_, version))) if version == set.version => return set,
             Ok(Some((bytes, version))) => serde_json::from_slice(&bytes)
                 .map_err(|e| e.to_string())
@@ -370,4 +369,28 @@ pub async fn remove_retired(store: &Store) -> Result<usize, StoreError> {
     })
     .await?;
     Ok(removed.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The keys are decrypted again only when their record has changed, and not for each request that is signed.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    async fn unchanged_keys_are_not_opened_again() {
+        let store = Store::memory();
+        let secrets = Arc::new(Secrets::new(crate::cli::TEST_SECRET).unwrap());
+        let issuer = "https://a.example".to_string();
+        let signer = Signer::load(store.clone(), secrets, issuer, Duration::from_secs(60)).await.unwrap();
+        let first = signer.current().await.keys;
+        assert!(Arc::ptr_eq(&first, &signer.current().await.keys));
+        change_keys(&store, |records| {
+            records.keys[0].created += 1;
+            true
+        })
+        .await
+        .unwrap();
+        assert!(!Arc::ptr_eq(&first, &signer.current().await.keys));
+    }
 }

@@ -1,6 +1,6 @@
 //! Signing in with a stubbed Google and GitHub, sessions, the sign-up modes, the pages.
 
-mod common;
+use crate::common;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
