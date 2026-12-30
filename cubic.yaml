@@ -1,0 +1,7 @@
+# Settings of cubic, the AI code reviewer. It reads this file from the main branch only.
+version: 1
+reviews:
+  ignore:
+    files:
+      # findings condensed from public advisories, and the lists generated from them: see AGENTS.md
+      - security-catalog/*/*.md
