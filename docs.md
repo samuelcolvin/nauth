@@ -1146,6 +1146,19 @@ an `s3://`, `gs://` or `az://` store with the service that gives nauth its crede
 `pages.favicon`, and Cloudflare for the list of its addresses.
 A request to the application has no span of its own.
 Its `traceparent` header names the span of the request that nauth received.
+`exclude_paths` in `[otel]` lists paths whose requests get no span, such as a health check that runs every few seconds:
+
+```toml
+[otel]
+exclude_paths = ["/health", "/static/*"]
+```
+
+An entry matches a path as it is written, as an `open:` entry of `site.access` does.
+One that ends in `*` matches every path that starts with the text before it, and `/static/*` also matches `/static`.
+nauth still exports the warnings and errors of these requests, and the spans of requests that it sends to other services
+for them, each as a trace of its own.
+The application gets no `traceparent` header with these requests, so it decides itself whether to trace them.
+
 The span of a request to another service records the method, server, path and response status.
 It does not record the query string or the headers, which can contain credentials.
 
