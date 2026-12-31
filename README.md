@@ -15,6 +15,7 @@ Some features:
 - state is kept in object store (S3, GCS, Azure) or on disk, so no database is needed
 - can be set up to allow anyone to sign in, require specific Google domains or GitHub organizations, or require invitations
 - the upstream can be a URL, or a subprocess that nauth runs and connects to over a loopback port
+- emits OTel for every proxied request and admin API call to [Pydantic Logfire](https://pydantic.dev/logfire) or any OpenTelemetry collector
 - which paths are open or require authentication is configured in the config file
 - the admin API can be used by the `nauth` CLI or a custom client to manage users
 - user information is passed to the upstream app via an identity JWT
