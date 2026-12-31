@@ -76,8 +76,9 @@ impl Auth {
         self.check_with(presented, source, path, method, true).await.ok()
     }
 
-    /// The check behind [`Auth::check`] and [`Auth::check_fresh`]. `fresh` reads past the cache. A store error is
-    /// logged and gives [`Inactive::Unknown`].
+    /// The check behind [`Auth::check`] and [`Auth::check_fresh`]: who the key makes a request from, or why it does
+    /// not work for this request. `fresh` reads past the cache. A store error is logged and gives
+    /// [`Inactive::Unknown`].
     async fn check_with(
         &self,
         presented: &str,
@@ -86,26 +87,12 @@ impl Auth {
         method: &Method,
         fresh: bool,
     ) -> Result<Identity, Inactive> {
-        let key = Key::parse(presented).filter(|key| source.accepts(key.kind)).ok_or(Inactive::Ended)?;
-        self.identity(&key, path, method, fresh).await.unwrap_or_else(|e| {
-            tracing::error!(error = %e, "reading a credential failed");
-            Err(Inactive::Unknown)
-        })
-    }
-
-    /// Who the key makes a request from, or why it does not work for this request.
-    async fn identity(
-        &self,
-        key: &Key,
-        path: &str,
-        method: &Method,
-        fresh: bool,
-    ) -> Result<Result<Identity, Inactive>, OpError> {
         let ops = &self.ops;
-        let found = match key.kind {
+        let key = &Key::parse(presented).filter(|key| source.accepts(key.kind)).ok_or(Inactive::Ended)?;
+        match key.kind {
             Kind::Session => {
-                let read = credentials::session(ops, key, fresh).await?.filter(|(.., held)| !held.expired(now()));
-                let Some((user, ..)) = read else { return Ok(Err(Inactive::Ended)) };
+                let read = credentials::session(ops, key, fresh).await.map_err(unreadable)?;
+                let (user, ..) = read.filter(|(.., held)| !held.expired(now())).ok_or(Inactive::Ended)?;
                 self.confirm(user).await.map(|user| Identity {
                     user,
                     client_id: "nauth-session".into(),
@@ -115,10 +102,8 @@ impl Auth {
                 })
             }
             Kind::Token | Kind::Link => {
-                let read = credentials::token(ops, key, fresh).await?;
-                let Some(token) = read.filter(|t| !t.expired(now()) && t.allows(path, method)) else {
-                    return Ok(Err(Inactive::Ended));
-                };
+                let read = credentials::token(ops, key, fresh).await.map_err(unreadable)?;
+                let token = read.filter(|t| !t.expired(now()) && t.allows(path, method)).ok_or(Inactive::Ended)?;
                 let (client_id, via) =
                     if key.kind == Kind::Link { ("nauth-link", Via::Link) } else { ("nauth-token", Via::Token) };
                 self.holder(&token.user_id, None, fresh).await.map(|user| Identity {
@@ -130,10 +115,10 @@ impl Auth {
                 })
             }
             Kind::Access => {
-                let read = credentials::access(ops, key, fresh).await?.filter(|(_, held)| !held.expired(now()));
-                let Some((grant, _)) = read else { return Ok(Err(Inactive::Ended)) };
+                let read = credentials::access(ops, key, fresh).await.map_err(unreadable)?;
+                let (grant, _) = read.filter(|(_, held)| !held.expired(now())).ok_or(Inactive::Ended)?;
                 // the app must still exist: deleting it ends its grants
-                let Some(app) = ops.app(&grant.client_id).await? else { return Ok(Err(Inactive::Ended)) };
+                let app = ops.app(&grant.client_id).await.map_err(unreadable)?.ok_or(Inactive::Ended)?;
                 self.holder(&grant.user_id, Some(grant.revocations), fresh).await.map(|user| Identity {
                     user,
                     client_id: app.client_id.into(),
@@ -143,8 +128,7 @@ impl Auth {
                 })
             }
             Kind::Refresh | Kind::Code => Err(Inactive::Ended),
-        };
-        Ok(found)
+        }
     }
 
     /// The user who holds a key, if [`Auth::confirmed_user`] gives them and the key still works for them.
@@ -384,6 +368,14 @@ pub fn unauthorized(app: &App, error: Option<&str>) -> Response<Body> {
         r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
     }
     r
+}
+
+/// Logs an error from reading the record of a key, and gives [`Inactive::Unknown`]: the key may be valid.
+// by value, to be the argument of `map_err`
+#[allow(clippy::needless_pass_by_value)]
+fn unreadable(e: OpError) -> Inactive {
+    tracing::error!(error = %e, "reading a credential failed");
+    Inactive::Unknown
 }
 
 /// A plain text 503 for a key that cannot be checked now, because the store or the sign-in provider gives no answer. It

@@ -331,7 +331,11 @@ async fn readmit(
     };
     let mut changed = read.0.clone();
     change(&mut changed, false);
-    let user = if changed == read.0 {
+    let user = if read.0.deleting_keys {
+        // `read` may be from the cache, and another instance may have finished the deletion since: only the store's
+        // own record says that keys are left, and without it this sign-in would delete keys made after that
+        ops.update_user_retrying(&read.0.id, |u| change(u, false)).await?
+    } else if changed == read.0 {
         changed
     } else {
         ops.update_user_from(&read.0.id.clone(), read, |u| change(u, false)).await?
@@ -952,10 +956,14 @@ const ORGS_PAGES: usize = 10;
 /// in GitHub's older words, abuse detection.
 /// Every other status says nothing about the person.
 fn github_refuses(status: StatusCode, headers: &HeaderMap, body: &str) -> bool {
+    let named = || {
+        let body = body.to_ascii_lowercase();
+        ["rate limit", "abuse detection"].iter().any(|words| body.contains(words))
+    };
     let limited = || {
         headers.contains_key(header::RETRY_AFTER)
             || headers.get("x-ratelimit-remaining").is_some_and(|left| left == "0")
-            || ["rate limit", "abuse detection"].iter().any(|words| body.to_ascii_lowercase().contains(words))
+            || named()
     };
     status == StatusCode::UNAUTHORIZED || (status == StatusCode::FORBIDDEN && !limited())
 }
