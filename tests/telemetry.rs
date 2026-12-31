@@ -3,7 +3,7 @@
 use crate::common;
 
 use std::collections::BTreeMap;
-use std::io::{BufRead as _, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -214,35 +214,43 @@ fn dependencies_are_not_traced() {
         let (url, sent) = collector();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("nauth.toml"), CONFIG).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_nauth"));
-        command
-            .args(["serve", "--listen", "127.0.0.1:0", "--site-url", "http://localhost:1", "--", "http://127.0.0.1:9"])
-            .current_dir(dir.path())
-            .env_remove("NAUTH_CONFIG")
-            .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
-            .env_remove("OTEL_SERVICE_NAME")
-            .env_remove("PORT")
-            .env_remove("RUST_LOG")
-            .envs(rust_log.map(|level| ("RUST_LOG", level)))
-            .env("NAUTH_SECRET", common::SECRET)
-            .env("NAUTH_LOGFIRE_TOKEN", "test-token")
-            .env("LOGFIRE_BASE_URL", &url)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().unwrap();
         let has = |text: &str| sent.lock().unwrap().windows(text.len()).any(|w| w == text.as_bytes());
-        let wait = |what: &dyn Fn() -> bool| {
+        let wait = |what: &mut dyn FnMut() -> bool| {
             (0..500).any(|_| {
                 std::thread::sleep(Duration::from_millis(20));
                 what()
             })
         };
-        // `hyper_util`'s client forwards the request below, and logs that at TRACE and DEBUG
-        let address = std::io::BufReader::new(child.stderr.take().unwrap())
-            .lines()
-            .find_map(|l| l.unwrap().strip_prefix("listening on ").map(str::to_string))
-            .unwrap();
-        let launched = wait(&|| has("nauth launch"));
+        // nauth does not print the port it gets for port 0, so take a free one for it. Another process can take the
+        // same port before nauth does: nauth then exits, and gets another port.
+        let start = || {
+            let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+            let mut child = Command::new(env!("CARGO_BIN_EXE_nauth"))
+                .args(["serve", "--listen", &address, "--site-url", "http://localhost:1", "--", "http://127.0.0.1:9"])
+                .current_dir(dir.path())
+                .env_remove("NAUTH_CONFIG")
+                .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+                .env_remove("OTEL_SERVICE_NAME")
+                .env_remove("PORT")
+                .env_remove("RUST_LOG")
+                .envs(rust_log.map(|level| ("RUST_LOG", level)))
+                .env("NAUTH_SECRET", common::SECRET)
+                .env("NAUTH_LOGFIRE_TOKEN", "test-token")
+                .env("LOGFIRE_BASE_URL", &url)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut exited = false;
+            let launched = wait(&mut || {
+                exited = child.try_wait().unwrap().is_some();
+                exited || has("nauth launch")
+            });
+            assert!(launched, "{rust_log:?}: no launch span");
+            (!exited).then_some((child, address))
+        };
+        let (mut child, address) = (0..5).find_map(|_| start()).expect("nauth exited at each start");
+        // `hyper_util`'s client forwards the requests below, and logs that at TRACE and DEBUG
         let get = |path: &str| {
             let mut request = std::net::TcpStream::connect(&address).unwrap();
             let head = format!("GET {path} HTTP/1.1\r\nhost: localhost:1\r\nconnection: close\r\n\r\n");
@@ -251,13 +259,13 @@ fn dependencies_are_not_traced() {
         };
         // nothing listens on the upstream's port
         get("/health");
-        let warned = wait(&|| has("the upstream request failed"));
+        let warned = wait(&mut || has("the upstream request failed"));
         get("/forwarded");
-        let served = wait(&|| has("GET /forwarded"));
-        let noisy = noise && wait(&|| has("hyper_util"));
+        let served = wait(&mut || has("GET /forwarded"));
+        let noisy = noise && wait(&mut || has("hyper_util"));
         assert!(Command::new("kill").arg(child.id().to_string()).status().unwrap().success());
         child.wait().unwrap();
-        assert!(launched && warned && served, "{rust_log:?}");
+        assert!(warned && served, "{rust_log:?}");
         assert!(!has("GET /health"), "{rust_log:?}");
         assert!(has("service.name") && has("deployment.environment.name"));
         // the setup in the launch span has both values too, so look for them as protobuf strings: tag, length, text

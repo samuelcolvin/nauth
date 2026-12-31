@@ -439,8 +439,11 @@ fn serve_generates_a_secret() {
     };
     let first = serve_without_a_secret(dir.path());
     assert_eq!(first.matches("NAUTH_SECRET=").count(), 1, "{first}");
-    // the address is printed as a plain line, and no span or event is: those go only to Logfire or a collector
-    assert!(first.contains("\nlistening on 127.0.0.1:"), "{first}");
+    // the setup has the address
+    assert!(first.contains("\n  listen  127.0.0.1:0\n"), "{first}");
+    // a blank line ends the setup, and no span or event is printed: those go only to Logfire or a collector
+    assert!(first.contains("\n\nWarning: NAUTH_SECRET is not set"), "{first}");
+    assert!(!first.contains("\n\n\n") && !first.contains("listening on"), "{first}");
     assert!(!first.contains("INFO") && !first.contains("nauth launch"), "{first}");
     let first = secret(&first);
     // the prefix, then 43 letters and digits

@@ -3,7 +3,8 @@
 //! [`Auth::proxy`] takes the credential from `Authorization: Bearer`, the `auth` query parameter or the session
 //! cookie, and [`Auth::check`] validates it against its record in the store. A request with a valid credential
 //! is forwarded with an identity JWT. Without one, an open path is forwarded anonymously, a browser navigation
-//! is redirected to the login page, and anything else gets a 401.
+//! is redirected to the login page (or gets a page with the 401 if `site.login_page` is false), and anything
+//! else gets a plain text 401. With `site.login_page` false the session cookie is ignored.
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
@@ -226,7 +227,9 @@ impl Auth {
             // RFC 6750 section 2: one method per request
             return plain(StatusCode::BAD_REQUEST, "bad request: both an Authorization header and an auth parameter");
         }
-        let cookie = headers::session_cookie(req.headers()).map(Cow::into_owned);
+        // without a sign-in page a session is only for the consent page, which reads the cookie itself
+        let cookie =
+            app.config.login_page.then(|| headers::session_cookie(req.headers()).map(Cow::into_owned)).flatten();
         let presented = match (bearer, auth_params.into_iter().next(), cookie) {
             (Some(b), _, _) => Some((b, Source::Bearer)),
             (None, Some(a), _) => Some((a, Source::Query)),
@@ -234,6 +237,7 @@ impl Auth {
             (None, None, None) => None,
         };
         let method = req.method().clone();
+        let navigation = is_navigation(&req);
         let mut clear_cookie = false;
         if let Some((key, source)) = presented {
             match self.check_with(&key, source, &path, &method, false).await {
@@ -246,15 +250,15 @@ impl Auth {
                 // checked now, because it works again once the store or the provider answers.
                 Err(why) if source == Source::Cookie => clear_cookie = why == Inactive::Ended,
                 Err(Inactive::Unknown) => return unavailable(),
-                Err(Inactive::Ended) => return unauthorized(app, Some("invalid_token")),
+                Err(Inactive::Ended) => return unauthorized(app, navigation, Some("invalid_token")),
             }
         }
         let mut resp = if app.config.access.is_open(&path) {
             crate::server::forward(app, req, peer, &path_and_query, None, None).await
-        } else if is_navigation(&req) {
+        } else if navigation && app.config.login_page {
             redirect_to_login(app, &path_and_query)
         } else {
-            unauthorized(app, None)
+            unauthorized(app, navigation, None)
         };
         if clear_cookie {
             resp.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static(CLEAR_COOKIE));
@@ -294,7 +298,7 @@ impl Auth {
         let websocket = headers::is_websocket_upgrade(req.method(), req.headers());
         if id.via == Via::Link && websocket {
             // the handshake is a GET, but the holder could then send the application anything
-            return unauthorized(app, Some("invalid_token"));
+            return unauthorized(app, false, Some("invalid_token"));
         }
         if source == Source::Cookie
             && (unsafe_method || websocket)
@@ -425,11 +429,16 @@ pub fn redirect_to_login(app: &App, next: &str) -> Response<Body> {
     r
 }
 
-/// A plain text 401 with the pointer to the protected resource metadata (RFC 9728 section 5.1) that starts an OAuth
-/// flow. The body is `pages.unauthorized_message`, the same text whatever the reason.
+/// A 401 with the pointer to the protected resource metadata (RFC 9728 section 5.1) that starts an OAuth flow.
+/// It says `pages.unauthorized_message`, the same text whatever the reason: as plain text, or on a page for a
+/// `navigation` when `site.login_page` is false.
 /// `error` is added to the challenge as its `error` parameter, such as `invalid_token`.
-pub fn unauthorized(app: &App, error: Option<&str>) -> Response<Body> {
-    let mut r = plain(StatusCode::UNAUTHORIZED, &app.config.pages.unauthorized_message);
+pub fn unauthorized(app: &App, navigation: bool, error: Option<&str>) -> Response<Body> {
+    let mut r = if navigation && !app.config.login_page {
+        app.pages.unauthorized(StatusCode::UNAUTHORIZED)
+    } else {
+        plain(StatusCode::UNAUTHORIZED, &app.config.pages.unauthorized_message)
+    };
     let metadata = app.config.site.url("/.well-known/oauth-protected-resource");
     let challenge = match error {
         Some(e) => format!("Bearer resource_metadata=\"{metadata}\", error=\"{e}\""),

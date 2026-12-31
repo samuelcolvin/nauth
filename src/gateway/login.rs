@@ -607,9 +607,56 @@ fn busy(s: &Shared) -> Response<Body> {
     s.pages.error(StatusCode::SERVICE_UNAVAILABLE, "Try again", text)
 }
 
+/// The context that a `StartLink` is sealed under; public for the tests.
+pub const START_CONTEXT: &str = "nauth sign-in start";
+
+/// What the buttons of the sign-in page carry when `site.login_page` is false, encrypted: proof that nauth showed the
+/// page for an authorization request, so that nobody starts a sign-in at a provider's address without one.
+#[derive(Serialize, Deserialize)]
+struct StartLink {
+    /// the authorization request
+    next: String,
+    exp: i64,
+}
+
+impl StartLink {
+    fn expired(&self, at: i64) -> bool {
+        self.exp < at
+    }
+}
+
+/// `GET {prefix}/login/{google,github}`: starts the sign-in ([`start`]). If `site.login_page` is false, only with an
+/// invitation or a `StartLink`, and otherwise the answer is a 404. An expired link goes back to its authorization
+/// request, which shows the buttons again.
+///
+/// # Arguments
+/// * `with` - the invitation that the person has
+/// * `link` - the sealed `StartLink`
+pub fn begin(s: &Shared, method: Method, next: Option<&str>, with: Option<&str>, link: Option<&str>) -> Response<Body> {
+    if s.config.login_page || with.is_some() {
+        start(s, method, next, with, false)
+    } else {
+        let link = link
+            .and_then(|sealed| s.auth.ops.secrets.decrypt(Purpose::SignInState, START_CONTEXT, sealed).ok())
+            .and_then(|plain| serde_json::from_slice::<StartLink>(&plain).ok());
+        match link {
+            Some(link) if link.expired(now()) => redirect(&link.next),
+            Some(link) => start(s, method, Some(&link.next), None, false),
+            None => s.pages.unauthorized(StatusCode::NOT_FOUND),
+        }
+    }
+}
+
+/// The sign-in page for a person who has to sign in before they can allow an app: `next` is the authorization request.
+/// It is shown at the address of that request, because `{prefix}/login` may be off.
+pub fn page_for_app(s: &Shared, next: &str) -> Response<Body> {
+    login_page(s, next, None, None, false, StatusCode::OK)
+}
+
 /// `GET {prefix}/login`: the sign-in page, or straight on when already signed in. After [`logout`] the page says
 /// that the person has signed out. With an invitation in the query, the links of the page carry it. Opening the page
 /// uses nothing up, because mail scanners and previews open links too.
+/// If `site.login_page` is false, a request with no invitation gets a 404 that says how to connect.
 pub async fn page(
     State(s): State<Shared>,
     Query(q): Query<PageQuery>,
@@ -617,7 +664,9 @@ pub async fn page(
     headers: HeaderMap,
 ) -> Response<Body> {
     let next = safe_next(q.next.as_deref(), &s.config.paths);
-    if let Some(k) = crate::headers::session_cookie(&headers)
+    if !s.config.login_page && q.invitation.is_none() {
+        s.pages.unauthorized(StatusCode::NOT_FOUND)
+    } else if let Some(k) = crate::headers::session_cookie(&headers)
         && s.auth.check(&k, crate::gateway::auth::Source::Cookie, "/", &http::Method::GET).await.is_some()
     {
         redirect(next)
@@ -654,7 +703,20 @@ fn login_page(
     done: bool,
     status: StatusCode,
 ) -> Response<Body> {
-    let params: Vec<_> = [("next", next)].into_iter().chain(invitation.map(|text| (INVITATION, text))).collect();
+    let sealed = if s.config.login_page || invitation.is_some() {
+        None
+    } else {
+        let link = StartLink { next: next.to_string(), exp: now() + SIGNIN_TTL };
+        let plain = serde_json::to_vec(&link).unwrap_or_default();
+        match s.auth.ops.secrets.encrypt(Purpose::SignInState, START_CONTEXT, &plain) {
+            Ok(sealed) => Some(sealed),
+            Err(_) => return crate::server::plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+        }
+    };
+    let params: Vec<_> = match &sealed {
+        Some(sealed) => vec![("request", sealed.as_str())],
+        None => [("next", next)].into_iter().chain(invitation.map(|text| (INVITATION, text))).collect(),
+    };
     let providers: Vec<_> = [Method::Google, Method::Github]
         .into_iter()
         .filter(|m| provider(&s.config, *m).is_some())
@@ -667,7 +729,7 @@ fn login_page(
     s.pages.page(status, "login.html", minijinja::context! { providers, message => message.unwrap_or(""), done })
 }
 
-/// `GET {prefix}/login/{google,github}`: redirects to the provider's authorization page.
+/// Redirects to the provider's authorization page.
 /// The `state`, the nonce, the PKCE verifier and `next` are set in an encrypted cookie that lasts 10 minutes. A `next`
 /// that makes the cookie longer than a browser keeps is replaced by `/`.
 ///
@@ -1396,6 +1458,12 @@ mod tests {
         for no in ["", "next=signed_out", "next=%2Fx%3Fsigned_out", "signed_out2", "xsigned_out=1", "Signed_Out"] {
             assert_eq!(notice(Some(no)), None, "{no}");
         }
+    }
+
+    #[test]
+    fn start_link_expires_after_its_last_second() {
+        let link = StartLink { next: "/".into(), exp: 100 };
+        assert_eq!([99, 100, 101].map(|at| link.expired(at)), [false, false, true]);
     }
 
     #[test]

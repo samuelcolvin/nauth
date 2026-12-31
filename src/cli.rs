@@ -655,15 +655,15 @@ fn generate_secret(config: &mut Config) -> Result<(), CliError> {
 }
 
 /// What `serve` prints when it has generated `NAUTH_SECRET`: the warning, then a shell `export` of the variable
-/// on a line of its own, indented, so that it can be copied, with a blank line before and after. With `color`
-/// both are yellow.
+/// on a line of its own, indented, so that it can be copied, with a blank line after. [`serve`] has printed one before.
+/// With `color` both are yellow.
 fn secret_warning(secret: &str, color: bool) -> zeroize::Zeroizing<String> {
     let warning = "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the \
                    following environment variable:";
     zeroize::Zeroizing::new(if color {
-        format!("\n\x1b[1;33m{warning}\n    export NAUTH_SECRET={secret}\x1b[0m\n")
+        format!("\x1b[1;33m{warning}\n    export NAUTH_SECRET={secret}\x1b[0m\n")
     } else {
-        format!("\n{warning}\n    export NAUTH_SECRET={secret}\n")
+        format!("{warning}\n    export NAUTH_SECRET={secret}\n")
     })
 }
 
@@ -1147,8 +1147,8 @@ pub async fn serve(config: Config) -> Result<(), CliError> {
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| other(format!("cannot listen on {}: {e}", config.listen)))?;
-    // spans and events are not printed, so this line is how the terminal shows the address, which may be a default
-    err(&format!("listening on {}", listener.local_addr().unwrap_or(config.listen)));
+    // sets the setup, which has the address as `site.listen`, apart from what the upstream command prints
+    err("");
     let stop = CancellationToken::new();
     let s = stop.clone();
     tokio::spawn(async move {
@@ -1270,7 +1270,7 @@ async fn launch(
         Some(url) => Favicon::fetch(&http, url).await.map_err(|e| warning(&format!("pages.favicon: {e}"))).ok(),
         None => None,
     };
-    let pages = crate::pages::Pages::load(&config.pages, &config.paths, favicon).map_err(other)?;
+    let pages = crate::pages::Pages::load(&config.pages, &config.paths, favicon, config.login_page).map_err(other)?;
     let login = crate::gateway::login::shared_login(http.clone());
     let recheck = Arc::new(crate::gateway::recheck::Rechecker::new(config.clone(), login.clone()));
     let auth = Arc::new(Auth { ops, signer, recheck: Some(recheck), store_timeout: config.limits.store_timeout });
@@ -1278,12 +1278,12 @@ async fn launch(
     let gateway = crate::gateway::router::router(crate::gateway::router::Shared {
         auth: auth.clone(),
         config: config.clone(),
-        pages,
+        pages: pages.clone(),
         login,
         registrations: Arc::default(),
     });
     let router = crate::endpoints::router(gateway, admin);
-    let app = Arc::new(App::new((*config).clone(), proxy, router, auth));
+    let app = Arc::new(App::new((*config).clone(), proxy, router, auth, pages));
     tracing::info!(addr = %local, site = %app.config.site.origin, "nauth is listening");
     Ok((app, stop_children, children))
 }
@@ -1548,12 +1548,9 @@ mod tests {
         let warning = "Warning: NAUTH_SECRET is not set, a new value has been generated, to resume this server set the \
                        following environment variable:";
         // `err` ends what it prints with a newline, so the one at the end here leaves a blank line
-        assert_eq!(*secret_warning("abc", false), format!("\n{warning}\n    export NAUTH_SECRET=abc\n"));
+        assert_eq!(*secret_warning("abc", false), format!("{warning}\n    export NAUTH_SECRET=abc\n"));
         // both lines in the yellow of a warning
-        assert_eq!(
-            *secret_warning("abc", true),
-            format!("\n\x1b[1;33m{warning}\n    export NAUTH_SECRET=abc\x1b[0m\n")
-        );
+        assert_eq!(*secret_warning("abc", true), format!("\x1b[1;33m{warning}\n    export NAUTH_SECRET=abc\x1b[0m\n"));
     }
 
     #[test]

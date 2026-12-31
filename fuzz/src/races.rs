@@ -191,7 +191,7 @@ static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
     let signer = run(Signer::load(Store::memory(), secrets.clone(), site, Duration::from_secs(60))).unwrap();
     let client_id = format!("{APP_PREFIX}{}", secrets.new_id(APP_KIND).unwrap());
     Fixed {
-        pages: nauth::pages::Pages::load(&config.pages, &config.paths, None).unwrap(),
+        pages: nauth::pages::Pages::load(&config.pages, &config.paths, None, config.login_page).unwrap(),
         login: nauth::gateway::login::shared_login(nauth::outbound::Http::new(
             nauth::tls::http_client().unwrap(),
             false,

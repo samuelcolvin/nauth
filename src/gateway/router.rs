@@ -40,6 +40,7 @@ async fn static_file(State(s): State<Shared>, Path(name): Path<String>) -> Respo
 struct Start {
     next: Option<String>,
     invitation: Option<String>,
+    request: Option<String>,
 }
 
 /// The sign-in provider named by the `{method}` path segment.
@@ -54,7 +55,10 @@ fn method(name: &str) -> Option<Method> {
 /// Starts sign-in with the provider named in the path; 404 for any other name.
 async fn login_start(State(s): State<Shared>, Path(m): Path<String>, Query(q): Query<Start>) -> Response {
     match method(&m) {
-        Some(m) => crate::gateway::login::start(&s, m, q.next.as_deref(), q.invitation.as_deref(), false),
+        Some(m) => {
+            let (next, with, link) = (q.next.as_deref(), q.invitation.as_deref(), q.request.as_deref());
+            crate::gateway::login::begin(&s, m, next, with, link)
+        }
         None => not_found().await,
     }
 }

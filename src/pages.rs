@@ -1,4 +1,4 @@
-//! The HTML pages nauth serves itself: sign-in, OAuth consent and error.
+//! The HTML pages nauth serves itself: sign-in, OAuth consent, error, and the 401 of a site with no sign-in page.
 //!
 //! The pages are minijinja templates compiled into the binary. A file of the same name in `pages.dir` replaces
 //! a template or `nauth.css`. The pages load no script, and every page is sent with a CSP that allows none and
@@ -15,11 +15,12 @@ use serde::Serialize;
 
 use crate::config::{Pages as PagesConfig, Theme};
 
-const BUILT_IN: [(&str, &str); 4] = [
+const BUILT_IN: [(&str, &str); 5] = [
     ("base.html", include_str!("pages/base.html")),
     ("login.html", include_str!("pages/login.html")),
     ("consent.html", include_str!("pages/consent.html")),
     ("error.html", include_str!("pages/error.html")),
+    ("unauthorized.html", include_str!("pages/unauthorized.html")),
 ];
 const CSS: &str = include_str!("pages/nauth.css");
 
@@ -107,6 +108,12 @@ pub struct Pages {
     favicon_href: Option<String>,
     /// `pages.secured_by`: whether `base.html` ends with the "Secured by nauth" link
     secured_by: bool,
+    /// `site.login_page`: whether `error.html` links to the sign-in page
+    login_page: bool,
+    /// `pages.unauthorized_heading`
+    unauthorized_heading: String,
+    /// `pages.unauthorized_message`
+    unauthorized_message: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,11 +151,15 @@ fn format_value(
 impl Pages {
     /// Loads the built-in templates, taking any with a file of the same name in `pages.dir` from that file instead.
     /// Renders each page once, so a template that does not parse or render fails here and not during a request.
-    /// `favicon` is what [`Favicon::fetch`] returned for a `pages.favicon` that is a URL, and `None` otherwise.
+    ///
+    /// # Arguments
+    /// * `favicon` - what [`Favicon::fetch`] returned for a `pages.favicon` that is a URL, and `None` otherwise
+    /// * `login_page` - `site.login_page`
     pub fn load(
         config: &PagesConfig,
         paths: &crate::config::Paths,
         favicon: Option<Favicon>,
+        login_page: bool,
     ) -> Result<Arc<Self>, PagesError> {
         let mut env = Environment::new();
         // every template is HTML, so every one escapes its variables
@@ -200,6 +211,9 @@ impl Pages {
             favicon,
             favicon_href,
             secured_by: config.secured_by,
+            login_page,
+            unauthorized_heading: config.unauthorized_heading.clone(),
+            unauthorized_message: config.unauthorized_message.clone(),
         };
         let providers = minijinja::Value::from(minijinja::value::Serde(Vec::<Provider>::new()));
         pages.render("login.html", minijinja::context! { providers, message => "", done => false })?;
@@ -209,11 +223,13 @@ impl Pages {
         )?;
         let link = minijinja::context! { text => "x", url => "x" };
         pages.render("error.html", minijinja::context! { title => "x", message => "x", link })?;
+        pages.render("unauthorized.html", minijinja::context! { title => "x", message => "x" })?;
         Ok(Arc::new(pages))
     }
 
     /// Renders the template `name` with `ctx`, plus what every page gets: the site name, the sign-in heading and
-    /// subheading, the logo, the theme, the favicon's address, `secured_by`, and the login, static and OAuth paths.
+    /// subheading, the logo, the theme, the favicon's address, `secured_by`, `login_page`, and the login, static and
+    /// OAuth paths.
     fn render(&self, name: &str, ctx: minijinja::Value) -> Result<String, PagesError> {
         let base = minijinja::context! {
             site_name => self.site_name.as_str(),
@@ -223,6 +239,7 @@ impl Pages {
             theme => self.theme,
             favicon => self.favicon_href.as_deref(),
             secured_by => self.secured_by,
+            login_page => self.login_page,
             login_path => self.login_path.as_str(),
             static_path => self.static_path.as_str(),
             oauth_path => self.oauth_path.as_str(),
@@ -240,6 +257,13 @@ impl Pages {
                 crate::server::plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
             }
         }
+    }
+
+    /// The page with `pages.unauthorized_heading` and `pages.unauthorized_message`, for a browser on a site where
+    /// `site.login_page` is false.
+    pub fn unauthorized(&self, status: StatusCode) -> Response<Body> {
+        let (title, message) = (self.unauthorized_heading.as_str(), self.unauthorized_message.as_str());
+        self.page(status, "unauthorized.html", minijinja::context! { title, message })
     }
 
     /// The error page, with the given status, title and message.
@@ -310,6 +334,7 @@ mod tests {
             logo: None,
             favicon: None,
             secured_by: true,
+            unauthorized_heading: "Authorization required".into(),
             unauthorized_message: "unauthorized".into(),
             dir: None,
         }
@@ -320,9 +345,25 @@ mod tests {
         minijinja::context! { title => "x", message => "x", link => () }
     }
 
+    /// The 401 page has a padlock when there is no logo to show, and otherwise the logo, once.
+    #[test]
+    fn logo_replaces_the_padlock() {
+        let mut c = cfg();
+        let render = |c: &PagesConfig| {
+            let ctx = minijinja::context! { title => "x", message => "x" };
+            Pages::load(c, &Paths::default(), None, false).unwrap().render("unauthorized.html", ctx).unwrap()
+        };
+        let html = render(&c);
+        assert!(html.contains("<svg") && !html.contains("<img"), "{html}");
+        c.logo = Some("/logo.svg".into());
+        let html = render(&c);
+        assert!(!html.contains("<svg"), "{html}");
+        assert_eq!(html.matches("<img class=\"logo\" src=\"/logo.svg\"").count(), 1, "{html}");
+    }
+
     #[test]
     fn escapes() {
-        let p = Pages::load(&cfg(), &Paths::default(), None).unwrap();
+        let p = Pages::load(&cfg(), &Paths::default(), None, true).unwrap();
         let html =
             p.render("error.html", minijinja::context! { title => "<b>", message => "\"&'", link => () }).unwrap();
         assert!(html.contains("&lt;b&gt;"));
@@ -342,7 +383,7 @@ mod tests {
         for shown in [true, false] {
             let mut c = cfg();
             c.secured_by = shown;
-            let p = Pages::load(&c, &Paths::default(), None).unwrap();
+            let p = Pages::load(&c, &Paths::default(), None, true).unwrap();
             for (name, ctx) in [("error.html", error_ctx()), ("login.html", login()), ("consent.html", consent())] {
                 let html = p.render(name, ctx).unwrap();
                 assert_eq!(html.matches("Secured by nauth").count(), usize::from(shown), "{name}");
@@ -358,11 +399,11 @@ mod tests {
         std::fs::write(dir.path().join("error.html"), "{{ title }} from {{ site_name }}").unwrap();
         let mut c = cfg();
         c.dir = Some(dir.path().to_path_buf());
-        let p = Pages::load(&c, &Paths::default(), None).unwrap();
+        let p = Pages::load(&c, &Paths::default(), None, true).unwrap();
         assert_eq!(p.render("error.html", error_ctx()).unwrap(), "x from Example");
         std::fs::write(dir.path().join("login.html"), "{{ nope }}").unwrap();
         assert!(
-            Pages::load(&c, &Paths::default(), None).is_err(),
+            Pages::load(&c, &Paths::default(), None, true).is_err(),
             "an override using an unknown variable fails at start"
         );
     }
@@ -370,7 +411,7 @@ mod tests {
     #[test]
     fn configured_paths() {
         let paths = Paths { prefix: "/sso".into() };
-        let p = Pages::load(&cfg(), &paths, None).unwrap();
+        let p = Pages::load(&cfg(), &paths, None, true).unwrap();
         let ctx = minijinja::context! { client_name => "x", email => "x", redirect_host => "x", request => "x" };
         // a `/` is written as it is, not as `&#x2f;`
         let html = p.render("consent.html", ctx).unwrap();
@@ -393,14 +434,14 @@ mod tests {
             (Theme::Dark, "<html lang=\"en\" data-theme=\"dark\">"),
         ] {
             c.theme = theme;
-            let html = Pages::load(&c, &Paths::default(), None).unwrap().render("error.html", error_ctx());
+            let html = Pages::load(&c, &Paths::default(), None, true).unwrap().render("error.html", error_ctx());
             let html = html.unwrap();
             assert!(html.contains(tag), "{html}");
             assert_eq!(html.matches("data-theme").count(), usize::from(theme != Theme::Auto));
             assert!(!html.contains("<img") && !html.contains("class=\"mark\""), "{html}");
         }
         c.logo = Some("/logo.svg".into());
-        let html = Pages::load(&c, &Paths::default(), None).unwrap().render("error.html", error_ctx());
+        let html = Pages::load(&c, &Paths::default(), None, true).unwrap().render("error.html", error_ctx());
         assert!(html.unwrap().contains("<img class=\"logo\" src=\"/logo.svg\" alt=\"Example\">"));
     }
 
@@ -420,13 +461,13 @@ mod tests {
     /// A page links the favicon only when there is one, and only its own name under `{prefix}/static` serves it.
     #[test]
     fn favicon_link() {
-        let none = Pages::load(&cfg(), &Paths::default(), None).unwrap();
+        let none = Pages::load(&cfg(), &Paths::default(), None, true).unwrap();
         assert!(!none.render("error.html", error_ctx()).unwrap().contains("rel=\"icon\""));
         assert!(none.static_file("favicon.png").is_none());
 
         let icon = Favicon { name: "favicon.png", content_type: "image/png", body: Bytes::from_static(b"png") };
         assert_eq!(icon.size(), 3);
-        let p = Pages::load(&cfg(), &Paths::default(), Some(icon)).unwrap();
+        let p = Pages::load(&cfg(), &Paths::default(), Some(icon), true).unwrap();
         let html = p.render("error.html", error_ctx()).unwrap();
         assert!(html.contains("<link rel=\"icon\" href=\"/auth/static/favicon.png\">"), "{html}");
         let r = p.static_file("favicon.png").unwrap();
@@ -439,7 +480,7 @@ mod tests {
         // a path is linked as it is, and nauth serves nothing for it
         let mut c = cfg();
         c.favicon = Some("/public/icon.svg".into());
-        let p = Pages::load(&c, &Paths::default(), None).unwrap();
+        let p = Pages::load(&c, &Paths::default(), None, true).unwrap();
         let html = p.render("error.html", error_ctx()).unwrap();
         assert!(html.contains("<link rel=\"icon\" href=\"/public/icon.svg\">"), "{html}");
         assert!(p.static_file("icon.svg").is_none() && p.static_file("favicon.svg").is_none());
@@ -450,7 +491,7 @@ mod tests {
     fn one_stylesheet() {
         let mut c = cfg();
         c.accent = "#ff0000".into();
-        let p = Pages::load(&c, &Paths::default(), None).unwrap();
+        let p = Pages::load(&c, &Paths::default(), None, true).unwrap();
         assert_eq!(p.css, format!("{CSS}\n:root {{ --accent: #ff0000; }}\n"));
         assert!(p.static_file("nauth.css").is_some() && p.static_file("theme.css").is_none());
     }
@@ -458,7 +499,7 @@ mod tests {
     /// A string is escaped for text and for a quoted attribute, and its `/` is not.
     #[test]
     fn escapes_all_but_slash() {
-        let p = Pages::load(&cfg(), &Paths::default(), None).unwrap();
+        let p = Pages::load(&cfg(), &Paths::default(), None, true).unwrap();
         let ctx = minijinja::context! { title => "a/b", message => "<a href=\"/x\" class='y'>&</a>", link => () };
         let html = p.render("error.html", ctx).unwrap();
         assert!(html.contains("a/b"), "{html}");
@@ -472,7 +513,7 @@ mod tests {
         std::fs::write(dir.path().join("error.html"), "{{ title }} {{ message|safe }}").unwrap();
         let mut c = cfg();
         c.dir = Some(dir.path().to_path_buf());
-        let p = Pages::load(&c, &Paths::default(), None).unwrap();
+        let p = Pages::load(&c, &Paths::default(), None, true).unwrap();
         let html = p.render("error.html", minijinja::context! { title => "<i>", message => "<b>" }).unwrap();
         assert_eq!(html, "&lt;i&gt; <b>");
     }
@@ -485,7 +526,7 @@ mod tests {
             let providers = vec![Provider { name: "Google", url: "/auth/login/google".into() }];
             let providers = minijinja::Value::from(minijinja::value::Serde(providers));
             let ctx = minijinja::context! { providers, message => "", done => false };
-            Pages::load(c, &Paths::default(), None).unwrap().render("login.html", ctx).unwrap()
+            Pages::load(c, &Paths::default(), None, true).unwrap().render("login.html", ctx).unwrap()
         };
         let mut c = cfg();
         let html = login(&c);
@@ -501,7 +542,7 @@ mod tests {
     /// A notice is an alert in the accent color, unless it reports something that worked.
     #[test]
     fn notice_kinds() {
-        let p = Pages::load(&cfg(), &Paths::default(), None).unwrap();
+        let p = Pages::load(&cfg(), &Paths::default(), None, true).unwrap();
         let login = |message: &str, done: bool| {
             let providers = minijinja::Value::from(minijinja::value::Serde(Vec::<Provider>::new()));
             p.render("login.html", minijinja::context! { providers, message, done }).unwrap()
@@ -516,18 +557,18 @@ mod tests {
         let mut c = cfg();
         for bad in ["red", "#12", "#gggggg", "#123456; } body { display: none", ""] {
             c.accent = bad.into();
-            assert!(Pages::load(&c, &Paths::default(), None).is_err(), "{bad}");
+            assert!(Pages::load(&c, &Paths::default(), None, true).is_err(), "{bad}");
         }
         // every form the configuration accepts loads: `nauth check` must not pass what `serve` then refuses
         for good in ["#abc", "#abcd", "#4f46e5", "#4f46e5ff"] {
             c.accent = good.into();
-            assert!(Pages::load(&c, &Paths::default(), None).is_ok(), "{good}");
+            assert!(Pages::load(&c, &Paths::default(), None, true).is_ok(), "{good}");
         }
     }
 
     #[test]
     fn headers() {
-        let p = Pages::load(&cfg(), &Paths::default(), None).unwrap();
+        let p = Pages::load(&cfg(), &Paths::default(), None, true).unwrap();
         let r = p.error(StatusCode::FORBIDDEN, "No", "no");
         assert_eq!(r.status(), 403);
         let csp = r.headers()["content-security-policy"].to_str().unwrap();

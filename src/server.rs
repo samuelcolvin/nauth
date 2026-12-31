@@ -39,14 +39,21 @@ pub struct App {
     /// nauth's own endpoints: the paths in `[paths]` and the two discovery documents
     pub router: axum::Router,
     pub auth: Arc<crate::gateway::auth::Auth>,
+    pub pages: Arc<crate::pages::Pages>,
     limit: Arc<Semaphore>,
 }
 
 impl App {
     /// Builds the app. `limits.concurrency` in `config` sets how many requests may be in flight at once.
-    pub fn new(config: Config, proxy: Proxy, router: axum::Router, auth: Arc<crate::gateway::auth::Auth>) -> Self {
+    pub fn new(
+        config: Config,
+        proxy: Proxy,
+        router: axum::Router,
+        auth: Arc<crate::gateway::auth::Auth>,
+        pages: Arc<crate::pages::Pages>,
+    ) -> Self {
         let limit = Arc::new(Semaphore::new(config.limits.concurrency));
-        Self { config, proxy, router, auth, limit }
+        Self { config, proxy, router, auth, pages, limit }
     }
 }
 
