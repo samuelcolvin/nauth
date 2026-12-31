@@ -5,7 +5,8 @@
 # In production leave secrets out and set the NAUTH_* variable that the warning names, in the environment or in
 # `env_file`
 
-# a file of NAUTH_* variables, relative to this file, which must exist when it is named here,
+# a file of environment variables, relative to this file, which must exist when it is named here: nauth reads the
+# NAUTH_* ones, and the upstream command gets the others. It must not set PORT, which nauth sets for the command,
 # --env-file (-e) replaces it; default value `.env.nauth`
 env_file = ".env.nauth"
 
@@ -53,6 +54,9 @@ block_known_headers = true
 allow_headers = ["cf-ipcountry", "cf-access-*"]
 # more request headers to remove before forwarding: a whole name or `'<prefix>*'`; default value `[]`
 block_headers = ["x-tenant-id", "x-acme-*"]
+# variables of nauth's environment and of `env_file` that the command must not get: a whole name or `'<prefix>*'`; the
+# only `NAUTH_*` variables it gets are NAUTH_JWKS_URL and NAUTH_ISSUER, which nauth sets; default value `[]`
+remove_env = ["DEPLOY_TOKEN", "OTEL_*"]
 
 [store]
 # also gs://, az:// or file:///var/lib/nauth; default value `file://nauth-store`

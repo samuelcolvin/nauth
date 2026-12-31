@@ -153,7 +153,8 @@ impl<'de> Deserialize<'de> for Headers {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
-    /// A file of `NAUTH_*` variables, relative to this file. It must exist when it is named here.
+    /// A file of environment variables, relative to this file. nauth reads its own `NAUTH_*` variables from it, and
+    /// passes the others to `upstream.command`. It must not set `PORT`. It must exist when it is named here.
     /// Default: `.env.nauth` beside this file, if it is there.
     env_file: Option<PathBuf>,
     /// The secret from which every key nauth uses is derived. In production set the `NAUTH_SECRET` variable instead.
@@ -245,6 +246,10 @@ struct UpstreamFile {
     /// More request headers to remove before forwarding: a whole name, or a prefix such as `x-acme-*`.
     #[serde(default)]
     block_headers: Vec<String>,
+    /// Variables of nauth's environment and of the env file that `command` must not get: a whole name, or a prefix such
+    /// as `OTEL_*`. The only `NAUTH_*` variables it gets are `NAUTH_JWKS_URL` and `NAUTH_ISSUER`, which nauth sets.
+    #[serde(default)]
+    remove_env: Vec<String>,
 }
 
 /// `[store]`: `url`, and beside it the store's options, which [`store_option_known`] checks in place of
@@ -724,7 +729,8 @@ pub struct Overrides {
 }
 
 /// The OpenTelemetry variables that replace settings of `[otel]`. They are not `NAUTH_*` variables: a platform
-/// sets them for every program it runs, so they are read from the environment and never from `--env-file`.
+/// sets them for every program it runs, so they are read from the environment. One in `--env-file` is for the
+/// upstream command alone.
 #[derive(Clone, Default)]
 pub struct OtelEnv {
     /// `OTEL_EXPORTER_OTLP_ENDPOINT`, in place of `otel.endpoint`
@@ -951,6 +957,26 @@ fn resolve_upstream(file: UpstreamFile, over: &Overrides) -> Result<Option<Upstr
     }
 }
 
+/// Why `entry` cannot be in `upstream.remove_env`, or `None` when it can. An entry is the name of a variable, or the
+/// start of one and a `*`. One that could never have an effect is more likely a mistake than a choice.
+fn not_removable(entry: &str) -> Option<String> {
+    let name = entry.strip_suffix('*').unwrap_or(entry);
+    let why = if entry == "*" {
+        "stands for every variable"
+    } else if name.contains('*') {
+        "may have a * only at its end, as in OTEL_*"
+    } else if name.is_empty() || name.contains(['=', '\0']) {
+        "is not the name of an environment variable"
+    } else if name.starts_with("NAUTH_") {
+        "is not needed: the command never gets nauth's NAUTH_* variables"
+    } else if entry == "PORT" {
+        "is a variable nauth sets for the command"
+    } else {
+        return None;
+    };
+    Some(format!("upstream.remove_env entry {entry:?} {why}"))
+}
+
 /// A duration as [`Span::parse`] reads it, in the largest unit that divides it: `30d`, `1h`, `90s`.
 fn span_text(d: Duration) -> String {
     let s = d.as_secs();
@@ -1036,7 +1062,7 @@ pub(crate) fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 54] = [
+const ORDER: [&str; 55] = [
     "env_file",
     "secret",
     "site.url",
@@ -1051,6 +1077,7 @@ const ORDER: [&str; 54] = [
     "upstream.block_known_headers",
     "upstream.allow_headers",
     "upstream.block_headers",
+    "upstream.remove_env",
     "store.url",
     "store",
     "signup.mode",
@@ -1398,6 +1425,11 @@ pub struct Config {
     /// `upstream.block_known_headers`, `upstream.allow_headers` and `upstream.block_headers`: the request headers
     /// removed before forwarding, beyond those nauth always removes
     pub blocked: crate::headers::Blocked,
+    /// `upstream.remove_env`: the variables that an upstream command does not get, besides every `NAUTH_*` variable.
+    /// An entry is a name, or the start of one and a `*`.
+    pub remove_env: Vec<String>,
+    /// the variables of the env file that are not `NAUTH_*`, which an upstream command gets
+    pub upstream_env: Vec<(String, String)>,
     pub store_url: String,
     pub store_options: Vec<(String, String)>,
     pub signup_mode: SignupMode,
@@ -1424,7 +1456,7 @@ pub struct Config {
     pub pages: Pages,
     pub limits: Limits,
     pub paths: Paths,
-    /// `--env-file`, or `env_file` as the file gives it: the file the `NAUTH_*` variables were also read from
+    /// `--env-file`, or `env_file` as the file gives it: the file that variables were also read from
     pub env_file: Option<PathBuf>,
     /// `NAUTH_SECRET`; checked when the config is loaded for anything that touches the store
     pub secret: Option<zeroize::Zeroizing<String>>,
@@ -1453,6 +1485,8 @@ impl std::fmt::Debug for Config {
             .field("websockets", &self.websockets)
             .field("front", &self.front)
             .field("blocked", &self.blocked)
+            .field("remove_env", &self.remove_env)
+            .field("upstream_env", &self.upstream_env.iter().map(|(k, _)| k).collect::<Vec<_>>())
             .field("store_url", &self.store_url)
             .field("store_options", &self.store_options.iter().map(|(k, _)| k).collect::<Vec<_>>())
             .field("signup_mode", &self.signup_mode)
@@ -1464,7 +1498,8 @@ impl std::fmt::Debug for Config {
     }
 }
 
-/// The `NAUTH_*` variables: the real environment, then an env file underneath it.
+/// The `NAUTH_*` variables: the real environment, then an env file underneath it. It also holds the other variables
+/// of the env file, which nauth does not use and passes to the upstream command.
 #[derive(Default, Clone)]
 pub struct Env {
     vars: BTreeMap<String, String>,
@@ -1478,15 +1513,16 @@ impl std::fmt::Debug for Env {
 }
 
 impl Env {
-    /// Reads the process environment's `NAUTH_*` variables, with `env_file` beneath them.
+    /// Reads the process environment's `NAUTH_*` variables, with all those of `env_file` beneath them.
+    /// `PORT` is refused in the file: nauth sets it for the command, and reads its own only from the environment.
     pub fn load(env_file: Option<&Path>) -> Result<Self, ConfigError> {
         let mut vars = BTreeMap::new();
         if let Some(path) = env_file {
             let text = std::fs::read_to_string(path).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
             for (k, v) in parse_env_file(&text).map_err(|e| invalid(format!("{}: {e}", path.display())))? {
-                if !k.starts_with("NAUTH_") {
+                if k == "PORT" {
                     return Err(invalid(format!(
-                        "{}: {k} does not start with NAUTH_; the env file holds only nauth's variables",
+                        "{}: PORT cannot be set in the env file: nauth sets it for the upstream command",
                         path.display()
                     )));
                 }
@@ -1533,7 +1569,7 @@ impl Config {
     /// * `env` - the `NAUTH_*` variables, which supply the secrets and the object store's options
     /// * `over` - the settings given on the command line
     pub fn parse_with(text: &str, path: &Path, env: &Env, over: &Overrides) -> Result<Self, ConfigError> {
-        let file: FileConfig = toml::from_str(text).map_err(|e: toml::de::Error| ConfigError::Parse {
+        let mut file: FileConfig = toml::from_str(text).map_err(|e: toml::de::Error| ConfigError::Parse {
             path: path.into(),
             line: e.span().and_then(|s| text.get(..s.start)).map(|before| before.matches('\n').count() + 1),
             message: e.message().to_string(),
@@ -1562,6 +1598,13 @@ impl Config {
             allowed.extend(crate::front::CLOUDFLARE_HEADERS.map(str::to_string));
         }
         let blocked = crate::headers::Blocked::parse(known, &allowed, &file.upstream.block_headers).map_err(invalid)?;
+        // kept like `websockets`: it says what the application must not see, whatever names the command
+        let remove_env = std::mem::take(&mut file.upstream.remove_env);
+        if let Some(reason) = remove_env.iter().find_map(|name| not_removable(name)) {
+            return Err(invalid(reason));
+        }
+        let app_vars = env.vars.iter().filter(|(k, _)| !k.starts_with("NAUTH_"));
+        let upstream_env = app_vars.map(|(k, v)| (k.clone(), v.clone())).collect();
         let upstream = resolve_upstream(file.upstream, over)?;
 
         let store_url = match &over.store {
@@ -1812,6 +1855,8 @@ impl Config {
             websockets,
             front,
             blocked,
+            remove_env,
+            upstream_env,
             store_url,
             store_options,
             signup_mode: file.signup.mode,
@@ -1874,6 +1919,7 @@ impl Config {
         add("upstream.block_known_headers", self.blocked.known_blocked().to_string());
         add("upstream.allow_headers", list(&self.blocked.allowed()));
         add("upstream.block_headers", list(&self.blocked.more()));
+        add("upstream.remove_env", list(&self.remove_env));
         // a password in the store's URL is a credential like any other
         add("store.url", mask_url(&self.store_url));
         for name in self.file_secrets.iter().filter(|s| s.starts_with("store.")) {
@@ -2027,6 +2073,10 @@ pub fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, String> {
             let end = v.find(" #").or_else(|| v.find("\t#")).unwrap_or(v.len());
             v[..end].trim_end().to_string()
         };
+        // no process can be started with one in its environment
+        if value.contains('\0') {
+            return Err(format!("line {n}: the value of {k} has a NUL character"));
+        }
         out.push((k.to_string(), value));
     }
     Ok(out)
@@ -2664,6 +2714,66 @@ url = "memory://"
         assert!(parse(&on, &over).unwrap());
         assert!(!parse(MIN, &over).unwrap());
         assert!(parse(&MIN.replace("[upstream]\n", "[upstream]\nwebsockets = \"yes\"\n"), &none).is_err());
+    }
+
+    /// `remove_env` is read whatever names the upstream, and refuses an entry that no variable matches or that nauth
+    /// decides itself.
+    #[test]
+    fn remove_env() {
+        let parse = |value: &str, over: &Overrides| {
+            let text = MIN.replace("[upstream]\n", &format!("[upstream]\nremove_env = {value}\n"));
+            Config::parse_with(&text, Path::new("nauth.toml"), &Env::default(), over)
+        };
+        let none = Overrides::default();
+        let unset = Config::parse_with(MIN, Path::new("nauth.toml"), &Env::default(), &none).unwrap();
+        assert_eq!(unset.remove_env, Vec::<String>::new());
+        let over = Overrides { upstream: Some(vec!["uv".into()]), ..Overrides::default() };
+        for over in [&none, &over] {
+            let c = parse(r#"["DEPLOY_TOKEN", "OTEL_*", "PORT*", "nauth_x"]"#, over).unwrap();
+            assert_eq!(c.remove_env, ["DEPLOY_TOKEN", "OTEL_*", "PORT*", "nauth_x"]);
+            let shown = c.setup().into_iter().find(|s| s.name == "upstream.remove_env").map(|s| s.value);
+            assert_eq!(shown.as_deref(), Some("DEPLOY_TOKEN, OTEL_*, PORT*, nauth_x"));
+        }
+        for (bad, why) in [
+            ("*", "stands for every variable"),
+            ("A*B", "may have a * only at its end"),
+            ("A**", "may have a * only at its end"),
+            ("", "is not the name"),
+            ("A=B", "is not the name"),
+            ("A\\u0000", "is not the name"),
+            ("NAUTH_SECRET", "is not needed"),
+            ("NAUTH_*", "is not needed"),
+            ("PORT", "is a variable nauth sets"),
+        ] {
+            let e = parse(&format!("[\"A\", \"{bad}\"]"), &none).unwrap_err().to_string();
+            assert!(e.starts_with("upstream.remove_env entry") && e.contains(why), "{bad}: {e}");
+        }
+        assert!(parse("\"A\"", &none).is_err());
+    }
+
+    /// The variables of the env file that are not nauth's go to the command, and `Debug` shows only their names.
+    /// A value with a NUL is refused here, because the command could never start with it.
+    #[test]
+    fn upstream_env_from_the_env_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x.env");
+        std::fs::write(&file, "NAUTH_LOGFIRE_TOKEN=lf-zzqq\nDEPLOY_TOKEN=dt-zzqq\nOTEL_SERVICE_NAME=app\n").unwrap();
+        let env = Env::load(Some(&file)).unwrap();
+        let c = Config::parse_with(MIN, Path::new("nauth.toml"), &env, &Overrides::default()).unwrap();
+        let expected = [("DEPLOY_TOKEN", "dt-zzqq"), ("OTEL_SERVICE_NAME", "app")];
+        assert_eq!(c.upstream_env, expected.map(|(k, v)| (k.to_string(), v.to_string())));
+        let shown = format!("{env:?}{c:?}");
+        assert!(shown.contains("DEPLOY_TOKEN") && !shown.contains("zzqq"), "{shown}");
+
+        std::fs::write(&file, "PORT=1\n").unwrap();
+        let e = Env::load(Some(&file)).unwrap_err().to_string();
+        assert!(e.contains("PORT cannot be set in the env file"), "{e}");
+
+        for value in ["zzqq\0", "'zzqq\0'", "\"zzqq\0\""] {
+            std::fs::write(&file, format!("A=1\nDEPLOY_TOKEN={value}\n")).unwrap();
+            let e = Env::load(Some(&file)).unwrap_err().to_string();
+            assert!(e.contains("line 2: the value of DEPLOY_TOKEN has a NUL") && !e.contains("zzqq"), "{e}");
+        }
     }
 
     /// The known headers are removed unless the file says otherwise, like `websockets` whatever names the upstream.

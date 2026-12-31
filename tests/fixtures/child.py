@@ -11,7 +11,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.endswith('/exit'):
             os._exit(3)
         env = {k: v for k, v in os.environ.items() if k.startswith('NAUTH_') or k == 'PORT'}
-        body = json.dumps({'pid': os.getpid(), 'env': env, 'jwt': self.headers.get('nauth-jwt-assertion')}).encode()
+        # cargo sets these for a test, so the test process has them without setting anything itself
+        cargo = {k: v for k, v in os.environ.items() if k.startswith('CARGO_PKG_')}
+        jwt = self.headers.get('nauth-jwt-assertion')
+        body = json.dumps({'pid': os.getpid(), 'env': env, 'cargo': cargo, 'jwt': jwt}).encode()
         self.send_response(200)
         self.send_header('content-type', 'application/json')
         self.send_header('content-length', str(len(body)))

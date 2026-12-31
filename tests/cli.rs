@@ -197,7 +197,7 @@ fn secret_from_the_file_is_used_with_a_warning() {
     assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
 }
 
-/// `env_file` in the configuration file names the file of `NAUTH_*` variables, relative to the configuration
+/// `env_file` in the configuration file names the file of variables, relative to the configuration
 /// file and not to the working directory. `-e` replaces it, and a file that is named must exist.
 #[test]
 fn env_file_from_the_configuration_file() {
@@ -259,11 +259,16 @@ fn env_file_from_the_configuration_file() {
     assert!(o.status.success() && stderr(&o).lines().any(|l| l.ends_with("/.env.nauth")), "{}", stderr(&o));
     std::fs::rename(conf.join(".env.nauth"), conf.join("x.env")).unwrap();
 
-    // the file holds only nauth's variables, as one named with -e does
+    // the file may hold variables for the upstream command, but not PORT, which nauth sets
     std::fs::write(conf.join("nauth.toml"), "env_file = \"x.env\"\n").unwrap();
-    std::fs::write(conf.join("x.env"), "PATH=/zzqq\n").unwrap();
+    let text = format!("NAUTH_SECRET=NAUTH_SECRET_{}\nDEPLOY_TOKEN=dt-zzqq\n", "e".repeat(40));
+    std::fs::write(conf.join("x.env"), &text).unwrap();
+    let o = run(&["-c", "conf/nauth.toml", "check", "--show-all"]);
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(o.status.success() && !out.contains("zzqq") && !err.contains("zzqq"), "{out}{err}");
+    std::fs::write(conf.join("x.env"), format!("{text}PORT=1\n")).unwrap();
     let o = run(&["-c", "conf/nauth.toml", "check"]);
-    assert!(!o.status.success() && stderr(&o).contains("does not start with NAUTH_"), "{}", stderr(&o));
+    assert!(!o.status.success() && stderr(&o).contains("PORT cannot be set in the env file"), "{}", stderr(&o));
 }
 
 /// `--site-url` and `--store` replace the defaults, and a relative `--store` directory is under the working
