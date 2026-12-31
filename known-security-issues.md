@@ -249,8 +249,10 @@ record, until the admin removes them instead.**
 ## A late removal removes a user who has just joined again
 
 Removing a user writes their record whatever it holds then.
-When two removals of one user overlap, or the store applied a removal whose answer was lost and the request is sent
-again, and the person joins again in between, the later write removes the new user too.
+When two removals of one user overlap, and the person joins again in between, the later write removes the new user
+too.
+nauth sends that write to the store once, so a write that the store applied without answering is not applied again
+later.
 They can join again, and need another use of an invitation unless `signup.mode` admits them.
 Nobody gets access by this.
 

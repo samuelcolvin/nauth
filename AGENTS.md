@@ -194,6 +194,9 @@ Each write of a user is conditional on what was read, so a late one fails.
 The one exception is the write of `Ops::delete_user`, which has no condition (`Store::overwrite`): a user's own
 sign-ins and sign-outs write the record, and with a condition they could make their deletion fail.
 It deletes whoever has the id when it is applied, so a second deletion that is late deletes a user who joined again.
+`Store::overwrite` sends its request once, through a client of its own with no retries: `object_store` would send
+the same bytes again after a timeout or a 5xx, and what `User::remains` leaves must have a `User::record` that no
+earlier write had, or a use of an invitation from before would count again.
 Do not make another write of a user unconditional: it could write a live record over that of a deleted user.
 Code that reads a `User` from the store itself must treat one with `deleted` as missing.
 A user with `User::invitation` is not asked for the rule of `signup.mode`.
