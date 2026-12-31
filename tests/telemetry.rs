@@ -3,7 +3,7 @@
 use crate::common;
 
 use std::collections::BTreeMap;
-use std::io::{BufRead as _, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -181,9 +181,11 @@ fn dependencies_are_not_traced() {
         let (url, sent) = collector();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("nauth.toml"), CONFIG).unwrap();
+        // nauth does not print the port it gets for port 0, so take a free one for it
+        let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
         let mut command = Command::new(env!("CARGO_BIN_EXE_nauth"));
         command
-            .args(["serve", "--listen", "127.0.0.1:0", "--site-url", "http://localhost:1", "--", "http://127.0.0.1:9"])
+            .args(["serve", "--listen", &address, "--site-url", "http://localhost:1", "--", "http://127.0.0.1:9"])
             .current_dir(dir.path())
             .env_remove("NAUTH_CONFIG")
             .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -195,7 +197,7 @@ fn dependencies_are_not_traced() {
             .env("NAUTH_LOGFIRE_TOKEN", "test-token")
             .env("LOGFIRE_BASE_URL", &url)
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::null());
         let mut child = command.spawn().unwrap();
         let has = |text: &str| sent.lock().unwrap().windows(text.len()).any(|w| w == text.as_bytes());
         let wait = |what: &dyn Fn() -> bool| {
@@ -204,12 +206,8 @@ fn dependencies_are_not_traced() {
                 what()
             })
         };
-        // `hyper_util`'s client forwards the request below, and logs that at TRACE and DEBUG
-        let address = std::io::BufReader::new(child.stderr.take().unwrap())
-            .lines()
-            .find_map(|l| l.unwrap().strip_prefix("listening on ").map(str::to_string))
-            .unwrap();
         let launched = wait(&|| has("nauth launch"));
+        // `hyper_util`'s client forwards this request, and logs that at TRACE and DEBUG
         let mut request = std::net::TcpStream::connect(address).unwrap();
         request.write_all(b"GET /forwarded HTTP/1.1\r\nhost: localhost:1\r\nconnection: close\r\n\r\n").unwrap();
         request.read_to_end(&mut Vec::new()).unwrap();

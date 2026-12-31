@@ -607,9 +607,23 @@ fn busy(s: &Shared) -> Response<Body> {
     s.pages.error(StatusCode::SERVICE_UNAVAILABLE, "Try again", text)
 }
 
+/// Whether a person may sign in to go on to `next`, which [`safe_next`] gave: always, unless `site.redirect_to_login`
+/// is false. Then only to allow an OAuth app, or with an invitation.
+fn may_sign_in(s: &Shared, next: &str, invited: bool) -> bool {
+    let to_authorize = || next.split('?').next() == Some(format!("{}/authorize", s.config.paths.oauth()).as_str());
+    s.config.redirect_to_login || invited || to_authorize()
+}
+
+/// The sign-in page for a person who has to sign in before they can allow an app: `next` is the authorization request.
+/// It is shown at the address of that request, because `{prefix}/login` may be off.
+pub fn page_for_app(s: &Shared, next: &str) -> Response<Body> {
+    login_page(s, next, None, None, false, StatusCode::OK)
+}
+
 /// `GET {prefix}/login`: the sign-in page, or straight on when already signed in. After [`logout`] the page says
 /// that the person has signed out. With an invitation in the query, the links of the page carry it. Opening the page
 /// uses nothing up, because mail scanners and previews open links too.
+/// If `site.redirect_to_login` is false, a request with no invitation gets a 404 that says how to connect.
 pub async fn page(
     State(s): State<Shared>,
     Query(q): Query<PageQuery>,
@@ -617,7 +631,9 @@ pub async fn page(
     headers: HeaderMap,
 ) -> Response<Body> {
     let next = safe_next(q.next.as_deref(), &s.config.paths);
-    if let Some(k) = crate::headers::session_cookie(&headers)
+    if !s.config.redirect_to_login && q.invitation.is_none() {
+        s.pages.unauthorized(StatusCode::NOT_FOUND)
+    } else if let Some(k) = crate::headers::session_cookie(&headers)
         && s.auth.check(&k, crate::gateway::auth::Source::Cookie, "/", &http::Method::GET).await.is_some()
     {
         redirect(next)
@@ -682,6 +698,10 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>, with: Option<&str>,
     if with.is_some_and(|text| invitation(s, text).is_none()) {
         return bad_invitation(s);
     }
+    let next = safe_next(next, &s.config.paths);
+    if !may_sign_in(s, next, with.is_some()) {
+        return s.pages.unauthorized(StatusCode::NOT_FOUND);
+    }
     let (Ok(state), Ok(nonce), Ok(verifier)) = (random_token(), random_token(), random_token()) else {
         return crate::server::plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
     };
@@ -690,7 +710,7 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>, with: Option<&str>,
         state,
         nonce,
         verifier,
-        next: safe_next(next, &s.config.paths).to_string(),
+        next: next.to_string(),
         exp: now() + SIGNIN_TTL,
         consent,
         invitation: with.map(ToString::to_string),

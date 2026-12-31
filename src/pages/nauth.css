@@ -34,6 +34,14 @@ code { font-size: .9em; padding: .1em .3em; border-radius: 4px; background: colo
 }
 /* something that worked, such as signing out: gray, where a refusal has the accent color */
 .notice.done { border-color: var(--border); background: var(--button); }
+/* the page of a site that nobody signs in to from a browser: the padlock is there when pages.logo is not set */
+.badge {
+  width: 52px; height: 52px; padding: 13px; margin-bottom: 16px; border-radius: 14px;
+  color: color-mix(in srgb, var(--accent) 75%, var(--text)); background: color-mix(in srgb, var(--accent) 16%, var(--bg));
+}
+.site { margin-bottom: 6px; font-size: 14px; font-weight: 500; letter-spacing: 0; }
+/* the line breaks of pages.unauthorized_message stay, and a long URL in it wraps */
+.message { white-space: pre-line; overflow-wrap: anywhere; text-wrap: pretty; }
 .actions { list-style: none; padding: 0; margin: 22px 0 0; display: grid; gap: 10px; }
 .actions.row { grid-template-columns: 1fr 1fr; }
 .button {

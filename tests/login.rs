@@ -2696,3 +2696,111 @@ async fn a_user_who_signs_up_again_gets_nothing_back() {
         n.shutdown().await;
     }
 }
+
+/// A browser loading `path`.
+async fn navigate(n: &Nauth, path: &str, cookie: Option<&str>) -> reqwest::Response {
+    let r = client().get(n.url(path)).header("sec-fetch-mode", "navigate").header("sec-fetch-dest", "document");
+    let r = if let Some(c) = cookie { r.header("cookie", format!("__Host-nauth={c}")) } else { r };
+    r.send().await.unwrap()
+}
+
+/// With `site.redirect_to_login = false` a browser gets the message on a page, also for a key that does not work, and
+/// anything else gets it as plain text. The message is escaped. An open path and a token work as before.
+#[tokio::test]
+async fn no_sign_in_page_for_a_browser() {
+    let idp = idp().await;
+    let extra = format!(
+        "{NO_SIGN_IN_PAGE}[pages]\nunauthorized_message = \"Use <mcp> & a token\"\n\
+         unauthorized_heading = \"Nothing <here>\"\n"
+    );
+    let n = site(&idp, &extra).await;
+    for path in ["/private", "/", "/private?auth=nauth_link_nope"] {
+        let r = navigate(&n, path, None).await;
+        assert_eq!(r.status(), 401, "{path}");
+        assert!(r.headers()["www-authenticate"].to_str().unwrap().starts_with("Bearer resource_metadata="));
+        assert_eq!(r.headers()["content-type"], "text/html; charset=utf-8");
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        assert!(r.headers().contains_key("content-security-policy"));
+        let html = r.text().await.unwrap();
+        assert!(html.contains("Use &lt;mcp&gt; &amp; a token"), "{html}");
+        assert_eq!(html.matches("Nothing &lt;here&gt;").count(), 2, "the heading and the title: {html}");
+        assert!(!html.contains("/auth/login"), "{html}");
+    }
+    let r = client().get(n.url("/private")).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.text().await.unwrap().as_str()), (401, "Use <mcp> & a token\n"));
+    assert_eq!(navigate(&n, "/public/x", None).await.status(), 200);
+    let u = n.ops().create_user(new_user("ada@example.com")).await.unwrap();
+    let token = new_token(&n.ops(), &u.id).await;
+    assert_eq!(client().get(n.url("/private")).bearer_auth(&token.key).send().await.unwrap().status(), 200);
+    n.shutdown().await;
+}
+
+/// With `site.redirect_to_login = false` nobody signs in at `/auth/login`, whether signed in already or not, and no
+/// address of a provider's start gets around it.
+#[tokio::test]
+async fn sign_in_page_off() {
+    let idp = idp().await;
+    let n = site(&idp, &format!("{NO_SIGN_IN_PAGE}[signup]\nmode = \"open\"\n")).await;
+    let u = n.ops().create_user(new_user("ada@example.com")).await.unwrap();
+    let hour = Some(std::time::Duration::from_secs(3600));
+    let session = issue(&n.ops(), nauth::gateway::keys::Kind::Session, &u.id, "", hour).await.reveal().to_string();
+    for (path, cookie) in [
+        ("/auth/login", None),
+        ("/auth/login", Some(session.as_str())),
+        ("/auth/login?next=%2Fauth%2Flogin%2Foauth%2Fauthorize%3Fclient_id%3Dx", None),
+        ("/auth/login/google", None),
+        ("/auth/login/github?next=%2Fprivate", None),
+        ("/auth/login/google?next=%2Fauth%2Flogin%2Foauth%2Fauthorizex", None),
+        ("/auth/login/google?next=%2Fx%3F%2Fauth%2Flogin%2Foauth%2Fauthorize", None),
+    ] {
+        let r = navigate(&n, path, cookie).await;
+        assert_eq!(r.status(), 404, "{path}");
+        assert!(r.headers().get("set-cookie").is_none(), "{path}");
+        assert!(!r.text().await.unwrap().contains("Continue with"), "{path}");
+    }
+    // an invitation that does not work opens nothing, and the error page does not offer to sign in
+    for path in ["/auth/login?invitation=x", "/auth/login/google?invitation=x"] {
+        let r = navigate(&n, path, None).await;
+        assert_eq!(r.status(), 403, "{path}");
+        assert!(!r.text().await.unwrap().contains("Back to sign in"), "{path}");
+    }
+    n.shutdown().await;
+}
+
+/// With `site.redirect_to_login = false` a person can still sign in to allow an app, on the page at the address of the
+/// authorization request, and with an invitation.
+#[tokio::test]
+async fn sign_in_for_an_app_or_an_invitation_only() {
+    let idp = idp().await;
+    let n = site(&idp, &format!("{NO_SIGN_IN_PAGE}[signup]\nmode = \"open\"\n")).await;
+    let body = json!({"client_name": "Test", "redirect_uris": ["http://127.0.0.1:33418/callback"]});
+    let r = client().post(n.url("/auth/login/oauth/register")).json(&body).send().await.unwrap();
+    let app: Value = r.json().await.unwrap();
+    let client_id = app["client_id"].as_str().unwrap();
+    let challenge = nauth::crypto::pkce_challenge("a-verifier");
+    let redirect = "http%3A%2F%2F127.0.0.1%3A33418%2Fcallback";
+    let authorize = format!(
+        "/auth/login/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={redirect}\
+         &code_challenge={challenge}&code_challenge_method=S256"
+    );
+    let provider_link = |html: &str| {
+        let html = html.replace("&amp;", "&");
+        let start = html.find("/auth/login/google?").unwrap_or_else(|| panic!("{html}"));
+        html[start..].split('"').next().unwrap().to_string()
+    };
+    let r = navigate(&n, &authorize, None).await;
+    assert_eq!(r.status(), 200);
+    let start = navigate(&n, &provider_link(&r.text().await.unwrap()), None).await;
+    let out = provider_leg(&n, &idp, "google", ada(), &start).await;
+    assert_eq!(out.resp.headers()["location"], authorize);
+    let r = navigate(&n, &authorize, out.session.as_deref()).await;
+    assert_eq!(r.status(), 200);
+    assert!(r.text().await.unwrap().contains("name=\"request\""), "the Allow page");
+
+    let invited = new_invitation(&n.ops(), 1).await;
+    let r = navigate(&n, &format!("/auth/login?invitation={}", invited.key), None).await;
+    assert_eq!(r.status(), 200);
+    let start = navigate(&n, &provider_link(&r.text().await.unwrap()), None).await;
+    assert_eq!(start.status(), 302);
+    n.shutdown().await;
+}

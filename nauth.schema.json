@@ -312,8 +312,12 @@
           ],
           "type": "string"
         },
+        "unauthorized_heading": {
+          "description": "The heading of the page that a browser gets when `site.redirect_to_login` is false. Default:\n`Authorization required`.",
+          "type": "string"
+        },
         "unauthorized_message": {
-          "description": "The body of the plain text 401 for a request with no valid credential. Default: `unauthorized`.",
+          "description": "What the 401 for a request with no valid credential says. Default: `unauthorized`, or how to connect when\n`site.redirect_to_login` is false.",
           "type": "string"
         }
       },
@@ -394,6 +398,10 @@
           "maximum": 65535,
           "minimum": 0,
           "type": "integer"
+        },
+        "redirect_to_login": {
+          "description": "Send a browser with no credential to the sign-in page. With false it gets a page with\n`pages.unauthorized_message`, and people sign in only to allow an OAuth app or to accept an invitation.\nDefault: true.",
+          "type": "boolean"
         },
         "url": {
           "description": "The public address of the site, such as `https://app.example.com`. Default: `http://localhost:<port>`.",

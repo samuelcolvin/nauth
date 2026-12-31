@@ -216,6 +216,10 @@ struct SiteFile {
     #[serde(default)]
     #[cfg_attr(test, schemars(inner(regex(pattern = r"^(open|auth):/[^*?#;\\\x00-\x1f\x7f]*\*?$"))))]
     access: Vec<String>,
+    /// Send a browser with no credential to the sign-in page. With false it gets a page with
+    /// `pages.unauthorized_message`, and people sign in only to allow an OAuth app or to accept an invitation.
+    /// Default: true.
+    redirect_to_login: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -584,7 +588,11 @@ struct PagesFile {
     favicon: Option<String>,
     /// Show the "Secured by nauth" link at the foot of the pages. Default: true.
     secured_by: Option<bool>,
-    /// The body of the plain text 401 for a request with no valid credential. Default: `unauthorized`.
+    /// The heading of the page that a browser gets when `site.redirect_to_login` is false. Default:
+    /// `Authorization required`.
+    unauthorized_heading: Option<String>,
+    /// What the 401 for a request with no valid credential says. Default: `unauthorized`, or how to connect when
+    /// `site.redirect_to_login` is false.
     unauthorized_message: Option<String>,
     /// A directory of templates that replace the built-in ones of the same name.
     dir: Option<PathBuf>,
@@ -1070,13 +1078,14 @@ pub(crate) fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 55] = [
+const ORDER: [&str; 58] = [
     "env_file",
     "secret",
     "site.url",
     "site.listen",
     "site.port",
     "site.access",
+    "site.redirect_to_login",
     "upstream.url",
     "upstream.command",
     "upstream.processes",
@@ -1117,6 +1126,7 @@ const ORDER: [&str; 55] = [
     "pages.logo",
     "pages.favicon",
     "pages.secured_by",
+    "pages.unauthorized_heading",
     "pages.unauthorized_message",
     "pages.dir",
     "limits.header_bytes",
@@ -1316,6 +1326,10 @@ pub struct Otel {
     pub headers: BTreeMap<String, String>,
 }
 
+/// The default of `pages.unauthorized_message` when `site.redirect_to_login` is false.
+const NO_SIGN_IN: &str = "You can't sign in to this site from a browser. Connect with an app that supports OAuth, \
+    such as an MCP client, or use an API token or a link you were given.";
+
 #[derive(Debug, Clone)]
 pub struct Pages {
     pub name: String,
@@ -1330,8 +1344,10 @@ pub struct Pages {
     pub favicon: Option<String>,
     /// whether the pages end with the "Secured by nauth" link; true unless the file says false
     pub secured_by: bool,
-    /// the body of the plain text 401 that a proxied request without a valid credential gets; "unauthorized" unless
-    /// the file sets another text
+    /// the heading of the page that a browser gets when `redirect_to_login` is false
+    pub unauthorized_heading: String,
+    /// what the 401 says that a proxied request without a valid credential gets: as plain text, or on a page for a
+    /// browser when `redirect_to_login` is false
     pub unauthorized_message: String,
     pub dir: Option<PathBuf>,
 }
@@ -1425,6 +1441,9 @@ pub struct Config {
     pub listen: SocketAddr,
     /// `site.access`: the ordered rules for which paths are open and which need a credential
     pub access: Access,
+    /// `site.redirect_to_login`: whether people sign in to use the site in a browser. If not, sign-in is only a step
+    /// of allowing an OAuth app or of accepting an invitation.
+    pub redirect_to_login: bool,
     /// `None` when neither `[upstream]` nor `serve -- ...` names one, which only `serve` minds
     pub upstream: Option<Upstream>,
     /// `upstream.websockets`: whether a WebSocket upgrade is passed to the upstream. After the upgrade nauth
@@ -1781,6 +1800,8 @@ impl Config {
             (None, Some(name)) => format!("Sign in to {name}"),
             (None, None) => "Sign in".to_string(),
         };
+        let redirect_to_login = file.site.redirect_to_login.unwrap_or(true);
+        let unauthorized = if redirect_to_login { "unauthorized" } else { NO_SIGN_IN };
         let pages = Pages {
             name: file.pages.name.unwrap_or_else(|| site.host.clone()),
             heading,
@@ -1790,7 +1811,11 @@ impl Config {
             logo: file.pages.logo,
             favicon: file.pages.favicon,
             secured_by: file.pages.secured_by.unwrap_or(true),
-            unauthorized_message: file.pages.unauthorized_message.unwrap_or_else(|| "unauthorized".to_string()),
+            unauthorized_heading: file
+                .pages
+                .unauthorized_heading
+                .unwrap_or_else(|| "Authorization required".to_string()),
+            unauthorized_message: file.pages.unauthorized_message.unwrap_or_else(|| unauthorized.to_string()),
             dir: file.pages.dir.map(|d| base.join(d)),
         };
 
@@ -1862,6 +1887,7 @@ impl Config {
             site,
             listen,
             access,
+            redirect_to_login,
             upstream,
             websockets,
             front,
@@ -1916,6 +1942,7 @@ impl Config {
         add("site.url", self.site.origin.clone());
         add("site.listen", self.listen.to_string());
         add("site.access", list(&self.access.entries()));
+        add("site.redirect_to_login", self.redirect_to_login.to_string());
         match &self.upstream {
             Some(Upstream::Url(u)) => add("upstream.url", u.as_str().trim_end_matches('/').to_string()),
             Some(Upstream::Command { argv, processes }) => {
@@ -1993,6 +2020,7 @@ impl Config {
         add("pages.logo", self.pages.logo.clone().unwrap_or_else(|| NOT_SET.to_string()));
         add("pages.favicon", self.pages.favicon.clone().unwrap_or_else(|| NOT_SET.to_string()));
         add("pages.secured_by", self.pages.secured_by.to_string());
+        add("pages.unauthorized_heading", self.pages.unauthorized_heading.clone());
         add("pages.unauthorized_message", self.pages.unauthorized_message.clone());
         add("pages.dir", self.pages.dir.as_ref().map_or_else(|| NOT_SET.to_string(), |d| d.display().to_string()));
         let m = &self.limits;
@@ -2185,6 +2213,17 @@ url = "memory://"
             assert!(c.setup().iter().any(|s| s.name == "pages.secured_by" && s.value == value && s.set), "{value}");
         }
         assert!(parse(&format!("{MIN}[pages]\nsecured_by = \"no\"\n")).is_err());
+    }
+
+    /// With `site.redirect_to_login = false` the default message says how to connect, and one in the file replaces it.
+    #[test]
+    fn message_without_a_sign_in_page() {
+        let off = MIN.replace("[upstream]", "redirect_to_login = false\n[upstream]");
+        let c = parse(&off).unwrap();
+        assert!(!c.redirect_to_login && parse(MIN).unwrap().redirect_to_login);
+        assert_eq!(c.pages.unauthorized_message, NO_SIGN_IN);
+        let c = parse(&format!("{off}[pages]\nunauthorized_message = \"Use a token\"\n")).unwrap();
+        assert_eq!(c.pages.unauthorized_message, "Use a token");
     }
 
     /// `pages.unauthorized_message` is "unauthorized" unless the file sets another text, and only a string is accepted.
@@ -2450,6 +2489,7 @@ url = "memory://"
             ("site.url", "https://app.example.com"),
             ("site.listen", "0.0.0.0:8080"),
             ("site.access", "(none)"),
+            ("site.redirect_to_login", "true"),
             ("upstream.url", "http://127.0.0.1:9000"),
             ("store.url", "s3://user:***@bucket/nauth"),
             ("signup.mode", "invite"),
@@ -2473,6 +2513,7 @@ url = "memory://"
             ("pages.logo", NOT_SET),
             ("pages.favicon", NOT_SET),
             ("pages.secured_by", "true"),
+            ("pages.unauthorized_heading", "Authorization required"),
             ("pages.unauthorized_message", "unauthorized"),
             ("limits.header_bytes", "32768"),
             ("limits.header_timeout", "10s"),
