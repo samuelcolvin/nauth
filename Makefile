@@ -94,6 +94,12 @@ fuzz: ## Run the fuzzer for TIME seconds, as TIME=3600 FUZZ_ARGS=-fork=8 (needs 
 build-py: .uv ## Build the PyPI wheel, which holds only the binary, into ./dist
 	uv run --locked maturin build --release --locked --out dist
 
+.PHONY: uprev
+uprev: ## Write the version in Cargo.toml to Cargo.lock and fuzz/Cargo.lock, after changing it
+	# --offline, so that no other dependency is updated to a newer release
+	cargo update --offline -p nauth
+	cargo update --offline -p nauth --manifest-path fuzz/Cargo.toml
+
 .PHONY: all
 all: lint test ## Lint and test
 

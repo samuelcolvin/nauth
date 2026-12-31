@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "nauth"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "aws-lc-rs",
  "axum",

@@ -101,6 +101,7 @@ cargo nextest run --lib path::                      # the unit tests of one modu
 make miri            # the unit tests under miri; needs nightly with the miri component
 make fuzz TIME=60    # the one fuzz target; needs nightly and cargo-fuzz. FUZZ_ARGS=-fork=8 uses eight processes
 make build-py        # the PyPI wheel, built with maturin into ./dist
+make uprev           # write a new version in Cargo.toml to Cargo.lock and fuzz/Cargo.lock
 uvx prek run --all-files            # every hook, as the lint job in CI runs them
 ```
 
