@@ -1,0 +1,5 @@
+2GET /doc?auth=@L@ fuzz.example
+
+@UP@200
+CDN-Cache-Control: max-age=60
+X-Accel-Expires: 60

@@ -1,8 +1,11 @@
 //! The checks the one fuzz target runs, and the models of how upstreams and browsers read what nauth forwards.
 //!
-//! [`functions`] checks the parsing functions on their own, and [`world`] sends raw bytes to a running nauth.
+//! [`functions`] checks the parsing functions on their own, [`races`] runs operations on credentials against a model
+//! of which must still work, and [`world`] sends raw bytes to a running nauth.
 
 pub mod functions;
+pub mod races;
+pub mod wire;
 pub mod world;
 
 use std::sync::LazyLock;
@@ -25,8 +28,10 @@ pub const ACCESS: [&str; 8] = [
 
 /// Headers `docs.md` says no client can send to the upstream: frameworks read them in place of the request's own
 /// client address, host, path or method. Kept apart from nauth's own list, so a name dropped from that one fails.
-pub const NEVER_FORWARDED: [&str; 23] = [
+pub const NEVER_FORWARDED: [&str; 25] = [
     "authorization",
+    "expect",
+    "proxy",
     "forwarded",
     "proxy-authorization",
     "x-real-ip",
@@ -164,10 +169,28 @@ pub fn has_auth_param(query: &str) -> bool {
     })
 }
 
-/// Whether `Cache-Control` values keep a response out of shared caches: one has `private` or `no-store`.
+/// Whether `Cache-Control` values keep a response out of shared caches: one has `private` with no field names, or
+/// `no-store` with no `must-understand` beside it. A comma in a quoted text ends no directive.
 pub fn kept_from_shared_caches<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> bool {
-    values.into_iter().flat_map(|v| v.split(|b| *b == b',')).any(|d| {
-        let d = d.trim_ascii().to_ascii_lowercase();
-        d == b"no-store" || d == b"private" || d.starts_with(b"private=")
-    })
+    let mut directives = vec![Vec::new()];
+    for value in values {
+        let mut quoted = false;
+        for b in value {
+            quoted ^= *b == b'"';
+            if *b == b',' && !quoted {
+                directives.push(Vec::new());
+            } else if let Some(last) = directives.last_mut() {
+                last.push(b.to_ascii_lowercase());
+            }
+        }
+        directives.push(Vec::new());
+    }
+    let has = |name: &[u8]| directives.iter().any(|d| d.trim_ascii() == name);
+    has(b"private") || (has(b"no-store") && !has(b"must-understand"))
+}
+
+/// Whether a header says to one shared cache, or to those that support RFC 9213, what `Cache-Control` says to all. Such
+/// a cache then does not look at `Cache-Control`. CDNs put their name in front of `CDN-Cache-Control`.
+pub fn for_one_shared_cache(name: &str) -> bool {
+    name.ends_with("cdn-cache-control") || ["surrogate-control", "x-accel-expires"].contains(&name)
 }

@@ -1,0 +1,10 @@
+>GET /public/x HTTP/1.1
+Host: fuzz.example
+Transfer-Encoding: chunked
+Trailer: Content-Length
+
+3;x=y
+abc
+0
+Content-Length: 9
+

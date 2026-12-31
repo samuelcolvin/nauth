@@ -1,0 +1,5 @@
+2GET /doc?auth=@L@ fuzz.example
+
+@UP@200
+Cache-Control: public, max-age=60
+Vercel-CDN-Cache-Control: max-age=60

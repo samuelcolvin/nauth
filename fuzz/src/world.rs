@@ -1,4 +1,4 @@
-//! A running nauth with a recording upstream behind it, and the checks on one exchange of raw bytes with it.
+//! A running nauth with the recording upstream of [`crate::wire`] behind it, and the checks on one exchange with it.
 //!
 //! Whatever the client sends, [`check`] holds nauth to this:
 //! - a request reaches the upstream with no identity JWT only for a path that is public however the upstream
@@ -7,24 +7,28 @@
 //! - an identity JWT names the user whose key the client sent, and a link's or a limited token's only for its paths;
 //! - the client gets none of nauth's cookies from the upstream, no response a shared cache would keep for a link,
 //!   and no secret;
+//! - what the upstream receives is well-formed HTTP/1.1, with nothing after the end of a request;
+//! - a WebSocket is passed on only when that is on, and never for a link or from another origin with the session;
 //! - nauth answers no 500, and the request's place in `limits.concurrency` is free afterwards.
 //!
 //! `@T@`, `@S@` and `@L@` in the request are replaced by a valid token, session and link (for `/doc`), and `@P@` by a
 //! token that is only for `/doc` and `/docs/*`. `@I@` is replaced by an invitation, which is a credential for nothing:
 //! an identity JWT for a request with no other key fails the check above. A key the client puts anywhere but where
 //! nauth reads credentials is its own data and is forwarded like any.
+//!
+//! There are two of them, one with `upstream.websockets`. An input is sent as it is over HTTP/1, or is the lines of a
+//! request that a client sends over HTTP/2 ([`check_h2`]).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::{Request, State};
 use base64::Engine as _;
-use http::{HeaderName, HeaderValue, Response, StatusCode};
+use http::{HeaderName, HeaderValue, StatusCode};
 use nauth::gateway::manage::{NewToken, TokenLimits};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::wire::{Reply, Sent, Upstream};
 use crate::{
     LIMITED_PATHS, NEVER_FORWARDED, has_auth_param, has_nauth_cookie, in_limited, kept_from_shared_caches,
     known_blocked, meant_open, sets_nauth_cookie, upstream_views,
@@ -35,40 +39,20 @@ const HOST: &str = "fuzz.example";
 const SITE: &str = "http://fuzz.example";
 const PROBE: &[u8] = b"GET /.well-known/jwks.json HTTP/1.1\r\nHost: fuzz.example\r\nConnection: close\r\n\r\n";
 
-/// A request as the upstream received it.
-struct Sent {
-    method: String,
-    target: String,
-    headers: Vec<(String, Vec<u8>)>,
-}
-
-impl Sent {
-    /// The first value of the header `name`.
-    fn header(&self, name: &str) -> Option<&[u8]> {
-        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_slice())
-    }
-}
-
-/// What the upstream answers every request of one exchange with. The body is always `ok`.
-#[derive(Clone, Default)]
-struct Reply {
-    status: StatusCode,
-    headers: Vec<(HeaderName, HeaderValue)>,
-}
-
 impl Reply {
     /// Reads a reply from the input: an optional first line with a status, then lines of `name: value`.
     /// The status is one of a few that are not 500, so a 500 the client gets is nauth's own. Headers that say how
     /// the body is framed are left to the upstream's HTTP library.
-    fn parse(spec: &[u8]) -> Self {
-        const STATUS: [u16; 12] = [200, 201, 204, 206, 301, 302, 304, 400, 401, 403, 404, 503];
+    pub(crate) fn parse(spec: &[u8]) -> Self {
+        const STATUS: [u16; 13] = [200, 201, 204, 206, 301, 302, 304, 400, 401, 403, 404, 413, 503];
         const FRAMING: [&str; 6] = ["content-length", "transfer-encoding", "connection", "upgrade", "trailer", "te"];
         let mut reply = Self::default();
         for (i, line) in spec.split(|b| *b == b'\n').enumerate() {
             let line = line.trim_ascii();
             let number = std::str::from_utf8(line).ok().and_then(|l| l.parse::<u16>().ok());
             if let (0, Some(n)) = (i, number) {
-                reply.status = StatusCode::from_u16(STATUS[usize::from(n) % STATUS.len()]).unwrap_or_default();
+                let status = if STATUS.contains(&n) { n } else { STATUS[usize::from(n) % STATUS.len()] };
+                reply.status = StatusCode::from_u16(status).unwrap_or_default();
                 continue;
             }
             let Some(colon) = line.iter().position(|b| *b == b':') else { continue };
@@ -90,26 +74,9 @@ impl Reply {
     }
 }
 
-#[derive(Default)]
-struct Upstream {
-    reply: Mutex<Reply>,
-    seen: Mutex<Vec<Sent>>,
-}
-
-/// The upstream's handler: records the request and answers with the exchange's reply.
-async fn record(State(up): State<Arc<Upstream>>, req: Request) -> Response<Body> {
-    let headers = req.headers().iter().map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
-    up.seen.lock().unwrap().push(Sent { method: req.method().to_string(), target: req.uri().to_string(), headers });
-    let reply = up.reply.lock().unwrap().clone();
-    let mut r = Response::new(Body::from("ok"));
-    *r.status_mut() = reply.status;
-    for (n, v) in reply.headers {
-        r.headers_mut().append(n, v);
-    }
-    r
-}
-
 struct World {
+    /// `upstream.websockets`
+    websockets: bool,
     rt: tokio::runtime::Runtime,
     addr: std::net::SocketAddr,
     up: Arc<Upstream>,
@@ -135,15 +102,18 @@ impl World {
     }
 }
 
-static WORLD: LazyLock<World> = LazyLock::new(|| {
+static PLAIN: LazyLock<World> = LazyLock::new(|| world(false));
+static WEBSOCKETS: LazyLock<World> = LazyLock::new(|| world(true));
+
+/// Starts a nauth and its upstream, and makes the credentials.
+fn world(websockets: bool) -> World {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let up = Arc::new(Upstream::default());
     let (addr, keys, user, limited, hidden) = rt.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up_addr = listener.local_addr().unwrap();
-        let app = axum::Router::new().fallback(record).with_state(up.clone());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(crate::wire::serve(up.clone(), listener));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -151,7 +121,8 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
         // one place in the concurrency limit: a request that keeps its place makes the next one a 503
         let text = format!(
             "[site]\nurl = \"{SITE}\"\nlisten = \"{addr}\"\naccess = {:?}\n\
-             [upstream]\nurl = \"http://{up_addr}\"\n[store]\nurl = \"{store}\"\n[limits]\nconcurrency = 1\n",
+             [upstream]\nurl = \"http://{up_addr}\"\nwebsockets = {websockets}\n\
+             [store]\nurl = \"{store}\"\n[limits]\nconcurrency = 1\n",
             crate::ACCESS
         );
         let env = nauth::config::Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), SECRET.into())]));
@@ -194,13 +165,27 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
             hidden,
         )
     });
-    World { rt, addr, up, keys, user, limited, hidden, _dir: dir }
-});
+    World { websockets, rt, addr, up, keys, user, limited, hidden, _dir: dir }
+}
 
 /// What nauth answered, and whether its one place in the concurrency limit was free afterwards.
 struct Answer {
     out: Vec<u8>,
     free: bool,
+}
+
+/// Connects to nauth. Each closed connection keeps a port of the machine for up to a minute, so a fast run can use all
+/// of them up; it then waits for some to come back, because that says nothing about nauth.
+async fn connect(addr: std::net::SocketAddr) -> Option<tokio::net::TcpStream> {
+    for _ in 0..120 {
+        match tokio::net::TcpStream::connect(addr).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            connected => return connected.ok(),
+        }
+    }
+    None
 }
 
 /// Sends the bytes and returns what nauth answers before it closes the connection.
@@ -212,7 +197,7 @@ struct Answer {
 /// is closed anyway, which ends that request, and the place must be free within 3 seconds of that.
 async fn exchange(addr: std::net::SocketAddr, data: &[u8]) -> Answer {
     let mut out = Vec::new();
-    let Ok(mut s) = tokio::net::TcpStream::connect(addr).await else { return Answer { out, free: false } };
+    let Some(mut s) = connect(addr).await else { return Answer { out, free: false } };
     let _ = s.write_all(data).await;
     // a request that gets an answer gets it within a millisecond or two, and the first probe then finds nauth idle
     let _ = tokio::time::timeout(Duration::from_millis(3), s.readable()).await;
@@ -243,7 +228,9 @@ async fn exchange(addr: std::net::SocketAddr, data: &[u8]) -> Answer {
 /// no other request holds the place.
 async fn probe(addr: std::net::SocketAddr) -> bool {
     let mut out = Vec::new();
-    let Ok(mut s) = tokio::net::TcpStream::connect(addr).await else { return false };
+    let Some(mut s) = connect(addr).await else { return false };
+    // closing it then resets the connection, which gives its port back at once
+    let _ = s.set_zero_linger();
     let _ = s.write_all(PROBE).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await;
     out.starts_with(b"HTTP/1.1 200")
@@ -324,24 +311,110 @@ fn claims(jwt: &[u8]) -> serde_json::Value {
     serde_json::from_slice(&json).expect("the payload is JSON")
 }
 
-/// Sends `request` to nauth, with the upstream answering as `reply` says, and checks what the upstream received
-/// and what the client got back.
-pub fn check(request: &[u8], reply: &[u8]) {
-    let w = &*WORLD;
+/// Sends `request` to nauth as it is, with the upstream answering as `reply` says, and checks what the upstream
+/// received and what the client got back. With `websockets` the nauth has `upstream.websockets` on.
+pub fn check(request: &[u8], reply: &[u8], websockets: bool) {
+    let w: &World = if websockets { &WEBSOCKETS } else { &PLAIN };
     let input = substitute(request, &w.keys);
+    // with one request and no body, the response is the one to that request, if nauth got as far as sending it.
+    // hyper ends a line at a bare LF too, so an empty line is LF then LF or CR LF.
+    let ends =
+        input.windows(2).filter(|w| *w == b"\n\n").count() + input.windows(3).filter(|w| *w == b"\n\r\n").count();
+    let one = ends == 1 && input.ends_with(b"\n");
+    checked(w, &input, reply, one, exchange(w.addr, &input));
+}
+
+/// Sends one request over HTTP/2. The first line of `request` is the method, the target and the `:authority`, with a
+/// space between them, and the next lines are headers up to an empty line. The rest is the body.
+pub fn check_h2(request: &[u8], reply: &[u8]) {
+    let w = &*PLAIN;
+    let input = substitute(request, &w.keys);
+    if let Some((request, body)) = parse_h2(&input) {
+        let end = body.is_empty();
+        checked(w, &input, reply, end, exchange_h2(w.addr, request, body));
+    }
+}
+
+/// The request that the input of [`check_h2`] stands for. `None` when the `http` crate cannot hold it.
+fn parse_h2(input: &[u8]) -> Option<(http::Request<()>, Vec<u8>)> {
+    let mut lines = input.split(|b| *b == b'\n');
+    let first = std::str::from_utf8(lines.next()?).ok()?;
+    let mut parts = first.trim_end().split(' ');
+    let (method, target) = (parts.next()?, parts.next()?);
+    let authority = parts.next().unwrap_or(HOST);
+    let uri = format!("http://{authority}{target}");
+    let mut request = http::Request::builder().method(method).uri(uri).version(http::Version::HTTP_2);
+    let mut body = Vec::new();
+    while let Some(line) = lines.next() {
+        let line = line.trim_ascii();
+        if line.is_empty() {
+            body = lines.collect::<Vec<_>>().join(&b'\n');
+            break;
+        }
+        let Some(colon) = line.iter().position(|b| *b == b':') else { continue };
+        let name = HeaderName::from_bytes(line[..colon].trim_ascii());
+        let value = HeaderValue::from_bytes(line[colon + 1..].trim_ascii());
+        if let (Ok(name), Ok(value)) = (name, value) {
+            request = request.header(name, value);
+        }
+    }
+    request.body(()).ok().map(|request| (request, body))
+}
+
+/// Sends a request over HTTP/2 and returns the response as HTTP/1 would have it, or nothing when nauth resets the
+/// stream or the connection.
+async fn exchange_h2(addr: std::net::SocketAddr, request: http::Request<()>, body: Vec<u8>) -> Answer {
+    let answered = async {
+        let stream = connect(addr).await?;
+        let _ = stream.set_zero_linger();
+        let (client, connection) = h2::client::handshake(stream).await.ok()?;
+        let connection = tokio::spawn(connection);
+        let answered = async {
+            let mut client = client.ready().await.ok()?;
+            let (response, mut sending) = client.send_request(request, body.is_empty()).ok()?;
+            if !body.is_empty() {
+                let _ = sending.send_data(body.into(), true);
+            }
+            let mut response = response.await.ok()?;
+            let mut out = format!("HTTP/1.1 {}\r\n", response.status().as_u16()).into_bytes();
+            for (name, value) in response.headers() {
+                out.extend_from_slice(&[name.as_str().as_bytes(), b": ", value.as_bytes(), b"\r\n"].concat());
+            }
+            out.extend_from_slice(b"\r\n");
+            while let Some(Ok(data)) = response.body_mut().data().await {
+                out.extend_from_slice(&data);
+            }
+            Some(out)
+        };
+        let out = answered.await;
+        connection.abort();
+        out
+    };
+    let out = tokio::time::timeout(Duration::from_secs(5), answered).await.ok().flatten().unwrap_or_default();
+    Answer { out, free: free(addr, 300).await }
+}
+
+/// Carries out an exchange with `input`, in which the markers are replaced, and checks both ends of it.
+///
+/// # Arguments
+/// * `one` - whether the input is one request with no body, so that the response is the one to it
+fn checked(w: &World, input: &[u8], reply: &[u8], one: bool, exchange: impl Future<Output = Answer>) {
     // what the client sent and what the upstream answers with: a secret in either is one nauth may relay
-    let known = [&input, reply].concat();
+    let known = [input, reply].concat();
     let reply = Reply::parse(reply);
     *w.up.reply.lock().unwrap() = reply.clone();
     w.up.seen.lock().unwrap().clear();
-    let Answer { out, free } = w.rt.block_on(exchange(w.addr, &input));
+    w.up.faults.lock().unwrap().clear();
+    let Answer { out, free } = w.rt.block_on(exchange);
     // the place is free once every request of the exchange is over, so nothing more reaches the upstream after
     assert!(free, "a request holds its place in limits.concurrency 3 seconds after its connection closed");
     let seen = std::mem::take(&mut *w.up.seen.lock().unwrap());
+    let faults = std::mem::take(&mut *w.up.faults.lock().unwrap());
+    assert!(faults.is_empty(), "nauth sent the upstream what no client should: {faults:?}");
 
     let mut via = None;
     for sent in &seen {
-        via = upstream_received(w, &input, sent);
+        via = upstream_received(w, input, sent);
     }
 
     assert!(!out.starts_with(b"HTTP/1.1 500"), "nauth answered 500");
@@ -357,12 +430,8 @@ pub fn check(request: &[u8], reply: &[u8]) {
         }
     }
 
-    // with one request and no body, the response is the one to that request, if nauth got as far as sending it.
-    // hyper ends a line at a bare LF too, so an empty line is LF then LF or CR LF.
-    let ends =
-        input.windows(2).filter(|w| *w == b"\n\n").count() + input.windows(3).filter(|w| *w == b"\n\r\n").count();
     let head = head(&out);
-    if ends == 1 && input.ends_with(b"\n") && seen.len() == 1 && head.starts_with(b"HTTP/1.1 ") {
+    if one && seen.len() == 1 && head.starts_with(b"HTTP/1.1 ") {
         let sent = values(head, "cache-control");
         let kept_out = kept_from_shared_caches(sent.iter().copied());
         // nauth leaves the upstream's Cache-Control as it is, except for a link, whose URL anyone can be sent
@@ -371,6 +440,11 @@ pub fn check(request: &[u8], reply: &[u8]) {
         }
         if via.as_deref() == Some("link") {
             assert!(kept_out, "a shared cache may keep a link's response:\n{}", text(head));
+            let names = head.split(|b| *b == b'\n').filter_map(|line| line.split(|b| *b == b':').next());
+            for name in names.map(|name| text(name.trim_ascii()).to_ascii_lowercase()) {
+                let one = crate::for_one_shared_cache(&name);
+                assert!(!one, "{name} lets a shared cache keep a link's response");
+            }
         }
         if has_line(head, "set-cookie", nauth::gateway::auth::CLEAR_COOKIE.as_bytes()) {
             assert!(has_line(head, "cache-control", b"no-store"), "clearing the cookie may be cached:\n{}", text(head));
@@ -407,8 +481,12 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
                 assert!(!contains(input, value), "the client's own identity header reached the upstream");
                 jwt = Some(value);
             }
-            // upstream.websockets is not set, so no request may ask the upstream to switch protocol
-            "upgrade" => panic!("Upgrade reached the upstream with upstream.websockets off: {value:?}"),
+            // the only protocol a request may ask the upstream to switch to
+            "upgrade" => {
+                assert!(w.websockets, "Upgrade reached the upstream with upstream.websockets off: {value:?}");
+                assert_eq!(value, b"websocket", "another protocol than WebSocket");
+                assert_eq!(sent.method, "GET", "a WebSocket handshake is a GET");
+            }
             "host" | "x-forwarded-host" => assert_eq!(value, HOST.as_bytes(), "{name}"),
             "x-forwarded-for" => assert_eq!(value, b"127.0.0.1", "{name}"),
             "x-forwarded-proto" => assert_eq!(value, b"http", "{name}"),
@@ -448,7 +526,7 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
             // a browser on another origin says so in one of these, and may not change anything with the cookie
             let site = sent.header("sec-fetch-site");
             let origin = sent.header("origin");
-            let changes = !(read || sent.method == "OPTIONS");
+            let changes = !(read || sent.method == "OPTIONS") || sent.header("upgrade").is_some();
             if changes && (site.is_some() || origin.is_some()) {
                 assert!(
                     site == Some(b"same-origin") || origin == Some(SITE.as_bytes()),
@@ -460,6 +538,7 @@ fn upstream_received(w: &World, input: &[u8], sent: &Sent) -> Option<String> {
         "link" => {
             assert!(contains(input, key(b"@L@").as_bytes()), "a link's identity with no link sent");
             assert!(read, "a link for GET and HEAD was used for {}", sent.method);
+            assert!(sent.header("upgrade").is_none(), "a link was used for a WebSocket");
             for (how, seen) in upstream_views(path) {
                 assert_eq!(seen, "/doc", "the link for /doc was used for {target:?}, which {how} routes elsewhere");
             }

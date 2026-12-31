@@ -1,0 +1,4 @@
+2GET /doc?auth=@L@ fuzz.example
+
+@UP@200
+Cache-Control: public, max-age=60, private="set-cookie"

@@ -1,0 +1,9 @@
+~GET /x HTTP/1.1
+Host: fuzz.example
+Connection: upgrade
+Upgrade: websocket
+Sec-WebSocket-Version: 13
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Cookie: __Host-nauth=@S@
+Origin: http://evil.example
+
