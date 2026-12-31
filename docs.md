@@ -1017,7 +1017,8 @@ unauthorized_message = "Add https://mcp.example.com/mcp to your MCP client."
 - Signing in is only a step of something else.
   An OAuth app sends the person to `/auth/login/oauth/authorize`, which shows the sign-in buttons itself, and the link of
   an [invitation](#invitations) opens the sign-in page.
-  The buttons hold an encrypted value from nauth, without which the addresses of the two providers do not work.
+  The buttons of the first hold an encrypted value from nauth, and those of the second hold the invitation.
+  The addresses of the two providers do not work without one of the two.
 - The session cookie does not work for the application, on open paths either.
   The browser still gets one when a person signs in, and it only saves them signing in again to allow another app.
 - Tokens, links and `site.access` work as before.

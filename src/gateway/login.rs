@@ -607,7 +607,7 @@ fn busy(s: &Shared) -> Response<Body> {
     s.pages.error(StatusCode::SERVICE_UNAVAILABLE, "Try again", text)
 }
 
-/// The context that a [`StartLink`] is sealed under; public for the tests.
+/// The context that a `StartLink` is sealed under; public for the tests.
 pub const START_CONTEXT: &str = "nauth sign-in start";
 
 /// What the buttons of the sign-in page carry when `site.login_page` is false, encrypted: proof that nauth showed the
@@ -626,12 +626,12 @@ impl StartLink {
 }
 
 /// `GET {prefix}/login/{google,github}`: starts the sign-in ([`start`]). If `site.login_page` is false, only with an
-/// invitation or a [`StartLink`], and otherwise the answer is a 404. An expired link goes back to its authorization
+/// invitation or a `StartLink`, and otherwise the answer is a 404. An expired link goes back to its authorization
 /// request, which shows the buttons again.
 ///
 /// # Arguments
 /// * `with` - the invitation that the person has
-/// * `link` - the sealed [`StartLink`]
+/// * `link` - the sealed `StartLink`
 pub fn begin(s: &Shared, method: Method, next: Option<&str>, with: Option<&str>, link: Option<&str>) -> Response<Body> {
     if s.config.login_page || with.is_some() {
         start(s, method, next, with, false)
