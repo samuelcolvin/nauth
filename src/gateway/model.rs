@@ -1,6 +1,5 @@
-//! The records of the gateway side in the object store, and the path of each: users with their sessions, the email
-//! index, the apps that registered themselves, OAuth grants, tokens, the per-user index of the grants and tokens, and
-//! the signing keys.
+//! The records of the gateway side in the object store, and the path of each: users with their sessions, the apps that
+//! registered themselves, OAuth grants, tokens, the per-user index of the grants and tokens, and the signing keys.
 
 use std::collections::BTreeMap;
 
@@ -8,6 +7,8 @@ use http::Method;
 use serde::{Deserialize, Serialize};
 
 use crate::access::Pattern;
+use crate::gateway::login;
+use crate::gateway::user_id::{provider_of, store_key};
 
 /// The admin that made a record, as they were then: the record is kept when the admin is removed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -16,10 +17,24 @@ pub struct CreatedBy {
     pub name: String,
 }
 
+/// The directory of the users' records.
+pub const USERS: &str = "users";
+
+/// The store path of the record of the user with this [`store_key`]: `users/<key>.json`.
+pub fn user_path(key: &str) -> String {
+    format!("{USERS}/{key}.json")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct User {
+    /// the provider and the person's permanent id there ([`crate::gateway::user_id`]), which never changes
     pub id: String,
-    /// lowercased; unique through the email index. It never changes, because a sign-in finds its user by it.
+    /// a random value that no other record has, and each token and grant holds the one of the record it was made for.
+    /// Creating, deleting and deactivating a user makes a new one, and so does a provider's refusal, so the tokens and
+    /// grants from before do not work afterwards. A person who was deleted and signs up again gets the same `id`.
+    pub record: String,
+    /// the address that the provider gave as verified when it last confirmed the person, in lower case. Nothing is
+    /// looked up by it, and two users can have the same.
     pub email: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -33,19 +48,19 @@ pub struct User {
     /// `None` until a sign-in with `login.github.read_orgs` on has read them
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_orgs: Option<Vec<String>>,
-    /// true when a sign-in that `signup.mode` admitted created the user, and false when an admin added them. Such a
-    /// user must pass the rule of `signup.mode` again at every sign-in.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub signed_up: bool,
-    /// the sign-in providers the person has signed in with, by name (`google`, `github`). While one of them still
-    /// confirms the person, their keys work; with none here the user has never signed in and is not asked.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub providers: BTreeMap<String, ProviderLink>,
-    /// every provider has refused the person, and deleting their tokens has not finished. If it stopped part way, the
-    /// next sign-in deletes what is left, which would otherwise work again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub deleting_keys: bool,
+    /// the id of the [`Invitation`] that admitted the user, which may be gone. The rule of `signup.mode` is not asked
+    /// about such a user; one without it must pass the rule again at every sign-in and every later check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitation: Option<String>,
+    /// what the last sign-in left to ask the provider about the person again. `None` when it left nothing, as after
+    /// `nauth reset-secret`, and then nauth cannot ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<ProviderLink>,
     pub active: bool,
+    /// The user is deleted, and this is what is left of the record ([`User::remains`]). It stays, so that a sign-in
+    /// that began before cannot write over what came after: its write is conditional on what it read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
     /// the user's sessions, by the part of the key's id that is the session's own
     /// ([`crate::gateway::keys::Key::own_id`])
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -53,9 +68,6 @@ pub struct User {
     /// how many times every session and OAuth grant of the user was ended. A grant works while it holds this number.
     #[serde(default)]
     pub revocations: u64,
-    /// `None` for a user who was created by their own sign-in
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_by: Option<CreatedBy>,
     pub created: i64,
     pub updated: i64,
 }
@@ -108,7 +120,7 @@ fn hold(keys: &mut BTreeMap<String, Held>, id: String, key: Held, most: usize) {
     keys.insert(id, key);
 }
 
-/// What nauth keeps from a person's sign-in with one provider, to ask that provider about them again later.
+/// What nauth keeps from a person's sign-in, to ask the provider about them again later.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderLink {
     /// the provider's tokens, encrypted under a key derived from `NAUTH_SECRET` (`crypto::Purpose::ProviderToken`)
@@ -126,24 +138,42 @@ pub struct ProviderLink {
 }
 
 impl User {
-    /// Whether to ask GitHub again for the organizations in the record: its last answer is `recheck` seconds old or
-    /// older. False without a list, and without a link that GitHub has not refused.
-    pub fn github_orgs_due(&self, at: i64, recheck: i64) -> bool {
-        let link = self.providers.get("github").filter(|_| self.github_orgs.is_some());
-        link.is_some_and(|link| !link.refused && at.saturating_sub(link.checked) >= recheck)
-    }
-
-    /// Whether the organizations in the record are too old to tell the application: GitHub has refused the person, its
-    /// last answer is `limit` seconds old or older, or there is no link with which to ask again, as after a GitHub
-    /// sign-in that was refused.
-    pub fn github_orgs_outdated(&self, at: i64, limit: i64) -> bool {
-        let link = self.providers.get("github");
-        link.is_none_or(|link| link.refused || at.saturating_sub(link.checked) >= limit)
-    }
-
-    /// The store path of a user's record: `users/<id>.json`.
+    /// The store path of a user's record ([`user_path`]).
     pub fn path(id: &str) -> String {
-        format!("users/{id}.json")
+        user_path(&store_key(id))
+    }
+
+    /// What the record of this user becomes when they are deleted: nothing about the person, and not active, so that
+    /// code which does not look at `deleted` refuses them too.
+    ///
+    /// # Arguments
+    /// * `record` - a new [`User::record`], so that no use of an invitation that was taken for the user counts for
+    ///   the person afterwards ([`Use::user_record`]), and no two of these are equal
+    #[must_use]
+    pub fn remains(&self, at: i64, record: String) -> Self {
+        Self {
+            id: String::new(),
+            record,
+            email: String::new(),
+            name: None,
+            given_name: None,
+            family_name: None,
+            picture: None,
+            github_orgs: None,
+            invitation: None,
+            link: None,
+            active: false,
+            deleted: true,
+            sessions: BTreeMap::new(),
+            revocations: 0,
+            created: self.created,
+            updated: at,
+        }
+    }
+
+    /// The provider that the user signs in with. `None` for an id that nauth does not make.
+    pub fn provider(&self) -> Option<login::Method> {
+        provider_of(&self.id)
     }
 
     /// Adds a session, and ends the oldest when the user has more than [`MAX_SESSIONS`].
@@ -178,6 +208,10 @@ pub struct Grant {
     /// empty only in a record of an earlier version, whose grants could be a client's own; it names no user
     #[serde(default)]
     pub user_id: String,
+    /// [`User::record`] of that user: the grant works for no other record with the same id. Empty in a record of an
+    /// earlier version, which works for nobody.
+    #[serde(default)]
+    pub user_record: String,
     /// [`User::revocations`] when the grant was made
     #[serde(default)]
     pub revocations: u64,
@@ -235,19 +269,6 @@ impl Grant {
     }
 }
 
-/// `emails/<SHA-256 of email>`: which user has an email. Created only if absent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EmailIndex {
-    pub user_id: String,
-}
-
-impl EmailIndex {
-    /// The store path of an email's index entry: `emails/<hash>`, with the hash from `crypto::email_index`.
-    pub fn path(hmac: &str) -> String {
-        format!("emails/{hmac}")
-    }
-}
-
 /// OAuth software that registered itself (RFC 7591) to act for users: `apps/<id>.json`. It has no secret, and nobody
 /// checked its name.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -297,6 +318,10 @@ pub struct Token {
     pub send: SentIn,
     pub hash: String,
     pub user_id: String,
+    /// [`User::record`] of that user: the token works for no other record with the same id. Empty in a record of an
+    /// earlier version, which works for nobody.
+    #[serde(default)]
+    pub user_record: String,
     /// the paths it works for, as [`Pattern`]s. An empty list allows nothing, and `/*` everything.
     #[serde(default)]
     pub paths: Vec<String>,
@@ -334,18 +359,73 @@ impl Token {
     }
 }
 
+/// A secret link that lets people become users: `invitations/<id>.json`. Whoever has it can use it. It is no
+/// credential: only a sign-in looks at it, once the provider has confirmed the person.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Invitation {
+    pub hash: String,
+    /// how many people it admits
+    pub uses: u32,
+    /// the uses that are taken, oldest first. There are never more than `uses`.
+    #[serde(default)]
+    pub used_by: Vec<Use>,
+    pub created_by: CreatedBy,
+    pub created: i64,
+    pub expires: i64,
+}
+
+/// One use of an [`Invitation`]: the person who took it. It is taken before the user is created or changed, so a
+/// sign-in that stops between the two finds its use again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Use {
+    pub user_id: String,
+    /// [`User::record`] in the person's record when the use was taken: that of a user, or of what a deleted user left.
+    /// `None` when there was no record. The use counts for the person only while their record has this value, so not
+    /// after the user that it admitted was deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_record: Option<String>,
+}
+
+/// The directory of the invitations' records.
+pub const INVITATIONS: &str = "invitations";
+
+impl Invitation {
+    /// The store path of an invitation's record: `invitations/<id>.json`.
+    pub fn path(id: &str) -> String {
+        format!("{INVITATIONS}/{id}.json")
+    }
+
+    /// Whether `expires` is at or before `at` (Unix seconds).
+    pub fn expired(&self, at: i64) -> bool {
+        self.expires <= at
+    }
+
+    /// Whether a use is left.
+    pub fn has_free_use(&self) -> bool {
+        self.used_by.len() < self.uses as usize
+    }
+
+    /// Whether this person has a use that still counts for them.
+    ///
+    /// # Arguments
+    /// * `record` - [`User::record`] in the record of the person with this id, if there is a record
+    pub fn has_use_of(&self, user_id: &str, record: Option<&str>) -> bool {
+        self.used_by.iter().any(|u| u.user_id == user_id && u.user_record.as_deref() == record)
+    }
+}
+
 /// The kind of a token's index marker, for links too.
 pub const TOKEN_KIND: &str = "token";
 
-/// `index/<user>/<kind>/<id>`: an empty marker for each token and grant, so that a user's can be listed and revoked.
-/// `kind` is [`TOKEN_KIND`] or [`GRANT_KIND`].
+/// `index/<user's key>/<kind>/<id>`: an empty marker for each token and grant, so that a user's can be listed and
+/// revoked. The key is [`store_key`], and `kind` is [`TOKEN_KIND`] or [`GRANT_KIND`].
 pub fn index_path(user_id: &str, kind: &str, id: &str) -> String {
-    format!("index/{user_id}/{kind}/{id}")
+    format!("{}/{kind}/{id}", index_prefix(&store_key(user_id)))
 }
 
-/// The prefix of every index marker of one user: `index/<user>`.
-pub fn index_prefix(owner: &str) -> String {
-    format!("index/{owner}")
+/// The prefix of every index marker of the user with this [`store_key`]: `index/<user's key>`.
+pub fn index_prefix(user_key: &str) -> String {
+    format!("index/{user_key}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,6 +497,7 @@ mod tests {
             send,
             hash: String::new(),
             user_id: String::new(),
+            user_record: String::new(),
             paths: paths.iter().map(ToString::to_string).collect(),
             name: None,
             data: None,

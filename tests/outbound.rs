@@ -351,3 +351,63 @@ async fn requests_to_each_kind_of_store() {
     }
     assert!(!format!("{:?}", all()).contains("zzqq"), "{:#?}", all());
 }
+
+/// A write without a condition is sent once to each kind of store, also when the store answers with a 503 or not in
+/// time. The store may have applied it, and the same bytes sent again later would undo what was written in between:
+/// a deletion of a user would come back over the next deletion of the same person. `object_store` sends a read again
+/// in both cases, so this server would see a second write.
+#[tokio::test]
+async fn an_overwrite_is_sent_once() {
+    let account = |addr: SocketAddr| {
+        serde_json::json!({
+            "gcs_base_url": format!("http://{addr}"), "disable_oauth": true, "client_email": "", "private_key": "",
+            "private_key_id": "",
+        })
+        .to_string()
+    };
+    let cases = ["gs://bucket", "az://bucket", "s3://bucket"].map(|url| [(url, false), (url, true)]);
+    // opening a store blocks the thread, which would use up the time limit of a write that another case has sent
+    let opened = tokio::sync::Barrier::new(cases.as_flattened().len());
+    let sent_once = async |url: &str, late: bool| {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let requests = seen.clone();
+        let handler = move |method: axum::http::Method| {
+            requests.lock().unwrap().push(method.to_string());
+            async move {
+                if late {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        };
+        let addr = serve(axum::Router::new().fallback(any(handler))).await;
+        let own = match &url[..2] {
+            "gs" => vec![("service_account_key", account(addr))],
+            "az" => vec![
+                ("account_name", "acct".into()),
+                ("access_key", "enpxcQ==".into()),
+                ("endpoint", format!("http://{addr}")),
+            ],
+            _ => vec![
+                ("endpoint", format!("http://{addr}")),
+                ("access_key_id", "AK".into()),
+                ("secret_access_key", "zzqq".into()),
+            ],
+        };
+        let options: Vec<(String, String)> = own
+            .into_iter()
+            .chain([("allow_http", "true".into()), ("timeout", "200ms".into())])
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let store = Store::open(url, &options, Duration::ZERO).unwrap();
+        opened.wait().await;
+        let written = tokio::time::timeout(Duration::from_secs(3), store.overwrite("users/a.json", &1)).await;
+        assert!(matches!(written, Ok(Err(_))), "{url} {late}: {written:?}");
+        let _ = tokio::time::timeout(Duration::from_secs(1), store.get::<serde_json::Value>("users/a.json")).await;
+        let seen = seen.lock().unwrap();
+        let reads = seen.iter().filter(|method| *method == "GET").count();
+        assert!(reads > 1 && seen.len() - reads == 1, "{url} {late}: {seen:?}");
+    };
+    // at the same time, because each waits for its timeouts
+    futures_util::future::join_all(cases.as_flattened().iter().map(|(url, late)| sent_once(url, *late))).await;
+}

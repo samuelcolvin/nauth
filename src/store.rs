@@ -52,16 +52,23 @@ fn map(e: object_store::Error) -> StoreError {
 /// Opens the cloud store at `url`, and returns it with the path in the URL. This is `object_store::parse_url_opts`,
 /// which has no way to set the client, with one that sends each request in a span. An option that the kind of store
 /// does not read is ignored, as there.
+///
+/// # Arguments
+/// * `retries` - false for a store that sends each request once, and returns the error when it gets no answer or a
+///   5xx. `object_store` otherwise sends some requests again, among them a write without a condition.
 fn cloud(
     url: &url::Url,
     options: &[(String, String)],
     record_http_bodies: bool,
+    retries: bool,
 ) -> object_store::Result<(Arc<dyn ObjectStore>, Path)> {
-    use object_store::ObjectStoreScheme;
+    use object_store::{ObjectStoreScheme, RetryConfig};
+    let retry = if retries { RetryConfig::default() } else { RetryConfig { max_retries: 0, ..RetryConfig::default() } };
     macro_rules! build {
         ($builder:ty) => {{
             let builder = <$builder>::new()
                 .with_url(url.to_string())
+                .with_retry(retry)
                 .with_http_connector(crate::outbound::Connector { record_http_bodies });
             let builder = options.iter().fold(builder, |b, (key, value)| match key.to_ascii_lowercase().parse() {
                 Ok(key) => b.with_config(key, value),
@@ -118,7 +125,7 @@ const MAX_PAGES: usize = 5;
 /// How long the time of the last write to a path is kept, which is longer than any read of it takes.
 const WRITTEN_TTL: Duration = Duration::from_secs(600);
 
-/// The file in a local directory that is locked for each update and delete.
+/// The file in a local directory that is locked for each update, overwrite and delete.
 const LOCK_FILE: &str = ".lock";
 
 /// Values kept for a fixed time. When full it drops what has expired, and everything if that is not enough:
@@ -229,6 +236,9 @@ impl DirLock {
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<dyn ObjectStore>,
+    /// The same cloud store through a client that sends each request once, for [`Store::overwrite`]. `None` for a
+    /// store that sends no HTTP requests, which `inner` writes once too.
+    once: Option<Arc<dyn ObjectStore>>,
     /// set for a local directory, which has no update-if-unchanged
     local: Option<Arc<DirLock>>,
     /// how long after `Entry::as_of` a cached record is used; zero turns the cache off
@@ -324,6 +334,7 @@ impl Store {
         record_http_bodies: bool,
     ) -> Result<Self, StoreError> {
         let parsed = url::Url::parse(url).map_err(|e| StoreError::Config(format!("{url}: {e}")))?;
+        let mut once = None;
         let (inner, local): (Arc<dyn ObjectStore>, Option<std::path::PathBuf>) = match parsed.scheme() {
             "file" => {
                 let dir = parsed.to_file_path().map_err(|()| StoreError::Config(format!("{url}: not a path")))?;
@@ -337,16 +348,20 @@ impl Store {
                 (Arc::new(fs), Some(dir.join(LOCK_FILE)))
             }
             _ => {
-                let (store, prefix) = cloud(&parsed, options, record_http_bodies).map_err(map)?;
-                let store: Arc<dyn ObjectStore> = if prefix.as_ref().is_empty() {
-                    store
-                } else {
-                    Arc::new(object_store::prefix::PrefixStore::new(store, prefix))
+                let open = |retries| {
+                    let (store, prefix) = cloud(&parsed, options, record_http_bodies, retries).map_err(map)?;
+                    Ok::<Arc<dyn ObjectStore>, StoreError>(if prefix.as_ref().is_empty() {
+                        store
+                    } else {
+                        Arc::new(object_store::prefix::PrefixStore::new(store, prefix))
+                    })
                 };
-                (store, None)
+                // each open of `memory://` is another store, which would not have the records of the first
+                once = (parsed.scheme() != "memory").then(|| open(false)).transpose()?;
+                (open(true)?, None)
             }
         };
-        Ok(Self::from_parts(inner, local, cache_ttl))
+        Ok(Self { once, ..Self::from_parts(inner, local, cache_ttl) })
     }
 
     /// An in-memory store with a 30 second cache.
@@ -354,11 +369,17 @@ impl Store {
         Self::from_parts(Arc::new(object_store::memory::InMemory::new()), None, Duration::from_secs(30))
     }
 
+    /// A store on `inner` with a 30 second cache, for tests that change what the backend does.
+    pub fn on(inner: Arc<dyn ObjectStore>) -> Self {
+        Self::from_parts(inner, None, Duration::from_secs(30))
+    }
+
     /// Wraps a backend. `local` is the file to lock for a directory store, which cannot update a record only if it
     /// is unchanged.
     fn from_parts(inner: Arc<dyn ObjectStore>, local: Option<std::path::PathBuf>, cache_ttl: Duration) -> Self {
         Self {
             inner,
+            once: None,
             local: local.map(|path| Arc::new(DirLock { path, gate: tokio::sync::Mutex::default() })),
             ttl: cache_ttl,
             found: Arc::default(),
@@ -481,8 +502,8 @@ impl Store {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// How many requests have written to the object store (PUT) through this store and its clones, failed ones included.
-    /// Deletes are not counted.
+    /// How many requests have written to the object store (PUT) through this store and its clones, failed ones
+    /// included. Deletes are not counted.
     pub fn puts(&self) -> u64 {
         self.puts.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -623,11 +644,11 @@ impl Store {
         Bytes::from(serde_json::to_vec(value).unwrap_or_default())
     }
 
-    /// [`Store::put_now`]. An update in a local directory is a task of its own, which a canceled request does not stop:
-    /// the write would go on without the lock, and after the cache was updated.
+    /// [`Store::put_now`]. A write in a local directory that takes the lock is a task of its own, which a canceled
+    /// request does not stop: the write would go on without the lock, and after the cache was updated.
     async fn put_mode(&self, path: &str, bytes: Bytes, mode: PutMode) -> Result<(), StoreError> {
         match (&self.local, &mode) {
-            (Some(_), PutMode::Update(_)) => {
+            (Some(_), PutMode::Update(_) | PutMode::Overwrite) => {
                 let (store, path) = (self.clone(), path.to_string());
                 finished(tokio::spawn(async move { store.put_now(&path, bytes, mode).await }).await)?
             }
@@ -652,9 +673,18 @@ impl Store {
                 self.count_put();
                 self.inner.put_opts(&location, payload, PutOptions::from(PutMode::Overwrite)).await
             }
-            (_, mode) => {
+            (Some(lock), PutMode::Overwrite) => {
+                // not between the read and the write of an update, which would write over this one
+                let _locked = lock.take().await?;
                 self.count_put();
-                self.inner.put_opts(&location, payload, PutOptions::from(mode)).await
+                self.inner.put_opts(&location, payload, PutOptions::from(PutMode::Overwrite)).await
+            }
+            (_, mode) => {
+                // An overwrite is sent once. `object_store` would send it again after a timeout or a 5xx, and the
+                // store may have applied the first one: the second would then write over what others wrote since.
+                let once = self.once.as_ref().filter(|_| matches!(mode, PutMode::Overwrite));
+                self.count_put();
+                once.unwrap_or(&self.inner).put_opts(&location, payload, PutOptions::from(mode)).await
             }
         };
         let version = r.as_ref().ok().filter(|r| !bytes.is_empty() && (r.e_tag.is_some() || r.version.is_some()));
@@ -676,6 +706,15 @@ impl Store {
     /// Writes a record only if it has not changed since `version` was read.
     pub async fn update<T: Serialize>(&self, path: &str, value: &T, version: Version) -> Result<(), StoreError> {
         self.put_mode(path, Self::encode(value), PutMode::Update(version.0)).await
+    }
+
+    /// Writes a record whatever is at `path`, also when others have written there since this instance read it. No
+    /// other writer can make it fail, and an [`Store::update`] that read the record before it is refused.
+    ///
+    /// The request is sent once. When a cloud store gives no answer or a 5xx, this is an error, and the store may
+    /// have applied the write: sending the same bytes again later would undo what was written in between.
+    pub async fn overwrite<T: Serialize>(&self, path: &str, value: &T) -> Result<(), StoreError> {
+        self.put_mode(path, Self::encode(value), PutMode::Overwrite).await
     }
 
     /// Deletes the object at `path`. Deleting a path that holds nothing is not an error.
@@ -798,7 +837,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Checks that the store enforces conditional writes, which single use and unique emails depend on.
+    /// Checks that the store enforces conditional writes, which single use and unique ids depend on.
     /// GCS through its S3 API, for one, accepts the headers and ignores them.
     pub async fn probe(&self) -> Result<(), StoreError> {
         self.probe_at(&Self::probe_path()?).await

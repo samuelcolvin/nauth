@@ -1,18 +1,19 @@
 //! The format of every credential nauth issues: `nauth_<kind>_<id><secret>`.
 //!
 //! This module generates a key, parses one a client presents, and gives the store path of its record. The secret is the
-//! last 43 letters and digits, and the id the ones before it, with nothing between. The id of a token or a link is
-//! 32 characters and names the key's own record. A session is kept in its user's record and the codes and
-//! tokens of an OAuth grant in the grant's, so their ids begin with the owner: the user's id in 22 characters, or the
-//! grant's id in 32. The kind is the only part with its own separator.
+//! last 43 letters and digits, and the id the ones before it, with nothing between. The id of a token, a
+//! link or an invitation is 32 characters and names the key's own record. A session is kept in its user's record and
+//! the codes and tokens of an OAuth grant in the grant's, so their ids begin with the owner: 22 characters that name
+//! the user ([`store_key`]), or the grant's id in 32. The kind is the only part with its own separator.
 
 use std::fmt;
 
 use zeroize::Zeroizing;
 
 pub use crate::crypto::ID_LEN;
-use crate::crypto::{CryptoError, Secrets, TOKEN_LEN, UUID_TEXT_LEN, random_token, uuid_from_text, uuid_text};
-use crate::gateway::model::{GRANT_KIND, Grant, Token, User};
+use crate::crypto::{CryptoError, Secrets, TOKEN_LEN, random_id, random_token};
+use crate::gateway::model::{GRANT_KIND, Grant, Invitation, Token, user_path};
+use crate::gateway::user_id::{STORE_KEY_LEN, store_key};
 
 /// the letters and digits of [`random_token`]
 pub const SECRET_LEN: usize = TOKEN_LEN;
@@ -26,10 +27,12 @@ pub enum Kind {
     Refresh,
     Code,
     Link,
+    Invitation,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::Session, Kind::Token, Kind::Access, Kind::Refresh, Kind::Code, Kind::Link];
+    pub const ALL: [Kind; 7] =
+        [Kind::Session, Kind::Token, Kind::Access, Kind::Refresh, Kind::Code, Kind::Link, Kind::Invitation];
 
     /// The kind as written in a key and in store paths, such as `session`.
     pub fn as_str(self) -> &'static str {
@@ -40,6 +43,7 @@ impl Kind {
             Kind::Refresh => "refresh",
             Kind::Code => "code",
             Kind::Link => "link",
+            Kind::Invitation => "invitation",
         }
     }
 
@@ -52,9 +56,9 @@ impl Kind {
     /// have records of their own.
     fn owner_len(self) -> usize {
         match self {
-            Kind::Session => UUID_TEXT_LEN,
+            Kind::Session => STORE_KEY_LEN,
             Kind::Access | Kind::Refresh | Kind::Code => ID_LEN,
-            Kind::Token | Kind::Link => 0,
+            Kind::Token | Kind::Link | Kind::Invitation => 0,
         }
     }
 
@@ -118,7 +122,7 @@ impl Key {
     pub fn generate(kind: Kind, secrets: &Secrets) -> Result<Self, CryptoError> {
         let owner = match kind.owner_len() {
             0 => String::new(),
-            UUID_TEXT_LEN => uuid_text(uuid::Uuid::now_v7()),
+            STORE_KEY_LEN => store_key(&random_id()?),
             _ => secrets.new_id(GRANT_KIND)?,
         };
         Self::generate_for(kind, &owner, secrets)
@@ -131,10 +135,9 @@ impl Key {
         Ok(Self { kind, id: format!("{owner}{own}"), secret })
     }
 
-    /// A new session key for a user. `None` when the user's id is not a UUID, which nauth never makes.
-    pub fn for_session(user_id: &str, secrets: &Secrets) -> Result<Option<Self>, CryptoError> {
-        let owner = uuid::Uuid::parse_str(user_id).ok().map(uuid_text);
-        owner.map(|owner| Self::generate_for(Kind::Session, &owner, secrets)).transpose()
+    /// A new session key for a user.
+    pub fn for_session(user_id: &str, secrets: &Secrets) -> Result<Self, CryptoError> {
+        Self::generate_for(Kind::Session, &store_key(user_id), secrets)
     }
 
     /// The part of the id that names the owner; empty for a key with a record of its own.
@@ -190,19 +193,14 @@ impl Key {
     }
 }
 
-/// The user whose session has this id. `None` for an id that names none.
-pub fn session_user(id: &str) -> Option<String> {
-    id.get(..UUID_TEXT_LEN).and_then(uuid_from_text).map(|id| id.to_string())
-}
-
 /// The store path of the record that holds a key: the user's for a session, the grant's for an OAuth code or token, and
-/// the key's own for a token or a link.
+/// the key's own for a token, a link or an invitation.
 pub fn record_path(kind: Kind, id: &str) -> String {
     match kind {
-        // an id that nauth issued always names a user
-        Kind::Session => User::path(&session_user(id).unwrap_or_default()),
+        Kind::Session => user_path(id.get(..STORE_KEY_LEN).unwrap_or_default()),
         Kind::Access | Kind::Refresh | Kind::Code => Grant::path(id.get(..ID_LEN).unwrap_or_default()),
         Kind::Token | Kind::Link => Token::path(id),
+        Kind::Invitation => Invitation::path(id),
     }
 }
 

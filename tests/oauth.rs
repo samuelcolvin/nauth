@@ -8,7 +8,6 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
 use nauth::gateway::keys::Kind;
-use nauth::gateway::manage::NewUser;
 use serde_json::{Value, json};
 
 const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
@@ -16,9 +15,9 @@ const REDIRECT: &str = "http://127.0.0.1:33418/callback";
 
 async fn session(n: &Nauth, email: &str) -> String {
     let ops = n.ops();
-    let u = match ops.user_by_email(email).await.unwrap() {
-        Some(u) => u,
-        None => ops.create_user(NewUser { email: email.into(), active: true, ..NewUser::default() }).await.unwrap(),
+    let u = match ops.current_user(&id_of(email)).await {
+        Ok(u) => u,
+        Err(_) => ops.create_user(new_user(email)).await.unwrap(),
     };
     issue(&ops, Kind::Session, &u.id, "", Some(std::time::Duration::from_secs(3600))).await.reveal().to_string()
 }
@@ -53,7 +52,7 @@ async fn a_link_opens_no_websocket() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let n = nauth_private(upstream().await, "").await;
     session(&n, "ada@example.com").await;
-    let link = new_link(&n.ops(), "ada@example.com", "/ws").await.key;
+    let link = new_link(&n.ops(), &id_of("ada@example.com"), "/ws").await.key;
     let url = format!("ws://127.0.0.1:{}/ws", n.addr.port());
     match tokio_tungstenite::connect_async(format!("{url}?auth={link}")).await {
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 401),
@@ -62,7 +61,7 @@ async fn a_link_opens_no_websocket() {
     // the page itself is allowed: the upstream refuses it, because it is no handshake
     assert_eq!(client().get(n.url(&format!("/ws?auth={link}"))).send().await.unwrap().status(), 400);
     let mut req = url.into_client_request().unwrap();
-    let token = new_token(&n.ops(), "ada@example.com").await.key;
+    let token = new_token(&n.ops(), &id_of("ada@example.com")).await.key;
     req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
     assert_eq!(tokio_tungstenite::connect_async(req).await.unwrap().1.status(), 101);
     n.shutdown().await;
@@ -573,7 +572,7 @@ async fn deleting_a_client_or_user_ends_its_tokens() {
     let (_, t) = exchange(&n, &client_id, &code, &verifier).await;
     let access = t["access_token"].as_str().unwrap().to_string();
     let refresh = t["refresh_token"].as_str().unwrap().to_string();
-    let u = n.ops().find_user("ada@example.com").await.unwrap();
+    let u = n.ops().current_user(&id_of("ada@example.com")).await.unwrap();
     n.ops()
         .update_user(&u.id, |u| {
             u.active = false;
@@ -904,7 +903,7 @@ async fn an_exchange_reads_the_user_from_the_store() {
     let refresh = refresh_token_for(&n, &client_id).await;
     let code = code_for(&n, &client_id, &challenge, &s).await;
     let ops = n.ops();
-    let id = ops.find_user("ada@example.com").await.unwrap().id;
+    let id = ops.current_user(&id_of("ada@example.com")).await.unwrap().id;
     ops.update_user_retrying(&id, nauth::gateway::model::User::end_sessions).await.unwrap();
     let r = client().get(n.url("/x")).header("cookie", format!("__Host-nauth={s}")).send().await.unwrap();
     assert_eq!(r.status(), 200, "the user is in the cache");
@@ -983,16 +982,16 @@ async fn revoking_an_access_token_and_a_grant() {
     let (status, v) = token(&n, &[form.as_slice(), &[last]].concat()).await;
     assert_eq!(status, 200, "{v}");
 
-    let listed = n.ops().sessions("ada@example.com").await.unwrap();
+    let listed = n.ops().sessions(&id_of("ada@example.com")).await.unwrap();
     let grants: Vec<_> = listed.iter().filter(|c| c.kind == "grant").collect();
     assert_eq!((grants.len(), grants[0].client_id.as_deref()), (1, Some(client_id.as_str())));
     let delete = async |id: &str| n.ops().end_one(id).await.unwrap();
     assert_eq!((delete(&grants[0].id).await, delete(&grants[0].id).await), (Some("grant"), None));
     // a session, by its id
-    let left = n.ops().sessions("ada@example.com").await.unwrap();
+    let left = n.ops().sessions(&id_of("ada@example.com")).await.unwrap();
     let session = left.iter().find(|c| c.kind == "session").unwrap();
     assert_eq!(delete(&session.id).await, Some("session"));
-    assert_eq!(n.ops().sessions("ada@example.com").await.unwrap().len(), left.len() - 1);
+    assert_eq!(n.ops().sessions(&id_of("ada@example.com")).await.unwrap().len(), left.len() - 1);
     assert_eq!(status_with(&n, "/x", v["access_token"].as_str().unwrap()).await, 401);
     n.shutdown().await;
 }
@@ -1004,7 +1003,7 @@ async fn link_responses_stay_out_of_shared_caches() {
     let up = upstream().await;
     let n = nauth_private(up, "").await;
     let s = session(&n, "ada@example.com").await;
-    let link = new_link(&n.ops(), "ada@example.com", "/cacheable").await;
+    let link = new_link(&n.ops(), &id_of("ada@example.com"), "/cacheable").await;
     let r = client().get(n.url(&format!("/cacheable?auth={}", link.key))).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["cache-control"], "private");
@@ -1041,12 +1040,12 @@ async fn revoking_sessions_ends_a_code_not_yet_exchanged() {
     let s = session(&n, "ada@example.com").await;
     let (verifier, challenge) = pkce();
     let code = code_for(&n, &client_id, &challenge, &s).await;
-    assert_eq!(n.ops().revoke_sessions("ada@example.com").await.unwrap(), 2, "the session and the code");
+    assert_eq!(n.ops().revoke_sessions(&id_of("ada@example.com")).await.unwrap(), 2, "the session and the code");
     let (status, body) = exchange(&n, &client_id, &code, &verifier).await;
     assert_eq!(status, 400);
     assert_eq!(body["error"], "invalid_grant");
     // the person signs in and allows the client again, and that grant works
-    let id = n.ops().find_user("ada@example.com").await.unwrap().id;
+    let id = n.ops().current_user(&id_of("ada@example.com")).await.unwrap().id;
     let s = issue(&n.ops(), Kind::Session, &id, "", None).await.reveal().to_string();
     let code = code_for(&n, &client_id, &challenge, &s).await;
     let (status, body) = exchange(&n, &client_id, &code, &verifier).await;
@@ -1070,7 +1069,7 @@ async fn consent_needs_a_session_the_store_still_has() {
     assert_eq!(r.status(), 200);
     let sealed = hidden_request(&r.text().await.unwrap());
     // `n.ops()` writes to the store as another instance or the CLI would
-    n.ops().revoke_sessions("ada@example.com").await.unwrap();
+    n.ops().revoke_sessions(&id_of("ada@example.com")).await.unwrap();
     let r = client()
         .post(n.url("/auth/login/oauth/authorize"))
         .header("cookie", &cookie)

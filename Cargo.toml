@@ -48,7 +48,6 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.34"
 url = "2"
-uuid = { version = "1", features = ["v7", "serde"] }
 zeroize = "1"
 
 [target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]

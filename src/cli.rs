@@ -27,12 +27,12 @@ use crate::config::{Config, Env, Overrides, Setting, Upstream};
 use crate::crypto::Secrets;
 use crate::gateway::auth::Auth;
 use crate::gateway::identity::Signer;
-use crate::gateway::manage::Ops;
+use crate::gateway::manage::{OpError, Ops};
 use crate::gateway::proxy::Proxy;
 use crate::outbound::Http;
 use crate::pages::Favicon;
 use crate::server::App;
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 use crate::table::{Column, Show, printable, printable_lines, table};
 use crate::upstream::{ChildEnv, Upstreams};
 
@@ -99,10 +99,12 @@ pub enum Command {
 /// The commands that call the admin API of a running nauth.
 #[derive(Debug, Subcommand)]
 pub enum RemoteCommand {
-    /// Users: who may sign in
+    /// Users: who may sign in. A user's id is like github:583231 or google:110248495921238986420
     Users(Remote<UsersCmd>),
     /// Tokens and links, each acting as one user on the paths it is for
     Tokens(Remote<TokensCmd>),
+    /// Invitations: secret links that let people become users
+    Invitations(Remote<InvitationsCmd>),
     /// Sessions, and the OAuth grants of the apps that act for a user
     Sessions(Remote<SessionsCmd>),
     /// The keys that sign the identity JWT
@@ -147,7 +149,7 @@ pub struct ListArgs {
 pub enum SessionsCmd {
     /// List a user's sessions and OAuth grants, or everyone's, with where each session was made
     List {
-        /// The user's id or email; without it, everyone's
+        /// The user's id, like github:583231; without it, everyone's
         user: Option<String>,
         /// Which page to print, of the sessions of 50 users
         #[arg(long, value_name = "N", conflicts_with = "user", value_parser = clap::value_parser!(u64).range(1..))]
@@ -161,7 +163,7 @@ pub enum SessionsCmd {
     /// End every session and OAuth grant of a user, or one of them
     #[command(group = clap::ArgGroup::new("which").required(true).args(["user", "id"]))]
     Revoke {
-        /// The user's id or email
+        /// The user's id, like github:583231
         user: Option<String>,
         /// Only the session or grant with this id, as the list shows it
         #[arg(long)]
@@ -171,37 +173,26 @@ pub enum SessionsCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum UsersCmd {
-    /// Add a user, active unless --inactive
-    Add {
-        /// The address the user signs in with
-        email: String,
-        /// The user's full name; without it, the name their provider gives when they sign in
-        #[arg(long)]
-        name: Option<String>,
-        /// Add the user without letting them sign in, until `nauth users activate`
-        #[arg(long)]
-        inactive: bool,
-    },
-    /// List the users, the first added first
+    /// List the users, in no particular order
     List(ListArgs),
-    /// Show a user, by id or email
+    /// Show a user
     Show {
-        /// The user's id or email
+        /// The user's id, like github:583231
         user: String,
     },
     /// Stop a user signing in, and revoke everything they hold
     Deactivate {
-        /// The user's id or email
+        /// The user's id, like github:583231
         user: String,
     },
     /// Let an inactive user sign in; credentials revoked by deactivation stay revoked
     Activate {
-        /// The user's id or email
+        /// The user's id, like github:583231
         user: String,
     },
     /// Delete a user and everything they hold
     Remove {
-        /// The user's id or email
+        /// The user's id, like github:583231
         user: String,
     },
 }
@@ -211,7 +202,7 @@ pub enum TokensCmd {
     /// Create a token for the Authorization header, or with --link a URL. Its secret is printed once
     #[command(group = clap::ArgGroup::new("what").required(true).multiple(true).args(["name", "link"]))]
     Create {
-        /// The id or email of the user it acts as
+        /// The id of the user it acts as, like github:583231
         user: String,
         /// A name to recognize it by in the list, which only a link may be without
         #[arg(long)]
@@ -232,7 +223,7 @@ pub enum TokensCmd {
     },
     /// List the tokens and links, without their secrets
     List {
-        /// only this user's, by id or email
+        /// only this user's, by id
         #[arg(long)]
         user: Option<String>,
         #[command(flatten)]
@@ -246,12 +237,33 @@ pub enum TokensCmd {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum InvitationsCmd {
+    /// Create an invitation and print its URL, once. Anyone who has the URL can use it
+    Create {
+        /// How many people it lets in, from 1 to 100
+        #[arg(long, value_name = "N", default_value_t = 1, allow_negative_numbers = true,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(crate::gateway::manage::MOST_USES)))]
+        uses: u32,
+        /// How long it works, like 12h
+        #[arg(long, default_value = "7d")]
+        expires: String,
+    },
+    /// List the invitations and who used them, without their secrets
+    List(ListArgs),
+    /// Revoke an invitation, which then lets nobody else in. The users it let in stay
+    Revoke {
+        /// Its id, or the whole key
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum AdminsCmd {
     /// Create an admin, and write the key that the other commands use to a new file
     Add {
         /// The admin's name, which no other admin has
         name: String,
-        /// Let it only list users, tokens, sessions and signing keys; without this it may do everything
+        /// Let it only list users, tokens, invitations, sessions and signing keys; without this it may do everything
         #[arg(long)]
         read_only: bool,
         /// Where to write the key, or - for stdout
@@ -694,18 +706,26 @@ type Found = Result<(Mark, String), CliError>;
 const CHECK_STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The store part of `nauth check`: writes to the store as `serve` does at start, to test that it enforces
-/// conditional writes, which also tests the credentials. They need not be `NAUTH_STORE_*` variables: a cloud store
-/// can use those of the machine, such as an attached service account.
+/// conditional writes, which also tests the credentials, and checks that this version can read the users. The
+/// credentials need not be `NAUTH_STORE_*` variables: a cloud store can use those of the machine, such as an attached
+/// service account.
 async fn check_store(config: &Config) -> Found {
     let url = &config.store_url;
     let cloud = store_needs_credentials(url);
-    ops(config)?
-        .store
-        .probe_within(CHECK_STORE_TIMEOUT)
-        .await
-        .map_err(|e| other(store_failure(url, &config.store_options, &e.to_string())))?;
+    let ops = ops(config)?;
+    let failed = |e: &StoreError| other(store_failure(url, &config.store_options, &e.to_string()));
+    ops.store.probe_within(CHECK_STORE_TIMEOUT).await.map_err(|e| failed(&e))?;
+    check_users_within(&ops, CHECK_STORE_TIMEOUT).await.map_err(|e| match e {
+        OpError::Store(e) => failed(&e),
+        e => other(e),
+    })?;
     let with = if cloud { "credentials accepted, " } else { "" };
     Ok((Mark::Passed, format!("{url}\n{with}conditional writes enforced")))
+}
+
+/// [`Ops::check_users`], stopped after `limit` with [`StoreError::TimedOut`].
+async fn check_users_within(ops: &Ops, limit: std::time::Duration) -> Result<(), OpError> {
+    tokio::time::timeout(limit, ops.check_users()).await.unwrap_or(Err(StoreError::TimedOut(limit).into()))
 }
 
 /// What `nauth check` says of a store that failed with `error`. For a cloud store it says where the credentials came
@@ -852,6 +872,7 @@ async fn remote(command: RemoteCommand) -> Result<(), CliError> {
     match command {
         RemoteCommand::Users(r) => users(&open(r.key_file)?, r.command).await,
         RemoteCommand::Tokens(r) => tokens(&open(r.key_file)?, r.command).await,
+        RemoteCommand::Invitations(r) => invitations(&open(r.key_file)?, r.command).await,
         RemoteCommand::Sessions(r) => sessions(&open(r.key_file)?, r.command).await,
         RemoteCommand::Keys(r) => keys(&open(r.key_file)?, r.command).await,
     }
@@ -892,10 +913,11 @@ fn segment(id: &str) -> Result<&str, CliError> {
     if valid { Ok(id) } else { Err(other("that is not an id; the list command shows them")) }
 }
 
-/// `nauth users`: add, list, show, deactivate, activate or remove a user.
+/// `nauth users`: list, show, deactivate, activate or remove a user.
 async fn users(client: &Client, c: UsersCmd) -> Result<(), CliError> {
-    const COLUMNS: [Column; 5] = [
+    const COLUMNS: [Column; 6] = [
         ("ID", "id", Show::Plain),
+        ("PROVIDER", "provider", Show::Plain),
         ("EMAIL", "email", Show::Plain),
         ("NAME", "name", Show::Plain),
         ("ACTIVE", "active", Show::Plain),
@@ -905,10 +927,6 @@ async fn users(client: &Client, c: UsersCmd) -> Result<(), CliError> {
         client.send(Method::PATCH, "/users", &[("user", user)], Some(&json!({"active": active}))).await.map_err(other)
     };
     match c {
-        UsersCmd::Add { email, name, inactive } => {
-            let new = body(&[("email", json!(email)), ("name", json!(name)), ("active", json!(!inactive))]);
-            print_json(&client.send(Method::POST, "/users", &[], Some(&new)).await.map_err(other)?);
-        }
         UsersCmd::List(args) => list(client, "/users", None, &COLUMNS, &args).await?,
         UsersCmd::Show { user } => {
             print_json(&client.send(Method::GET, "/users", &[("user", &user)], None).await.map_err(other)?);
@@ -962,6 +980,33 @@ async fn tokens(client: &Client, c: TokensCmd) -> Result<(), CliError> {
         TokensCmd::Revoke { id } => {
             let id = crate::gateway::keys::Key::parse(&id).map_or(id, |key| key.id);
             client.send(Method::DELETE, &format!("/tokens/{}", segment(&id)?), &[], None).await.map_err(other)?;
+            say(&format!("revoked {id}"));
+        }
+    }
+    Ok(())
+}
+
+/// `nauth invitations`: create, list or revoke an invitation. `revoke` takes the id or the whole key, and sends only
+/// the id.
+async fn invitations(client: &Client, c: InvitationsCmd) -> Result<(), CliError> {
+    const COLUMNS: [Column; 7] = [
+        ("ID", "id", Show::Plain),
+        ("USED", "used", Show::Plain),
+        ("USES", "uses", Show::Plain),
+        ("USED BY", "used_by", Show::Plain),
+        ("CREATED BY", "created_by.name", Show::Plain),
+        ("CREATED", "created", Show::Time),
+        ("EXPIRES", "expires", Show::Time),
+    ];
+    match c {
+        InvitationsCmd::Create { uses, expires } => {
+            let new = json!({"uses": uses, "expires": expires});
+            print_json(&client.send(Method::POST, "/invitations", &[], Some(&new)).await.map_err(other)?);
+        }
+        InvitationsCmd::List(args) => list(client, "/invitations", None, &COLUMNS, &args).await?,
+        InvitationsCmd::Revoke { id } => {
+            let id = crate::gateway::keys::Key::parse(&id).map_or(id, |key| key.id);
+            client.send(Method::DELETE, &format!("/invitations/{}", segment(&id)?), &[], None).await.map_err(other)?;
             say(&format!("revoked {id}"));
         }
     }
@@ -1042,9 +1087,10 @@ async fn add_admin(config: &Config, all: &Admins, name: &str, access: Access, pa
 /// `nauth sessions`: list a user's sessions and OAuth grants or everyone's, or end them.
 async fn sessions(client: &Client, c: SessionsCmd) -> Result<(), CliError> {
     // the browser and the app gave their own names, which nobody checked
-    const COLUMNS: [Column; 9] = [
+    const COLUMNS: [Column; 10] = [
         ("KIND", "kind", Show::Plain),
         ("ID", "id", Show::Plain),
+        ("USER", "user_id", Show::Plain),
         ("EMAIL", "email", Show::Plain),
         ("SIGNED IN WITH", "method", Show::Plain),
         ("ADDRESS", "address", Show::Plain),
@@ -1178,17 +1224,18 @@ async fn launch(
     )
     .map_err(other)?;
     store.probe().await.map_err(other)?;
+    let ops = Ops::new(store.clone(), secrets.clone());
+    ops.check_users().await.map_err(other)?;
     let http = http_client(&config)?;
     if let Some(front) = &mut config.front {
         front.load(&http).await.map_err(other)?;
     }
     let signer = Arc::new(
-        Signer::load(store.clone(), secrets.clone(), config.site.origin.clone(), config.lifetimes.identity_jwt)
+        Signer::load(store, secrets, config.site.origin.clone(), config.lifetimes.identity_jwt)
             .await
             .map_err(other)?
             .with_github_orgs(config.github.as_ref().is_some_and(|p| p.read_orgs != crate::config::ReadOrgs::Off)),
     );
-    let ops = Ops::new(store, secrets);
     tokio::spawn(crate::gateway::sweep::run(ops.clone(), stop.clone()));
     let stop_children = CancellationToken::new();
     let (upstreams, children) = match &upstream {
@@ -1220,7 +1267,7 @@ async fn launch(
         None => None,
     };
     let pages = crate::pages::Pages::load(&config.pages, &config.paths, favicon).map_err(other)?;
-    let login = crate::gateway::login::shared_login(http);
+    let login = crate::gateway::login::shared_login(http.clone());
     let recheck = Arc::new(crate::gateway::recheck::Rechecker::new(config.clone(), login.clone()));
     let auth = Arc::new(Auth { ops, signer, recheck: Some(recheck) });
     let admin = crate::admin::api::router(crate::admin::api::Shared { ops: auth.ops.clone(), config: config.clone() });
@@ -1259,6 +1306,21 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `nauth check` does not wait for a store that answers nothing to the listing of the users.
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    async fn checking_the_users_has_a_time_limit() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let slow =
+            ThrottleConfig { wait_list_per_call: std::time::Duration::from_secs(3600), ..ThrottleConfig::default() };
+        let store = Store::on(Arc::new(ThrottledStore::new(object_store::memory::InMemory::new(), slow)));
+        let ops = Ops::new(store, Arc::new(Secrets::new(TEST_SECRET).unwrap()));
+        let began = tokio::time::Instant::now();
+        let checked = check_users_within(&ops, CHECK_STORE_TIMEOUT).await;
+        assert!(matches!(checked, Err(OpError::Store(StoreError::TimedOut(CHECK_STORE_TIMEOUT)))));
+        assert_eq!(began.elapsed().as_secs(), CHECK_STORE_TIMEOUT.as_secs());
+    }
 
     #[test]
     fn children_reach_nauth_where_it_listens() {

@@ -49,6 +49,53 @@ mod records {
         assert_eq!(won, [now.kind]);
     }
 
+    /// An overwrite needs no version, replaces what is there or creates it, and is what a later read gives. An update
+    /// from a version that was read before it is refused.
+    #[tokio::test]
+    async fn an_overwrite_has_no_condition() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, _) = two(&dir, Duration::from_secs(30));
+        // `memory://` is opened as the cloud stores are
+        let opened = Store::open("memory://", &[], Duration::from_secs(30)).unwrap();
+        for s in [Store::memory(), opened, file] {
+            s.create("a.json", &cred("first")).await.unwrap();
+            let (_, version) = s.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
+            s.update("a.json", &cred("second"), version).await.unwrap();
+            // the current version, so that only the overwrite can make it an old one
+            let (_, version) = s.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
+            let puts = s.puts();
+            s.overwrite("a.json", &cred("third")).await.unwrap();
+            assert_eq!(s.puts(), puts + 1);
+            assert_eq!(s.get::<Cred>("a.json").await.unwrap().unwrap().kind, "third");
+            assert!(matches!(s.update("a.json", &cred("late"), version).await, Err(StoreError::Precondition)));
+            assert_eq!(s.get_fresh::<Cred>("a.json").await.unwrap().unwrap().0.kind, "third");
+            s.overwrite("b.json", &cred("new")).await.unwrap();
+            assert_eq!(s.get_fresh::<Cred>("b.json").await.unwrap().unwrap().0.kind, "new");
+        }
+    }
+
+    /// In a directory an update reads the record, compares it and writes, and holds the lock on `.lock` meanwhile. An
+    /// overwrite waits for the lock: between the read and the write of the update, it would be written over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overwrite_waits_for_an_update_in_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _) = two(&dir, Duration::ZERO);
+        s.create("a.json", &cred("first")).await.unwrap();
+        // as another process holds it during an update
+        let lock = std::fs::OpenOptions::new().create(true).append(true).open(dir.path().join(".lock")).unwrap();
+        lock.lock().unwrap();
+        let overwriting = {
+            let s = s.clone();
+            tokio::spawn(async move { s.overwrite("a.json", &cred("overwritten")).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!overwriting.is_finished());
+        assert_eq!(s.get_fresh::<Cred>("a.json").await.unwrap().unwrap().0.kind, "first");
+        drop(lock);
+        overwriting.await.unwrap().unwrap();
+        assert_eq!(s.get_fresh::<Cred>("a.json").await.unwrap().unwrap().0.kind, "overwritten");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn one_update_wins_in_memory() {
         let s = Store::memory();
@@ -370,40 +417,41 @@ mod ops {
     use nauth::gateway::credentials;
     use nauth::gateway::keys::Kind;
     use nauth::gateway::manage::*;
-    use nauth::gateway::model::{GRANT_KIND, TOKEN_KIND, Token, index_path};
+    use nauth::gateway::model::{GRANT_KIND, TOKEN_KIND, TOKENS, Token, index_path};
     use nauth::reset::{SecretReset, reset_secret};
     use nauth::store::Store;
 
-    use crate::common::{admins, issue, limits, new_app, new_link, new_token, tokens_of};
+    use crate::common::{
+        admins, id_of, issue, limits, new_app, new_invitation, new_link, new_token, new_user, tokens_of,
+    };
 
     fn ops() -> Ops {
         Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()))
     }
 
-    fn new(email: &str) -> NewUser {
-        NewUser { email: email.into(), active: true, ..NewUser::default() }
-    }
-
     /// After `NAUTH_SECRET` is lost, `reset_secret` under a new one deletes every admin, app, credential and signing
-    /// key and keeps the users, who are found by email under either secret. It changes nothing without
+    /// key and keeps the users, who have the same ids under either secret. It changes nothing without
     /// `confirm`, and refuses under the secret that wrote the store.
     #[tokio::test]
     async fn reset_secret_keeps_the_users() {
         let old = ops();
-        let ada = old.create_user(new("ada@example.com")).await.unwrap();
-        let off = old.create_user(NewUser { email: "off@example.com".into(), ..NewUser::default() }).await.unwrap();
+        let ada = old.create_user(new_user("ada@example.com")).await.unwrap();
+        let off = old.create_user(new_user("off@example.com")).await.unwrap();
+        let off = old.set_active(&off.id, false).await.unwrap();
+        let invitation = new_invitation(&old, 1).await;
         let session = issue(&old, Kind::Session, &ada.id, "", Some(Duration::from_secs(60))).await;
-        new_token(&old, "ada@example.com").await;
+        new_token(&old, &id_of("ada@example.com")).await;
         new_app(&old, "app").await;
         admins(&old).add("root", Access::ReadWrite, PrivateKey::generate().unwrap().public()).await.unwrap();
         let minute = Duration::from_secs(60);
         nauth::gateway::identity::rotate(&old.store, &old.secrets, minute, minute).await.unwrap();
         // tokens of a sign-in, which only the old secret opens
         let link =
-            nauth::gateway::model::ProviderLink { sealed: "sealed".into(), checked: 1, refused: true, rotating: None };
+            nauth::gateway::model::ProviderLink { sealed: "sealed".into(), checked: 1, refused: false, rotating: None };
         let linked = link.clone();
         old.update_user(&ada.id, move |u| {
-            u.providers.insert("google".into(), linked);
+            u.link = Some(linked);
+            u.github_orgs = Some(vec!["acme".into()]);
             Ok(())
         })
         .await
@@ -419,33 +467,34 @@ mod ops {
 
         let secret = format!("{}-another", nauth::cli::TEST_SECRET);
         let o = Ops::new(old.store.clone(), Arc::new(Secrets::new(&secret).unwrap()));
-        // the email index has no key in it
-        assert_eq!(o.user_by_email("ada@example.com").await.unwrap().unwrap().id, ada.id);
-        let want = SecretReset { done: false, users: 2, credentials: 2, admins: 1, apps: 1, signing_keys: 1 };
+        // the path of a user's record has no key in it
+        assert_eq!(o.current_user(&id_of("ada@example.com")).await.unwrap().id, ada.id);
+        let want = SecretReset { done: false, users: 2, credentials: 3, admins: 1, apps: 1, signing_keys: 1 };
         assert_eq!(reset_secret(&o, false).await.unwrap(), want);
         assert_eq!(o.store.list("").await.unwrap(), before);
-        assert_eq!(o.user(&ada.id).await.unwrap().unwrap().providers["google"], link);
+        assert_eq!(o.current_user(&ada.id).await.unwrap().link, Some(link));
 
         assert_eq!(reset_secret(&o, true).await.unwrap(), SecretReset { done: true, ..want });
-        for prefix in ["tokens", "index", "apps", "admins", "grants"] {
+        for prefix in ["tokens", "index", "apps", "admins", "grants", "invitations"] {
             assert_eq!(o.store.list(prefix).await.unwrap(), Vec::<String>::new(), "{prefix}");
         }
-        assert_eq!(o.store.list("emails").await.unwrap().len(), 2);
         assert!(o.store.get_fresh::<nauth::gateway::model::SigningKeys>("signing-keys.json").await.unwrap().is_none());
-        assert!(o.user(&ada.id).await.unwrap().unwrap().sessions.is_empty());
+        assert!(o.current_user(&ada.id).await.unwrap().sessions.is_empty());
         assert!(credentials::session(&old, &session, true).await.unwrap().is_none());
+        let key = nauth::gateway::keys::Key::parse(&invitation.key).unwrap();
+        assert!(!credentials::is_open_invitation(&o, &key).await.unwrap());
         // the users are as they were
-        let found = o.user_by_email("ada@example.com").await.unwrap().unwrap();
+        let found = o.current_user(&id_of("ada@example.com")).await.unwrap();
         assert_eq!((found.id.as_str(), found.active), (ada.id.as_str(), true));
         // apart from the provider's tokens: ada counts as someone who has not signed in
-        assert!(found.providers.is_empty());
-        let found = o.user_by_email("off@example.com").await.unwrap().unwrap();
+        assert_eq!((found.link, found.github_orgs), (None, None));
+        let found = o.current_user(&id_of("off@example.com")).await.unwrap();
         assert_eq!((found.id.as_str(), found.active), (off.id.as_str(), false));
 
         // a second run has nothing to delete; once the new secret has made something, a run is refused
         let again = SecretReset { done: true, users: 2, ..SecretReset::default() };
         assert_eq!(reset_secret(&o, true).await.unwrap(), again);
-        new_token(&o, "ada@example.com").await;
+        new_token(&o, &id_of("ada@example.com")).await;
         assert!(reset_secret(&o, true).await.is_err());
         assert_eq!(o.store.list("tokens").await.unwrap().len(), 1);
     }
@@ -456,7 +505,7 @@ mod ops {
     async fn update_user_retrying_makes_the_change_on_the_newer_record() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let o = ops();
-        let ada = o.create_user(new("ada@example.com")).await.unwrap();
+        let ada = o.create_user(new_user("ada@example.com")).await.unwrap();
         // another writer changes the record between this one's read and its write, `times` times
         let interfere = |times: usize, calls: &AtomicUsize| {
             let call = calls.fetch_add(1, Ordering::SeqCst);
@@ -490,8 +539,8 @@ mod ops {
             })
             .await;
         assert!(matches!(lost, Err(OpError::Conflict(_))), "{lost:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert_eq!(o.user(&ada.id).await.unwrap().unwrap().picture.as_deref(), Some("mine"));
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
+        assert_eq!(o.current_user(&ada.id).await.unwrap().picture.as_deref(), Some("mine"));
     }
 
     /// Each kind of record made under this secret is enough for `reset_secret` to refuse.
@@ -514,6 +563,11 @@ mod ops {
         nauth::gateway::identity::rotate(&o.store, &o.secrets, minute, minute).await.unwrap();
         assert!(reset_secret(&o, true).await.is_err());
         assert_eq!(reset_secret(&other(&o), false).await.unwrap().signing_keys, 1);
+
+        let o = ops();
+        new_invitation(&o, 1).await;
+        assert!(reset_secret(&o, true).await.is_err());
+        assert_eq!(reset_secret(&other(&o), false).await.unwrap().credentials, 1);
         for kind in [Kind::Token, Kind::Link] {
             let o = ops();
             issue(&o, kind, "u", "", None).await;
@@ -522,21 +576,21 @@ mod ops {
         }
         // a session is in its user's record
         let o = ops();
-        let id = o.create_user(new("ada@example.com")).await.unwrap().id;
+        let id = o.create_user(new_user("ada@example.com")).await.unwrap().id;
         issue(&o, Kind::Session, &id, "", None).await;
         assert!(reset_secret(&o, true).await.is_err());
         assert_eq!(reset_secret(&other(&o), true).await.unwrap().credentials, 1);
-        assert!(o.user(&id).await.unwrap().unwrap().sessions.is_empty(), "though the user has no provider");
+        assert!(o.current_user(&id).await.unwrap().sessions.is_empty(), "though the user has no provider");
         // nor are a provider's tokens kept for a user with no session
         let o = ops();
-        let id = o.create_user(new("ada@example.com")).await.unwrap().id;
+        let id = o.create_user(new_user("ada@example.com")).await.unwrap().id;
         o.update_user_retrying(&id, |u| {
-            u.providers.insert("google".into(), nauth::gateway::model::ProviderLink::default());
+            u.link = Some(nauth::gateway::model::ProviderLink::default());
         })
         .await
         .unwrap();
         assert!(reset_secret(&other(&o), true).await.unwrap().done);
-        assert!(o.user(&id).await.unwrap().unwrap().providers.is_empty());
+        assert!(o.current_user(&id).await.unwrap().link.is_none());
         // an OAuth grant has a record of its own
         let o = ops();
         issue(&o, Kind::Code, "u", "", None).await;
@@ -546,17 +600,25 @@ mod ops {
         assert_eq!(reset_secret(&ops(), true).await.unwrap(), SecretReset { done: true, ..SecretReset::default() });
     }
 
+    /// A user is created with a provider's id and with nothing else, once.
     #[tokio::test]
-    async fn email_unique_and_normalized() {
+    async fn ids_of_new_users() {
         let o = ops();
-        let u = o.create_user(new(" Ada@Example.com ")).await.unwrap();
-        assert_eq!(u.email, "ada@example.com");
-        assert!(matches!(o.create_user(new("ada@example.com")).await, Err(OpError::Conflict(_))));
-        assert_eq!(o.find_user("ADA@example.com").await.unwrap().id, u.id);
-        assert_eq!(o.find_user(&u.id).await.unwrap().email, u.email);
-        for bad in ["", "ada", "@x.com", "a@b", "a b@c.com", "a@@b.com", "a@.com"] {
-            assert!(o.create_user(new(bad)).await.is_err(), "{bad}");
+        let u = o.create_user(new_user("ada@example.com")).await.unwrap();
+        assert_eq!((u.id.as_str(), u.email.as_str()), ("google:ada.example.com", "ada@example.com"));
+        assert!(matches!(o.create_user(new_user("ada@example.com")).await, Err(OpError::Conflict(_))));
+        // two users can have one address: an address is only information
+        let github = NewUser { id: "github:1".into(), ..new_user("ada@example.com") };
+        assert_eq!(o.create_user(github).await.unwrap().email, u.email);
+        for bad in
+            ["", "ada", "ada@example.com", "github:ada", "github:01", "google:", "0192f0c1-2d3e-7a4b-8c5d-6e7f8091a2b3"]
+        {
+            let made = o.create_user(NewUser { id: bad.into(), ..new_user("x@example.com") }).await;
+            assert!(matches!(made, Err(OpError::Invalid(_))), "{bad}");
+            assert!(matches!(o.current_user(bad).await, Err(OpError::Invalid(_))), "{bad}");
         }
+        assert!(matches!(o.current_user("github:2").await, Err(OpError::NotFound(_))));
+        assert_eq!(o.list_users().await.unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -565,7 +627,7 @@ mod ops {
         let tasks: Vec<_> = (0..8)
             .map(|_| {
                 let o = o.clone();
-                tokio::spawn(async move { o.create_user(new("race@example.com")).await.is_ok() })
+                tokio::spawn(async move { o.create_user(new_user("race@example.com")).await.is_ok() })
             })
             .collect();
         let mut wins = 0;
@@ -575,72 +637,39 @@ mod ops {
         assert_eq!(wins, 1);
     }
 
-    /// Each caller writes its user record and then tries for the index entry. The losers delete their records.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn concurrent_creation_leaves_one_user() {
-        for _ in 0..20 {
-            let o = ops();
-            let tasks: Vec<_> = (0..8)
-                .map(|_| {
-                    let o = o.clone();
-                    tokio::spawn(async move { o.create_user(new("race@example.com")).await.ok() })
-                })
-                .collect();
-            let mut made = Vec::new();
-            for t in tasks {
-                made.extend(t.await.unwrap());
-            }
-            assert_eq!(made.len(), 1);
-            assert_eq!(o.list_users().await.unwrap().len(), 1, "a loser's record was left behind");
-            assert_eq!(o.find_user("race@example.com").await.unwrap().id, made[0].id);
+    /// An address has one form whatever its case. Only an ASCII letter has another case here: Unicode has pairs that
+    /// are different addresses.
+    #[test]
+    fn addresses() {
+        assert_eq!(normalize_email(" Ada@Example.com ").unwrap(), "ada@example.com");
+        for bad in ["", "ada", "@x.com", "a@b", "a b@c.com", "a@@b.com", "a@.com", "github:1"] {
+            assert!(matches!(normalize_email(bad), Err(OpError::Invalid(_))), "{bad}");
         }
+        assert_ne!(normalize_email("\u{e9}ric@x.com").unwrap(), normalize_email("\u{c9}ric@x.com").unwrap());
+        assert_ne!(normalize_email("kate@y.com").unwrap(), normalize_email("\u{212a}ate@y.com").unwrap());
     }
 
-    /// The email index hashes the normalized address. Lowercasing it again by Unicode rules gave these pairs one
-    /// index entry, and the second user took it from the first.
+    /// A store with users of an earlier version is refused, by `reset_secret` too, and nothing in it is changed.
     #[tokio::test]
-    async fn addresses_that_differ_outside_ascii_are_separate_users() {
+    async fn users_of_an_earlier_version_are_refused() {
         let o = ops();
-        for (a, b) in [("\u{e9}ric@x.com", "\u{c9}ric@x.com"), ("kate@y.com", "\u{212a}ate@y.com")] {
-            let first = o.create_user(new(a)).await.unwrap();
-            let second = o.create_user(new(b)).await.unwrap();
-            assert_ne!(first.id, second.id);
-            assert_eq!(o.find_user(a).await.unwrap().id, first.id);
-            assert_eq!(o.find_user(b).await.unwrap().id, second.id);
-            assert!(matches!(o.create_user(new(a)).await, Err(OpError::Conflict(_))));
+        o.create_user(new_user("ada@example.com")).await.unwrap();
+        o.check_users().await.unwrap();
+        let old = serde_json::json!({"id": "0192f0c1-2d3e-7a4b-8c5d-6e7f8091a2b3", "email": "bob@example.com",
+            "active": true, "revocations": 0, "created": 0, "updated": 0});
+        o.store.create("users/0192f0c1-2d3e-7a4b-8c5d-6e7f8091a2b3.json", &old).await.unwrap();
+        let before = o.store.list("").await.unwrap();
+        for refused in [o.check_users().await.err(), reset_secret(&o, true).await.err()] {
+            let Some(OpError::Conflict(why)) = refused else { panic!("{refused:?}") };
+            assert!(why.starts_with("the store has 1 users that an earlier version of nauth made"), "{why}");
         }
-    }
-
-    #[tokio::test]
-    async fn index_entry_of_a_missing_user_is_taken_over() {
-        let o = ops();
-        let gone = o.create_user(new("ada@example.com")).await.unwrap();
-        // a deletion that stopped after the record: the index entry is left
-        o.store.delete(&nauth::gateway::model::User::path(&gone.id)).await.unwrap();
-        assert!(o.user_by_email("ada@example.com").await.unwrap().is_none());
-        let again = o.create_user(new("ada@example.com")).await.unwrap();
-        assert_ne!(again.id, gone.id);
-        assert_eq!(o.find_user("ada@example.com").await.unwrap().id, again.id);
-    }
-
-    /// An index entry that names a user with another address, which earlier versions could leave, is that user's.
-    #[tokio::test]
-    async fn index_entry_of_a_user_with_another_address_is_kept() {
-        let o = ops();
-        let ada = o.create_user(new("ada@example.com")).await.unwrap();
-        let entry = nauth::gateway::model::EmailIndex { user_id: ada.id.clone() };
-        let index = nauth::gateway::model::EmailIndex::path(&nauth::crypto::email_index("new@example.com"));
-        o.store.create(&index, &entry).await.unwrap();
-        assert!(matches!(o.create_user(new("new@example.com")).await, Err(OpError::Conflict(_))));
-        assert_eq!(o.list_users().await.unwrap().len(), 1, "the refused user's record was removed");
-        let kept = o.store.get_fresh::<nauth::gateway::model::EmailIndex>(&index).await.unwrap().unwrap().0;
-        assert_eq!(kept.user_id, ada.id);
+        assert_eq!(o.store.list("").await.unwrap(), before);
     }
 
     #[tokio::test]
     async fn revoking_sessions_takes_codes_and_leaves_tokens_and_links() {
         let o = ops();
-        let u = o.create_user(new("ada@example.com")).await.unwrap();
+        let u = o.create_user(new_user("ada@example.com")).await.unwrap();
         let app = new_app(&o, "app").await.client_id;
         let hour = Some(Duration::from_hours(1));
         let session = issue(&o, Kind::Session, &u.id, "", hour).await;
@@ -649,7 +678,7 @@ mod ops {
             grants.push(issue(&o, kind, &u.id, &app, hour).await);
         }
         let kept = [new_token(&o, &u.id).await.token.id, new_link(&o, &u.id, "/x").await.token.id];
-        assert_eq!(o.revoke_sessions("ada@example.com").await.unwrap(), 4);
+        assert_eq!(o.revoke_sessions(&id_of("ada@example.com")).await.unwrap(), 4);
         assert_eq!(o.store.list("grants").await.unwrap(), Vec::<String>::new());
         assert!(credentials::session(&o, &session, false).await.unwrap().is_none());
         assert!(credentials::access(&o, &grants[0], false).await.unwrap().is_none());
@@ -661,7 +690,7 @@ mod ops {
             assert!(o.store.get_fresh::<Token>(&Token::path(id)).await.unwrap().is_some());
         }
         assert_eq!(o.revoke_sessions(&u.id).await.unwrap(), 0);
-        assert!(matches!(o.revoke_sessions("nobody@example.com").await, Err(OpError::NotFound(_))));
+        assert!(matches!(o.revoke_sessions(&id_of("nobody@example.com")).await, Err(OpError::NotFound(_))));
     }
 
     /// The list of a user's sessions and grants says whose each is and when it was made and expires. It leaves out a
@@ -669,7 +698,7 @@ mod ops {
     #[tokio::test]
     async fn sessions_are_listed_with_their_times() {
         let o = ops();
-        let u = o.create_user(new("ada@example.com")).await.unwrap();
+        let u = o.create_user(new_user("ada@example.com")).await.unwrap();
         let app = new_app(&o, "app").await.client_id;
         let hour = Some(Duration::from_hours(1));
         let start = nauth::clock::now();
@@ -707,11 +736,11 @@ mod ops {
     #[tokio::test]
     async fn default_link_lifetime() {
         let o = ops();
-        o.create_user(new("a@b.com")).await.unwrap();
+        o.create_user(new_user("a@b.com")).await.unwrap();
         for (max, secs) in [(Duration::from_hours(24), 3600), (Duration::from_mins(30), 1800)] {
             let link = NewToken { link: Some("/doc"), ..NewToken::default() };
             let limits = TokenLimits { link_max: max, ..limits() };
-            let made = o.create_token("a@b.com", link, &limits).await.unwrap().token;
+            let made = o.create_token(&id_of("a@b.com"), link, &limits).await.unwrap().token;
             assert_eq!(made.expires, Some(made.created + secs));
         }
     }
@@ -726,15 +755,18 @@ mod ops {
         let mut emails = Vec::new();
         for i in 0..7 {
             emails.push(format!("u{i}@b.com"));
-            o.create_user(new(&emails[i])).await.unwrap();
+            o.create_user(new_user(&emails[i])).await.unwrap();
         }
+        // the records are in the order of the hashes that name them
+        let key = |email: &String| nauth::gateway::user_id::store_key(&id_of(email));
+        emails.sort_by_key(key);
         let page = |limit, page| Listing { limit, start: Start::Page(page) };
         let of = |p: &Page<nauth::gateway::model::User>| p.items.iter().map(|u| u.email.clone()).collect::<Vec<_>>();
         for (number, from, to, more) in [(1, 0, 3, true), (2, 3, 6, true), (3, 6, 7, false), (4, 7, 7, false)] {
             let before = o.store.reads();
             let p = o.page_of_users(&page(3, number)).await.unwrap();
             assert_eq!((of(&p), p.page, p.pages), (emails[from..to].to_vec(), Some(number), Some(3)), "{number}");
-            assert_eq!(p.next, more.then(|| p.items.last().unwrap().id.clone()), "{number}");
+            assert_eq!(p.next, more.then(|| key(&p.items.last().unwrap().email)), "{number}");
             assert_eq!(o.store.reads() - before, 1 + (to - from) as u64, "one listing and the records of the page");
         }
         // exactly full, and nothing at all
@@ -759,7 +791,7 @@ mod ops {
     #[tokio::test]
     async fn a_listing_writes_nothing() {
         let o = ops();
-        let u = o.create_user(new("a@b.com")).await.unwrap();
+        let u = o.create_user(new_user("a@b.com")).await.unwrap();
         let (gone, kept) = (new_token(&o, &u.id).await.token.id, new_token(&o, &u.id).await.token.id);
         o.store.delete(&Token::path(&gone)).await.unwrap();
         let code = issue(&o, Kind::Code, &u.id, "", None).await;
@@ -805,29 +837,43 @@ mod ops {
         assert_eq!(o.store.list("").await.unwrap(), Vec::<String>::new());
     }
 
-    /// A deactivation that stopped after it wrote the user's record leaves their tokens, which must not work again:
-    /// deactivating again deletes them, and so does activating.
+    /// Deactivating a user gives the record a new `record` and deletes their tokens. A token whose record is left does
+    /// not work when the user is active again, and no list shows it. A second deactivation, and the activation, leave
+    /// `record` as it is.
     #[tokio::test]
-    async fn tokens_left_by_a_deactivation_are_deleted() {
+    async fn a_deactivation_ends_the_tokens_for_good() {
         let o = ops();
-        let u = o.create_user(new("a@b.com")).await.unwrap();
-        let count = async || tokens_of(&o, None).await.len();
-        // a token as such a deactivation leaves it, which `create_token` refuses to make for an inactive user
-        let leave_token = async || {
-            issue(&o, Kind::Token, &u.id, "", None).await;
-            assert_eq!(count().await, 1);
-        };
-        assert!(!o.set_active("a@b.com", false).await.unwrap().active);
-        leave_token().await;
-        o.set_active(&u.id, false).await.unwrap();
-        assert_eq!(count().await, 0);
-        leave_token().await;
-        assert!(o.set_active(&u.id, true).await.unwrap().active);
-        assert_eq!(count().await, 0);
-        leave_token().await;
-        assert!(o.set_active(&u.id, true).await.unwrap().active);
-        assert_eq!(count().await, 1, "a user who is active already keeps their tokens");
-        assert!(matches!(o.set_active("b@b.com", true).await, Err(OpError::NotFound(_))));
+        let u = o.create_user(new_user("a@b.com")).await.unwrap();
+        let left = issue(&o, Kind::Token, &u.id, "", None).await;
+        let kept = o.store.get_fresh::<Token>(&left.path()).await.unwrap().unwrap().0;
+        assert_eq!(tokens_of(&o, None).await.len(), 1);
+        // the record in the cache says that the token works, and the store is not asked
+        let reads = o.store.reads();
+        assert!(!o.is_left_over(&u.id, &u.record).await.unwrap() && o.store.reads() == reads);
+
+        let off = o.set_active(&id_of("a@b.com"), false).await.unwrap();
+        assert!(!off.active && off.record != u.record);
+        assert_eq!(o.store.list(TOKENS).await.unwrap(), Vec::<String>::new());
+        assert_eq!(o.store.list("index").await.unwrap(), Vec::<String>::new());
+        // as if the deletion had failed
+        o.store.create(&left.path(), &kept).await.unwrap();
+        o.store.create_marker(&index_path(&u.id, TOKEN_KIND, &left.id)).await.unwrap();
+
+        assert_eq!(o.set_active(&u.id, false).await.unwrap().record, off.record);
+        let on = o.set_active(&u.id, true).await.unwrap();
+        assert!(on.active && on.record == off.record);
+        assert_eq!(o.set_active(&u.id, true).await.unwrap().record, off.record);
+        assert_eq!(o.store.list(TOKENS).await.unwrap().len(), 1, "only a deactivation deletes tokens");
+        // the record in the cache says that it does not, which the store has to confirm
+        let reads = o.store.reads();
+        assert!(o.is_left_over(&u.id, &u.record).await.unwrap() && o.store.reads() == reads + 1);
+        assert_eq!((tokens_of(&o, None).await.len(), tokens_of(&o, Some(&u.id)).await.len()), (0, 0));
+        let new = new_token(&o, &u.id).await.token.id;
+        let listed = |tokens: Vec<TokenInfo>| tokens.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(listed(tokens_of(&o, None).await), std::slice::from_ref(&new));
+        assert_eq!(listed(tokens_of(&o, Some(&u.id)).await), [new]);
+        assert!(matches!(o.set_active(&id_of("b@b.com"), true).await, Err(OpError::NotFound(_))));
+        assert!(matches!(o.set_active("a@b.com", false).await, Err(OpError::Invalid(_))));
     }
 
     /// An instance whose cache still has a user who was deleted elsewhere changes nothing for that user, and creates no
@@ -841,58 +887,59 @@ mod ops {
         };
         let (server, other) = (open(Duration::from_hours(1)), open(Duration::ZERO));
         let token = || NewToken { name: Some("ci"), ..NewToken::default() };
-        let u = server.create_user(new("a@b.com")).await.unwrap();
-        assert!(server.find_user("a@b.com").await.unwrap().active);
+        let cached = async |id: &str| server.store.get::<User>(&User::path(id)).await.unwrap();
+        let u = server.create_user(new_user("a@b.com")).await.unwrap();
+        assert!(cached(&u.id).await.unwrap().active);
         other.set_active(&u.id, false).await.unwrap();
-        assert!(server.find_user("a@b.com").await.unwrap().active, "the cache has the old record");
-        assert!(matches!(server.create_token("a@b.com", token(), &limits()).await, Err(OpError::Invalid(_))));
+        assert!(cached(&u.id).await.unwrap().active, "the cache has the old record");
+        assert!(matches!(server.create_token(&id_of("a@b.com"), token(), &limits()).await, Err(OpError::Invalid(_))));
 
-        let u = server.create_user(new("b@b.com")).await.unwrap();
-        server.find_user("b@b.com").await.unwrap();
+        let u = server.create_user(new_user("b@b.com")).await.unwrap();
+        assert!(cached(&u.id).await.is_some());
         other.delete_user(&u.id).await.unwrap();
-        assert_eq!(server.find_user("b@b.com").await.unwrap().id, u.id, "the cache has the old record");
-        assert!(matches!(server.current_user("b@b.com").await, Err(OpError::NotFound(_))));
-        assert!(matches!(server.set_active("b@b.com", false).await, Err(OpError::NotFound(_))));
-        assert!(matches!(server.create_token("b@b.com", token(), &limits()).await, Err(OpError::NotFound(_))));
+        assert!(cached(&u.id).await.is_some(), "the cache has the old record");
+        assert!(matches!(server.current_user(&id_of("b@b.com")).await, Err(OpError::NotFound(_))));
+        assert!(matches!(server.set_active(&id_of("b@b.com"), false).await, Err(OpError::NotFound(_))));
+        assert!(matches!(server.create_token(&id_of("b@b.com"), token(), &limits()).await, Err(OpError::NotFound(_))));
         assert_eq!(other.list_users().await.unwrap().len(), 1);
     }
 
-    /// No change of a user changes the id or the address, which the email index and every provider's answer go by.
+    /// No change of a user changes the id, or the value that says which record of that id it is.
     #[tokio::test]
-    async fn an_address_cannot_be_changed() {
+    async fn an_id_cannot_be_changed() {
         let o = ops();
-        let a = o.create_user(new("a@example.com")).await.unwrap();
+        let a = o.create_user(new_user("a@example.com")).await.unwrap();
         let changed = o.update_user(&a.id, |u| {
+            u.id = "github:1".into();
+            u.record = "another".into();
             u.email = "b@example.com".into();
-            u.id = uuid::Uuid::now_v7().to_string();
-            u.name = Some("A".into());
             Ok(())
         });
         let changed = changed.await.unwrap();
-        assert_eq!((&changed.email, &changed.id, changed.name.as_deref()), (&a.email, &a.id, Some("A")));
-        assert_eq!(o.find_user("a@example.com").await.unwrap(), changed);
-        assert!(o.user_by_email("b@example.com").await.unwrap().is_none());
-        assert_eq!((o.store.list("users").await.unwrap().len(), o.store.list("emails").await.unwrap().len()), (1, 1));
+        assert_eq!((&changed.id, &changed.record), (&a.id, &a.record));
+        assert_eq!(changed.email, "b@example.com");
+        assert_eq!(o.current_user(&a.id).await.unwrap(), changed);
+        assert_eq!(o.store.list("users").await.unwrap().len(), 1);
     }
 
     /// Tokens and links are made, listed and revoked by the same functions.
     #[tokio::test]
     async fn tokens_and_links() {
         let o = ops();
-        let u = o.create_user(new("a@b.com")).await.unwrap();
-        let (token, link) = (new_token(&o, "a@b.com").await, new_link(&o, "a@b.com", "/doc").await);
+        let u = o.create_user(new_user("a@b.com")).await.unwrap();
+        let (token, link) = (new_token(&o, &id_of("a@b.com")).await, new_link(&o, &id_of("a@b.com"), "/doc").await);
         assert!(token.key.starts_with("nauth_token_") && link.key.starts_with("nauth_link_"));
         assert_eq!((token.token.expires, token.token.paths.as_slice()), (None, &["/*".to_string()][..]));
         assert_eq!(link.token.paths, ["/doc"]);
-        for user in [None, Some("a@b.com"), Some(u.id.as_str())] {
+        for user in [None, Some(u.id.as_str())] {
             let mut ids: Vec<String> = tokens_of(&o, user).await.into_iter().map(|t| t.id).collect();
             ids.sort();
             let mut want = vec![token.token.id.clone(), link.token.id.clone()];
             want.sort();
             assert_eq!(ids, want, "{user:?}");
         }
-        o.create_user(new("c@b.com")).await.unwrap();
-        assert!(tokens_of(&o, Some("c@b.com")).await.is_empty());
+        o.create_user(new_user("c@b.com")).await.unwrap();
+        assert!(tokens_of(&o, Some(&id_of("c@b.com"))).await.is_empty());
         for id in [&token.token.id, &link.token.id] {
             assert_eq!((o.revoke_token(id).await.unwrap(), o.revoke_token(id).await.unwrap()), (true, false));
         }
@@ -906,7 +953,7 @@ mod ops {
             NewToken { name: Some("ci"), ..NewToken::default() },
             NewToken { link: Some("/doc"), ..NewToken::default() },
         ] {
-            let made = o.create_token("a@b.com", new, &limits()).await;
+            let made = o.create_token(&id_of("a@b.com"), new, &limits()).await;
             assert!(matches!(made, Err(OpError::Invalid(_))), "the user is not active");
         }
     }
@@ -915,7 +962,7 @@ mod ops {
     #[tokio::test]
     async fn token_rules() {
         let o = ops();
-        o.create_user(new("a@b.com")).await.unwrap();
+        o.create_user(new_user("a@b.com")).await.unwrap();
         let paths = |paths: &[&str]| Some(paths.iter().map(ToString::to_string).collect::<Vec<_>>());
         let token = || NewToken { name: Some("ci"), ..NewToken::default() };
         let link = |page| NewToken { link: Some(page), ..NewToken::default() };
@@ -936,7 +983,7 @@ mod ops {
             ("the longest lifetime", NewToken { ttl: Some(day), ..link("/doc") }),
             ("4 KiB of data", NewToken { data: json(4096), ..link("/doc") }),
         ] {
-            let made = o.create_token("a@b.com", new, &limits()).await;
+            let made = o.create_token(&id_of("a@b.com"), new, &limits()).await;
             assert!(made.is_ok(), "{what}: {made:?}");
         }
         let longer = format!("{long}x");
@@ -966,7 +1013,7 @@ mod ops {
             ("no time at all", NewToken { ttl: Some(Duration::ZERO), ..link("/doc") }),
             ("too much data", NewToken { data: json(4097), ..link("/doc") }),
         ] {
-            let made = o.create_token("a@b.com", new, &limits()).await;
+            let made = o.create_token(&id_of("a@b.com"), new, &limits()).await;
             assert!(matches!(made, Err(OpError::Invalid(_))), "{what}: {made:?}");
         }
         assert_eq!(tokens_of(&o, None).await.len(), 12);
@@ -984,11 +1031,11 @@ mod ops {
         let app = new_app(&other, "app").await.client_id;
         let mut sessions = Vec::new();
         for i in 0..3 {
-            let id = other.create_user(new(&format!("u{i}@b.com"))).await.unwrap().id;
+            let id = other.create_user(new_user(&format!("u{i}@b.com"))).await.unwrap().id;
             sessions.push(issue(&other, Kind::Session, &id, "", None).await);
             issue(&other, Kind::Access, &id, &app, None).await;
         }
-        let token = new_token(&other, "u0@b.com").await;
+        let token = new_token(&other, &id_of("u0@b.com")).await;
         let key = nauth::gateway::keys::Key::parse(&token.key).unwrap();
         // a session is one record, and a token two: its own and the user's. The next requests read nothing.
         for first in [1, 0] {
@@ -1009,9 +1056,9 @@ mod ops {
     #[tokio::test]
     async fn deactivating_revokes_tokens() {
         let o = ops();
-        let u = o.create_user(new("a@example.com")).await.unwrap();
-        new_token(&o, &u.email).await;
-        new_link(&o, &u.email, "/x").await;
+        let u = o.create_user(new_user("a@example.com")).await.unwrap();
+        new_token(&o, &u.id).await;
+        new_link(&o, &u.id, "/x").await;
         assert_eq!(tokens_of(&o, Some(&u.id)).await.len(), 2);
         issue(&o, Kind::Refresh, &u.id, "", None).await;
         assert_eq!(o.store.list("grants").await.unwrap().len(), 1);
@@ -1026,31 +1073,43 @@ mod ops {
         assert_eq!(o.store.list("grants").await.unwrap(), Vec::<String>::new());
     }
 
+    /// A user who is created again has the same id and another record. Keys that were made while the first was being
+    /// deleted are not listed as theirs, and the sweep deletes them and nothing else.
     #[tokio::test]
-    async fn delete_frees_email() {
+    async fn a_user_who_is_created_again_has_nothing_of_the_first() {
         let o = ops();
-        let u = o.create_user(new("a@example.com")).await.unwrap();
-        new_token(&o, &u.id).await;
-        o.delete_user(&u.id).await.unwrap();
-        assert!(tokens_of(&o, None).await.is_empty());
-        assert_eq!(o.store.list("emails").await.unwrap(), Vec::<String>::new());
-        let again = o.create_user(new("a@example.com")).await.unwrap();
-        // an entry that names another user is not this user's to delete, or a third could take the address
-        let path = nauth::gateway::model::EmailIndex::path(&nauth::crypto::email_index("a@example.com"));
-        let (_, version) = o.store.get_fresh::<nauth::gateway::model::EmailIndex>(&path).await.unwrap().unwrap();
-        let entry = nauth::gateway::model::EmailIndex { user_id: "another".into() };
-        o.store.update(&path, &entry, version).await.unwrap();
+        let first = o.create_user(new_user("a@example.com")).await.unwrap();
+        new_token(&o, &first.id).await;
+        o.delete_user(&first.id).await.unwrap();
+        let path = nauth::gateway::model::User::path(&first.id);
+        assert_eq!(o.store.list("").await.unwrap(), [path.as_str()]);
+        // a token and a grant that were made while the user was being deleted
+        issue(&o, Kind::Token, &first.id, "", None).await;
+        issue(&o, Kind::Refresh, &first.id, "", None).await;
+        let again = crate::common::create_again(&o, new_user("a@example.com")).await;
+        assert_eq!(again.id, first.id);
+        assert_ne!(again.record, first.record);
+        assert_eq!(tokens_of(&o, Some(&again.id)).await.len(), 0);
+        let app = new_app(&o, "app").await.client_id;
+        let token = new_token(&o, &again.id).await.token.id;
+        issue(&o, Kind::Refresh, &again.id, &app, None).await;
+        let sweep = async || nauth::gateway::sweep::sweep(&o, nauth::clock::now(), 0).await.unwrap().keys;
+        assert_eq!((sweep().await, sweep().await), (2, 0));
+        let left: Vec<_> = tokens_of(&o, None).await.into_iter().map(|t| t.id).collect();
+        assert_eq!((left, o.sessions(&again.id).await.unwrap().len()), (vec![token], 1));
+        // those of a user who is deleted and does not come back go too
         o.delete_user(&again.id).await.unwrap();
-        assert_eq!(o.store.list("emails").await.unwrap(), [path]);
+        issue(&o, Kind::Token, &first.id, "", None).await;
+        assert_eq!((sweep().await, tokens_of(&o, None).await.len()), (1, 0));
     }
 
     #[tokio::test]
     async fn user_changes_and_their_keys() {
         let o = ops();
-        let u = o.create_user(new("a@b.com")).await.unwrap();
+        let u = o.create_user(new_user("a@b.com")).await.unwrap();
         let laptop = NewToken { name: Some(" laptop "), ..NewToken::default() };
-        o.create_token("a@b.com", laptop, &limits()).await.unwrap();
-        assert_eq!(tokens_of(&o, Some("a@b.com")).await[0].name.as_deref(), Some("laptop"));
+        o.create_token(&id_of("a@b.com"), laptop, &limits()).await.unwrap();
+        assert_eq!(tokens_of(&o, Some(&id_of("a@b.com"))).await[0].name.as_deref(), Some("laptop"));
         // an edit that leaves the user active revokes nothing
         o.update_user(&u.id, |u| {
             u.name = Some("A".into());
@@ -1058,15 +1117,51 @@ mod ops {
         })
         .await
         .unwrap();
-        assert_eq!(tokens_of(&o, Some("a@b.com")).await.len(), 1);
+        assert_eq!(tokens_of(&o, Some(&id_of("a@b.com"))).await.len(), 1);
         issue(&o, Kind::Session, &u.id, "", None).await;
         // the session is in the user's record, and the token has one of its own
-        assert_eq!(o.user(&u.id).await.unwrap().unwrap().sessions.len(), 1);
-        assert_eq!(o.delete_keys(&u.id).await.unwrap(), 1);
+        assert_eq!(o.current_user(&u.id).await.unwrap().sessions.len(), 1);
+        // deactivating deletes the token, and its marker
+        o.set_active(&u.id, false).await.unwrap();
         assert_eq!(o.store.list("index").await.unwrap(), Vec::<String>::new());
-        // deleting the user frees the email address
+        assert_eq!(o.store.list(nauth::gateway::model::TOKENS).await.unwrap(), Vec::<String>::new());
+        // the person can be a user again
         o.delete_user(&u.id).await.unwrap();
-        o.create_user(new("a@b.com")).await.unwrap();
+        crate::common::create_again(&o, new_user("a@b.com")).await;
+    }
+
+    /// What is left of a deleted user says nothing about the person, is no user anywhere, and is what a sign-in must
+    /// have read to create the user again.
+    #[tokio::test]
+    async fn what_is_left_of_a_deleted_user() {
+        let o = ops();
+        let new = || new_user("ada@example.com");
+        let ada = o.create_user(new()).await.unwrap();
+        issue(&o, Kind::Session, &ada.id, "", None).await;
+        o.delete_user(&ada.id).await.unwrap();
+        let path = nauth::gateway::model::User::path(&ada.id);
+        let read = async || o.store.get_fresh::<nauth::gateway::model::User>(&path).await.unwrap().unwrap();
+        let (left, version) = read().await;
+        let text = serde_json::to_string(&left).unwrap();
+        assert!(left.deleted && !left.active && !text.contains("ada") && !text.contains("google"), "{text}");
+
+        assert!(matches!(o.current_user(&ada.id).await, Err(OpError::NotFound(_))));
+        assert!(matches!(o.update_user(&ada.id, |_| Ok(())).await, Err(OpError::NotFound(_))));
+        assert!(matches!(o.set_active(&ada.id, true).await, Err(OpError::NotFound(_))));
+        assert!(matches!(o.delete_user(&ada.id).await, Err(OpError::NotFound(_))));
+        assert_eq!(o.list_users().await.unwrap(), vec![]);
+        assert_eq!(o.page_of_users(&Listing::default()).await.unwrap().items, vec![]);
+        assert_eq!(o.all_sessions(&Listing::default()).await.unwrap().items.len(), 0);
+
+        // a sign-in that saw no user before the first was created
+        assert!(matches!(o.create_user(new()).await, Err(OpError::Conflict(_))));
+        let again = crate::common::create_again(&o, new()).await;
+        o.delete_user(&ada.id).await.unwrap();
+        // one that saw the first deletion, and not the second
+        let late = nauth::gateway::manage::NewUser { replaces: Some(version.clone()), ..new() };
+        assert!(matches!(o.create_user(late).await, Err(OpError::Conflict(_))));
+        assert_ne!(read().await.1, version);
+        assert_ne!(again.record, ada.record);
     }
 }
 
@@ -1089,14 +1184,7 @@ mod sweep {
     #[tokio::test]
     async fn removes_only_what_has_expired() {
         let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
-        let u = ops
-            .create_user(nauth::gateway::manage::NewUser {
-                email: "a@b.com".into(),
-                active: true,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let u = ops.create_user(crate::common::new_user("a@b.com")).await.unwrap();
         issue(&ops, Kind::Link, &u.id, "", Some(Duration::from_secs(10))).await;
         // a grant goes when each of its keys is used or expired
         issue(&ops, Kind::Code, &u.id, "", Some(Duration::from_secs(10))).await;
@@ -1110,15 +1198,14 @@ mod sweep {
         assert_eq!(ops.store.list("grants").await.unwrap().len(), 1);
         assert!(ops.store.get::<Token>(&forever.path()).await.unwrap().is_some());
         // the index markers went with the record
-        assert_eq!(ops.store.list(&index_prefix(&u.id)).await.unwrap().len(), 2);
+        assert_eq!(ops.store.list(&index_prefix(&nauth::gateway::user_id::store_key(&u.id))).await.unwrap().len(), 2);
     }
 
     /// Earlier versions of nauth gave each kind of credential a directory, and kept clients of every kind in one.
     #[tokio::test]
     async fn removes_what_earlier_versions_left() {
         let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
-        let kept =
-            ["admins/o.json", "emails/e", "grants/g.json", "index/u/grant/g", "index/u/token/a", "tokens/a.json"];
+        let kept = ["admins/o.json", "grants/g.json", "index/u/grant/g", "index/u/token/a", "tokens/a.json"];
         let old = [
             "cred/access/a.json",
             "cred/code/b.json",
@@ -1128,6 +1215,7 @@ mod sweep {
             "cred/link/e.json",
             "cred/token/f.json",
             "clients/h.json",
+            "emails/e",
             "index/u/access/a",
             "index/u/link/e",
             "index/u/session/d",

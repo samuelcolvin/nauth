@@ -15,6 +15,7 @@ mod behind_proxy;
 mod cli;
 mod client;
 mod examples;
+mod invitations;
 mod login;
 mod oauth;
 mod outbound;
@@ -24,6 +25,7 @@ mod secrets;
 mod sides;
 mod store;
 mod telemetry;
+mod users;
 
 /// Every file in `tests/` is a module of this one.
 #[test]

@@ -1,6 +1,6 @@
-//! The daily sweep: deletes expired tokens and OAuth grants, the records of apps unused for 24 hours or idle for 30
-//! days, signing keys whose retirement time has passed, index markers that name nothing, and what earlier versions of
-//! nauth left in the store.
+//! The daily sweep: deletes expired tokens, invitations and OAuth grants, the records of apps unused for 24 hours or
+//! idle for 30 days, signing keys whose retirement time has passed, index markers that name nothing, and what earlier
+//! versions of nauth left in the store.
 //!
 //! It only frees space: an expired credential is refused whether or not its record is there. So one `nauth serve`
 //! instance does it once a day, the one whose conditional write to [`CLAIM`] succeeds, and it reads only the records
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::now;
 use crate::gateway::manage::{OpError, Ops};
-use crate::gateway::model::{APPS, App, GRANT_KIND, Grant, TOKEN_KIND, TOKENS, Token};
+use crate::gateway::model::{APPS, App, GRANT_KIND, Grant, INVITATIONS, Invitation, TOKEN_KIND, TOKENS, Token};
 use crate::store::StoreError;
 
 /// How often the store is swept.
@@ -29,6 +29,7 @@ pub const IDLE_APP: i64 = 30 * 24 * 3600;
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
 pub struct Swept {
     pub keys: usize,
+    pub invitations: usize,
     pub apps: usize,
     pub signing_keys: usize,
 }
@@ -40,11 +41,12 @@ struct Claim {
 }
 
 /// Whether `path` is one that only earlier versions of nauth wrote: credentials in a directory for each kind, with
-/// their index, clients of every kind in one directory, and one record for each signing key.
+/// their index, clients of every kind in one directory, one record for each signing key, and an index of the users'
+/// email addresses.
 fn leftover(path: &str) -> bool {
     let mut parts = path.split('/');
     match (parts.next(), parts.next(), parts.next()) {
-        (Some("cred" | "clients" | "keys"), Some(_), _) => true,
+        (Some("cred" | "clients" | "keys" | "emails"), Some(_), _) => true,
         (Some("index"), Some(_), Some(kind)) => kind != TOKEN_KIND && kind != GRANT_KIND,
         _ => false,
     }
@@ -79,6 +81,7 @@ pub async fn sweep(ops: &Ops, at: i64, idle: i64) -> Result<Swept, OpError> {
         let swept = match path.split('/').next() {
             Some(TOKENS) => sweep_token(ops, path, at).await.map(|n| out.keys += n),
             Some("grants") => sweep_grant(ops, path, at).await.map(|n| out.keys += n),
+            Some(INVITATIONS) => sweep_invitation(ops, path, at).await.map(|n| out.invitations += n),
             Some(APPS) => sweep_app(ops, path, at).await.map(|n| out.apps += n),
             _ => Ok(()),
         };
@@ -93,19 +96,33 @@ pub async fn sweep(ops: &Ops, at: i64, idle: i64) -> Result<Swept, OpError> {
     Ok(out)
 }
 
-/// Deletes the token or link at `path` if it has expired, and returns how many that is.
+/// Deletes the token or link at `path` if it has expired or its user's record has ended it ([`Ops::is_left_over`]),
+/// and returns how many that is.
 async fn sweep_token(ops: &Ops, path: &str, at: i64) -> Result<usize, OpError> {
     let id = path.rsplit('/').next().and_then(|file| file.strip_suffix(".json")).unwrap_or_default();
-    let expired = ops.store.get_fresh::<Token>(path).await?.is_some_and(|(token, _)| token.expired(at));
-    Ok(usize::from(expired && ops.revoke_token(id).await?))
+    let Some((token, _)) = ops.store.get_fresh::<Token>(path).await? else { return Ok(0) };
+    let useless = token.expired(at) || ops.is_left_over(&token.user_id, &token.user_record).await?;
+    Ok(usize::from(useless && ops.revoke_token(id).await?))
 }
 
-/// Deletes the grant at `path` if every key in it is used or expired.
-async fn sweep_grant(ops: &Ops, path: &str, at: i64) -> Result<usize, OpError> {
-    match ops.store.get_fresh::<Grant>(path).await? {
-        Some((grant, _)) if grant.expired(at) => ops.delete_grant(&grant).await.map(|()| 1),
-        _ => Ok(0),
+/// Deletes the invitation at `path` if it has expired, and returns how many that is.
+async fn sweep_invitation(ops: &Ops, path: &str, at: i64) -> Result<usize, OpError> {
+    let expired = ops.store.get_fresh::<Invitation>(path).await?.is_some_and(|(invitation, _)| invitation.expired(at));
+    if expired {
+        ops.store.delete(path).await?;
     }
+    Ok(usize::from(expired))
+}
+
+/// Deletes the grant at `path` if every key in it is used or expired, or its user's record has ended it
+/// ([`Ops::is_left_over`]).
+async fn sweep_grant(ops: &Ops, path: &str, at: i64) -> Result<usize, OpError> {
+    let Some((grant, _)) = ops.store.get_fresh::<Grant>(path).await? else { return Ok(0) };
+    let useless = grant.expired(at) || ops.is_left_over(&grant.user_id, &grant.user_record).await?;
+    if useless {
+        ops.delete_grant(&grant).await?;
+    }
+    Ok(usize::from(useless))
 }
 
 /// Deletes the app at `path` if it has been unused for too long.
@@ -152,7 +169,8 @@ pub async fn run(ops: Ops, stop: tokio_util::sync::CancellationToken) {
         tokio::select! {
             _ = tick.tick() => match sweep_in_turn(&ops).await {
                 Ok(s) if s != Swept::default() => {
-                    tracing::info!(keys = s.keys, apps = s.apps, signing_keys = s.signing_keys, "swept");
+                    let Swept { keys, invitations, apps, signing_keys } = s;
+                    tracing::info!(keys, invitations, apps, signing_keys, "swept");
                 }
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "the sweep failed"),

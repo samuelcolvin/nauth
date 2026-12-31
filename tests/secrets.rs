@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use nauth::gateway::keys::{Key, Kind};
-use nauth::gateway::manage::NewUser;
 
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -38,10 +37,9 @@ async fn keys_never_logged() {
     let up = upstream().await;
     let n = nauth_private(up, "").await;
     let ops = n.ops();
-    let u =
-        ops.create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
+    let u = ops.create_user(new_user("ada@example.com")).await.unwrap();
     let app = new_app(&ops, "app").await.client_id;
-    let token = new_token(&ops, "ada@example.com").await;
+    let token = new_token(&ops, &id_of("ada@example.com")).await;
     let link = new_link(&ops, &u.id, "/doc").await;
     let session = issue(&ops, Kind::Session, &u.id, "", None).await;
     let access = issue(&ops, Kind::Access, &u.id, &app, None).await;

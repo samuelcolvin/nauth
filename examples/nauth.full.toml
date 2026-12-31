@@ -66,11 +66,11 @@ access_key_id = "AKIAEXAMPLE"
 secret_access_key = "replace-with-the-secret-access-key"
 
 [signup]
-# who gets a user at first sign-in: "invite" (nobody), "organizations" (the Google Workspace domains and GitHub
+# who can join without an invitation: "invite" (nobody), "organizations" (the Google Workspace domains and GitHub
 # organizations below) or "open" (anyone); default value `invite`
 mode = "organizations"
 # only with mode = "organizations": the Google Workspace domains that may join; default value `[]`
-domains = ["example.com"]
+google_domains = ["example.com"]
 # only with mode = "organizations": the GitHub organizations whose members may join; default value `[]`
 github_orgs = ["example"]
 # name those GitHub organizations on the page that refuses a person who is in none of them; default value `false`

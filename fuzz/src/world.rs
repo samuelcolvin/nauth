@@ -10,8 +10,9 @@
 //! - nauth answers no 500, and the request's place in `limits.concurrency` is free afterwards.
 //!
 //! `@T@`, `@S@` and `@L@` in the request are replaced by a valid token, session and link (for `/doc`), and `@P@` by a
-//! token that is only for `/doc` and `/docs/*`. A key the client puts anywhere but where nauth reads credentials is its
-//! own data and is forwarded like any.
+//! token that is only for `/doc` and `/docs/*`. `@I@` is replaced by an invitation, which is a credential for nothing:
+//! an identity JWT for a request with no other key fails the check above. A key the client puts anywhere but where
+//! nauth reads credentials is its own data and is forwarded like any.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -112,9 +113,9 @@ struct World {
     rt: tokio::runtime::Runtime,
     addr: std::net::SocketAddr,
     up: Arc<Upstream>,
-    /// the markers in the input and the keys that replace them: a token, a session and a link of `user`, and a limited
-    /// token of `limited`
-    keys: [(&'static [u8], String); 4],
+    /// the markers in the input and the keys that replace them: a token, a session and a link of `user`, a limited
+    /// token of `limited`, and an invitation
+    keys: [(&'static [u8], String); 5],
     /// the id of the user the other keys belong to
     user: String,
     /// the id of the limited token's user, by which the upstream's JWT tells the two tokens apart
@@ -125,10 +126,12 @@ struct World {
 }
 
 impl World {
-    /// The secrets the client was not given and did not send. libFuzzer copies what an input is compared with
-    /// into later inputs, so a secret can be in one, and nauth forwarding it then says nothing.
+    /// The secrets, among them the invitation, that the client did not send. libFuzzer copies what an input is
+    /// compared with into later inputs, so a secret can be in one, and nauth forwarding it then says nothing.
     fn withheld<'a>(&'a self, input: &'a [u8]) -> impl Iterator<Item = &'a str> {
-        [SECRET, self.hidden.as_str()].into_iter().filter(move |s| !contains(input, s.as_bytes()))
+        [SECRET, self.hidden.as_str(), self.keys[4].1.as_str()]
+            .into_iter()
+            .filter(move |s| !contains(input, s.as_bytes()))
     }
 }
 
@@ -158,16 +161,15 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
 
         let store = nauth::store::Store::open(&store, &[], Duration::ZERO).unwrap();
         let ops = nauth::gateway::manage::Ops::new(store, Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap()));
-        let new =
-            |email: &str| nauth::gateway::manage::NewUser { email: email.into(), active: true, ..Default::default() };
-        let u = ops.create_user(new("ada@example.com")).await.unwrap();
-        ops.create_user(new("bob@example.com")).await.unwrap();
-        let limited_user = ops.create_user(new("cleo@example.com")).await.unwrap().id;
+        let new = |id: &str| nauth::gateway::manage::NewUser { id: id.into(), ..Default::default() };
+        let u = ops.create_user(new("github:1")).await.unwrap();
+        ops.create_user(new("google:1")).await.unwrap();
+        let limited_user = ops.create_user(new("github:2")).await.unwrap().id;
         let paths = nauth::config::Paths::default();
         let limits = TokenLimits { link_max: Duration::from_secs(86_400), own_paths: &paths };
         let create = async |user: &str, new: NewToken<'_>| ops.create_token(user, new, &limits).await.unwrap().key;
         let named = || NewToken { name: Some("fuzz"), ..NewToken::default() };
-        let hidden = create("bob@example.com", named()).await;
+        let hidden = create("google:1", named()).await;
         let token = create(&u.id, named()).await;
         let some = LIMITED_PATHS.map(String::from).to_vec();
         let limited = create(&limited_user, NewToken { paths: Some(some), ..named() }).await;
@@ -176,9 +178,17 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
         let (session, held) = nauth::gateway::credentials::new_session(&ops, &u.id, None, Default::default()).unwrap();
         ops.update_user_retrying(&u.id, |u| u.add_session(session.own_id(), held.clone())).await.unwrap();
         let session = session.reveal().to_string();
+        let by = nauth::gateway::manage::CreatedBy { id: "0".into(), name: "fuzz".into() };
+        let invitation = ops.create_invitation(None, None, by).await.unwrap().key;
         (
             addr,
-            [(&b"@T@"[..], token), (&b"@S@"[..], session), (&b"@L@"[..], link), (&b"@P@"[..], limited)],
+            [
+                (&b"@T@"[..], token),
+                (&b"@S@"[..], session),
+                (&b"@L@"[..], link),
+                (&b"@P@"[..], limited),
+                (&b"@I@"[..], invitation),
+            ],
             u.id,
             limited_user,
             hidden,

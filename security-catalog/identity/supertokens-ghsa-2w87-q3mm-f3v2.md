@@ -19,8 +19,7 @@ summary: "Email-password sign-up auto-verified placeholder fake emails belonging
 SuperTokens Core marked any email-password sign-up address ending in its placeholder domains as verified, without checking whose placeholder it was. The SDKs generate such placeholders for users whose provider gives no email (for example from a public Twitter user id). A signed-in attacker could add a password login method with a victim's placeholder, have it auto-verified, and use automatic account linking to take over the victim's future account.
 
 ## Relevance to nauth
-
-nauth has no passwords, no placeholder emails and no account linking. It matches users by email only when the provider marks the email verified (admit() in src/gateway/login.rs), so the auto-verify mistake has no counterpart.
+nauth no longer finds a user by an email address. `user_id::user_id` makes the id from the provider and its permanent id of the account, Google's `sub` or GitHub's numeric id, and `login::admit` reads the user with that id, so no sign-in joins an account that another one made. `admit` still refuses an address that the provider does not report as verified, before it looks for a user: Google's `email_verified` in the signed ID token, or the `verified` flag of GitHub's primary address. No command adds a user, and an invitation is for no address. Checked at commit 17f928b, by reading the code and with its tests.
 
 ## References
 

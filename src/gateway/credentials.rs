@@ -1,4 +1,5 @@
-//! Making the credentials that sign-in and OAuth give a user, and finding the record of one that a request presents.
+//! Making the credentials that sign-in and OAuth give a user, finding the record of one that a request presents, and
+//! taking a use of an invitation that a sign-in presents.
 //!
 //! Only the gateway side uses this module. The admin side changes records with [`crate::gateway::manage`], which takes
 //! no credential.
@@ -6,10 +7,9 @@
 use std::time::Duration;
 
 use crate::clock::{now, secs};
-use crate::crypto::UUID_TEXT_LEN;
 use crate::gateway::keys::{Key, Kind};
 use crate::gateway::manage::{OpError, Ops};
-use crate::gateway::model::{Code, GRANT_KIND, Grant, Held, SentIn, SignIn, Token, User, index_path};
+use crate::gateway::model::{Code, GRANT_KIND, Grant, Held, Invitation, SentIn, SignIn, Token, Use, User, index_path};
 use crate::store::{StoreError, Version};
 
 /// What a record holds of `key`, which lives for `ttl` from now, or for ever.
@@ -30,7 +30,7 @@ pub fn is_secret_of(ops: &Ops, key: &Key, hash: &str) -> bool {
 
 /// A new session key for a user, and what their record is to hold of it ([`User::add_session`]). Nothing is written.
 pub fn new_session(ops: &Ops, user_id: &str, ttl: Option<Duration>, from: SignIn) -> Result<(Key, Held), OpError> {
-    let key = Key::for_session(user_id, &ops.secrets)?.ok_or_else(|| OpError::NotFound(format!("user {user_id}")))?;
+    let key = Key::for_session(user_id, &ops.secrets)?;
     let held = Held { sign_in: Some(from), ..held(ops, &key, ttl) };
     Ok((key, held))
 }
@@ -39,7 +39,9 @@ pub fn new_session(ops: &Ops, user_id: &str, ttl: Option<Duration>, from: SignIn
 #[derive(Debug, Clone, Default)]
 pub struct Consent {
     pub user_id: String,
-    /// [`User::revocations`] in the record that the user's session was checked with
+    /// [`User::record`] of the record that the user's session was checked with
+    pub user_record: String,
+    /// [`User::revocations`] in that record
     pub revocations: u64,
     /// the app's
     pub client_id: String,
@@ -49,7 +51,7 @@ pub struct Consent {
 }
 
 /// Makes a grant that holds one authorization code, and an index marker under its user. It works until the user's
-/// grants are ended ([`User::revocations`]).
+/// grants are ended ([`User::revocations`]) or the user is deleted.
 pub async fn start_grant(ops: &Ops, consent: Consent, ttl: Duration) -> Result<Key, OpError> {
     let id = ops.secrets.new_id(GRANT_KIND)?;
     let key = Key::generate_for(Kind::Code, &id, &ops.secrets)?;
@@ -57,8 +59,9 @@ pub async fn start_grant(ops: &Ops, consent: Consent, ttl: Duration) -> Result<K
     let grant = Grant {
         id,
         client_id: consent.client_id,
-        revocations: consent.revocations,
         user_id: consent.user_id,
+        user_record: consent.user_record,
+        revocations: consent.revocations,
         created: code.created,
         resource: consent.resource,
         code: Some(Code {
@@ -76,8 +79,9 @@ pub async fn start_grant(ops: &Ops, consent: Consent, ttl: Duration) -> Result<K
     Ok(key)
 }
 
-/// The record at `path` if it holds the key `own_id`: from the store itself with `fresh`, else through the cache.
-async fn holding<T: serde::de::DeserializeOwned>(
+/// The record at `path` if it holds the key `own_id`: from the store itself with `fresh`, else through the cache
+/// ([`crate::store::Store::get_holding`]).
+pub async fn holding<T: serde::de::DeserializeOwned>(
     ops: &Ops,
     path: &str,
     own_id: &str,
@@ -134,6 +138,54 @@ pub async fn token(ops: &Ops, key: &Key, fresh: bool) -> Result<Option<Token>, O
     Ok(read.filter(|token| token.send == send && is_secret_of(ops, key, &token.hash)))
 }
 
+/// Whether the presented invitation may admit somebody, for the page that its link opens. The answer can come from the
+/// cache: [`take_use`] decides. It is true too while someone has taken a use and is not admitted yet, because their
+/// sign-in stopped and they can open the link again.
+pub async fn is_open_invitation(ops: &Ops, key: &Key) -> Result<bool, OpError> {
+    if key.kind != Kind::Invitation || !key.issued(&ops.secrets) {
+        return Ok(false);
+    }
+    let found = ops.store.get::<Invitation>(&key.path()).await?;
+    let Some(i) = found.filter(|i| is_secret_of(ops, key, &i.hash) && !i.expired(now())) else { return Ok(false) };
+    if i.has_free_use() {
+        return Ok(true);
+    }
+    let users =
+        ops.store.get_all::<User>(&i.used_by.iter().map(|u| User::path(&u.user_id)).collect::<Vec<_>>()).await?;
+    // a use counts while the person's record is the one it was taken for, and no invitation has admitted the user
+    Ok(i.used_by.iter().zip(users).any(|(u, user)| match user {
+        Some(user) => user.invitation.is_none() && u.user_record.as_ref() == Some(&user.record),
+        None => u.user_record.is_none(),
+    }))
+}
+
+/// Takes one use of the presented invitation for a person whom their provider has confirmed. False if nauth did not
+/// issue it, its secret is wrong, it is gone or expired, or no use is left. A person who has a use already
+/// ([`Invitation::has_use_of`]) keeps it, and nothing is written. An error says nothing about the invitation, and the
+/// person can try again.
+///
+/// # Arguments
+/// * `record` - [`User::record`] in the person's record, also that of a deleted user, or `None` if there is no record
+pub async fn take_use(ops: &Ops, key: &Key, user_id: &str, record: Option<&str>) -> Result<bool, OpError> {
+    if key.kind != Kind::Invitation || !key.issued(&ops.secrets) {
+        return Ok(false);
+    }
+    let taken = ops.change_invitation(&key.id, |i| {
+        if !is_secret_of(ops, key, &i.hash) || i.expired(now()) {
+            (false, false)
+        } else if i.has_use_of(user_id, record) {
+            (false, true)
+        } else if i.has_free_use() {
+            let user_record = record.map(ToString::to_string);
+            i.used_by.push(Use { user_id: user_id.into(), user_record });
+            (true, true)
+        } else {
+            (false, false)
+        }
+    });
+    Ok(taken.await?.unwrap_or(false))
+}
+
 /// Ends a session that its holder presents, and returns the user's id. `None` if nauth did not issue the key, its
 /// secret is wrong, or the session is gone. Whether the user is active is not looked at, so a person whom nauth
 /// refuses at the moment can still end their session.
@@ -141,7 +193,7 @@ pub async fn end_session(ops: &Ops, key: &Key) -> Result<Option<String>, OpError
     match session(ops, key, false).await? {
         Some((user, version, _)) => {
             let id = user.id.clone();
-            ops.remove_session((user, version), key.id.get(UUID_TEXT_LEN..).unwrap_or_default()).await?;
+            ops.remove_session((user, version), key.own_id()).await?;
             Ok(Some(id))
         }
         None => Ok(None),

@@ -15,7 +15,6 @@ use common::*;
 use nauth::admin::admins::Access;
 use nauth::admin::signing::PrivateKey;
 use nauth::gateway::keys::Kind;
-use nauth::gateway::manage::NewUser;
 use serde_json::{Value, json};
 
 const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
@@ -145,34 +144,35 @@ async fn commands() {
     let (n, dir) = with_key().await;
     let dir = dir.path();
     let ops = n.ops();
-    let email = "ada+x@example.com";
-    let ada = printed(&remote(dir, &["users", "add", email, "--name", "Ada"]).await);
-    assert_eq!((&ada["email"], &ada["name"], &ada["active"]), (&json!(email), &json!("Ada"), &json!(true)));
-    let id = ada["id"].as_str().unwrap();
-    assert_eq!(printed(&remote(dir, &["users", "add", "bob@example.com", "--inactive"]).await)["active"], false);
-    refused(&remote(dir, &["users", "add", email]).await, "already exists");
-    assert_eq!(printed(&remote(dir, &["users", "show", email]).await)["id"], id);
+    let id = ops.create_user(new_github_user("ada@example.com")).await.unwrap().id;
+    let bob = ops.create_user(new_user("bob@example.com")).await.unwrap().id;
+    let (id, bob) = (id.as_str(), bob.as_str());
+    assert_eq!(remote(dir, &["users", "add", "eve"]).await.status.code(), Some(2), "only a sign-in adds a user");
+    assert_eq!(printed(&remote(dir, &["users", "show", id]).await)["id"], id);
     let table = said(&remote(dir, &["users", "list"]).await);
     let lines: Vec<&str> = table.lines().collect();
     assert_eq!(lines.len(), 3, "{table}");
-    assert!(lines[0].split_whitespace().eq(["ID", "EMAIL", "NAME", "ACTIVE", "CREATED"]), "{table}");
-    assert!(lines[1].starts_with(&format!("{id}  {email}")) && lines[1].contains("  yes  "), "{table}");
-    assert_eq!(printed(&remote(dir, &["users", "deactivate", email]).await)["active"], false);
-    assert_eq!(printed(&remote(dir, &["users", "activate", email]).await)["active"], true);
+    assert!(lines[0].split_whitespace().eq(["ID", "PROVIDER", "EMAIL", "NAME", "ACTIVE", "CREATED"]), "{table}");
+    let row = lines.iter().find(|line| line.starts_with(id)).unwrap();
+    assert!(row.contains("  github  ") && row.contains("  yes  "), "{table}");
 
-    let made = printed(&remote(dir, &["tokens", "create", email, "--name", "ci", "--expires", "1d"]).await);
+    refused(&remote(dir, &["users", "show", "ada@example.com"]).await, "is not a user's id");
+    assert_eq!(printed(&remote(dir, &["users", "deactivate", id]).await)["active"], false);
+    assert_eq!(printed(&remote(dir, &["users", "activate", id]).await)["active"], true);
+
+    let made = printed(&remote(dir, &["tokens", "create", id, "--name", "ci", "--expires", "1d"]).await);
     let (key, token) = (made["key"].as_str().unwrap(), &made["token"]);
     let token_id = token["id"].as_str().unwrap();
     assert_eq!(token["expires"].as_i64().unwrap() - token["created"].as_i64().unwrap(), 86400);
     assert_eq!(client().get(n.url("/x")).bearer_auth(key).send().await.unwrap().status(), 200);
-    let list = printed(&remote(dir, &["tokens", "list", "--user", email, "--json"]).await);
+    let list = printed(&remote(dir, &["tokens", "list", "--user", id, "--json"]).await);
     assert_eq!((&list[0]["id"], list.as_array().unwrap().len()), (&json!(token_id), 1));
-    let of_bob = printed(&remote(dir, &["tokens", "list", "--user", "bob@example.com", "--json", "--all"]).await);
+    let of_bob = printed(&remote(dir, &["tokens", "list", "--user", bob, "--json", "--all"]).await);
     assert_eq!(of_bob, json!([]));
     assert_eq!(said(&remote(dir, &["tokens", "revoke", key]).await), format!("revoked {token_id}"));
     refused(&remote(dir, &["tokens", "revoke", token_id]).await, "nothing has this id");
 
-    let args = ["tokens", "create", email, "--link", "/doc", "--expires", "30m", "--path", "/doc", "--path", "/img/*"];
+    let args = ["tokens", "create", id, "--link", "/doc", "--expires", "30m", "--path", "/doc", "--path", "/img/*"];
     let link = printed(&remote(dir, &[&args[..], &["--data", r#"{"mode": "view"}"#]].concat()).await);
     let (link, url) = (&link["token"], link["url"].as_str().unwrap());
     let link_id = link["id"].as_str().unwrap();
@@ -182,37 +182,63 @@ async fn commands() {
     }
     assert_eq!((&link["paths"], &link["send"]), (&json!(["/doc", "/img/*"]), &json!("url")));
     assert_eq!(link["data"], json!({"mode": "view"}));
-    refused(&remote(dir, &["tokens", "create", email, "--link", "/doc", "--data", "{"]).await, "--data: ");
+    refused(&remote(dir, &["tokens", "create", id, "--link", "/doc", "--data", "{"]).await, "--data: ");
     let table = said(&remote(dir, &["tokens", "list"]).await);
     assert!(table.contains(link_id) && table.contains("/img/*") && table.contains("  ops  "), "{table}");
     assert_eq!(said(&remote(dir, &["tokens", "revoke", link_id]).await), format!("revoked {link_id}"));
 
+    let made = printed(&remote(dir, &["invitations", "create"]).await);
+    let (invitation, url) = (&made["invitation"], made["url"].as_str().unwrap());
+    let invitation_id = invitation["id"].as_str().unwrap();
+    assert_eq!((&invitation["uses"], &invitation["used"], &invitation["used_by"]), (&json!(1), &json!(0), &json!([])));
+    assert_eq!(invitation["expires"].as_i64().unwrap() - invitation["created"].as_i64().unwrap(), 7 * 86400);
+    assert!(url.starts_with(&n.url("/auth/login?invitation=nauth_invitation_")), "{url}");
+    let made = printed(&remote(dir, &["invitations", "create", "--uses", "100", "--expires", "12h"]).await);
+    assert_eq!(made["invitation"]["uses"], 100);
+    for uses in ["0", "-1", "101", "99999999999"] {
+        let o = remote(dir, &["invitations", "create", "--uses", uses]).await;
+        assert!(o.status.code() == Some(2) && err(&o).contains("is not in 1..=100"), "{uses}: {}", err(&o));
+    }
+    refused(&remote(dir, &["invitations", "create", "--expires", "0d"]).await, "must be more than zero");
+    let key = nauth::gateway::keys::Key::parse(url.split_once("invitation=").unwrap().1).unwrap();
+    assert!(nauth::gateway::credentials::take_use(&ops, &key, "google:7", None).await.unwrap());
+    let o = remote(dir, &["invitations", "list"]).await;
+    let table = said(&o);
+    let row = table.lines().find(|line| line.starts_with(invitation_id)).unwrap();
+    assert!(table.starts_with("ID") && row.contains("  1     1     google:7  ops  "), "{table}");
+    assert!(!table.contains(key.secret.as_str()));
+    // the whole key, of which only the id is sent
+    let whole = key.reveal();
+    assert_eq!(said(&remote(dir, &["invitations", "revoke", &whole]).await), format!("revoked {invitation_id}"));
+    refused(&remote(dir, &["invitations", "revoke", invitation_id]).await, "nothing has this id");
+    assert_eq!(printed(&remote(dir, &["invitations", "list", "--json"]).await).as_array().unwrap().len(), 1);
+
     let app = new_app(&ops, "an app").await.client_id;
     let session = issue(&ops, Kind::Session, id, "", None).await;
     let access = issue(&ops, Kind::Access, id, &app, None).await;
-    for args in [&["sessions", "list", email][..], &["sessions", "list"], &["sessions", "list", "--all"]] {
+    for args in [&["sessions", "list", id][..], &["sessions", "list"], &["sessions", "list", "--all"]] {
         let shown = printed(&remote(dir, &[args, &["--json"]].concat()).await);
         let mut kinds: Vec<_> = shown.as_array().unwrap().iter().map(|s| s["kind"].as_str().unwrap()).collect();
         kinds.sort_unstable();
         assert_eq!(kinds, ["grant", "session"], "{args:?}");
         let table = said(&remote(dir, args).await);
-        assert!(table.contains(email) && table.contains("an app") && table.contains(session.id.as_str()), "{table}");
+        assert!(table.contains(id) && table.contains("an app") && table.contains(session.id.as_str()), "{table}");
     }
     let ended = remote(dir, &["sessions", "revoke", "--id", access.owner()]).await;
     assert_eq!(said(&ended), format!("revoked {}", access.owner()));
     refused(&remote(dir, &["sessions", "revoke", "--id", "../users"]).await, "not an id");
     // one or the other, so that a mistake does not end every session
-    for args in [&["sessions", "revoke"][..], &["sessions", "revoke", email, "--id", &session.id]] {
+    for args in [&["sessions", "revoke"][..], &["sessions", "revoke", id, "--id", &session.id]] {
         assert_eq!(remote(dir, args).await.status.code(), Some(2), "{args:?}");
     }
-    assert_eq!(said(&remote(dir, &["sessions", "revoke", email]).await), "revoked 1");
+    assert_eq!(said(&remote(dir, &["sessions", "revoke", id]).await), "revoked 1");
 
     let kid = said(&remote(dir, &["keys", "rotate"]).await).strip_prefix("now signing with ").unwrap().to_string();
     assert!(!kid.is_empty() && said(&remote(dir, &["keys", "list"]).await).contains(&kid));
     assert_eq!(printed(&remote(dir, &["keys", "list", "--json"]).await).as_array().unwrap().len(), 2);
 
-    assert_eq!(said(&remote(dir, &["users", "remove", email]).await), format!("removed {email}"));
-    refused(&remote(dir, &["users", "show", email]).await, "not found");
+    assert_eq!(said(&remote(dir, &["users", "remove", id]).await), format!("removed {id}"));
+    refused(&remote(dir, &["users", "show", id]).await, "not found");
     for left in ["tokens", "grants"] {
         assert_eq!(ops.store.list(left).await.unwrap(), Vec::<String>::new(), "{left}");
     }
@@ -227,7 +253,7 @@ async fn pages() {
     let total = 501;
     for i in 0..total {
         let email = format!("u{i}@example.com");
-        ops.create_user(NewUser { email, active: true, ..NewUser::default() }).await.unwrap();
+        ops.create_user(new_user(&email)).await.unwrap();
     }
     let rows = |o: &Output| out(o).lines().count() - 1;
     let first = remote(dir.path(), &["users", "list"]).await;
@@ -250,7 +276,7 @@ async fn pages() {
 async fn a_name_cannot_control_the_terminal() {
     let (n, dir) = with_key().await;
     let ops = n.ops();
-    let ada = NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() };
+    let ada = new_user("ada@example.com");
     let id = ops.create_user(ada).await.unwrap().id;
     let app = new_app(&ops, "a\u{1b}[2Jb").await.client_id;
     issue(&ops, Kind::Access, &id, &app, None).await;
@@ -470,8 +496,8 @@ async fn a_revocation_reaches_the_cache() {
     let dir = tempfile::tempdir().unwrap();
     assert!(admins_command(&n, dir.path(), &["add", "ops"]).await.status.success());
     let ops = n.ops();
-    ops.create_user(NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() }).await.unwrap();
-    let key = new_token(&ops, "ada@example.com").await.key;
+    ops.create_user(new_user("ada@example.com")).await.unwrap();
+    let key = new_token(&ops, &id_of("ada@example.com")).await.key;
     let status = async || client().get(n.url("/x")).bearer_auth(&key).send().await.unwrap().status();
     assert_eq!(status().await, 200);
     assert!(remote(dir.path(), &["tokens", "revoke", &key]).await.status.success());
@@ -518,8 +544,8 @@ async fn a_read_only_admin() {
     let list = printed(&admins_command(&n, dir.path(), &["list", "--json"]).await);
     assert_eq!((&list[0]["access"], list[0].get("public_key")), (&json!("read-only"), None));
     assert_eq!(printed(&remote(dir.path(), &["users", "list", "--json"]).await), json!([]));
-    refused(&remote(dir.path(), &["users", "add", "a@b.com"]).await, "read-only");
-    assert_eq!(n.ops().list_users().await.unwrap().len(), 0);
+    refused(&remote(dir.path(), &["invitations", "create"]).await, "read-only");
+    assert_eq!(n.ops().store.list("invitations").await.unwrap(), Vec::<String>::new());
     n.shutdown().await;
 }
 

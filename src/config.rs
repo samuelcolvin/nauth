@@ -298,10 +298,10 @@ impl<'de> Deserialize<'de> for BehindProxy {
 /// `signup.mode`: who gets a user at their first sign-in.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SignupMode {
-    /// nobody: only users that an admin added sign in
+    /// nobody: only an invitation lets someone new in
     #[default]
     Invite,
-    /// a Google account of a Workspace domain in `signup.domains`, and a GitHub member of an organization in
+    /// a Google account of a Workspace domain in `signup.google_domains`, or a GitHub member of an organization in
     /// `signup.github_orgs`
     Organizations,
     /// anyone with a verified email
@@ -323,15 +323,15 @@ impl<'de> Deserialize<'de> for SignupMode {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct SignupFile {
-    /// Who gets a user at their first sign-in: `invite` (only those an admin added), `organizations` (members of
-    /// `domains` and `github_orgs`) or `open` (anyone with a verified email).
+    /// Who can join without an invitation: `invite` (nobody), `organizations` (members of one of `google_domains` or
+    /// `github_orgs`) or `open` (anyone with a verified email).
     #[serde(default)]
     mode: SignupMode,
-    /// The Google Workspace domains whose members may join. A person with an address in one of them can join only with
-    /// Google, also if they are in one of `github_orgs`. Only with `mode = "organizations"`.
+    /// The Google Workspace domains whose members may join with a Google sign-in. A GitHub sign-in is not admitted by
+    /// them, whatever its address. Only with `mode = "organizations"`.
     #[serde(default)]
-    domains: Vec<String>,
-    /// The GitHub organizations whose members may join, except those with an address in one of `domains`. Only with
+    google_domains: Vec<String>,
+    /// The GitHub organizations whose members may join with a GitHub sign-in, whatever their address. Only with
     /// `mode = "organizations"`.
     #[serde(default)]
     github_orgs: Vec<String>,
@@ -1054,7 +1054,7 @@ const ORDER: [&str; 54] = [
     "store.url",
     "store",
     "signup.mode",
-    "signup.domains",
+    "signup.google_domains",
     "signup.github_orgs",
     "signup.show_organizations",
     "login.google",
@@ -1401,7 +1401,7 @@ pub struct Config {
     pub store_url: String,
     pub store_options: Vec<(String, String)>,
     pub signup_mode: SignupMode,
-    pub signup_domains: Vec<String>,
+    pub signup_google_domains: Vec<String>,
     /// lowercased; a new person who signs in with GitHub as a member of one of these gets a user
     pub signup_github_orgs: Vec<String>,
     /// `signup.show_organizations`: whether the page that refuses a GitHub sign-in names `signup_github_orgs`
@@ -1586,16 +1586,20 @@ impl Config {
         file_secrets.extend(options.iter().filter(|(_, (_, f))| *f).map(|(name, _)| format!("store.{name}")));
         let store_options = options.into_iter().map(|(name, (value, _))| (name, value)).collect();
 
-        let signup_domains: Vec<String> = file.signup.domains.iter().map(|d| d.to_ascii_lowercase()).collect();
+        let signup_google_domains: Vec<String> =
+            file.signup.google_domains.iter().map(|d| d.to_ascii_lowercase()).collect();
         let signup_github_orgs: Vec<String> = file.signup.github_orgs.iter().map(|o| o.to_ascii_lowercase()).collect();
         if let Some(bad) = signup_github_orgs.iter().find(|o| !is_github_login(o)) {
             return Err(invalid(format!("signup.github_orgs: {bad:?} is not the name of a GitHub organization")));
         }
-        if file.signup.mode == SignupMode::Organizations && signup_domains.is_empty() && signup_github_orgs.is_empty() {
-            return Err(invalid("signup.mode = \"organizations\" needs signup.domains or signup.github_orgs"));
+        if file.signup.mode == SignupMode::Organizations
+            && signup_google_domains.is_empty()
+            && signup_github_orgs.is_empty()
+        {
+            return Err(invalid("signup.mode = \"organizations\" needs signup.google_domains or signup.github_orgs"));
         }
-        if file.signup.mode != SignupMode::Organizations && !signup_domains.is_empty() {
-            return Err(invalid("signup.domains only applies to signup.mode = \"organizations\""));
+        if file.signup.mode != SignupMode::Organizations && !signup_google_domains.is_empty() {
+            return Err(invalid("signup.google_domains only applies to signup.mode = \"organizations\""));
         }
         if file.signup.mode != SignupMode::Organizations && !signup_github_orgs.is_empty() {
             return Err(invalid("signup.github_orgs only applies to signup.mode = \"organizations\""));
@@ -1811,7 +1815,7 @@ impl Config {
             store_url,
             store_options,
             signup_mode: file.signup.mode,
-            signup_domains,
+            signup_google_domains,
             signup_github_orgs,
             signup_show_organizations: file.signup.show_organizations,
             google,
@@ -1876,8 +1880,8 @@ impl Config {
             add(name, MASK.to_string());
         }
         add("signup.mode", format!("{:?}", self.signup_mode).to_lowercase());
-        if !self.signup_domains.is_empty() {
-            add("signup.domains", list(&self.signup_domains));
+        if !self.signup_google_domains.is_empty() {
+            add("signup.google_domains", list(&self.signup_google_domains));
         }
         if !self.signup_github_orgs.is_empty() {
             add("signup.github_orgs", list(&self.signup_github_orgs));
@@ -3266,7 +3270,7 @@ url = "memory://"
         }
         assert_eq!(
             refused("[signup]\nmode = \"organizations\"\n"),
-            "signup.mode = \"organizations\" needs signup.domains or signup.github_orgs"
+            "signup.mode = \"organizations\" needs signup.google_domains or signup.github_orgs"
         );
         for bad in ["", "-a", "a-", "a b", "a/b", "a.b", &"a".repeat(40)] {
             let text = format!("[signup]\nmode = \"organizations\"\ngithub_orgs = [\"{bad}\"]\n{on}");
