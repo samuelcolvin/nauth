@@ -102,6 +102,12 @@
           "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
           "type": "string"
         },
+        "upstream_idle_timeout": {
+          "default": "1s",
+          "description": "How long nauth keeps an idle connection to the application for the next request. It must be shorter than the\ntime after which the application closes one, or some requests get a 502. Default: 1s.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        },
         "upstream_timeout": {
           "default": "1m",
           "description": "How long the upstream has to start its response.",

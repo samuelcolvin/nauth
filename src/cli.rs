@@ -1257,6 +1257,7 @@ async fn launch(
     let proxy = Proxy::new(
         upstreams,
         config.limits.upstream_timeout,
+        config.limits.upstream_idle_timeout,
         config.websockets,
         config.front.as_ref().map(|f| f.kind),
         config.blocked.clone(),

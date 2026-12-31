@@ -375,6 +375,12 @@ nauth rechecks the credential once a minute during an upload, a streamed respons
 is revoked or has expired, or when nauth cannot check it because the store fails or the sign-in provider has given no
 answer for `lifetimes.recheck_limit`.
 
+nauth keeps an idle connection to the application for `limits.upstream_idle_timeout` (1 s), to send the next request on.
+Set it shorter than the time after which the application closes an idle connection, which is 5 seconds in uvicorn and 2
+in gunicorn by default.
+When the application closes a connection just as nauth sends a request on it, the client gets a 502.
+nauth does not send the request again, because the application may have handled it.
+
 The store must give nauth the records for one check of a credential within `limits.store_timeout` (10 s), which covers
 all of them together and every retry.
 When it does not, the request is refused and the credential is kept.

@@ -614,6 +614,10 @@ struct LimitsFile {
     /// How long the upstream has to start its response.
     #[serde(default = "d_upstream_timeout")]
     upstream_timeout: Span,
+    /// How long nauth keeps an idle connection to the application for the next request. It must be shorter than the
+    /// time after which the application closes one, or some requests get a 502. Default: 1s.
+    #[serde(default = "d_upstream_idle")]
+    upstream_idle_timeout: Span,
     /// How long nauth waits for the store when it checks a credential, for all the records that the check reads
     /// together. The request is then refused, and the credential is kept.
     #[serde(default = "d_store_timeout")]
@@ -638,6 +642,10 @@ fn d_idle() -> Span {
 fn d_upstream_timeout() -> Span {
     span("60s")
 }
+fn d_upstream_idle() -> Span {
+    // gunicorn closes an idle connection after 2 seconds and uvicorn after 5
+    span("1s")
+}
 fn d_store_timeout() -> Span {
     span("10s")
 }
@@ -655,6 +663,7 @@ impl Default for LimitsFile {
             header_timeout: d_header_timeout(),
             idle_timeout: d_idle(),
             upstream_timeout: d_upstream_timeout(),
+            upstream_idle_timeout: d_upstream_idle(),
             store_timeout: d_store_timeout(),
             concurrency: d_concurrency(),
             registered_clients: d_clients(),
@@ -1078,7 +1087,7 @@ pub(crate) fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 58] = [
+const ORDER: [&str; 59] = [
     "env_file",
     "secret",
     "site.url",
@@ -1133,6 +1142,7 @@ const ORDER: [&str; 58] = [
     "limits.header_timeout",
     "limits.idle_timeout",
     "limits.upstream_timeout",
+    "limits.upstream_idle_timeout",
     "limits.store_timeout",
     "limits.concurrency",
     "limits.registered_clients",
@@ -1429,6 +1439,7 @@ pub struct Limits {
     pub header_timeout: Duration,
     pub idle_timeout: Duration,
     pub upstream_timeout: Duration,
+    pub upstream_idle_timeout: Duration,
     pub store_timeout: Duration,
     pub concurrency: usize,
     pub registered_clients: usize,
@@ -1828,6 +1839,7 @@ impl Config {
             header_timeout: lf.header_timeout.0,
             idle_timeout: lf.idle_timeout.0,
             upstream_timeout: lf.upstream_timeout.0,
+            upstream_idle_timeout: lf.upstream_idle_timeout.0,
             store_timeout: lf.store_timeout.0,
             concurrency: lf.concurrency,
             registered_clients: lf.registered_clients,
@@ -2028,6 +2040,7 @@ impl Config {
         add("limits.header_timeout", span_text(m.header_timeout));
         add("limits.idle_timeout", span_text(m.idle_timeout));
         add("limits.upstream_timeout", span_text(m.upstream_timeout));
+        add("limits.upstream_idle_timeout", span_text(m.upstream_idle_timeout));
         add("limits.store_timeout", span_text(m.store_timeout));
         add("limits.concurrency", m.concurrency.to_string());
         add("limits.registered_clients", m.registered_clients.to_string());
