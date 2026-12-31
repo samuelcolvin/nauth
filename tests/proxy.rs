@@ -926,6 +926,23 @@ async fn an_idle_upstream_connection_is_not_used_again() {
     }
 }
 
+/// nauth closes an idle connection to the upstream itself, with no later request to make it do so.
+#[tokio::test]
+async fn an_idle_upstream_connection_is_closed() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let n = nauth_for(l.local_addr().unwrap()).await;
+    let get = tokio::spawn(client().get(n.url("/x")).send());
+    let (mut s, _) = l.accept().await.unwrap();
+    let mut buf = [0u8; 4096];
+    assert!(s.read(&mut buf).await.unwrap() > 0);
+    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+    assert_eq!(get.await.unwrap().unwrap().status(), 200);
+    // the pool looks for idle connections once in each timeout, so one is closed within twice the default of 1 s
+    let end = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await.expect("still open");
+    assert_eq!(end.unwrap(), 0);
+    n.shutdown().await;
+}
+
 /// A shutdown waits for a response that is still being sent, which the client gets whole.
 #[tokio::test]
 async fn a_shutdown_waits_for_requests_in_flight() {
