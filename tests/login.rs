@@ -2315,7 +2315,8 @@ async fn organizations_are_read_again_while_google_confirms() {
     for p in idp.state.lock().unwrap().tokens.values_mut() {
         p.orgs = vec![("beta".into(), "active".into())];
     }
-    tokio::time::sleep(AFTER_RECHECK).await;
+    // less than a second after the last answer, but due again: only an attempt that failed delays the next one
+    next_second().await;
     assert_eq!(claims(&n, &session).await["github_orgs"], json!(["beta"]));
 
     idp.state.lock().unwrap().tokens.clear();
@@ -2329,6 +2330,35 @@ async fn organizations_are_read_again_while_google_confirms() {
     tokio::time::sleep(AFTER_RECHECK).await;
     assert_eq!(with_session(&n, &session).await, 200);
     assert_eq!(idp.state.lock().unwrap().orgs_fetched, asked);
+    n.shutdown().await;
+}
+
+/// The organizations go from the JWT also when GitHub's refusal cannot be written to the user's record, and stay when it
+/// is a confirmation that cannot be written.
+#[tokio::test]
+async fn a_refusal_that_cannot_be_stored_removes_the_organizations() {
+    use std::os::unix::fs::PermissionsExt;
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "read_orgs = \"all\"").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    sign_in(&n, &idp, "github", member("ada@example.com", &[("acme", "active")]), "/").await.session.unwrap();
+    next_second().await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    for p in idp.state.lock().unwrap().tokens.values_mut() {
+        p.orgs.push(("beta".into(), "active".into()));
+    }
+    let users = n.dir.path().join("store/users");
+    let set_mode = |mode| std::fs::set_permissions(&users, std::fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o500);
+    next_second().await;
+    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["acme"]));
+    idp.state.lock().unwrap().tokens.clear();
+    next_second().await;
+    let (first, second) = (claims(&n, &session).await, claims(&n, &session).await);
+    set_mode(0o700);
+    assert_eq!((first.get("github_orgs"), second.get("github_orgs")), (None, None));
+    let user = n.ops().user(&ada.id).await.unwrap().unwrap();
+    assert!(!user.providers["github"].refused && user.github_orgs.is_some(), "nothing was written");
     n.shutdown().await;
 }
 

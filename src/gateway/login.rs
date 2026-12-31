@@ -937,13 +937,14 @@ const ORGS_PAGES: usize = 10;
 
 /// Whether a GitHub API answer that is not a success refuses the token: a 401 for one that GitHub no longer accepts,
 /// or a 403 for what the token may not read. A 403 is also GitHub's answer to too many requests, which has a
-/// `Retry-After` header, no requests left in `X-RateLimit-Remaining`, or only a message that says so.
+/// `Retry-After` header, no requests left in `X-RateLimit-Remaining`, or only a message that names the rate limit or,
+/// in GitHub's older words, abuse detection.
 /// Every other status says nothing about the person.
 fn github_refuses(status: StatusCode, headers: &HeaderMap, body: &str) -> bool {
     let limited = || {
         headers.contains_key(header::RETRY_AFTER)
             || headers.get("x-ratelimit-remaining").is_some_and(|left| left == "0")
-            || body.to_ascii_lowercase().contains("rate limit")
+            || ["rate limit", "abuse detection"].iter().any(|words| body.to_ascii_lowercase().contains(words))
     };
     status == StatusCode::UNAUTHORIZED || (status == StatusCode::FORBIDDEN && !limited())
 }
@@ -970,8 +971,9 @@ async fn github_verified(login: &Login, p: &Provider, token: &str, profile: bool
             Ok(r)
         } else {
             let (status, headers) = (r.status(), r.headers().clone());
-            // without its body, a 403 may be a rate limit
-            let refused = r.text().await.is_ok_and(|body| github_refuses(status, &headers, &body));
+            // only the meaning of a 403 depends on the body, and one that cannot be read may be a rate limit
+            let body = if status == StatusCode::FORBIDDEN { r.text().await } else { Ok(String::new()) };
+            let refused = body.is_ok_and(|body| github_refuses(status, &headers, &body));
             Err(if refused { Failure::Refused(why) } else { Failure::Unknown(why) })
         }
     };
@@ -1317,7 +1319,11 @@ mod tests {
         }
         assert!(!github_refuses(StatusCode::FORBIDDEN, &with("retry-after", "60"), ""));
         assert!(!github_refuses(StatusCode::FORBIDDEN, &with("x-ratelimit-remaining", "0"), ""));
-        for message in ["You have exceeded a secondary rate limit.", "API Rate Limit exceeded for user ID 1."] {
+        for message in [
+            "You have exceeded a secondary rate limit.",
+            "API Rate Limit exceeded for user ID 1.",
+            "You have triggered an abuse detection mechanism.",
+        ] {
             assert!(!github_refuses(StatusCode::FORBIDDEN, &none, message), "{message}");
         }
         for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {

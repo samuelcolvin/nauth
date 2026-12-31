@@ -313,8 +313,8 @@ They are deleted with the session: when it is ended, or at the user's next sign-
 
 A credential that is present but invalid gets 401, on open paths too.
 The one exception is a stale session cookie, which is cleared and treated as absent.
-A token or a link gets 503 with `Retry-After` when nauth cannot check it, because the store fails or the person's
-sign-in provider has given no answer for `lifetimes.recheck_limit`.
+A token, an OAuth access token or a link gets 503 with `Retry-After` when nauth cannot check it, because the store
+fails or the person's sign-in provider has given no answer for `lifetimes.recheck_limit`.
 With no credential, a private path gets a 302 to the sign-in page for a browser page load
 (a `GET` with `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`).
 Anything else, such as a `fetch`, an XHR, a stylesheet, an image, a script, an `<iframe>` or a client that is not a

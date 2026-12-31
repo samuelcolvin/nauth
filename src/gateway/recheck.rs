@@ -303,19 +303,22 @@ impl Rechecker {
         for change in changes.iter().filter(|change| change.confirmed) {
             self.remember(&user.id, change.slug, &change.read, at);
         }
-        let mut user = match apply(ops, (stored, version), changes, at, limit / 2).await {
-            Ok(user) => user,
+        let no_orgs = changes.iter().any(|change| change.refused && change.slug == Method::Github.slug());
+        let (mut user, written) = match apply(ops, (stored, version), changes, at, limit / 2).await {
+            Ok(user) => (user, true),
             Err(e) => {
                 // nothing was written, so the next request asks again
                 tracing::error!(error = %e, "writing a provider's answer failed");
-                user
+                user.github_orgs = user.github_orgs.take().filter(|_| !no_orgs);
+                (user, false)
             }
         };
         self.recall(&mut user);
         let now_stands = standing(&user.providers, now(), recheck, limit);
         self.note_attempt(&user.id, now_stands != Standing::Confirmed);
         if orgs_due {
-            self.note_attempt(&orgs_attempt(&user.id), user.github_orgs_due(now(), recheck));
+            // the record may still list what GitHub has just refused, so then the next request asks too
+            self.note_attempt(&orgs_attempt(&user.id), written && user.github_orgs_due(now(), recheck));
         }
         match now_stands {
             Standing::NoLinks | Standing::Confirmed | Standing::Due => self.passed(user),
