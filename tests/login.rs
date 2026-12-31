@@ -1786,13 +1786,14 @@ async fn leaving_the_workspace_ends_access() {
 #[tokio::test]
 async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     let idp = idp().await;
-    let n = site_rechecking(&idp, "", "").await;
+    let n = site_rechecking(&idp, "cache = \"0s\"\n", "").await;
     let ada = add_user(&n, "ada@example.com").await;
     let bob_user = add_user(&n, "bob@example.com").await;
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
     let bob = Person { email: "bob@example.com".into(), ..ada_person() };
     let bobs = sign_in(&n, &idp, "google", bob, "/").await.session.unwrap();
     let token = new_token(&n.ops(), &id_of("ada@example.com")).await.key;
+    let bobs_token = new_token(&n.ops(), &id_of("bob@example.com")).await.key;
     idp.state.lock().unwrap().down = true;
     let before = idp.state.lock().unwrap().token_requests;
     tokio::time::sleep(AFTER_RECHECK).await;
@@ -1814,6 +1815,14 @@ async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     let sign_out = client().post(n.url("/auth/logout")).header("cookie", format!("__Host-nauth={bobs}"));
     assert_eq!(sign_out.header("sec-fetch-site", "same-origin").send().await.unwrap().status(), 303);
     assert_eq!(n.ops().sessions(&bob_user.id).await.unwrap().len(), 0);
+    // the outage does not hide that a user was deactivated: nauth needs no provider to say that the token is invalid,
+    // also before the deactivation has deleted it
+    unavailable(&n, &bobs_token).await;
+    let (store, path) = (n.ops().store, nauth::gateway::model::User::path(&bob_user.id));
+    let (mut bob, version) = store.get_fresh::<nauth::gateway::model::User>(&path).await.unwrap().unwrap();
+    bob.active = false;
+    store.update(&path, &bob, version).await.unwrap();
+    assert_eq!(with_token(&n, &bobs_token).await, 401);
     idp.state.lock().unwrap().down = false;
     tokio::time::sleep(AFTER_RECHECK).await;
     assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (200, 200));
@@ -2273,6 +2282,76 @@ async fn an_outage_does_not_use_up_a_refresh_token_or_a_code() {
         assert_eq!((status, &answer["error"]), (400, &json!("invalid_grant")));
     }
     n.shutdown().await;
+}
+
+/// A named pipe in place of a record in the store. A read waits on it until this is dropped.
+struct Unanswered(std::path::PathBuf);
+
+impl Unanswered {
+    fn new(record: std::path::PathBuf) -> Self {
+        std::fs::remove_file(&record).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&record).status().unwrap().success());
+        Self(record)
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        // the readers get an empty record when the pipe is closed, and later ones find none; opening it for both
+        // reading and writing does not wait
+        let pipe = std::fs::OpenOptions::new().read(true).write(true).open(&self.0);
+        let _ = std::fs::remove_file(&self.0);
+        drop(pipe);
+    }
+}
+
+/// When the store does not answer, a check of a user's or an admin's credential ends at `limits.store_timeout`.
+#[tokio::test]
+async fn a_check_does_not_wait_for_the_store_for_ever() {
+    let idp = idp().await;
+    let n = site_full(&idp, "[lifetimes]\ncache = \"0s\"\n[limits]\nstore_timeout = \"1s\"\n", "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let token = new_token(&n.ops(), &ada.id).await.key;
+    let boss = admin(&n, "boss", nauth::admin::admins::Access::ReadOnly).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    let store = n.dir.path().join("store");
+    let _user = Unanswered::new(store.join(nauth::gateway::model::User::path(&ada.id)));
+    let began = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(5);
+    let checks = async { tokio::join!(with_session(&n, &session), unavailable(&n, &token)) };
+    let (status, ()) = tokio::time::timeout(limit, checks).await.expect("the check goes on");
+    assert_ne!(status, 200);
+    let took = began.elapsed();
+    assert!(took.as_millis() > 900 && took.as_secs() < 4, "{took:?}");
+
+    let record = std::fs::read_dir(store.join("admins")).unwrap().next().unwrap().unwrap().path();
+    let _admin = Unanswered::new(record);
+    let began = std::time::Instant::now();
+    let list = client().get(n.url("/auth/admin/users")).bearer_auth(boss.jwt()).send();
+    let r = tokio::time::timeout(limit, list).await.expect("the check goes on").unwrap();
+    let took = began.elapsed();
+    assert_eq!(r.status(), 503);
+    assert!(took.as_millis() > 900 && took.as_secs() < 4, "{took:?}");
+}
+
+/// Requests of one person whose recheck is due wait for each other. When the store does not answer the first, the
+/// others do not each wait for the whole limit too.
+#[tokio::test]
+async fn requests_that_wait_for_a_recheck_share_a_failed_read() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "[limits]\nstore_timeout = \"1s\"\n", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    assert_eq!(with_session(&n, &session).await, 200);
+    let _user = Unanswered::new(n.dir.path().join("store").join(nauth::gateway::model::User::path(&ada.id)));
+    tokio::time::sleep(AFTER_RECHECK).await;
+    let began = std::time::Instant::now();
+    let requests = futures_util::future::join_all((0..6).map(|_| with_session(&n, &session)));
+    let answers = tokio::time::timeout(std::time::Duration::from_secs(5), requests).await.expect("each waits");
+    let took = began.elapsed();
+    assert!(answers.iter().all(|status| *status != 200), "{answers:?}");
+    assert!(took.as_millis() > 900 && took.as_secs() < 4, "{took:?}");
 }
 
 /// Checks that a request with that bearer token gets the 503 that lets a client keep the token.

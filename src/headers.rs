@@ -551,9 +551,9 @@ fn is_plain(name: &str) -> bool {
 
 /// Rewrites a client's request headers for the upstream.
 ///
-/// Removes hop-by-hop headers, `Authorization`, nauth's cookies, and the headers only nauth or a proxy sets:
-/// `Forwarded`, `X-Forwarded-*`, the identity header, `traceparent`, `tracestate`, those in `OVERRIDES` and any
-/// name with a character other than a letter, a digit or `-`. Removes what `f.blocked` names, see [`Blocked`].
+/// Removes hop-by-hop headers, `Authorization`, `Expect`, `Proxy`, nauth's cookies, and the headers only nauth or a
+/// proxy sets: `Forwarded`, `X-Forwarded-*`, the identity header, `traceparent`, `tracestate`, those in `OVERRIDES`
+/// and any name with a character other than a letter, a digit or `-`. Removes what `f.blocked` names, see [`Blocked`].
 /// Then sets `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For`, and the identity JWT and `traceparent`
 /// when `f` has them. `X-Forwarded-For` is one address: the one that `f.behind` gives, or else `f.peer`.
 pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
@@ -562,6 +562,10 @@ pub fn to_upstream(headers: &mut HeaderMap, f: &Forwarding<'_>) {
     remove_hop_by_hop(headers);
     // may hold a nauth key the upstream must never see
     headers.remove(header::AUTHORIZATION);
+    // nauth has asked the client for the body itself
+    headers.remove(header::EXPECT);
+    // CGI passes it on as HTTP_PROXY, which many HTTP clients take as the proxy to use ("httpoxy")
+    headers.remove("proxy");
     // only nauth sets these
     headers.remove(JWT_HEADER);
     headers.remove("traceparent");

@@ -133,12 +133,18 @@ The application should listen on loopback only (the examples bind `127.0.0.1`), 
 anonymous: anything that reaches it some other way carries no identity.
 A response to a request with a credential gets `Cache-Control: private` unless the application set `Cache-Control`
 itself, so a shared cache in front does not keep one person's page for others.
-A link's response gets `private` unless the application's value already has `private` or `no-store`: the key is in
-the URL, so a copy in a shared cache would be served after the link expires.
+A link's response gets `private`, or `no-store` if the application's value has that word, unless the value already
+keeps it out of shared caches: the key is in the URL, so a copy in a shared cache would be served after the link
+expires.
+`private="set-cookie"` does not keep it out, and neither does `no-store` with `must-understand`.
 A response that clears a stale session cookie gets `Cache-Control: no-store`.
+From each of these responses nauth removes the headers that a CDN reads in place of `Cache-Control`:
+`CDN-Cache-Control`, the same with a vendor's name in front (`Cloudflare-CDN-Cache-Control`), `Surrogate-Control` and
+`X-Accel-Expires`.
+They stay on a response whose `Cache-Control` the application set, unless the request had a link.
 
-Before forwarding, nauth removes `Authorization`, any client-sent `Nauth-Jwt-Assertion`, the `auth` query
-parameter, its own cookies, hop-by-hop headers and every `X-Forwarded-*` and `Forwarded` header.
+Before forwarding, nauth removes `Authorization`, `Expect`, `Proxy`, any client-sent `Nauth-Jwt-Assertion`, the `auth`
+query parameter, its own cookies, hop-by-hop headers and every `X-Forwarded-*` and `Forwarded` header.
 It also removes every header whose name has a character other than a letter, a digit or `-` (CGI-style servers read
 `X_Forwarded_For` as `X-Forwarded-For`, and PHP reads `X.Forwarded.For` as that too), and the headers some
 frameworks take in place of the request's own client address, host, path or method.
@@ -340,8 +346,10 @@ The number of clients that dynamic registration may create is capped at 10,000 (
 `[limits]`), and a registered client that gets no token within a day is deleted.
 
 At most `limits.concurrency` requests (1000) are in flight at once, and further ones get a 503.
-A request counts until the last part of its response body is ready to send, and an open WebSocket counts until it
-closes.
+A request counts until the last part of its response body is ready to send and its own body has ended, and an open
+WebSocket counts until it closes.
+An application can answer before it has read the whole request body: the client may go on sending, and the request
+counts until it is done.
 A request to one of nauth's own endpoints may have a body of at most 64 KiB, which must arrive within
 `limits.header_timeout`; the admin API checks who is calling before it reads the body.
 nauth does not time out a client that reads a response from the application slowly or not at all: that request
@@ -362,7 +370,15 @@ and any WebSocket) is refused when the browser says it came from another origin 
 `SameSite=Lax` alone lets a page on a sibling subdomain post a form with the cookie.
 So a page on another host cannot call the application with nauth's cookie, even with CORS allowing it; use a token.
 A request body that stops arriving for `limits.idle_timeout` (60 s) is ended.
-nauth rechecks the credential once a minute on connections that stay open, and closes them once it is revoked.
+nauth rechecks the credential once a minute during an upload, a streamed response and a WebSocket, and ends them once it
+is revoked or has expired, or when nauth cannot check it because the store fails or the sign-in provider has given no
+answer for `lifetimes.recheck_limit`.
+
+The store must give nauth the records for one check of a credential within `limits.store_timeout` (10 s), which covers
+all of them together and every retry.
+When it does not, the request is refused and the credential is kept.
+The limit is only for reading: nauth waits for a write that it has started, because the store may carry the write out
+after nauth has given up.
 
 ## Signing in
 
@@ -653,6 +669,8 @@ The last one prints `https://app.example.com/reports/q3.pdf?auth=nauth_link_...`
   in [`site.access`](#open-and-private-paths): `/api/*` also covers `/api`, and another spelling of a path does not
   match.
   Without `--path`, a token works on every path, and a link only for its own page.
+  Only the path counts, and never the query: a link for `/report` also opens `/report?id=7` and `/report?id=8`.
+  Do not make a link to a page that shows different private data for another query.
   A link whose page loads images or styles that need a sign-in needs their paths too, and the application has to put
   `?auth=` in their URLs.
 - nauth answers its own paths itself, so a token cannot be for one of them.
@@ -1172,8 +1190,8 @@ processes of the upstream command.
 
 ### The store
 
-At start, `nauth serve` and `nauth check` test that the store enforces conditional writes, and refuse to run if it
-does not.
+At start, `nauth serve` and `nauth check` test that the store enforces conditional writes and lets nauth delete, and
+refuse to run if it does not.
 GCS through its S3-compatible API ignores them, so use a `gs://` URL for GCS.
 A `file://` store is for one instance.
 nauth and its commands lock the file `.lock` in the directory while they update or delete a record, so the file
@@ -1188,10 +1206,11 @@ A listing takes one request for each 1,000 objects.
 With more than 5,000 objects, or when a listing would take as many requests as there are records in use, nauth reads
 each record in use again instead.
 
-Once a day one of the instances sweeps the store: it deletes expired tokens, links and invitations, tokens, links
-and grants that a user left who was removed, deactivated or refused by their provider, OAuth grants in which every key
-is used or expired, apps that registered themselves
-and are no longer used, signing keys that were rotated out, and what earlier versions of nauth left in the store.
+Once a day one of the instances sweeps the store: it deletes expired tokens, links and invitations, tokens, links and
+grants that a user left who was removed, deactivated or refused by their provider, OAuth grants in which every key is
+used or expired, apps that registered themselves and are no longer used, and signing keys that were rotated out.
+Records that earlier versions of nauth wrote and this one does not use stay until someone deletes them: everything in
+`cred/`, `clients/`, `emails/` and `keys/`, and what is in `index/<user>/` other than `token/` and `grant/`.
 An expired credential is refused whether or not it has been swept.
 
 ### Certificates
@@ -1248,10 +1267,19 @@ make help       # every recipe; also what `make` alone prints
 `fuzz/` holds one cargo-fuzz target.
 It calls the parsing functions with every input, and sends an input that starts with `>` as raw bytes to a running
 nauth, in front of an upstream that records what it receives and answers as the input says.
-It then checks what the upstream received and what the client got back: no request without a credential off a
+An input that starts with `~` is sent to a second nauth, which has `upstream.websockets` on, and one that starts with
+`2` is sent over HTTP/2.
+The upstream reads HTTP/1.1 with its own strict parser, and records malformed framing or a byte after the end of a
+request.
+The target then checks what the upstream received and what the client got back: no request without a credential off a
 open path, no credential or proxy header forwarded, an identity only for the key that was sent, none of nauth's
 cookies set by the upstream, no link response a shared cache would keep, no 500, and the request's place in
 `limits.concurrency` free afterwards.
+An input that starts with `!` is a list of operations on users and credentials.
+Two instances carry them out on one store in memory, and the input decides the order of their store requests, which
+operation is dropped half way, and which answer of the store is lost.
+The target checks after each step that no ended credential works, that a user who was deleted or deactivated has not
+come back, and that a person is created only while they have no user.
 `make fuzz TIME=36000 FUZZ_ARGS=-fork=8` runs it for ten hours in eight processes; what it finds is kept in
 `fuzz/corpus/nauth` for the next run.
 `tests/properties.rs` checks the same rules with proptest on every test run.

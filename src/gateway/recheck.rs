@@ -97,12 +97,15 @@ struct Confirmation {
     github_orgs: Option<Vec<String>>,
 }
 
+/// When the store last failed to give a user's record to a request that held the user's lock.
+type Unread = Option<Instant>;
+
 pub struct Rechecker {
     config: Arc<Config>,
     login: Arc<Login>,
     /// by user id, the lock held while a user is asked about, so that concurrent requests for one user ask once.
     /// An entry whose lock nobody holds or waits for is removed when the next lock is taken.
-    asking: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    asking: Mutex<HashMap<String, Weak<tokio::sync::Mutex<Unread>>>>,
     /// when a user's provider was last asked without a confirmation, so that a provider that is down is not asked again
     /// by every request. Holds only the attempts of the last retry time.
     attempted: Mutex<HashMap<String, Instant>>,
@@ -155,14 +158,17 @@ impl Rechecker {
             Standing::Due if self.attempted_lately(&user.id) => active(user),
             Standing::Overdue if self.attempted_lately(&user.id) => Err(Inactive::Unknown),
             Standing::Due | Standing::Overdue => {
-                let asking = self.lock_for(&user.id).lock_owned().await;
+                let began = Instant::now();
+                let mut asking = self.lock_for(&user.id).lock_owned().await;
+                // requests that waited for one whose read failed share its result: with a read each, one after the
+                // other, a store that does not answer would hold the last of them for the sum of the waits
+                if asking.is_some_and(|failed| failed >= began) {
+                    return Err(Inactive::Unknown);
+                }
                 let (this, ops) = (self.clone(), ops.clone());
                 // A task of its own, because the request's future is dropped when the client disconnects. That
                 // would lose the tokens a provider has just issued in place of the ones nauth holds.
-                let asked = async move {
-                    let _asking = asking;
-                    this.ask(&ops, &user.id).await
-                };
+                let asked = async move { this.ask(&ops, &user.id, &mut asking).await };
                 tokio::spawn(asked.in_current_span()).await.unwrap_or(Err(Inactive::Unknown))
             }
         }
@@ -193,7 +199,7 @@ impl Rechecker {
     }
 
     /// The lock that serializes the asking about this user.
-    fn lock_for(&self, user_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn lock_for(&self, user_id: &str) -> Arc<tokio::sync::Mutex<Unread>> {
         let mut asking = self.asking.lock().unwrap_or_else(PoisonError::into_inner);
         asking.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = asking.get(user_id).and_then(Weak::upgrade) {
@@ -206,8 +212,8 @@ impl Rechecker {
     }
 
     /// Asks the provider about a user, writes what it said to the user's record, and returns the user if their keys
-    /// work now. The caller holds the user's lock.
-    async fn ask(&self, ops: &Ops, user_id: &str) -> Result<User, Inactive> {
+    /// work now. The caller holds the user's lock, and `unread` is what that holds.
+    async fn ask(&self, ops: &Ops, user_id: &str, unread: &mut Unread) -> Result<User, Inactive> {
         let (recheck, limit) = self.spans();
         // the record as the store has it: another request or instance may have changed it while this one waited
         let (stored, version) = match ops.store.get_fresh::<User>(&User::path(user_id)).await {
@@ -215,9 +221,11 @@ impl Rechecker {
             Ok(None) => return Err(Inactive::Ended),
             Err(e) => {
                 tracing::error!(error = %e, "reading a user failed");
+                *unread = Some(Instant::now());
                 return Err(Inactive::Unknown);
             }
         };
+        *unread = None;
         let mut user = stored.clone();
         self.recall(&mut user);
         let (method, link) = match standing(user.link.as_ref(), now(), recheck, limit) {
@@ -313,7 +321,7 @@ impl Rechecker {
             Err(why) => return failed(why, claimed),
         };
         let read = if renewed.replaced {
-            match keep_tokens(ops, &user.id, method, &link.sealed, &renewed.tokens).await {
+            match keep_tokens(&untimed(ops), &user.id, method, &link.sealed, &renewed.tokens).await {
                 Ok(sealed) => sealed,
                 Err(e) => return failed(Failure::Unknown(format!("keeping the new tokens failed: {e}")), claimed),
             }
@@ -338,6 +346,12 @@ impl Rechecker {
         // a claim is only made to replace the tokens, and writing them removed the mark
         Asked { read, answer, claimed: false }
     }
+}
+
+/// `ops` without the time limit of the credential check, for keeping the tokens that a provider has just issued. That
+/// must not be given up half way, since the provider may no longer accept the ones before.
+fn untimed(ops: &Ops) -> Ops {
+    Ops { store: ops.store.unlimited(), ..ops.clone() }
 }
 
 /// Writes tokens that a provider issued in place of the ones in a user's link, removes the mark that they are being
@@ -502,6 +516,89 @@ mod tests {
             assert!(passes || matches!(found, Err(Inactive::Unknown)));
         }
         assert_eq!(ops.store.reads(), 0);
+    }
+
+    /// With a store that answers late, a check gives up reading at its time limit, and nauth then uses no refresh
+    /// token. Once the provider has issued new tokens they are kept, however long the store takes.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    async fn only_new_tokens_wait_for_a_slow_store() {
+        use axum::http::{Method as Verb, StatusCode, Uri};
+        const LIMIT: Duration = Duration::from_secs(1);
+        // how long each read of the record takes, and whether GitHub then replaces the tokens
+        for (delays, replaced) in [([0, 60_000], false), ([0, 0], true)] {
+            let secrets = Arc::new(crate::crypto::Secrets::new(crate::cli::TEST_SECRET).unwrap());
+            let tokens = |access: &str| ProviderTokens {
+                access: Some(access.into()),
+                access_expires: Some(1),
+                refresh: Some("refresh".into()),
+            };
+            let link = ProviderLink {
+                sealed: tokens("old").seal(&secrets, "github:1", Method::Github).unwrap(),
+                checked: now() - 400,
+                ..ProviderLink::default()
+            };
+            let ada = user("github:1", Some(link));
+            // the store's one record with its version, how often it was read, and how often the refresh token was used
+            let state = Arc::new(Mutex::new((serde_json::to_vec(&ada).unwrap(), 0_usize, 0_usize, 0_usize)));
+            let shared = state.clone();
+            let server = axum::Router::new().fallback(move |verb: Verb, uri: Uri, body: axum::body::Bytes| {
+                let state = shared.clone();
+                async move {
+                    let delay = {
+                        let mut s = state.lock().unwrap();
+                        if uri.path() == "/token" {
+                            s.3 += 1;
+                            return (StatusCode::OK, [("etag", String::new())], br#"{"access_token": "new"}"#.to_vec());
+                        }
+                        if !uri.path().starts_with("/bucket/") {
+                            return (StatusCode::NOT_FOUND, [("etag", String::new())], Vec::new());
+                        }
+                        if verb == Verb::PUT {
+                            (s.0, s.1) = (body.to_vec(), s.1 + 1);
+                            return (StatusCode::OK, [("etag", format!("\"{}\"", s.1))], Vec::new());
+                        }
+                        s.2 += 1;
+                        // the reads after the tokens were replaced take longer than the limit
+                        if s.3 > 0 { 1500 } else { delays[(s.2 - 1).min(1)] }
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let s = state.lock().unwrap();
+                    (StatusCode::OK, [("etag", format!("\"{}\"", s.1))], s.0.clone())
+                }
+            });
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(l, server).await.unwrap() });
+
+            let options = [
+                ("endpoint", format!("http://{addr}")),
+                ("allow_http", "true".into()),
+                ("region", "us-east-1".into()),
+                ("access_key_id", "id".into()),
+                ("secret_access_key", "secret".into()),
+            ];
+            let options = options.map(|(name, value)| (name.to_string(), value));
+            let store = crate::store::Store::open("s3://bucket", &options, Duration::ZERO).unwrap();
+            let ops = Ops::new(store.reads_within(LIMIT), secrets.clone());
+            let text = format!(
+                "[site]\nurl = \"https://app.example.com\"\n[store]\nurl = \"memory://\"\n\
+                 [login.github]\nclient_id = \"id\"\nclient_secret = \"s\"\n\
+                 token_url = \"http://{addr}/token\"\napi_url = \"http://{addr}/api\"\n"
+            );
+            let env = crate::config::Env::default();
+            let config = Config::parse(&text, std::path::Path::new("nauth.toml"), &env).unwrap();
+            let http = crate::outbound::Http::new(reqwest::Client::new(), false);
+            let rechecker = Arc::new(Rechecker::new(Arc::new(config), Arc::new(Login::new(http))));
+
+            let check = tokio::time::timeout(Duration::from_secs(20), rechecker.confirm(&ops, ada));
+            assert!(check.await.expect("the check waits for the store").is_ok(), "the user stands until recheck_limit");
+            let s = state.lock().unwrap();
+            assert_eq!(s.3, usize::from(replaced), "uses of the refresh token");
+            let stored: User = serde_json::from_slice(&s.0).unwrap();
+            let kept = ProviderTokens::open(&secrets, "github:1", Method::Github, &stored.link.unwrap().sealed);
+            assert_eq!(kept.unwrap().access.unwrap(), if replaced { "new" } else { "old" });
+        }
     }
 
     /// A user whom a provider confirmed within `recheck` passes with no request to the store or a provider.

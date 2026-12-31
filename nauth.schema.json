@@ -96,6 +96,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "store_timeout": {
+          "default": "10s",
+          "description": "How long nauth waits for the store when it checks a credential, for all the records that the check reads\ntogether. The request is then refused, and the credential is kept.",
+          "pattern": "^[\\s\\x85]*0*[1-9][0-9]*[smhd][\\s\\x85]*$",
+          "type": "string"
+        },
         "upstream_timeout": {
           "default": "1m",
           "description": "How long the upstream has to start its response.",

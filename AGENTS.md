@@ -204,7 +204,7 @@ A user with `User::invitation` is not asked for the rule of `signup.mode`.
 A user's record keeps the provider's tokens from the last sign-in, encrypted (`model::ProviderLink`).
 `recheck::Rechecker::confirm` runs in `Auth::confirm`, which every key that names a user passes through, and asks
 the provider about the person again once `lifetimes.recheck` has passed.
-Code that accepts a user's token or grant by another route must call `Auth::holder` too.
+Code that accepts a user's token or grant by another route must call `Auth::holder`, which calls it.
 `Auth::holder` does not believe a cached record that refuses the key, because the record can be older than the key, an
 activation or a sign-in: it reads the store, at most once in 5 seconds for all the keys that one write ended.
 
@@ -239,7 +239,7 @@ Include a regression test with every behavior change.
 - A test that needs a private item stays in a `mod tests` at the end of the module it tests.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
-  thirty-two.
+  thirty-seven.
 - The files in `tests/` are modules of one binary, `tests/main.rs`, so that a change to `src` compiles and links the
   tests once.
   Add a `mod` line there for a new file; a test fails without it.
@@ -251,6 +251,9 @@ Include a regression test with every behavior change.
   A change to path, header, cookie or query handling needs a property or fuzz assertion, not only an example test.
 - The fuzz target has no second target beside it: a new check is a function in `fuzz/src/functions.rs`, or an
   assertion in `fuzz/src/world.rs` on what a running nauth sent the upstream or the client.
+  `fuzz/src/wire.rs` is the upstream, whose HTTP parser must share no code with nauth.
+  `fuzz/src/races.rs` interleaves operations on credentials in two instances: a new operation there needs a rule in
+  its model of which credentials may still work.
   Add an input that is one change away from breaking the check to `fuzz/seeds/`, and any new token to
   `fuzz/nauth.dict`.
   To see that the check works, break the code it covers and run `make fuzz`.

@@ -5,6 +5,7 @@
 //! accepted there.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -26,6 +27,8 @@ pub struct Gate {
     pub secrets: Arc<Secrets>,
     /// the URL of this admin API, which a JWT must name as its `aud`
     pub audience: String,
+    /// `limits.store_timeout`: how long reading the admin's record may take
+    pub store_timeout: Duration,
 }
 
 /// The admin that a request is from. A handler takes it as an extension, which only [`protect`] sets.
@@ -53,7 +56,7 @@ async fn caller(gate: &Gate, headers: &HeaderMap) -> Result<Admin, Refused> {
     let jwt = jwt.map(|(_, jwt)| jwt.trim()).ok_or_else(|| no("not a bearer credential"))?;
     let claims = crate::jwt::decode_claims(jwt).map_err(Refused::No)?;
     let id = claims["sub"].as_str().ok_or_else(|| no("no sub"))?;
-    let admin = find(&gate.store, &gate.secrets, id).await.map_err(Refused::Store)?;
+    let admin = find(&gate.store.reads_within(gate.store_timeout), &gate.secrets, id).await.map_err(Refused::Store)?;
     let admin = admin.ok_or_else(|| no("no admin has this id"))?;
     crate::admin::signing::verify(jwt, &admin.id, &admin.public_key, &gate.audience, now()).map_err(Refused::No)?;
     Ok(admin)

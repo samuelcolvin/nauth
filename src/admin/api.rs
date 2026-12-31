@@ -73,6 +73,7 @@ pub fn router(shared: Shared) -> Router {
         store: shared.ops.store.clone(),
         secrets: shared.ops.secrets.clone(),
         audience: shared.config.site.url(&admin),
+        store_timeout: shared.config.limits.store_timeout,
     };
     let routes = Router::new()
         .route(&format!("{admin}/users"), get(list_users).patch(change_user).delete(delete_user))

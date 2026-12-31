@@ -47,7 +47,12 @@ async fn auth(ops: &Ops) -> Auth {
     let signer = Signer::load(ops.store.clone(), ops.secrets.clone(), "https://a.example".into(), minute);
     let http = nauth::outbound::Http::new(reqwest::Client::new(), false);
     let recheck = Rechecker::new(config(OPEN), nauth::gateway::login::shared_login(http));
-    Auth { ops: ops.clone(), signer: Arc::new(signer.await.unwrap()), recheck: Some(Arc::new(recheck)) }
+    Auth {
+        ops: ops.clone(),
+        signer: Arc::new(signer.await.unwrap()),
+        recheck: Some(Arc::new(recheck)),
+        store_timeout: Duration::from_secs(10),
+    }
 }
 
 /// Whether the instance accepts a token: from its cache, and when it reads the store itself.

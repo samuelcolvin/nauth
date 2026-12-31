@@ -143,7 +143,6 @@ refused in the same way.
 GitHub accepts a refresh token once.
 nauth loses the new tokens when it gets no answer to a refresh that GitHub did carry out, or when an instance stops
 between using a refresh token and writing the new ones to the store.
-On a `file://` store two instances can use the same one.
 
 **Potential impact: a current member loses their sessions, tokens and OAuth grants, and has to sign in and
 create the tokens again.**
@@ -226,8 +225,6 @@ Each instance caches a record for `lifetimes.cache` (30 s).
 A credential that is revoked, or a user that is deactivated, on one instance stays valid on the others until their
 copy expires.
 An admin that `nauth admins remove` deletes stays valid for that time on every instance that has a copy of its record.
-A read that was in flight during a revocation can put the record back in the revoking instance's cache for the same
-time.
 Issuing an authorization code reads the store itself, so no new grant starts in a revoked session.
 Open streams and WebSockets are rechecked once a minute.
 
@@ -268,19 +265,16 @@ the grant is revoked.
 **Potential impact: access granted once to a client, including one a person allowed by mistake, lasts indefinitely
 if nobody revokes it.**
 
-## A directory store's conditional updates depend on a file lock
+## A directory store depends on file locks
 
-A `file://` store has no update-if-unchanged of its own.
-nauth and its commands lock the file `.lock` in the directory for each update, overwrite and delete, and an update
-reads the record and compares it while it holds the lock.
-On a file system whose locks do not work between processes or between machines, as on some network file systems,
-updates are last write wins: an update that overlaps a deletion or a deactivation can then write the old record back,
-such as that of a user deactivated during their own sign-in.
-Codes and refresh tokens are still single use.
-A reused refresh token revokes its chain on every store, but that race has no deterministic test.
+A `file://` store has no update-if-unchanged.
+nauth locks the file `.lock` in the directory for each update, overwrite and deletion, and an update compares the record
+with the one it read before it writes.
+A network file system that does not pass locks on to the other machines, or a program that writes to the directory
+without the lock, can change the record between the two.
 
-**Potential impact: on a directory store whose file system has no working locks, a deletion or deactivation made at
-the same moment as another write to the record may not take effect.**
+**Potential impact: on such a file system, a deletion or deactivation made by one instance at the same moment as another
+instance's write to the record may not take effect.**
 
 ## The conditional-write check at start is sequential
 
@@ -298,7 +292,9 @@ nauth adds `Cache-Control: private` to a response for a signed-in request only w
 `Cache-Control`.
 A response the application marks `public` passes through unchanged for a session or a token, and a shared cache in
 front may serve it to people who are not signed in.
-A link's response is always kept out of shared caches.
+The same goes for `CDN-Cache-Control` and the other headers that a CDN reads in place of `Cache-Control`.
+nauth keeps a link's response out of shared caches whatever the application sets, except in a CDN that reads a header
+nauth does not know or that is configured to ignore `Cache-Control`.
 
 **Potential impact: with a CDN in front, a private page that the application marks cacheable is served to anyone who
 asks for the same URL.**
@@ -326,10 +322,15 @@ With `auth:/account/*` followed by `open:/*`, these are open:
   at the start of one (`/%20account/x`)
 - the other names Windows has for a file: an 8.3 short name and a data stream (`/account::$DATA`)
 
-Listing only what is open has no such gap, because a path that no entry matches needs a credential.
+Listing only what is open closes these, because a path that no entry matches needs a credential.
+It does not help with an application that chooses the page by the query or a header, because nauth looks only at the
+path.
+With `open:/`, anyone reaches what the application serves for `/?rest_route=/wp/v2/users` or `/?page=admin`, or runs
+the action that a `Next-Action` header names.
+A link has the same limit: its key also works with another query on the same path.
 
-**Potential impact: with an upstream that rewrites paths in one of these ways, an anonymous request under an
-`open:` prefix reaches a private path.**
+**Potential impact: with an upstream that rewrites paths in one of these ways, or that routes on the query or a
+header, an anonymous request to an open path reaches a private page.**
 
 ## Anyone's Cloudflare account can reach a nauth that is behind Cloudflare
 
