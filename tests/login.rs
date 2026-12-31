@@ -2485,9 +2485,9 @@ async fn a_long_next_does_not_break_the_sign_in() {
     n.shutdown().await;
 }
 
-/// `signup.google_domains` is asked only of a Google sign-in, and `signup.github_orgs` only of a GitHub one. A member of
-/// an organization gets in with GitHub also when their address is in one of the domains, and stays in when their Google
-/// account does not.
+/// `signup.google_domains` is asked only of a Google sign-in, and `signup.github_orgs` only of a GitHub one. A member
+/// of an organization gets in with GitHub also when their address is in one of the domains, and stays in when their
+/// Google account does not.
 #[tokio::test]
 async fn each_rule_is_for_its_provider() {
     let idp = idp().await;

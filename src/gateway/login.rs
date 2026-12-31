@@ -3,8 +3,8 @@
 //! [`start`] redirects to the provider with a `state`, a nonce and a PKCE challenge, and keeps them in an
 //! encrypted cookie for 10 minutes. [`callback`] exchanges the code and verifies who the person is, and [`admit`]
 //! decides whether they may sign in: an existing active user may, and a new person only as
-//! `signup.mode` or an invitation allows. The user is found by the account's permanent id at the provider, never by an email address.
-//! A sign-in that succeeds creates a session key and sets it as the `__Host-nauth` cookie.
+//! `signup.mode` or an invitation allows. The user is found by the account's permanent id at the provider, never by an
+//! email address. A sign-in that succeeds creates a session key and sets it as the `__Host-nauth` cookie.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -183,8 +183,8 @@ pub enum Refused {
 }
 
 /// Whether `signup.mode` admits what a provider says about a person. Asked of a new person, and of a user whom
-/// no invitation admitted at every sign-in and every later check. `signup.google_domains` is only for Google sign-ins, and
-/// `signup.github_orgs` only for GitHub sign-ins, whatever the person's address is.
+/// no invitation admitted at every sign-in and every later check. `signup.google_domains` is only for Google sign-ins,
+/// and `signup.github_orgs` only for GitHub sign-ins, whatever the person's address is.
 ///
 /// # Arguments
 /// * `email` - the person's address, normalized
@@ -241,7 +241,7 @@ impl Arrival<'_> {
 /// new session.
 ///
 /// Refuses an email the provider has not verified, an inactive user, and a new person whom nothing admits. An existing
-/// user goes through [`readmit`]. A use of the invitation is taken only for a person whom nothing else admits.
+/// user goes through `readmit`. A use of the invitation is taken only for a person whom nothing else admits.
 ///
 /// # Arguments
 /// * `v` - what the provider says about the person
@@ -678,8 +678,8 @@ fn login_page(
 ///
 /// # Arguments
 /// * `with` - the invitation that the person has, which goes into the cookie and not to the provider
-/// * `consent` - makes Google ask for consent again, which is when it gives a refresh token to an application the person
-///   has already allowed
+/// * `consent` - makes Google ask for consent again, which is when it gives a refresh token to an application the
+///   person has already allowed
 pub fn start(s: &Shared, method: Method, next: Option<&str>, with: Option<&str>, consent: bool) -> Response<Body> {
     let Some(p) = provider(&s.config, method) else {
         return s.pages.error(StatusCode::NOT_FOUND, "Not available", "That sign-in method is not configured.");
@@ -1109,8 +1109,8 @@ fn github_refuses(status: StatusCode, headers: &HeaderMap, body: &str) -> bool {
 }
 
 /// Reads what GitHub says about the account that `token` is for: the primary email from `/user/emails`, and the
-/// permanent id, the name and the avatar from `/user`. With `login.github.read_orgs`, also the person's organizations: `all`
-/// reads the active memberships from `/user/memberships/orgs`, and `public` the public ones from
+/// permanent id, the name and the avatar from `/user`. With `login.github.read_orgs`, also the person's organizations:
+/// `all` reads the active memberships from `/user/memberships/orgs`, and `public` the public ones from
 /// `/users/{login}/orgs`, which needs `/user` for the login. Requests that do not need each other's answer are sent
 /// together. A failure of any of them is an error.
 async fn github_verified(login: &Login, p: &Provider, token: &str) -> Result<Verified, Failure> {
@@ -1361,8 +1361,8 @@ mod tests {
         (ops, key, new)
     }
 
-    /// A sign-in found the person's use before their user was deleted, and creates the user after it. It is refused, and
-    /// deletes only the user that it created.
+    /// A sign-in found the person's use before their user was deleted, and creates the user after it. It is refused,
+    /// and deletes only the user that it created.
     #[tokio::test]
     #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
     async fn a_use_does_not_create_a_user_twice() {

@@ -178,6 +178,20 @@ async fn a_deleted_user_needs_another_use() {
     assert!(matches!(join(&ops, &config, &person("bob"), &key).await, Err(Refused::Invitation)));
 }
 
+/// Deleting a user leaves the uses of other people alone, also of one whose sign-in stopped after taking it.
+#[tokio::test]
+async fn a_deletion_keeps_the_uses_of_others() {
+    let ops = ops_on(Store::memory());
+    let config = config("");
+    let key = invite(&ops, 2).await;
+    let ada = join(&ops, &config, &person("ada"), &key).await.unwrap();
+    assert!(take_use(&ops, &key, "google:bob", None).await.unwrap());
+    ops.delete_user(&ada.id).await.unwrap();
+    assert!(holds_use(&ops, &key, "google:bob").await.unwrap());
+    join(&ops, &config, &person("bob"), &key).await.unwrap();
+    assert_eq!(used(&ops, &key).await, 2);
+}
+
 /// Two sign-ins of one person race the deletion of the user: whoever is a user in the end has a use that counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deletion_during_a_sign_in_does_not_give_the_use_back() {
@@ -200,8 +214,8 @@ async fn a_deletion_during_a_sign_in_does_not_give_the_use_back() {
     }
 }
 
-/// When others change the invitation again and again, nauth gives up after a number of tries, soon enough for the person
-/// who waits. That is no answer about the invitation, and takes no use.
+/// When others change the invitation again and again, nauth gives up after a number of tries, soon enough for the
+/// person who waits. That is no answer about the invitation, and takes no use.
 #[tokio::test(start_paused = true)]
 async fn too_many_conflicts_are_not_a_refusal() {
     let ops = ops_on(Store::memory());

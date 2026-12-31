@@ -205,8 +205,8 @@ impl Rechecker {
         }
     }
 
-    /// Asks the provider about a user, writes what it said to the user's record, and returns the user if their keys work
-    /// now. The caller holds the user's lock.
+    /// Asks the provider about a user, writes what it said to the user's record, and returns the user if their keys
+    /// work now. The caller holds the user's lock.
     async fn ask(&self, ops: &Ops, user_id: &str) -> Result<User, Inactive> {
         let (recheck, limit) = self.spans();
         // the record as the store has it: another request or instance may have changed it while this one waited

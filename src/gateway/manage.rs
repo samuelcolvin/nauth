@@ -110,7 +110,7 @@ fn too_long(value: &impl Serialize) -> bool {
     serde_json::to_string(value).is_ok_and(|json| json.len() > MOST_JSON)
 }
 
-/// Refuses a name of more than [`MOST_NAME`] characters.
+/// Refuses a name of more than `MOST_NAME` characters.
 pub fn check_name(name: Option<&str>) -> Result<(), OpError> {
     if name.is_some_and(|name| name.chars().count() > MOST_NAME) {
         invalid(format!("a name must be at most {MOST_NAME} characters"))
@@ -816,7 +816,7 @@ impl Ops {
     }
 
     /// Changes the record of an invitation, on the condition that nobody else has since it was read. When somebody has,
-    /// it reads the new record and tries again, up to [`INVITATION_TRIES`] times and for at most [`INVITATION_WAIT`],
+    /// it reads the new record and tries again, up to `INVITATION_TRIES` times and for at most `INVITATION_WAIT`,
     /// with a random and growing delay in between. `None` if there is no such invitation.
     ///
     /// # Arguments

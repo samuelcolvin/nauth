@@ -481,8 +481,8 @@ impl Store {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// How many requests have written to the object store (PUT) through this store and its clones, failed ones included.
-    /// Deletes are not counted.
+    /// How many requests have written to the object store (PUT) through this store and its clones, failed ones
+    /// included. Deletes are not counted.
     pub fn puts(&self) -> u64 {
         self.puts.load(std::sync::atomic::Ordering::Relaxed)
     }

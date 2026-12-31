@@ -350,7 +350,7 @@
         },
         "mode": {
           "default": "invite",
-          "description": "Who can join without an invitation: `invite` (nobody), `organizations` (members of `google_domains` and\n`github_orgs`) or `open` (anyone with a verified email).",
+          "description": "Who can join without an invitation: `invite` (nobody), `organizations` (members of one of `google_domains` or\n`github_orgs`) or `open` (anyone with a verified email).",
           "enum": [
             "invite",
             "organizations",

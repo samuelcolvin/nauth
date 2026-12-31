@@ -174,7 +174,7 @@ A person who was deleted and joins again gets the same id, so each token and gra
 of the record it was made for, and `Auth::holder` compares the two.
 
 Only a sign-in creates a user (`login::admit`): `signup.mode` admits the person, or a `model::Invitation` does.
-An invitation is a key of its own kind that is no credential: `credentials::take_use` is the only code that accepts one.
+An invitation is a key of its own kind that is no credential: `credentials::take_use` alone takes a use of one.
 Its record lists the people who took a use, in one conditional write for each, before their user is created.
 A sign-in that stops in between finds the use again, and `Ops::delete_user` marks it so that it does not count for the
 person any more.

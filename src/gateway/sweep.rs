@@ -1,6 +1,6 @@
-//! The daily sweep: deletes expired tokens, invitations and OAuth grants, the records of apps unused for 24 hours or idle for 30
-//! days, signing keys whose retirement time has passed, index markers that name nothing, and what earlier versions of
-//! nauth left in the store.
+//! The daily sweep: deletes expired tokens, invitations and OAuth grants, the records of apps unused for 24 hours or
+//! idle for 30 days, signing keys whose retirement time has passed, index markers that name nothing, and what earlier
+//! versions of nauth left in the store.
 //!
 //! It only frees space: an expired credential is refused whether or not its record is there. So one `nauth serve`
 //! instance does it once a day, the one whose conditional write to [`CLAIM`] succeeds, and it reads only the records

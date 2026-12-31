@@ -980,8 +980,8 @@ async fn tokens(client: &Client, c: TokensCmd) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `nauth invitations`: create, list or revoke an invitation. `revoke` takes the id or the whole key, and sends only the
-/// id.
+/// `nauth invitations`: create, list or revoke an invitation. `revoke` takes the id or the whole key, and sends only
+/// the id.
 async fn invitations(client: &Client, c: InvitationsCmd) -> Result<(), CliError> {
     const COLUMNS: [Column; 7] = [
         ("ID", "id", Show::Plain),

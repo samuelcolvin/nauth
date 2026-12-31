@@ -10,9 +10,9 @@
 //! - nauth answers no 500, and the request's place in `limits.concurrency` is free afterwards.
 //!
 //! `@T@`, `@S@` and `@L@` in the request are replaced by a valid token, session and link (for `/doc`), and `@P@` by a
-//! token that is only for `/doc` and `/docs/*`. `@I@` is replaced by an invitation, which is a credential for nothing: an
-//! identity JWT for a request with no other key fails the check above. A key the client puts anywhere but where nauth reads credentials is its
-//! own data and is forwarded like any.
+//! token that is only for `/doc` and `/docs/*`. `@I@` is replaced by an invitation, which is a credential for nothing:
+//! an identity JWT for a request with no other key fails the check above. A key the client puts anywhere but where
+//! nauth reads credentials is its own data and is forwarded like any.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -126,10 +126,12 @@ struct World {
 }
 
 impl World {
-    /// The secrets the client was not given and did not send. libFuzzer copies what an input is compared with
-    /// into later inputs, so a secret can be in one, and nauth forwarding it then says nothing.
+    /// The secrets, among them the invitation, that the client did not send. libFuzzer copies what an input is
+    /// compared with into later inputs, so a secret can be in one, and nauth forwarding it then says nothing.
     fn withheld<'a>(&'a self, input: &'a [u8]) -> impl Iterator<Item = &'a str> {
-        [SECRET, self.hidden.as_str()].into_iter().filter(move |s| !contains(input, s.as_bytes()))
+        [SECRET, self.hidden.as_str(), self.keys[4].1.as_str()]
+            .into_iter()
+            .filter(move |s| !contains(input, s.as_bytes()))
     }
 }
 

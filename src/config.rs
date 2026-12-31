@@ -301,7 +301,7 @@ pub enum SignupMode {
     /// nobody: only an invitation lets someone new in
     #[default]
     Invite,
-    /// a Google account of a Workspace domain in `signup.google_domains`, and a GitHub member of an organization in
+    /// a Google account of a Workspace domain in `signup.google_domains`, or a GitHub member of an organization in
     /// `signup.github_orgs`
     Organizations,
     /// anyone with a verified email
@@ -323,7 +323,7 @@ impl<'de> Deserialize<'de> for SignupMode {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct SignupFile {
-    /// Who can join without an invitation: `invite` (nobody), `organizations` (members of `google_domains` and
+    /// Who can join without an invitation: `invite` (nobody), `organizations` (members of one of `google_domains` or
     /// `github_orgs`) or `open` (anyone with a verified email).
     #[serde(default)]
     mode: SignupMode,

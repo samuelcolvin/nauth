@@ -2,9 +2,9 @@
 //!
 //! This module generates a key, parses one a client presents, and gives the store path of its record. The secret is the
 //! last 43 letters and digits, and the id the ones before it, with nothing between. The id of a token, a
-//! link or an invitation is 32 characters and names the key's own record. A session is kept in its user's record and the codes and
-//! tokens of an OAuth grant in the grant's, so their ids begin with the owner: 22 characters that name the user
-//! ([`store_key`]), or the grant's id in 32. The kind is the only part with its own separator.
+//! link or an invitation is 32 characters and names the key's own record. A session is kept in its user's record and
+//! the codes and tokens of an OAuth grant in the grant's, so their ids begin with the owner: 22 characters that name
+//! the user ([`store_key`]), or the grant's id in 32. The kind is the only part with its own separator.
 
 use std::fmt;
 

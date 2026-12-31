@@ -1,6 +1,6 @@
-//! The admin API under `{prefix}/admin`, `/auth/admin` by default: users, tokens, invitations, sessions and signing keys.
-//! Admins are managed only with `nauth admins`: nothing here lists, creates, changes or removes one. Nothing here creates
-//! a user either: a person becomes one by signing in.
+//! The admin API under `{prefix}/admin`, `/auth/admin` by default: users, tokens, invitations, sessions and signing
+//! keys. Admins are managed only with `nauth admins`: nothing here lists, creates, changes or removes one. Nothing here
+//! creates a user either: a person becomes one by signing in.
 //!
 //! Requests and responses are JSON. [`crate::admin::caller`] checks who a request is from before a handler runs, and
 //! lets a read-only admin send only `GET`. So a `GET` here changes nothing and returns no secret. Each handler calls

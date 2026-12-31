@@ -585,8 +585,8 @@ mod ops {
         assert_eq!(wins, 1);
     }
 
-    /// An address has one form whatever its case. Only an ASCII letter has another case here: Unicode has pairs that are
-    /// different addresses.
+    /// An address has one form whatever its case. Only an ASCII letter has another case here: Unicode has pairs that
+    /// are different addresses.
     #[test]
     fn addresses() {
         assert_eq!(normalize_email(" Ada@Example.com ").unwrap(), "ada@example.com");

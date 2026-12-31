@@ -368,7 +368,7 @@ nauth rechecks the credential once a minute on connections that stay open, and c
 
 `[signup] mode` sets who may sign in:
 
-- `invite`: only users that already exist, and people with an [invitation](#invitations).
+- `invite`: only people with an [invitation](#invitations), and users who joined by one.
 - `organizations`: also members of your organizations, who get a user at their first sign-in.
   That is a Google sign-in whose Workspace domain (`hd`) is in `signup.google_domains`, or a GitHub sign-in by a member
   of an organization in `signup.github_orgs`.
@@ -386,7 +386,8 @@ such user once `mode` is `invite`.
 An invitation admits people in every mode.
 A user who joined by one is never asked for the rule, whatever their address and organizations: their provider only has
 to confirm the account, with a verified address.
-They keep access until an admin deactivates or removes them.
+So leaving an organization does not end their access: deactivate or remove them, unless the provider refuses the
+account itself.
 
 A user belongs to one provider, and nauth finds them by the permanent id of their account there.
 Changing the username or the address at the provider changes nothing about who they are: nauth takes the new address at

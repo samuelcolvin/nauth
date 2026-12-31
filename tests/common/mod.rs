@@ -363,6 +363,17 @@ pub async fn new_invitation(ops: &Ops, uses: u32) -> CreatedInvitation {
     ops.create_invitation(Some(uses), Some(Duration::from_hours(1)), by).await.unwrap()
 }
 
+/// `User::record` and `User::revocations` of a user, which are empty for one who does not exist.
+async fn user_now(ops: &Ops, user: &str) -> (String, u64) {
+    match ops.current_user(user).await {
+        Ok(u) => (u.record, u.revocations),
+        Err(nauth::gateway::manage::OpError::NotFound(_) | nauth::gateway::manage::OpError::Invalid(_)) => {
+            Default::default()
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
 /// Stores a key of any kind for a user as nauth stores it, with any lifetime, and with no check of the user or the app.
 ///
 /// # Arguments
@@ -379,7 +390,7 @@ pub async fn issue(ops: &Ops, kind: Kind, user: &str, app: &str, ttl: Option<Dur
             let key = Key::generate(kind, &ops.secrets).unwrap();
             let held = credentials::held(ops, &key, ttl);
             // empty for a user who does not exist, which some tests need no more than
-            let user_record = ops.current_user(user).await.map_or_else(|_| String::new(), |u| u.record);
+            let user_record = user_now(ops, user).await.0;
             let token = Token {
                 send: if kind == Kind::Link { SentIn::Url } else { SentIn::Header },
                 hash: held.hash,
@@ -400,8 +411,7 @@ pub async fn issue(ops: &Ops, kind: Kind, user: &str, app: &str, ttl: Option<Dur
             let id = ops.secrets.new_id(GRANT_KIND).unwrap();
             let key = Key::generate_for(kind, &id, &ops.secrets).unwrap();
             let held = credentials::held(ops, &key, ttl);
-            let user_now = ops.current_user(user).await.map(|u| (u.record, u.revocations));
-            let (user_record, revocations) = user_now.unwrap_or_default();
+            let (user_record, revocations) = user_now(ops, user).await;
             let mut grant = Grant {
                 id,
                 client_id: app.into(),
