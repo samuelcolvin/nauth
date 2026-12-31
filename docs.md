@@ -620,7 +620,9 @@ nauth then deletes the records of the tokens, links and grants, and the daily sw
 left, which no list shows meanwhile.
 Nothing that the user does can make `nauth users remove` fail.
 nauth sends the write that removes a user to the store once: when the store answers with an error or not at all, the
-command fails, and running it again says that there is no such user if the store had applied the write.
+command fails.
+Running it again says that there is no such user if the store had applied the write, or removes the new user if the
+person has joined again since.
 `nauth users deactivate` can fail with a conflict while the user signs in and out again and again: remove the user then.
 A removal applies to whoever has the id when it is written, so when two removals of one user overlap and the person
 joins again between them, the second removes the new user too.

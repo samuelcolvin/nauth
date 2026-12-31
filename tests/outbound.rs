@@ -365,7 +365,7 @@ async fn an_overwrite_is_sent_once() {
         })
         .to_string()
     };
-    for (url, late) in [("gs://bucket", false), ("az://bucket", true), ("s3://bucket", false), ("s3://bucket", true)] {
+    let sent_once = async |url: &str, late: bool| {
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let requests = seen.clone();
         let handler = move |method: axum::http::Method| {
@@ -403,5 +403,8 @@ async fn an_overwrite_is_sent_once() {
         let seen = seen.lock().unwrap();
         let reads = seen.iter().filter(|method| *method == "GET").count();
         assert!(reads > 1 && seen.len() - reads == 1, "{url} {late}: {seen:?}");
-    }
+    };
+    // at the same time, because each waits for its timeouts
+    let cases = ["gs://bucket", "az://bucket", "s3://bucket"].map(|url| [(url, false), (url, true)]);
+    futures_util::future::join_all(cases.as_flattened().iter().map(|(url, late)| sent_once(url, *late))).await;
 }

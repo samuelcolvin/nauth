@@ -356,7 +356,8 @@ impl Store {
                         Arc::new(object_store::prefix::PrefixStore::new(store, prefix))
                     })
                 };
-                once = Some(open(false)?);
+                // each open of `memory://` is another store, which would not have the records of the first
+                once = (parsed.scheme() != "memory").then(|| open(false)).transpose()?;
                 (open(true)?, None)
             }
         };

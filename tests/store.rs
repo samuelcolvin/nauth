@@ -55,7 +55,9 @@ mod records {
     async fn an_overwrite_has_no_condition() {
         let dir = tempfile::tempdir().unwrap();
         let (file, _) = two(&dir, Duration::from_secs(30));
-        for s in [Store::memory(), file] {
+        // `memory://` is opened as the cloud stores are
+        let opened = Store::open("memory://", &[], Duration::from_secs(30)).unwrap();
+        for s in [Store::memory(), opened, file] {
             s.create("a.json", &cred("first")).await.unwrap();
             let (_, version) = s.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
             s.update("a.json", &cred("second"), version).await.unwrap();
