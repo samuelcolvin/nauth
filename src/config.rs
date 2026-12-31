@@ -1070,7 +1070,7 @@ pub(crate) fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 55] = [
+const ORDER: [&str; 56] = [
     "env_file",
     "secret",
     "site.url",
