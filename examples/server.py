@@ -9,6 +9,8 @@ Run it with nauth in front:
     command = ["uv", "run", "examples/server.py"]
 
 nauth sets PORT, NAUTH_ISSUER and NAUTH_JWKS_URL for the process it runs.
+With LOGFIRE_TOKEN set, the app sends a span for each request to Logfire. nauth sends `traceparent`, so the span is
+in the trace of nauth's own span for the request when nauth exports traces too.
 
     GET  /             a page that shows who is signed in
     GET  /public/      a page anyone can load
@@ -19,7 +21,7 @@ nauth sets PORT, NAUTH_ISSUER and NAUTH_JWKS_URL for the process it runs.
 """
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mcp>=2,<3", "pyjwt[crypto]>=2.10", "starlette>=1", "uvicorn>=0.30"]
+# dependencies = ["logfire[starlette]>=4", "mcp>=2,<3", "pyjwt[crypto]>=2.10", "starlette>=1", "uvicorn>=0.30"]
 # ///
 
 import asyncio
@@ -29,12 +31,17 @@ from html import escape
 from urllib.parse import urlsplit
 
 import jwt
+import logfire
 import uvicorn
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
+
+# Without LOGFIRE_TOKEN nothing is sent, and the app runs the same. `distributed_tracing` accepts the `traceparent` that
+# nauth sets on each request.
+logfire.configure(service_name='nauth-example', distributed_tracing=True)
 
 ISSUER = os.environ['NAUTH_ISSUER']
 # caches the keys, and fetches them again when a JWT names a key it has not seen (a rotation)
@@ -136,6 +143,9 @@ app = mcp.streamable_http_app(
     json_response=True,
     transport_security=TransportSecuritySettings(allowed_hosts=[urlsplit(ISSUER).netloc], allowed_origins=[ISSUER]),
 )
+# The app is Starlette's. The headers of each request go on its span, which shows what nauth sends: `X-Forwarded-For`
+# with the client's address, and the identity JWT, whose value Logfire scrubs because the name has `auth` in it.
+logfire.instrument_starlette(app, capture_headers=True)
 
 if __name__ == '__main__':
     uvicorn.run(app, host='127.0.0.1', port=int(os.environ['PORT']))

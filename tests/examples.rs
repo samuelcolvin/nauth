@@ -1,4 +1,4 @@
-//! The configuration files under `examples/` parse.
+//! The configuration and env files under `examples/` parse.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -58,4 +58,25 @@ fn full() {
     assert!(full.contains(&("upstream.processes".into(), "1".into())));
     assert!(full.contains(&("pages.accent".into(), "#4f46e5".into())));
     assert!(full.contains(&("otel.headers".into(), "X-Tenant".into())));
+}
+
+/// The env files load, and neither has a `NAUTH_SECRET` that nauth accepts: it would be public, and nauth reads
+/// `.env.nauth` whenever someone runs `nauth.toml`. The full one has each secret that is not a setting of the store.
+#[test]
+fn env_files() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    for (name, secret) in [(".env.nauth", ""), (".env.full.nauth", "NAUTH_SECRET_replace-me")] {
+        let path = examples.join(name);
+        Env::load(Some(&path)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let values: Vec<&str> = text.lines().filter_map(|line| line.strip_prefix("NAUTH_SECRET=")).collect();
+        assert_eq!(values, [secret], "{name}");
+    }
+    let refused = Env::from_map(BTreeMap::from([("NAUTH_SECRET".into(), "NAUTH_SECRET_replace-me".into())]));
+    let config = Config::parse("", Path::new("nauth.toml"), &refused).unwrap();
+    assert!(config.secret().is_err());
+    let full = Env::load(Some(&examples.join(".env.full.nauth"))).unwrap();
+    for name in ["NAUTH_GOOGLE_CLIENT_SECRET", "NAUTH_GITHUB_CLIENT_SECRET", "NAUTH_LOGFIRE_TOKEN"] {
+        assert!(full.get(name).is_some(), "{name}");
+    }
 }

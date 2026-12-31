@@ -967,6 +967,7 @@ A variable in the environment replaces the same variable in the env file.
 The env file has `KEY=value` lines and `#` comments.
 A value may be in single quotes, taken as written, or double quotes, with `\n`, `\"` and `\\` escapes.
 Nothing is expanded, so a `$` in a secret is read as written.
+[`examples/.env.full.nauth`](examples/.env.full.nauth) has every variable but the less common settings of the store.
 The variables:
 
 | Variable                     | For                                                       |
