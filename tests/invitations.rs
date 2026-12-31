@@ -190,6 +190,14 @@ async fn a_deletion_keeps_the_uses_of_others() {
     assert!(holds_use(&ops, &key, "google:bob").await.unwrap());
     join(&ops, &config, &person("bob"), &key).await.unwrap();
     assert_eq!(used(&ops, &key).await, 2);
+
+    // a deletion that stopped after marking the use writes nothing when it is tried again
+    ops.change_invitation(&key.id, |i| (i.used_by.iter_mut().map(|u| u.user_deleted = true).count() > 0, ()))
+        .await
+        .unwrap();
+    let before = ops.store.puts();
+    ops.delete_user("google:bob").await.unwrap();
+    assert_eq!(ops.store.puts(), before);
 }
 
 /// An invitation that this nauth did not issue is refused without asking the store, which charges for each request.

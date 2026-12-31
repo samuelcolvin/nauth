@@ -606,7 +606,6 @@ impl Ops {
         if let Some(invitation) = &user.invitation {
             self.change_invitation(invitation, |i| {
                 let theirs = i.used_by.iter_mut().filter(|u| u.user_id == user.id && !u.user_deleted);
-                // mutants-equivalent: `> with >=` writes the record again as it is
                 (theirs.map(|u| u.user_deleted = true).count() > 0, ())
             })
             .await?;
