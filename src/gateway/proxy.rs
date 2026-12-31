@@ -1,8 +1,8 @@
 //! Forwards a request to the upstream over HTTP/1.1 and returns the response.
 //!
 //! Request and response bodies are streamed, not buffered. For a WebSocket upgrade the client gets the
-//! upstream's 101 and bytes are then copied between the two connections. A streamed response or WebSocket is
-//! closed when its credential stops being valid, which is checked every [`RECHECK_EVERY`].
+//! upstream's 101 and bytes are then copied between the two connections. An upload, a streamed response or a WebSocket
+//! is closed when its credential stops being valid, which is checked every [`RECHECK_EVERY`].
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -129,6 +129,9 @@ impl Proxy {
             req.headers_mut().insert(header::HOST, v);
         }
 
+        // the client may go on sending after the response has ended, so the body is rechecked by itself
+        let req = req.map(|body| rechecked(body, out.recheck.as_ref()));
+
         let resp = match tokio::time::timeout(self.timeout, self.client.request(req)).await {
             Err(_) => {
                 return error(StatusCode::GATEWAY_TIMEOUT, "the upstream did not answer in time\n");
@@ -156,12 +159,7 @@ impl Proxy {
 
         let (mut parts, body) = resp.into_parts();
         headers::to_client(&mut parts.headers, false);
-        let body = Body::new(body);
-        let body = match out.recheck {
-            Some(recheck) => Body::new(Rechecked::new(body, recheck)),
-            None => body,
-        };
-        Response::from_parts(parts, body)
+        Response::from_parts(parts, rechecked(Body::new(body), out.recheck.as_ref()))
     }
 }
 
@@ -171,7 +169,7 @@ fn splice(
     mut resp: Response<hyper::body::Incoming>,
     client_upgrade: hyper::upgrade::OnUpgrade,
     recheck: Option<Recheck>,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 ) -> Response<Body> {
     let upstream_upgrade = hyper::upgrade::on(&mut resp);
     let (mut parts, _body) = resp.into_parts();
@@ -213,8 +211,16 @@ fn splice(
     Response::from_parts(parts, Body::empty())
 }
 
-/// A response body that fails once its credential stops being valid. It fails rather than ends, so the client and
-/// any cache in between see a response that was cut short, not a complete one.
+/// `body`, failing once `recheck` says that its credential is no longer valid. An empty body is returned as it is.
+fn rechecked(body: Body, recheck: Option<&Recheck>) -> Body {
+    match recheck {
+        Some(recheck) if !http_body::Body::is_end_stream(&body) => Body::new(Rechecked::new(body, recheck.clone())),
+        _ => body,
+    }
+}
+
+/// A request or response body that fails once its credential stops being valid. It fails rather than ends, so the
+/// upstream, or the client and any cache in between, see a body that was cut short, not a complete one.
 struct Rechecked {
     inner: Body,
     canceled: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
@@ -235,7 +241,7 @@ impl Rechecked {
                     () = d.cancelled() => return,
                     _ = tick.tick() => {
                         if !recheck().await {
-                            tracing::info!("ending a response: its credential is no longer valid");
+                            tracing::info!("ending a body: its credential is no longer valid");
                             c.cancel();
                             return;
                         }
@@ -266,5 +272,35 @@ impl http_body::Body for Rechecked {
 
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A body that is still open is cut off at the first recheck that fails, and one that is empty has no recheck.
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore = "miri cannot open the socket of a tokio runtime")]
+    async fn an_open_body_ends_with_its_credential() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        // valid once, and then not
+        let recheck: Recheck = Arc::new(move || {
+            let before = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async move { before == 0 })
+        });
+        let open = || Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        let began = tokio::time::Instant::now();
+        let read = axum::body::to_bytes(rechecked(open(), Some(&recheck)), 10);
+        tokio::time::timeout(Duration::from_hours(1), read).await.expect("the body goes on").unwrap_err();
+        assert_eq!(began.elapsed().as_secs(), 2 * RECHECK_EVERY.as_secs());
+
+        let empty = rechecked(Body::empty(), Some(&recheck));
+        assert!(http_body::Body::is_end_stream(&empty));
+        tokio::time::sleep(2 * RECHECK_EVERY).await;
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2, "nothing to recheck");
+        let endless = tokio::time::timeout(Duration::from_hours(1), axum::body::to_bytes(rechecked(open(), None), 10));
+        endless.await.expect_err("a request with no credential has nothing to recheck");
     }
 }

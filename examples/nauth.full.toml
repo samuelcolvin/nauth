@@ -167,6 +167,8 @@ header_timeout = "10s"
 idle_timeout = "60s"
 # how long the upstream has to start its response; default value `60s`
 upstream_timeout = "60s"
+# how long nauth waits for the store when it checks a credential; default value `10s`
+store_timeout = "10s"
 # requests in flight at once; default value `1000`
 concurrency = 1000
 # OAuth clients that may register themselves; default value `10000`

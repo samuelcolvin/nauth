@@ -1,6 +1,6 @@
 //! The daily sweep: deletes expired tokens, invitations and OAuth grants, the records of apps unused for 24 hours or
-//! idle for 30 days, signing keys whose retirement time has passed, index markers that name nothing, and what earlier
-//! versions of nauth left in the store.
+//! idle for 30 days, signing keys whose retirement time has passed, and index markers that name nothing. An object that
+//! is none of these stays, whoever wrote it.
 //!
 //! It only frees space: an expired credential is refused whether or not its record is there. So one `nauth serve`
 //! instance does it once a day, the one whose conditional write to [`CLAIM`] succeeds, and it reads only the records
@@ -40,18 +40,6 @@ struct Claim {
     at: i64,
 }
 
-/// Whether `path` is one that only earlier versions of nauth wrote: credentials in a directory for each kind, with
-/// their index, clients of every kind in one directory, one record for each signing key, and an index of the users'
-/// email addresses.
-fn leftover(path: &str) -> bool {
-    let mut parts = path.split('/');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some("cred" | "clients" | "keys" | "emails"), Some(_), _) => true,
-        (Some("index"), Some(_), Some(kind)) => kind != TOKEN_KIND && kind != GRANT_KIND,
-        _ => false,
-    }
-}
-
 /// The path of the record that an index marker names. `None` for another path.
 fn indexed(path: &str) -> Option<String> {
     let mut parts = path.split('/');
@@ -75,9 +63,9 @@ pub async fn sweep(ops: &Ops, at: i64, idle: i64) -> Result<Swept, OpError> {
     // A marker is written after its record, so one written a day ago whose record is not listed names nothing. It is
     // left when a deletion stops half way.
     let dangling = |path: &str| indexed(path).is_some_and(|record| !paths.contains(record.as_str()));
-    let old = objects.iter().filter(|(path, written)| leftover(path) || (is_idle(*written) && dangling(path)));
+    let old = objects.iter().filter(|(path, written)| is_idle(*written) && dangling(path));
     ops.store.delete_all(&old.map(|(path, _)| path.clone()).collect::<Vec<_>>()).await?;
-    for (path, _) in objects.iter().filter(|(path, written)| !leftover(path) && is_idle(*written)) {
+    for (path, _) in objects.iter().filter(|(_, written)| is_idle(*written)) {
         let swept = match path.split('/').next() {
             Some(TOKENS) => sweep_token(ops, path, at).await.map(|n| out.keys += n),
             Some("grants") => sweep_grant(ops, path, at).await.map(|n| out.keys += n),

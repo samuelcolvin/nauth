@@ -233,6 +233,12 @@ impl DirLock {
     }
 }
 
+/// The time that several reads may take together.
+struct Allowance {
+    limit: Duration,
+    left: std::sync::Mutex<Duration>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<dyn ObjectStore>,
@@ -255,6 +261,8 @@ pub struct Store {
     reads: Arc<std::sync::atomic::AtomicU64>,
     /// objects written to the object store (PUT), for tests and diagnostics
     puts: Arc<std::sync::atomic::AtomicU64>,
+    /// how long the reads of a record may still take, from [`Store::reads_within`]
+    allowance: Option<Arc<Allowance>>,
 }
 
 /// The writes and deletes of one path that are under way.
@@ -369,9 +377,9 @@ impl Store {
         Self::from_parts(Arc::new(object_store::memory::InMemory::new()), None, Duration::from_secs(30))
     }
 
-    /// A store on `inner` with a 30 second cache, for tests that change what the backend does.
-    pub fn on(inner: Arc<dyn ObjectStore>) -> Self {
-        Self::from_parts(inner, None, Duration::from_secs(30))
+    /// A store on `inner`, for tests and the fuzz target, which change what the backend does.
+    pub fn on(inner: Arc<dyn ObjectStore>, cache_ttl: Duration) -> Self {
+        Self::from_parts(inner, None, cache_ttl)
     }
 
     /// Wraps a backend. `local` is the file to lock for a directory store, which cannot update a record only if it
@@ -389,7 +397,34 @@ impl Store {
             writes: Arc::default(),
             reads: Arc::default(),
             puts: Arc::default(),
+            allowance: None,
         }
+    }
+
+    /// This store, for a caller whose reads of records may take `limit` together, the retries and the wait for another
+    /// caller's listing included. A read that is not done by then fails with [`StoreError::TimedOut`]. Writes and
+    /// listings have no limit, because a write that is given up may still be carried out.
+    #[must_use]
+    pub fn reads_within(&self, limit: Duration) -> Self {
+        Self { allowance: Some(Arc::new(Allowance { limit, left: std::sync::Mutex::new(limit) })), ..self.clone() }
+    }
+
+    /// This store with no limit from [`Store::reads_within`].
+    #[must_use]
+    pub fn unlimited(&self) -> Self {
+        Self { allowance: None, ..self.clone() }
+    }
+
+    /// What `read` gives, if the allowance lasts that long. The time it took is taken off the allowance.
+    async fn in_time<T>(&self, read: impl Future<Output = Result<T, StoreError>> + Send) -> Result<T, StoreError> {
+        let Some(allowance) = &self.allowance else { return read.await };
+        let left = || allowance.left.lock().unwrap_or_else(PoisonError::into_inner);
+        let (began, limit) = (tokio::time::Instant::now(), *left());
+        let read = tokio::time::timeout(limit, read).await;
+        let took = began.elapsed();
+        let mut left = left();
+        *left = left.saturating_sub(took);
+        read.unwrap_or(Err(StoreError::TimedOut(allowance.limit)))
     }
 
     /// Locks the cached records. A lock poisoned by a panic in another thread is used anyway.
@@ -591,7 +626,7 @@ impl Store {
     /// [`Store::get`], with the version to update against. An update of a record that has changed since it was cached
     /// fails with [`StoreError::Precondition`].
     pub async fn get_versioned<T: DeserializeOwned>(&self, path: &str) -> Result<Option<(T, Version)>, StoreError> {
-        Self::decoded(path, self.read(path).await?)
+        Self::decoded(path, self.in_time(self.read(path)).await?)
     }
 
     /// [`Store::get_versioned`] for a record that must hold a key that nauth issued, such as a user's session. When
@@ -627,7 +662,7 @@ impl Store {
 
     /// Reads a record from the store itself, with the version to update against.
     pub async fn get_fresh<T: DeserializeOwned>(&self, path: &str) -> Result<Option<(T, Version)>, StoreError> {
-        Self::decoded(path, self.fetch_and_keep(path).await?)
+        Self::decoded(path, self.in_time(self.fetch_and_keep(path)).await?)
     }
 
     /// The record in what a read gave.
@@ -837,7 +872,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Checks that the store enforces conditional writes, which single use and unique ids depend on.
+    /// Checks that the store enforces conditional writes, which single use and unique ids depend on, and that nauth may
+    /// delete from it, which revoking a token depends on.
     /// GCS through its S3 API, for one, accepts the headers and ignores them.
     pub async fn probe(&self) -> Result<(), StoreError> {
         self.probe_at(&Self::probe_path()?).await
@@ -885,8 +921,9 @@ impl Store {
             }
         }
         .await;
-        let _ = self.delete(path).await;
-        result
+        let deleted = self.delete(path).await;
+        // a store that keeps what nauth deletes would keep revoked tokens, which then go on working
+        result.and(deleted.map_err(|e| StoreError::Unsafe(format!("nauth cannot delete from the object store: {e}"))))
     }
 }
 
@@ -1012,6 +1049,20 @@ mod tests {
             Self: 't,
         {
             self.inner.copy_opts(from, to, options)
+        }
+    }
+
+    /// A store whose credentials do not allow a deletion does not pass the probe.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot open the socket of a tokio runtime")]
+    async fn a_store_that_does_not_delete_fails_the_probe() {
+        for (keep, ok) in [("nothing", true), ("probe", false)] {
+            let inner = Keeping { inner: Arc::default(), keep, deletes: Arc::default() };
+            let s = Store::from_parts(Arc::new(inner), None, Duration::ZERO);
+            match s.probe().await {
+                Ok(()) => assert!(ok),
+                Err(e) => assert!(!ok && e.to_string().contains("cannot delete"), "{e}"),
+            }
         }
     }
 

@@ -312,7 +312,8 @@ async fn a_new_route_is_protected() {
     };
     let routes = axum::Router::new().route("/made-up", axum::routing::any(handler));
     let audience = "https://a.example/auth/admin".to_string();
-    let protected = protect(routes, Gate { store, secrets, audience: audience.clone() });
+    let protected =
+        protect(routes, Gate { store, secrets, audience: audience.clone(), store_timeout: Duration::from_secs(10) });
     let send = async |id: Option<&str>, method: &str| {
         let mut r = http::Request::builder().method(method).uri("/made-up");
         if let Some(id) = id {
@@ -360,7 +361,8 @@ async fn a_change_is_finished_without_its_client() {
     let jwt = key.sign(&id, &audience, now()).unwrap();
     let request = http::Request::post("/slow").header("authorization", format!("Bearer {jwt}"));
     let request = request.body(axum::body::Body::empty()).unwrap();
-    let answer = protect(routes, Gate { store, secrets, audience }).oneshot(request);
+    let answer =
+        protect(routes, Gate { store, secrets, audience, store_timeout: Duration::from_secs(10) }).oneshot(request);
     tokio::select! {
         r = answer => panic!("answered before the change ended: {r:?}"),
         () = begun.notified() => {}

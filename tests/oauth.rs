@@ -1014,6 +1014,59 @@ async fn link_responses_stay_out_of_shared_caches() {
     n.shutdown().await;
 }
 
+/// A CDN reads `CDN-Cache-Control` and similar headers in place of `Cache-Control`. The application's are removed from
+/// each response that nauth makes private, and stay on the others.
+#[tokio::test]
+async fn cdn_cache_headers_do_not_undo_private() {
+    const CDN: [&str; 5] = [
+        "cdn-cache-control",
+        "cloudflare-cdn-cache-control",
+        "vercel-cdn-cache-control",
+        "surrogate-control",
+        "x-accel-expires",
+    ];
+    let page = |uri: axum::http::Uri| async move {
+        let mut h = axum::http::HeaderMap::new();
+        for name in CDN {
+            h.insert(name, "max-age=3600".parse().unwrap());
+        }
+        let value = percent_encoding::percent_decode_str(uri.query().unwrap_or("")).decode_utf8().unwrap().into_owned();
+        if !value.is_empty() {
+            h.insert("cache-control", value.parse().unwrap());
+        }
+        h
+    };
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, axum::Router::new().fallback(page)).await.unwrap() });
+    let n = nauth_private(up, "").await;
+    let session = session(&n, "ada@example.com").await;
+    let link = new_link(&n.ops(), &id_of("ada@example.com"), "/page").await.key;
+    for (who, path, cookie, value, expected, kept) in [
+        ("a link", "/page", None, "", "private", false),
+        ("a link", "/page", None, "private, max-age=9", "private, max-age=9", false),
+        ("a link", "/page", None, "public, private=%22set-cookie%22", "private", false),
+        ("a link", "/page", None, "must-understand, no-store, max-age=9", "no-store", false),
+        ("a session", "/page", Some(session.as_str()), "", "private", false),
+        ("a session", "/page", Some(session.as_str()), "public, max-age=9", "public, max-age=9", true),
+        ("a stale session", "/public/page", Some("stale"), "public, max-age=9", "no-store", false),
+        ("nobody", "/public/page", None, "public, max-age=9", "public, max-age=9", true),
+    ] {
+        let key = if who == "a link" { format!("&auth={link}") } else { String::new() };
+        let mut req = client().get(n.url(&format!("{path}?{}{key}", value.replace(' ', "%20"))));
+        if let Some(cookie) = cookie {
+            req = req.header("cookie", format!("__Host-nauth={cookie}"));
+        }
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status(), 200, "{who}");
+        assert_eq!(r.headers()["cache-control"], expected, "{who} with {value:?}");
+        for name in CDN {
+            assert_eq!(r.headers().contains_key(name), kept, "{name} for {who} with {value:?}");
+        }
+    }
+    n.shutdown().await;
+}
+
 /// The `Set-Cookie` that clears a stale session must not be stored with a cacheable public response: a cache that
 /// kept it would sign out everyone it served the response to.
 #[tokio::test]

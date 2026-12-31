@@ -630,8 +630,9 @@ impl TwoInstances {
         let (inner, rules) = (Arc::new(object_store::memory::InMemory::new()), Arc::<Mutex<Rules>>::default());
         let secrets = Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap());
         let slowed = Slowed { inner: inner.clone(), rules: rules.clone(), delay };
-        let slow = Ops::new(nauth::store::Store::on(Arc::new(slowed)), secrets.clone());
-        Self { slow, fast: Ops::new(nauth::store::Store::on(inner), secrets), rules }
+        let cache = Duration::from_secs(30);
+        let slow = Ops::new(nauth::store::Store::on(Arc::new(slowed), cache), secrets.clone());
+        Self { slow, fast: Ops::new(nauth::store::Store::on(inner, cache), secrets), rules }
     }
 
     /// Holds the next request of `slow` to the store that is of this kind and whose path contains `path`.

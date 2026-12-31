@@ -324,6 +324,47 @@ mod records {
         s.probe().await.unwrap_err();
     }
 
+    /// The reads of one check take at most the limit together, and a write that follows them has no limit.
+    #[tokio::test]
+    async fn reads_within_a_limit() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        // nothing is there, which the store says at once, late or never, and a write is accepted
+        let slow = axum::Router::new().fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+            let wait = match uri.path() {
+                "/bucket/late" => 1500,
+                "/bucket/never" => 3_600_000,
+                _ => 0,
+            };
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let found = if method == "PUT" { 200 } else { 404 };
+            (axum::http::StatusCode::from_u16(found).unwrap(), [("etag", "\"1\"")])
+        });
+        tokio::spawn(async move { axum::serve(l, slow).await.unwrap() });
+        let options = [
+            ("endpoint", format!("http://{addr}")),
+            ("allow_http", "true".into()),
+            ("region", "us-east-1".into()),
+            ("access_key_id", "id".into()),
+            ("secret_access_key", "secret".into()),
+        ];
+        let options = options.map(|(name, value)| (name.to_string(), value));
+        let s = Store::open("s3://bucket", &options, Duration::ZERO).unwrap();
+        let limit = Duration::from_secs(4);
+        let limited = s.reads_within(limit);
+        assert!(limited.get_fresh::<Cred>("late").await.unwrap().is_none());
+        let began = std::time::Instant::now();
+        assert!(matches!(limited.get::<Cred>("never").await, Err(StoreError::TimedOut(l)) if l == limit));
+        let took = began.elapsed().as_millis();
+        assert!((1000..3500).contains(&took), "the first read's time is not taken off: {took} ms");
+        assert!(matches!(limited.get_fresh::<Cred>("never").await, Err(StoreError::TimedOut(_))));
+        assert!(began.elapsed().as_millis() - took < 1000, "nothing is left for a third read");
+        limited.create("late", &Cred::default()).await.unwrap();
+        // the next check has the whole limit again
+        assert!(s.reads_within(limit).get::<Cred>("late").await.unwrap().is_none());
+        assert!(limited.unlimited().get::<Cred>("late").await.unwrap().is_none());
+    }
+
     /// A directory store gets a `.gitignore` that ignores everything in it. It is not a record, and one that is
     /// already there is kept.
     #[tokio::test]
@@ -1175,7 +1216,7 @@ mod sweep {
     use std::sync::Arc;
 
     use nauth::crypto::Secrets;
-    use nauth::gateway::model::{APP_KIND, APP_PREFIX, App, Token, index_prefix};
+    use nauth::gateway::model::{APP_KIND, APP_PREFIX, App, SigningKeys, Token, index_prefix};
     use nauth::gateway::sweep::*;
     use nauth::store::Store;
 
@@ -1201,31 +1242,17 @@ mod sweep {
         assert_eq!(ops.store.list(&index_prefix(&nauth::gateway::user_id::store_key(&u.id))).await.unwrap().len(), 2);
     }
 
-    /// Earlier versions of nauth gave each kind of credential a directory, and kept clients of every kind in one.
+    /// The store may be in a bucket or a directory that something else writes to also. Of these, only a marker of
+    /// nauth's own kinds that names nothing is deleted.
     #[tokio::test]
-    async fn removes_what_earlier_versions_left() {
+    async fn keeps_what_nauth_did_not_write() {
         let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
-        let kept = ["admins/o.json", "grants/g.json", "index/u/grant/g", "index/u/token/a", "tokens/a.json"];
-        let old = [
-            "cred/access/a.json",
-            "cred/code/b.json",
-            "cred/refresh/c.json",
-            "cred/refresh/c.json.used",
-            "cred/session/d.json",
-            "cred/link/e.json",
-            "cred/token/f.json",
-            "clients/h.json",
-            "emails/e",
-            "index/u/access/a",
-            "index/u/link/e",
-            "index/u/session/d",
-            "keys/k.json",
-        ];
-        for path in kept.iter().chain(&old) {
-            ops.store.create(path, &serde_json::json!({})).await.unwrap();
+        let foreign = ["clients/acme.csv", "cred/db.txt", "index/a/page", "index/u/session/d", "keys/app.pem", "x"];
+        for path in foreign.iter().chain(&["index/u/grant/gone", "index/u/token/gone"]) {
+            ops.store.create(path, &"not a record").await.unwrap();
         }
-        sweep(&ops, now(), 86400).await.unwrap();
-        assert_eq!(ops.store.list("").await.unwrap(), kept);
+        sweep(&ops, now(), 0).await.unwrap();
+        assert_eq!(ops.store.list("").await.unwrap(), foreign);
     }
 
     #[tokio::test]
@@ -1255,17 +1282,21 @@ mod sweep {
     #[tokio::test(start_paused = true)]
     async fn run_sweeps_once_a_day_until_stopped() {
         let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()));
-        let old = "keys/old.json";
-        ops.store.create_marker(old).await.unwrap();
+        // a signing key whose time has passed, which each sweep removes
+        let old =
+            serde_json::json!({"kid": "k", "created": 1, "private_sealed": "", "n": "", "e": "", "retire_after": 2});
+        let old = serde_json::json!({"keys": [old]});
+        ops.store.create(SigningKeys::PATH, &old).await.unwrap();
         let stop = tokio_util::sync::CancellationToken::new();
         let first = tokio::spawn(run(ops.clone(), stop.clone()));
-        let there = async || ops.store.list("keys").await.unwrap() == [old];
+        let read = async || ops.store.get_fresh::<SigningKeys>(SigningKeys::PATH).await.unwrap().unwrap();
+        let there = async || !read().await.0.keys.is_empty();
         tokio::time::sleep(Duration::from_secs(59)).await;
         assert!(there().await, "swept before the first minute");
         tokio::time::sleep(Duration::from_secs(257)).await;
         assert!(!there().await, "not swept");
 
-        ops.store.create_marker(old).await.unwrap();
+        ops.store.update(SigningKeys::PATH, &old, read().await.1).await.unwrap();
         // the claim tells the time of the last sweep
         let swept = async |ago: i64| {
             let (_, version) = ops.store.get_fresh::<serde_json::Value>(CLAIM).await.unwrap().unwrap();

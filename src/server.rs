@@ -66,20 +66,26 @@ fn requested_host<B>(req: &Request<B>) -> Option<&str> {
     req.uri().authority().map(http::uri::Authority::as_str).or_else(|| req.headers().get(header::HOST)?.to_str().ok())
 }
 
-/// Holds a request's concurrency permit. The response body (`Held`) takes it out when the body ends, and a WebSocket
-/// tunnel takes it for as long as the tunnel is open. Whoever takes it drops it, which frees the place.
+/// Holds a share of a request's concurrency permit. The response body (`Held`) takes it out when the body ends, and a
+/// WebSocket tunnel takes it for as long as the tunnel is open. The request body has a slot of its own (`Upload`).
+/// Whoever takes a share drops it, and dropping the last one frees the place.
 #[derive(Clone)]
-pub struct PermitSlot(Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>);
+pub struct PermitSlot(Arc<std::sync::Mutex<Option<Arc<OwnedSemaphorePermit>>>>);
 
 impl PermitSlot {
     /// A slot holding `permit`.
-    pub fn new(permit: OwnedSemaphorePermit) -> Self {
+    pub fn new(permit: Arc<OwnedSemaphorePermit>) -> Self {
         Self(Arc::new(std::sync::Mutex::new(Some(permit))))
     }
 
-    /// Takes the permit out, if it is still there.
-    pub fn take(&self) -> Option<OwnedSemaphorePermit> {
+    /// Takes the share out, if it is still there.
+    pub fn take(&self) -> Option<Arc<OwnedSemaphorePermit>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// Whether the share was taken out.
+    fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none()
     }
 }
 
@@ -98,8 +104,18 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> 
         return refused;
     }
     let idle = app.config.limits.idle_timeout;
-    let mut req =
-        req.map(|b| Body::new(Idle { inner: Body::new(b), limit: idle, timer: Box::pin(tokio::time::sleep(idle)) }));
+    let permit = Arc::new(permit);
+    let mut upload = None;
+    let mut req = req.map(|b| {
+        let body = Body::new(Idle { inner: Body::new(b), limit: idle, timer: Box::pin(tokio::time::sleep(idle)) });
+        if http_body::Body::is_end_stream(&body) {
+            body
+        } else {
+            let (body, state) = Upload::new(body, permit.clone(), idle);
+            upload = Some(state);
+            Body::new(body)
+        }
+    });
     req.extensions_mut().insert(Peer(peer));
     let slot = PermitSlot::new(permit);
     req.extensions_mut().insert(slot.clone());
@@ -125,12 +141,12 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> 
     let resp = route(&app, req, peer).instrument(span.clone()).await;
     span.record("http.response.status_code", resp.status().as_u16());
     // the permit is held until the last frame of the body, so streaming responses count as in flight
-    resp.map(|b| Body::new(Held { inner: b, slot }))
+    resp.map(|b| Body::new(Held { inner: b, slot, upload }))
 }
 
-/// Refuses a request that still has both `Content-Length` and `Transfer-Encoding`, with more than one `Host` header, or
-/// whose headers and target are larger than `header_bytes` (hyper's own buffer limit is not exact, and HTTP/2
-/// counts differently). `None` means the request passes.
+/// Refuses a request that still has both `Content-Length` and `Transfer-Encoding`, with an empty `Content-Length`, with
+/// more than one `Host` header, or whose headers and target are larger than `header_bytes` (hyper's own buffer limit
+/// is not exact, and HTTP/2 counts differently). `None` means the request passes.
 fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Body>> {
     // hyper itself refuses conflicting Content-Lengths and bad chunking. Given Content-Length with
     // Transfer-Encoding it does what RFC 9112 6.3 allows: it removes Content-Length, reads the body as chunked and
@@ -141,6 +157,9 @@ fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Bo
         + req.uri().path_and_query().map_or(0, |p| p.as_str().len());
     if h.contains_key(header::TRANSFER_ENCODING) && h.contains_key(header::CONTENT_LENGTH) {
         Some(plain(StatusCode::BAD_REQUEST, "bad request: both Content-Length and Transfer-Encoding"))
+    } else if h.get_all(header::CONTENT_LENGTH).iter().any(HeaderValue::is_empty) {
+        // hyper refuses it over HTTP/1, but over HTTP/2 the h2 crate reads it as 0 and it would be passed on
+        Some(plain(StatusCode::BAD_REQUEST, "bad request: an empty Content-Length"))
     } else if h.get_all(header::HOST).iter().nth(1).is_some() {
         // RFC 9112 section 3.2: a proxy in front could route by the other one
         Some(plain(StatusCode::BAD_REQUEST, "bad request: more than one Host header"))
@@ -232,18 +251,118 @@ pub async fn forward(
     app.proxy.forward(req, out).await
 }
 
-/// A response body that frees the request's concurrency permit when it yields its last frame, fails or is dropped.
+/// A response body that gives up its share of the request's concurrency permit when it yields its last frame, fails or
+/// is dropped. If the request's body has not ended by then, it is watched from then on ([`UploadState::watch`]).
 ///
 /// The permit goes with the last frame, not when the client has read it: an HTTP/2 client that advertises a zero
 /// window never reads, and would otherwise hold a permit with each request for one of nauth's short answers.
 struct Held {
     inner: Body,
     slot: PermitSlot,
+    /// the request's body, until the response has ended
+    upload: Option<UploadState>,
+}
+
+impl Held {
+    /// The response has ended.
+    fn end(&mut self) {
+        drop(self.slot.take());
+        if let Some(upload) = self.upload.take() {
+            upload.watch();
+        }
+    }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        drop(self.slot.take());
+        self.end();
+    }
+}
+
+/// What an [`Upload`] shares with the response to it.
+#[derive(Clone)]
+struct UploadState {
+    /// the body's share of the permit: empty once the body has ended, or was given up
+    slot: PermitSlot,
+    /// when the wait for the next part began: when a part last arrived, or when the response ended if that was later
+    last: Arc<std::sync::Mutex<tokio::time::Instant>>,
+    limit: Duration,
+}
+
+impl UploadState {
+    /// When the wait for the next part of the body began.
+    fn last(&self) -> std::sync::MutexGuard<'_, tokio::time::Instant> {
+        self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Gives the body up once nothing of it has arrived for `limits.idle_timeout`. [`Idle`] does so only while the
+    /// upstream reads the body, and one that has answered may never read the rest.
+    fn watch(self) {
+        if !self.slot.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            // the wait is from the end of the response: before that, the upstream may have left the body unread
+            *self.last() = tokio::time::Instant::now();
+            runtime.spawn(async move {
+                loop {
+                    let last = *self.last();
+                    tokio::time::sleep_until(last + self.limit).await;
+                    if self.slot.is_empty() || *self.last() == last {
+                        drop(self.slot.take());
+                        break;
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// A request body that holds a share of the request's concurrency permit until it ends, fails or is dropped. An
+/// upstream can answer before it has read the body, and the client then goes on sending after the response has ended.
+struct Upload {
+    inner: Body,
+    state: UploadState,
+}
+
+impl Upload {
+    /// Wraps `inner`, and returns with it what the response needs. `limit` is `limits.idle_timeout`.
+    fn new(inner: Body, permit: Arc<OwnedSemaphorePermit>, limit: Duration) -> (Self, UploadState) {
+        let last = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+        let state = UploadState { slot: PermitSlot::new(permit), last, limit };
+        (Self { inner, state: state.clone() }, state)
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        drop(self.state.slot.take());
+    }
+}
+
+impl http_body::Body for Upload {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if self.inner.is_end_stream() {
+            drop(self.state.slot.take());
+            Poll::Ready(None)
+        } else if self.state.slot.is_empty() {
+            Poll::Ready(Some(Err(axum::Error::new("the request body was given up"))))
+        } else {
+            let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
+            *self.state.last() = tokio::time::Instant::now();
+            if !matches!(frame, Some(Ok(_))) || self.inner.is_end_stream() {
+                drop(self.state.slot.take());
+            }
+            Poll::Ready(frame)
+        }
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -254,7 +373,7 @@ impl http_body::Body for Held {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
         if !matches!(frame, Some(Ok(_))) || self.inner.is_end_stream() {
-            drop(self.slot.take());
+            self.end();
         }
         Poll::Ready(frame)
     }
@@ -387,7 +506,8 @@ mod tests {
     use super::*;
 
     fn held(limit: &Arc<Semaphore>, inner: Body) -> Held {
-        Held { inner, slot: PermitSlot::new(limit.clone().try_acquire_owned().unwrap()) }
+        let permit = Arc::new(limit.clone().try_acquire_owned().unwrap());
+        Held { inner, slot: PermitSlot::new(permit), upload: None }
     }
 
     fn poll(body: &mut Held) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
@@ -424,6 +544,64 @@ mod tests {
             assert_eq!(from_the_proxy(&behind, &req, peer), answered, "{method} {path} from {ip}");
             assert!(from_the_proxy(&config(""), &req, peer), "{method} {path} from {ip} with no setting");
         }
+    }
+
+    /// An upload frees its place with its last frame or an error, and not only when it is dropped.
+    #[test]
+    fn an_upload_frees_its_place_when_it_ends() {
+        let limit = Arc::new(Semaphore::new(1));
+        let upload = |inner| {
+            let permit = Arc::new(limit.clone().try_acquire_owned().unwrap());
+            Upload::new(inner, permit, Duration::from_secs(1)).0
+        };
+        let poll = |body: &mut Upload| {
+            http_body::Body::poll_frame(Pin::new(body), &mut Context::from_waker(std::task::Waker::noop()))
+        };
+        let mut whole = upload(Body::from("abc"));
+        assert_eq!((http_body::Body::size_hint(&whole).exact(), limit.available_permits()), (Some(3), 0));
+        assert!(!http_body::Body::is_end_stream(&whole));
+        assert!(matches!(poll(&mut whole), Poll::Ready(Some(Ok(_)))));
+        assert_eq!(limit.available_permits(), 1);
+        assert!(http_body::Body::is_end_stream(&whole));
+        assert!(matches!(poll(&mut whole), Poll::Ready(None)));
+
+        let error = futures_util::stream::iter([Err::<Bytes, _>(std::io::Error::other("cut off"))]);
+        let mut cut = upload(Body::from_stream(error));
+        assert_eq!(limit.available_permits(), 0);
+        assert!(matches!(poll(&mut cut), Poll::Ready(Some(Err(_)))));
+        assert_eq!(limit.available_permits(), 1);
+    }
+
+    /// An upload that goes on after the response is given up once nothing arrives for the limit, which starts when the
+    /// response ends. What arrives later is not passed on.
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore = "miri cannot open the socket of a tokio runtime")]
+    async fn an_idle_upload_is_given_up() {
+        let places = Arc::new(Semaphore::new(1));
+        let permit = Arc::new(places.clone().try_acquire_owned().unwrap());
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel::<&str>();
+        let parts = futures_util::stream::unfold(receive, |mut receive| async {
+            receive.recv().await.map(|part| (Ok::<_, std::io::Error>(part), receive))
+        });
+        let limit = Duration::from_secs(10);
+        let (upload, state) = Upload::new(Body::from_stream(parts), permit, limit);
+        let mut body = Body::new(upload);
+        // the response takes longer than the limit, and the upstream has not read the body
+        tokio::time::sleep(3 * limit).await;
+        state.watch();
+        for _ in 0..3 {
+            tokio::time::sleep(limit * 9 / 10).await;
+            assert_eq!(places.available_permits(), 0);
+            send.send("part").unwrap();
+            assert!(
+                futures_util::StreamExt::next(&mut http_body_util::BodyStream::new(&mut body)).await.unwrap().is_ok()
+            );
+        }
+        tokio::time::sleep(limit * 11 / 10).await;
+        assert_eq!(places.available_permits(), 1);
+        send.send("late").unwrap();
+        drop(send);
+        axum::body::to_bytes(body, 100).await.unwrap_err();
     }
 
     #[test]
@@ -536,5 +714,13 @@ mod tests {
         assert!(check_framing(&req, 27).is_none());
         let refused = check_framing(&req, 26).unwrap();
         assert_eq!(refused.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+    }
+
+    #[test]
+    fn empty_length_refused() {
+        for (length, ok) in [("0", true), ("3", true), ("", false)] {
+            let req = Request::builder().uri("/").header("content-length", length).body(()).unwrap();
+            assert_eq!(check_framing(&req, 1000).map(|r| r.status()), (!ok).then_some(StatusCode::BAD_REQUEST));
+        }
     }
 }

@@ -584,7 +584,12 @@ mod holder {
         let minute = Duration::from_secs(60);
         let signer =
             nauth::gateway::identity::Signer::load(ops.store.clone(), secrets.clone(), "https://a".into(), minute);
-        let auth = Auth { ops: ops.clone(), signer: Arc::new(signer.await.unwrap()), recheck: None };
+        let auth = Auth {
+            ops: ops.clone(),
+            signer: Arc::new(signer.await.unwrap()),
+            recheck: None,
+            store_timeout: Duration::from_secs(10),
+        };
         let new = new_user("ada@example.com");
         let made = other.create_user(new).await.unwrap();
         let (id, record) = (made.id, std::cell::RefCell::new(made.record));

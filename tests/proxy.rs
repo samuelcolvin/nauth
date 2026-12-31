@@ -227,6 +227,57 @@ async fn http2_length_with_no_body_refused() {
     n.shutdown().await;
 }
 
+/// The `h2` crate reads an empty `content-length` as 0. Forwarded as HTTP/1.1, it is no valid length, and each upstream
+/// decides for itself what that means.
+#[tokio::test]
+async fn http2_empty_length_refused() {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let up = upstream().await;
+    let n = nauth_for(up).await;
+    let host = format!("127.0.0.1:{}", n.addr.port());
+    let stream = tokio::net::TcpStream::connect(n.addr).await.unwrap();
+    let (mut send, conn) =
+        hyper::client::conn::http2::handshake::<_, _, String>(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    for (length, status, by_nauth) in [("0", 200, false), ("", 400, true)] {
+        let post = http::Request::post(format!("http://{host}/public/x")).header("content-length", length);
+        let r = send.send_request(post.body(String::new()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), status, "content-length {length:?}");
+        // the test upstream refuses it too, with an empty answer
+        let body = axum::body::to_bytes(axum::body::Body::new(r.into_body()), 10_000).await.unwrap();
+        assert_eq!(body.starts_with(b"bad request: an empty Content-Length"), by_nauth, "{body:?}");
+    }
+    n.shutdown().await;
+}
+
+/// nauth asks for the body of a request with `Expect: 100-continue` itself, and the upstream gets the body without the
+/// header. `Proxy` would become the `HTTP_PROXY` variable of a CGI application.
+#[tokio::test]
+async fn expect_and_proxy_are_not_forwarded() {
+    let up = upstream().await;
+    let n = nauth_for(up).await;
+    let mut s = tokio::net::TcpStream::connect(n.addr).await.unwrap();
+    let head = format!(
+        "POST /public/x HTTP/1.1\r\nHost: {}\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\
+         Proxy: http://evil.example\r\nX-Kept: 1\r\nConnection: close\r\n\r\n",
+        n.addr
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut asked = [0; 25];
+    s.read_exact(&mut asked).await.unwrap();
+    assert_eq!(&asked, b"HTTP/1.1 100 Continue\r\n\r\n");
+    s.write_all(b"hello").await.unwrap();
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).await.unwrap();
+    let v: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(v["body"], "hello");
+    assert!(v["headers"].get("x-kept").is_some());
+    assert!(v["headers"].get("expect").is_none() && v["headers"].get("proxy").is_none(), "{v}");
+    n.shutdown().await;
+}
+
 #[tokio::test]
 async fn reserved_paths_not_proxied() {
     let up = upstream().await;
@@ -675,6 +726,111 @@ async fn nauths_endpoints_refuse_large_bodies() {
     // the application's own paths take any size
     assert_eq!(post("/echo", "text/plain", big).await.unwrap().status(), 200);
     n.shutdown().await;
+}
+
+/// An upstream that answers a request once it has the head. It then reads the rest and counts it, or with `read` false
+/// leaves it unread and keeps the connection open.
+async fn early_upstream(read: bool) -> (std::net::SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let got = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = got.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let count = count.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if s.read_buf(&mut head).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                }
+                let upload = head.starts_with(b"POST");
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+                if upload && read {
+                    let mut rest = [0; 4096];
+                    while let Ok(n @ 1..) = s.read(&mut rest).await {
+                        // the next request on the connection may come with the end of the upload
+                        let next = rest[..n].windows(5).position(|w| w == b"GET /" || w == b"POST ");
+                        count.fetch_add(next.unwrap_or(n), std::sync::atomic::Ordering::Relaxed);
+                        if next.is_some() {
+                            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+                        }
+                    }
+                } else if upload {
+                    std::future::pending::<()>().await;
+                }
+            });
+        }
+    });
+    (addr, got)
+}
+
+/// Starts a chunked upload, and returns the connection once the client has the whole response.
+async fn answered_upload(n: &Nauth) -> tokio::net::TcpStream {
+    let mut s = tokio::net::TcpStream::connect(n.addr).await.unwrap();
+    let head = format!("POST /up HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n", n.addr);
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"\r\n\r\nok") {
+        assert!(s.read_buf(&mut answer).await.unwrap() > 0, "{}", String::from_utf8_lossy(&answer));
+    }
+    s
+}
+
+/// How long it takes until a request finds a free place. At most 5 seconds.
+async fn until_free(n: &Nauth) -> Duration {
+    let began = Instant::now();
+    while client().get(n.url("/x")).send().await.unwrap().status() == 503 {
+        assert!(began.elapsed() < Duration::from_secs(5), "the place is not free");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    began.elapsed()
+}
+
+/// The application may answer before it has read an upload. The upload goes on, and the request keeps its place until
+/// it is done, also when that takes longer than the idle timeout.
+#[tokio::test]
+async fn an_upload_counts_after_its_response() {
+    let (up, got) = early_upstream(true).await;
+    let limits = "[limits]\nconcurrency = 1\nidle_timeout = \"1s\"\n";
+    let n = nauth(&format!("url = \"http://{up}\""), limits).await;
+    let mut s = answered_upload(&n).await;
+    let before = got.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..7 {
+        assert_eq!(client().get(n.url("/x")).send().await.unwrap().status(), 503, "the upload has lost its place");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        s.write_all(b"4\r\nmore\r\n").await.unwrap();
+    }
+    s.write_all(b"0\r\n\r\n").await.unwrap();
+    assert!(until_free(&n).await < Duration::from_millis(900), "the place is not free when the upload ends");
+    assert_eq!(got.load(std::sync::atomic::Ordering::Relaxed) - before, 7 * 9 + 5, "every part reached the upstream");
+    // an upload that is whole when the response comes leaves nothing behind
+    let r = client().post(n.url("/up")).body("whole").send().await.unwrap();
+    assert_eq!(r.text().await.unwrap(), "ok");
+    assert!(until_free(&n).await < Duration::from_millis(900));
+    n.shutdown().await;
+}
+
+/// An upload that goes no further after the response loses its place at the idle timeout: when the client stops, and
+/// when the application has stopped reading, so that nauth takes nothing more from the client.
+#[tokio::test]
+async fn a_stalled_upload_loses_its_place() {
+    for reads in [true, false] {
+        let (up, _) = early_upstream(reads).await;
+        let limits = "[limits]\nconcurrency = 1\nidle_timeout = \"1s\"\n";
+        let n = nauth(&format!("url = \"http://{up}\""), limits).await;
+        let mut s = answered_upload(&n).await;
+        let body = if reads { Vec::new() } else { [b"10000\r\n".as_slice(), &vec![b'a'; 0x10000], b"\r\n"].concat() };
+        tokio::spawn(async move {
+            // more than the buffers of both connections hold, or nothing; the connection stays open
+            while !body.is_empty() && s.write_all(&body).await.is_ok() {}
+            std::future::pending::<()>().await;
+        });
+        let took = until_free(&n).await;
+        assert!(took > Duration::from_millis(500), "the place was free after {took:?}, with reads {reads}");
+        n.shutdown().await;
+    }
 }
 
 /// The 101's body is empty, so the request's place would be free as soon as the tunnel opened.

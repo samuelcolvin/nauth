@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
@@ -48,6 +49,8 @@ pub struct Auth {
     pub signer: Arc<Signer>,
     /// asks a user's sign-in providers about them again; `None` where nothing signs in, as in the CLI
     pub recheck: Option<Arc<crate::gateway::recheck::Rechecker>>,
+    /// `limits.store_timeout`: how long the reads of one check may take together
+    pub store_timeout: Duration,
 }
 
 /// The `Bearer` credential in `Authorization`, if that is the scheme used.
@@ -76,6 +79,11 @@ impl Auth {
         self.check_with(presented, source, path, method, true).await.ok()
     }
 
+    /// The operations for one check, whose reads of the store may take `store_timeout` together.
+    fn limited(&self) -> Ops {
+        Ops { store: self.ops.store.reads_within(self.store_timeout), ..self.ops.clone() }
+    }
+
     /// The check behind [`Auth::check`] and [`Auth::check_fresh`]: who the key makes a request from, or why it does
     /// not work for this request. `fresh` reads past the cache. A store error is logged and gives
     /// [`Inactive::Unknown`].
@@ -87,13 +95,13 @@ impl Auth {
         method: &Method,
         fresh: bool,
     ) -> Result<Identity, Inactive> {
-        let ops = &self.ops;
+        let ops = &self.limited();
         let key = &Key::parse(presented).filter(|key| source.accepts(key.kind)).ok_or(Inactive::Ended)?;
         match key.kind {
             Kind::Session => {
                 let read = credentials::session(ops, key, fresh).await.map_err(unreadable)?;
                 let (user, ..) = read.filter(|(.., held)| !held.expired(now())).ok_or(Inactive::Ended)?;
-                self.confirm(user).await.map(|user| Identity {
+                self.confirm(ops, user).await.map(|user| Identity {
                     user,
                     client_id: "nauth-session".into(),
                     via: Via::Session,
@@ -106,7 +114,7 @@ impl Auth {
                 let token = read.filter(|t| !t.expired(now()) && t.allows(path, method)).ok_or(Inactive::Ended)?;
                 let (client_id, via) =
                     if key.kind == Kind::Link { ("nauth-link", Via::Link) } else { ("nauth-token", Via::Token) };
-                self.holder(&token.user_id, &token.user_record, None, fresh).await.map(|user| Identity {
+                self.holder_with(ops, &token.user_id, &token.user_record, None, fresh).await.map(|user| Identity {
                     user,
                     client_id: client_id.into(),
                     via,
@@ -119,14 +127,13 @@ impl Auth {
                 let (grant, _) = read.filter(|(_, held)| !held.expired(now())).ok_or(Inactive::Ended)?;
                 // the app must still exist: deleting it ends its grants
                 let app = ops.app(&grant.client_id).await.map_err(unreadable)?.ok_or(Inactive::Ended)?;
-                self.holder(&grant.user_id, &grant.user_record, Some(grant.revocations), fresh).await.map(|user| {
-                    Identity {
-                        user,
-                        client_id: app.client_id.into(),
-                        via: Via::Oauth,
-                        credential_id: grant.id,
-                        link: None,
-                    }
+                let (id, record, made) = (&grant.user_id, &grant.user_record, Some(grant.revocations));
+                self.holder_with(ops, id, record, made, fresh).await.map(|user| Identity {
+                    user,
+                    client_id: app.client_id.into(),
+                    via: Via::Oauth,
+                    credential_id: grant.id,
+                    link: None,
                 })
             }
             Kind::Refresh | Kind::Code | Kind::Invitation => Err(Inactive::Ended),
@@ -153,6 +160,18 @@ impl Auth {
         revocations: Option<u64>,
         fresh: bool,
     ) -> Result<User, Inactive> {
+        self.holder_with(&self.limited(), id, record, revocations, fresh).await
+    }
+
+    /// [`Auth::holder`], with the operations that [`Auth::limited`] gave for the whole check.
+    async fn holder_with(
+        &self,
+        ops: &Ops,
+        id: &str,
+        record: &str,
+        revocations: Option<u64>,
+        fresh: bool,
+    ) -> Result<User, Inactive> {
         // What the cached record must say. If it does not, it may be older than the key, or than the activation or the
         // sign-in after which the key works again: neither of those two changes `record`.
         let holds = |u: &User| {
@@ -162,10 +181,10 @@ impl Auth {
                 && u.link.as_ref().is_none_or(|link| !link.refused)
         };
         let generation = format!("{id}/{record}/{}", revocations.unwrap_or_default());
-        match credentials::holding(&self.ops, &User::path(id), &generation, fresh, holds).await {
+        match credentials::holding(ops, &User::path(id), &generation, fresh, holds).await {
             Ok(Some((user, _))) => {
                 // the provider's answer can come with a newer record
-                let user = self.confirm(user).await?;
+                let user = self.confirm(ops, user).await?;
                 if user.record == record && revocations.is_none_or(|made| made == user.revocations) {
                     Ok(user)
                 } else {
@@ -183,10 +202,10 @@ impl Auth {
     /// The user, if they are active and their provider still confirms them
     /// ([`crate::gateway::recheck::Rechecker::confirm`]); otherwise whether that is final. Every key that names a user
     /// passes through it.
-    async fn confirm(&self, user: User) -> Result<User, Inactive> {
+    async fn confirm(&self, ops: &Ops, user: User) -> Result<User, Inactive> {
         match &self.recheck {
             _ if !user.active => Err(Inactive::Ended),
-            Some(recheck) => recheck.confirm(&self.ops, user).await,
+            Some(recheck) => recheck.confirm(ops, user).await,
             None => Ok(user),
         }
     }
@@ -241,14 +260,14 @@ impl Auth {
             resp.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static(CLEAR_COOKIE));
             // the response may be cacheable, and a cache that kept this header with it would sign out
             // everyone it served the response to
-            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            set_cache_control(resp.headers_mut(), "no-store");
         }
         resp
     }
 
     /// Forwards an authenticated request with a signed identity JWT. Sets `Cache-Control: private` on the response
-    /// unless the upstream set `Cache-Control` itself, and on a link's response unless the upstream's value
-    /// already keeps it out of shared caches.
+    /// unless the upstream set `Cache-Control` itself, and keeps a link's response out of shared caches
+    /// ([`keep_from_shared_caches`]).
     /// Returns 403 for a cookie-authenticated unsafe method or WebSocket upgrade that the browser says came from
     /// another origin, and 401 for a link's WebSocket upgrade, as for a method that a link does not allow.
     ///
@@ -301,14 +320,12 @@ impl Auth {
         // a response for one person must not be kept by a shared cache in front of nauth and served to others,
         // unless the application says otherwise
         if !resp.headers().contains_key(header::CACHE_CONTROL) {
-            resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+            set_cache_control(resp.headers_mut(), "private");
         }
         if via == Via::Link {
             // the key is in the URL, which is what a shared cache stores a response under: a cached copy would
             // be served to that URL after the link expires or is revoked
-            if shared_cacheable(resp.headers()) {
-                resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
-            }
+            keep_from_shared_caches(resp.headers_mut());
             // and do not let it leak to other sites through Referer
             resp.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
         }
@@ -329,14 +346,52 @@ fn trace(id: &Identity) {
     span.record(field, id.credential_id.as_str());
 }
 
-/// Whether `Cache-Control` lets a shared cache store the response: it has neither `private` nor `no-store`.
+/// Sets `Cache-Control` to `value`, and removes the headers that a CDN reads in place of it: `CDN-Cache-Control`
+/// (RFC 9213), the same with a vendor's name in front, `Surrogate-Control` and `X-Accel-Expires`.
+fn set_cache_control(h: &mut HeaderMap, value: &'static str) {
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
+    remove_cdn_cache_headers(h);
+}
+
+/// Removes the headers that [`set_cache_control`] names.
+fn remove_cdn_cache_headers(h: &mut HeaderMap) {
+    let for_cdns =
+        |name: &str| name.ends_with("cdn-cache-control") || matches!(name, "surrogate-control" | "x-accel-expires");
+    let names: Vec<header::HeaderName> = h.keys().filter(|k| for_cdns(k.as_str())).cloned().collect();
+    for name in names {
+        h.remove(name);
+    }
+}
+
+/// Keeps a response out of shared caches. The upstream's `Cache-Control` stays if it does that already, and is
+/// otherwise replaced: with `no-store` if it has that word, and with `private` if not.
+fn keep_from_shared_caches(h: &mut HeaderMap) {
+    if shared_cacheable(h) {
+        set_cache_control(h, if cache_control_mentions(h, "no-store") { "no-store" } else { "private" });
+    } else {
+        remove_cdn_cache_headers(h);
+    }
+}
+
+/// Whether `Cache-Control` may let a shared cache store the response: it has no `private`, and no `no-store` that
+/// counts. `private="set-cookie"` is only about that header. With `must-understand` a cache ignores `no-store`
+/// (RFC 9111 section 5.2.2.3). What follows a `"` is not read, because a directive there may be part of a quoted text.
 fn shared_cacheable(h: &HeaderMap) -> bool {
-    !h.get_all(header::CACHE_CONTROL).iter().flat_map(|v| v.as_bytes().split(|b| *b == b',')).any(|d| {
-        let d = d.trim_ascii();
-        d.eq_ignore_ascii_case(b"no-store")
-            || d.eq_ignore_ascii_case(b"private")
-            || d.get(..8).is_some_and(|start| start.eq_ignore_ascii_case(b"private="))
-    })
+    let has = |name: &[u8]| {
+        h.get_all(header::CACHE_CONTROL)
+            .iter()
+            .filter_map(|v| v.as_bytes().split(|b| *b == b'"').next())
+            .flat_map(|v| v.split(|b| *b == b','))
+            .any(|d| d.trim_ascii().eq_ignore_ascii_case(name))
+    };
+    !(has(b"private") || (has(b"no-store") && !cache_control_mentions(h, "must-understand")))
+}
+
+/// Whether `word` is anywhere in `Cache-Control`, also within a quoted text.
+fn cache_control_mentions(h: &HeaderMap, word: &str) -> bool {
+    let word = word.as_bytes();
+    let mut values = h.get_all(header::CACHE_CONTROL).iter();
+    values.any(|v| v.as_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word)))
 }
 
 pub const CLEAR_COOKIE: &str = "__Host-nauth=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax";
@@ -404,8 +459,6 @@ fn unavailable() -> Response<Body> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[tokio::test]
@@ -416,7 +469,12 @@ mod tests {
         let signer = Signer::load(store.clone(), secrets.clone(), "https://a.example".into(), Duration::from_secs(60))
             .await
             .unwrap();
-        let auth = Auth { ops: Ops::new(store.clone(), secrets.clone()), signer: Arc::new(signer), recheck: None };
+        let auth = Auth {
+            ops: Ops::new(store.clone(), secrets.clone()),
+            signer: Arc::new(signer),
+            recheck: None,
+            store_timeout: Duration::from_secs(10),
+        };
         let other = crate::crypto::Secrets::new("another secret that is long enough to use").unwrap();
         let get = Method::GET;
 
@@ -475,21 +533,42 @@ mod tests {
             }
             m
         };
-        let open: [&[&'static str]; 6] =
-            [&[], &["public, max-age=60"], &["max-age=60"], &["s-maxage=60"], &["no-cache"], &["privateer, no-storey"]];
-        for values in open {
-            assert!(shared_cacheable(&h(values)), "{values:?}");
+        // each with what a link's response gets in its place
+        let open: [(&[&'static str], &str); 13] = [
+            (&[], "private"),
+            (&["public, max-age=60"], "private"),
+            (&["max-age=60"], "private"),
+            (&["s-maxage=60"], "private"),
+            (&["no-cache"], "private"),
+            (&["privateer"], "private"),
+            (&["public, private=\"set-cookie\""], "private"),
+            (&["public, private=\"a, private, b\""], "private"),
+            (&["public, no-cache=\"a, no-store, b\""], "no-store"),
+            (&["no-cache=\"a\", No-Store"], "no-store"),
+            (&["must-understand, no-store, max-age=60"], "no-store"),
+            (&["no-store, max-age=60", "Must-Understand"], "no-store"),
+            (&["no-store, a=\"b\", must-understand"], "no-store"),
+        ];
+        for (values, replaced) in open {
+            let mut m = h(values);
+            assert!(shared_cacheable(&m), "{values:?}");
+            keep_from_shared_caches(&mut m);
+            let now: Vec<_> = m.get_all(header::CACHE_CONTROL).iter().collect();
+            assert_eq!(now, [replaced], "{values:?}");
         }
         let closed: [&[&'static str]; 6] = [
             &["private"],
             &["Private, max-age=5"],
             &["max-age=5,no-store"],
             &["public", " NO-STORE "],
-            &["private=\"set-cookie\""],
+            &["must-understand, no-store, private"],
             &["public, max-age=60, private"],
         ];
         for values in closed {
-            assert!(!shared_cacheable(&h(values)), "{values:?}");
+            let mut m = h(values);
+            assert!(!shared_cacheable(&m), "{values:?}");
+            keep_from_shared_caches(&mut m);
+            assert_eq!(m, h(values), "a value that is enough stays");
         }
     }
 }

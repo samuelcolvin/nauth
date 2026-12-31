@@ -1269,7 +1269,7 @@ async fn launch(
     let pages = crate::pages::Pages::load(&config.pages, &config.paths, favicon).map_err(other)?;
     let login = crate::gateway::login::shared_login(http.clone());
     let recheck = Arc::new(crate::gateway::recheck::Rechecker::new(config.clone(), login.clone()));
-    let auth = Arc::new(Auth { ops, signer, recheck: Some(recheck) });
+    let auth = Arc::new(Auth { ops, signer, recheck: Some(recheck), store_timeout: config.limits.store_timeout });
     let admin = crate::admin::api::router(crate::admin::api::Shared { ops: auth.ops.clone(), config: config.clone() });
     let gateway = crate::gateway::router::router(crate::gateway::router::Shared {
         auth: auth.clone(),
@@ -1314,7 +1314,10 @@ mod tests {
         use object_store::throttle::{ThrottleConfig, ThrottledStore};
         let slow =
             ThrottleConfig { wait_list_per_call: std::time::Duration::from_secs(3600), ..ThrottleConfig::default() };
-        let store = Store::on(Arc::new(ThrottledStore::new(object_store::memory::InMemory::new(), slow)));
+        let store = Store::on(
+            Arc::new(ThrottledStore::new(object_store::memory::InMemory::new(), slow)),
+            std::time::Duration::from_secs(30),
+        );
         let ops = Ops::new(store, Arc::new(Secrets::new(TEST_SECRET).unwrap()));
         let began = tokio::time::Instant::now();
         let checked = check_users_within(&ops, CHECK_STORE_TIMEOUT).await;
