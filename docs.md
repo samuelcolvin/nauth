@@ -1122,7 +1122,9 @@ connection there.
 So another process on the machine that binds the port first receives the requests, with their identity JWTs, until
 the copy exits because it cannot bind: run nauth with a `command` only where every local process is trusted.
 The copies get nauth's environment and the variables of the [env file](#configuration), without any `NAUTH_*` variable
-and without the variables in `remove_env`:
+and without the variables in `remove_env`.
+nauth then sets `PORT`, `NAUTH_JWKS_URL` and `NAUTH_ISSUER`.
+For example, this withholds one variable and every variable whose name starts with `OTEL_`:
 
 ```toml
 [upstream]

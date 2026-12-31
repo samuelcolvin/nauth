@@ -154,7 +154,7 @@ impl<'de> Deserialize<'de> for Headers {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     /// A file of environment variables, relative to this file. nauth reads its own `NAUTH_*` variables from it, and
-    /// passes the others to `upstream.command`. It must exist when it is named here.
+    /// passes the others to `upstream.command`. It must not set `PORT`. It must exist when it is named here.
     /// Default: `.env.nauth` beside this file, if it is there.
     env_file: Option<PathBuf>,
     /// The secret from which every key nauth uses is derived. In production set the `NAUTH_SECRET` variable instead.
@@ -247,7 +247,7 @@ struct UpstreamFile {
     #[serde(default)]
     block_headers: Vec<String>,
     /// Variables of nauth's environment and of the env file that `command` must not get: a whole name, or a prefix such
-    /// as `OTEL_*`. It never gets nauth's own `NAUTH_*` variables.
+    /// as `OTEL_*`. The only `NAUTH_*` variables it gets are `NAUTH_JWKS_URL` and `NAUTH_ISSUER`, which nauth sets.
     #[serde(default)]
     remove_env: Vec<String>,
 }
@@ -2069,6 +2069,10 @@ pub fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, String> {
             let end = v.find(" #").or_else(|| v.find("\t#")).unwrap_or(v.len());
             v[..end].trim_end().to_string()
         };
+        // no process can be started with one in its environment
+        if value.contains('\0') {
+            return Err(format!("line {n}: the value of {k} has a NUL character"));
+        }
         out.push((k.to_string(), value));
     }
     Ok(out)
@@ -2744,6 +2748,7 @@ url = "memory://"
     }
 
     /// The variables of the env file that are not nauth's go to the command, and `Debug` shows only their names.
+    /// A value with a NUL is refused here, because the command could never start with it.
     #[test]
     fn upstream_env_from_the_env_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -2759,6 +2764,12 @@ url = "memory://"
         std::fs::write(&file, "PORT=1\n").unwrap();
         let e = Env::load(Some(&file)).unwrap_err().to_string();
         assert!(e.contains("PORT cannot be set in the env file"), "{e}");
+
+        for value in ["zzqq\0", "'zzqq\0'", "\"zzqq\0\""] {
+            std::fs::write(&file, format!("A=1\nDEPLOY_TOKEN={value}\n")).unwrap();
+            let e = Env::load(Some(&file)).unwrap_err().to_string();
+            assert!(e.contains("line 2: the value of DEPLOY_TOKEN has a NUL") && !e.contains("zzqq"), "{e}");
+        }
     }
 
     /// The known headers are removed unless the file says otherwise, like `websockets` whatever names the upstream.

@@ -4,7 +4,7 @@
   "description": "The configuration of nauth, an identity-aware reverse proxy.",
   "properties": {
     "env_file": {
-      "description": "A file of environment variables, relative to this file. nauth reads its own `NAUTH_*` variables from it, and\npasses the others to `upstream.command`. It must exist when it is named here.\nDefault: `.env.nauth` beside this file, if it is there.",
+      "description": "A file of environment variables, relative to this file. nauth reads its own `NAUTH_*` variables from it, and\npasses the others to `upstream.command`. It must not set `PORT`. It must exist when it is named here.\nDefault: `.env.nauth` beside this file, if it is there.",
       "type": "string"
     },
     "lifetimes": {
@@ -811,7 +811,7 @@
         },
         "remove_env": {
           "default": [],
-          "description": "Variables of nauth's environment and of the env file that `command` must not get: a whole name, or a prefix such\nas `OTEL_*`. It never gets nauth's own `NAUTH_*` variables.",
+          "description": "Variables of nauth's environment and of the env file that `command` must not get: a whole name, or a prefix such\nas `OTEL_*`. The only `NAUTH_*` variables it gets are `NAUTH_JWKS_URL` and `NAUTH_ISSUER`, which nauth sets.",
           "items": {
             "type": "string"
           },
