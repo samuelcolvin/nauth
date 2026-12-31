@@ -313,6 +313,8 @@ They are deleted with the session: when it is ended, or at the user's next sign-
 
 A credential that is present but invalid gets 401, on open paths too.
 The one exception is a stale session cookie, which is cleared and treated as absent.
+A token or a link gets 503 with `Retry-After` when nauth cannot check it, because the store fails or the person's
+sign-in provider has given no answer for `lifetimes.recheck_limit`.
 With no credential, a private path gets a 302 to the sign-in page for a browser page load
 (a `GET` with `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`).
 Anything else, such as a `fetch`, an XHR, a stylesheet, an image, a script, an `<iframe>` or a client that is not a
@@ -380,6 +382,8 @@ That covers the session cookie, tokens, OAuth access and refresh tokens, and lin
 - Google: nauth uses the refresh token and reads the ID token that comes back.
 - GitHub: nauth reads the account's primary email and organizations again, as at sign-in, and the identity JWT then
   lists the organizations it read.
+  When nauth has a list of the person's organizations, it asks GitHub for a new one after `lifetimes.recheck` also if
+  Google has confirmed the person since.
   GitHub accepts a refresh token once, so an instance first marks the user's record with a conditional write, and
   the others leave the token alone for five minutes.
 
@@ -389,10 +393,13 @@ What happens next depends on the answer:
 - The provider confirms the person: their keys work for another `lifetimes.recheck`.
 - The provider refuses the token, as Google does for a disabled account and for one that has withdrawn nauth's
   access, or its answer no longer passes: nauth deletes every session, token, link and OAuth grant the person holds.
+  If a store error stops that part way, nothing they hold works, and their next sign-in deletes the rest first.
   A token made for them afterwards does not work until they sign in again.
-- The provider gives no answer (it cannot be reached, answers 5xx or limits the rate): nothing changes while the last
-  confirmation is younger than `lifetimes.recheck_limit` (2 hours).
+- The provider gives no answer (it cannot be reached, limits the rate, or answers with a status that says nothing about
+  the person, such as a 5xx): nothing changes while the last confirmation is younger than `lifetimes.recheck_limit`
+  (2 hours).
   After that the person's keys are refused and kept, and they work again at the provider's next confirmation.
+  A browser keeps its session cookie meanwhile, as it does when nauth cannot read the store.
   The OAuth token endpoint then answers 503 `temporarily_unavailable` and leaves the client's code or refresh token
   unused, so the client can send it again.
 
@@ -402,6 +409,7 @@ So each instance asks the provider for itself, and after a restart nauth can cou
 already passed.
 
 A person who has signed in with both Google and GitHub keeps their keys while either confirms them.
+If it is GitHub that refuses, the identity JWT no longer lists their organizations.
 A user who has never signed in, such as one made with `nauth users add` for a token, has no provider to ask
 and is not checked, and neither is a user whose last sign-in was with a version of nauth that kept no tokens.
 
@@ -434,6 +442,8 @@ nauth keeps the names in lower case on the user, and the identity JWT lists them
 `signup.github_orgs` needs `"all"` or `"public"`.
 The list is as old as nauth's last answer from GitHub about the person, which is at most `lifetimes.recheck` while
 they use the site (see "Asking the provider again").
+While GitHub gives no answer, the identity JWT has the list until `lifetimes.recheck_limit` after the last one, and then
+none.
 A sign-in fails when GitHub does not return the organizations, or returns 1000 or more.
 With `"all"`, GitHub lists an organization that restricts OAuth apps only once an owner has approved the app, so
 its members are refused until then.
@@ -447,6 +457,10 @@ them to anyone with a GitHub account.
 
 Sessions last 30 days by default and end at `POST /auth/logout`, sent from one of the site's own pages.
 nauth answers that request with a redirect to the sign-in page, which says that the person has signed out.
+If the store fails, nauth answers 503 with a page that says the person is still signed in, and the browser keeps the
+cookie.
+After a sign-in the browser goes back to the page it asked for, or to `/` when that address, about 2,700 characters or
+more, does not fit in the sign-in cookie.
 
 ### Google and GitHub credentials
 

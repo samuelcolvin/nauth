@@ -422,6 +422,7 @@ impl Ops {
         let id = uuid::Uuid::now_v7().to_string();
         let mut user = User {
             providers: BTreeMap::new(),
+            deleting_keys: false,
             sessions: BTreeMap::new(),
             revocations: 0,
             id,

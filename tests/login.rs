@@ -59,6 +59,8 @@ struct IdpState {
     refreshes: usize,
     /// the token endpoint and GitHub's API answer 500
     down: bool,
+    /// the status and body that GitHub's `/user/emails` answers with, in place of the emails
+    emails_answer: Option<(u16, &'static str)>,
     /// how many tokens were issued, which numbers the next one
     issued: usize,
     /// how many times nauth read GitHub's `/user`
@@ -214,6 +216,9 @@ async fn idp() -> Idp {
         let t = h["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
         if st.lock().unwrap().down {
             return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        if let Some((status, body)) = st.lock().unwrap().emails_answer {
+            return (axum::http::StatusCode::from_u16(status).unwrap(), body).into_response();
         }
         let Some(p) = st.lock().unwrap().tokens.get(&t).cloned() else {
             return axum::http::StatusCode::UNAUTHORIZED.into_response();
@@ -1774,7 +1779,9 @@ async fn an_outage_refuses_after_the_limit_and_revokes_nothing() {
     }
     assert_eq!(idp.state.lock().unwrap().token_requests - before, 2);
     tokio::time::sleep(std::time::Duration::from_millis(2900)).await;
-    assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (401, 401));
+    let r = client().get(n.url("/x")).header("cookie", format!("__Host-nauth={session}")).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), set_cookie(&r, "__Host-nauth")), (401, None), "the browser keeps the session");
+    unavailable(&n, &token).await;
     let user = n.ops().user(&ada.id).await.unwrap().unwrap();
     assert!(!user.providers["google"].refused);
     assert_eq!(tokens_of(&n.ops(), Some(&ada.id)).await.len(), 1);
@@ -2239,6 +2246,237 @@ async fn an_outage_does_not_use_up_a_refresh_token_or_a_code() {
     for (kind, key) in [(Kind::Code, &code), (Kind::Refresh, &last)] {
         let (status, answer) = grant(kind, key).await;
         assert_eq!((status, &answer["error"]), (400, &json!("invalid_grant")));
+    }
+    n.shutdown().await;
+}
+
+/// Checks that a request with that bearer token gets the 503 that lets a client keep the token.
+async fn unavailable(n: &Nauth, token: &str) {
+    let r = client().get(n.url("/x")).bearer_auth(token).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers().get("www-authenticate")), (503, None));
+    assert_eq!(r.headers()["retry-after"], "10");
+    assert_eq!(r.text().await.unwrap(), "temporarily unavailable\n");
+}
+
+/// While a record cannot be read, a token and a link get a 503, and a session the usual refusal without the
+/// `Set-Cookie` that would delete it. A key that is known to be invalid gets what it always does.
+#[tokio::test]
+async fn a_store_error_does_not_say_that_a_key_is_invalid() {
+    let idp = idp().await;
+    let n = site_full(&idp, "[lifetimes]\ncache = \"0s\"\n", "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let token = new_token(&n.ops(), "ada@example.com").await.key;
+    let link = new_link(&n.ops(), "ada@example.com", "/doc").await.key;
+    let revoked = new_token(&n.ops(), "ada@example.com").await;
+    n.ops().revoke_token(&revoked.token.id).await.unwrap();
+    let record = n.dir.path().join("store").join(nauth::gateway::model::User::path(&ada.id));
+    let kept = std::fs::read(&record).unwrap();
+    let with_cookie = |key: String| client().get(n.url("/x")).header("cookie", format!("__Host-nauth={key}")).send();
+    let by_link = || client().get(n.url(&format!("/doc?auth={link}"))).send();
+
+    std::fs::write(&record, "{").unwrap();
+    let r = with_cookie(session.clone()).await.unwrap();
+    assert_eq!((r.status().as_u16(), set_cookie(&r, "__Host-nauth")), (401, None));
+    unavailable(&n, &token).await;
+    assert_eq!(by_link().await.unwrap().status(), 503);
+    // the controls
+    let r = with_cookie("nauth_session_nonsense".into()).await.unwrap();
+    assert_eq!((r.status().as_u16(), set_cookie(&r, "__Host-nauth").as_deref()), (401, Some("")));
+    for invalid in ["nonsense", revoked.key.as_str()] {
+        let r = client().get(n.url("/x")).bearer_auth(invalid).send().await.unwrap();
+        assert_eq!(r.status(), 401);
+        assert!(r.headers()["www-authenticate"].to_str().unwrap().contains("error=\"invalid_token\""));
+        assert!(!r.headers().contains_key("retry-after"));
+    }
+
+    std::fs::write(&record, kept).unwrap();
+    assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (200, 200));
+    assert_eq!(by_link().await.unwrap().status(), 200);
+    n.shutdown().await;
+}
+
+/// GitHub is asked for the organizations also while Google confirms the person: the JWT lists the new ones, and none
+/// once GitHub refuses the token. The person's keys go on working.
+#[tokio::test]
+async fn organizations_are_read_again_while_google_confirms() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "read_orgs = \"all\"").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    sign_in(&n, &idp, "github", member("ada@example.com", &[("acme", "active")]), "/").await.session.unwrap();
+    next_second().await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["acme"]));
+    {
+        // only GitHub's answer is a second old, so only GitHub was asked
+        let st = idp.state.lock().unwrap();
+        assert_eq!((st.orgs_fetched, st.refreshes), (2, 0));
+    }
+    for p in idp.state.lock().unwrap().tokens.values_mut() {
+        p.orgs = vec![("beta".into(), "active".into())];
+    }
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["beta"]));
+
+    idp.state.lock().unwrap().tokens.clear();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(claims(&n, &session).await.get("github_orgs"), None);
+    let user = n.ops().user(&ada.id).await.unwrap().unwrap();
+    assert!(user.providers["github"].refused && !user.providers["google"].refused);
+    assert_eq!(user.github_orgs, None);
+    // GitHub is not asked again about a token that it has refused
+    let asked = idp.state.lock().unwrap().orgs_fetched;
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    assert_eq!(idp.state.lock().unwrap().orgs_fetched, asked);
+    n.shutdown().await;
+}
+
+/// With `read_orgs = "off"` the JWT has no organizations, so GitHub is not asked while Google confirms the person, also
+/// when the record has a list from before.
+#[tokio::test]
+async fn github_is_not_asked_when_its_organizations_are_not_used() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    sign_in(&n, &idp, "github", member("ada@example.com", &[]), "/").await.session.unwrap();
+    n.ops().update_user_retrying(&ada.id, |u| u.github_orgs = Some(vec!["acme".into()])).await.unwrap();
+    next_second().await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    // GitHub would refuse now
+    idp.state.lock().unwrap().tokens.clear();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 200);
+    assert_eq!(idp.state.lock().unwrap().refreshes, 1);
+    assert!(!n.ops().user(&ada.id).await.unwrap().unwrap().providers["github"].refused);
+    n.shutdown().await;
+}
+
+/// While GitHub gives no answer, the JWT has the organizations until `lifetimes.recheck_limit` after its last one, and
+/// then none until it answers again. Requests do not each ask GitHub.
+#[tokio::test]
+async fn organizations_of_an_outage_go_after_the_limit() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "read_orgs = \"all\"").await;
+    add_user(&n, "ada@example.com").await;
+    sign_in(&n, &idp, "github", member("ada@example.com", &[("acme", "active")]), "/").await.session.unwrap();
+    next_second().await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    idp.state.lock().unwrap().emails_answer = Some((502, ""));
+    let before = idp.state.lock().unwrap().orgs_fetched;
+    next_second().await;
+    // just past the start of a second, so that Google's confirmation is still good for the second request
+    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["acme"]));
+    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["acme"]));
+    assert_eq!(idp.state.lock().unwrap().orgs_fetched - before, 1);
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(claims(&n, &session).await.get("github_orgs"), None);
+    idp.state.lock().unwrap().emails_answer = None;
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["acme"]));
+    n.shutdown().await;
+}
+
+/// A status that says nothing about the person deletes nothing. A 403 that is not a rate limit is a refusal.
+#[tokio::test]
+async fn an_unusual_answer_from_github_is_not_a_refusal() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "github", member("ada@example.com", &[]), "/").await.session.unwrap();
+    let token = new_token(&n.ops(), "ada@example.com").await.key;
+    let limited = r#"{"message": "You have exceeded a secondary rate limit. Please wait."}"#;
+    for answer in [(302, ""), (404, ""), (410, ""), (451, ""), (403, limited)] {
+        idp.state.lock().unwrap().emails_answer = Some(answer);
+        tokio::time::sleep(AFTER_RECHECK).await;
+        assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (200, 200), "{answer:?}");
+        idp.state.lock().unwrap().emails_answer = None;
+        tokio::time::sleep(AFTER_RECHECK).await;
+        assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (200, 200), "after {answer:?}");
+    }
+    idp.state.lock().unwrap().emails_answer = Some((403, r#"{"message": "Resource not accessible"}"#));
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (401, 401));
+    n.shutdown().await;
+}
+
+/// A token whose deletion failed when every provider refused the person is deleted by their next sign-in, which fails
+/// while the deletion does.
+#[tokio::test]
+async fn a_sign_in_deletes_what_a_refusal_left() {
+    let idp = idp().await;
+    let n = site_rechecking(&idp, "", "").await;
+    let ada = add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let made = new_token(&n.ops(), "ada@example.com").await;
+    let record = n.dir.path().join("store").join(nauth::gateway::model::Token::path(&made.token.id));
+    let kept = std::fs::read(&record).unwrap();
+    // a directory in place of the record, so that deleting it fails
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir_all(record.join("x")).unwrap();
+    idp.state.lock().unwrap().refresh.clear();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!(with_session(&n, &session).await, 401);
+    assert!(n.ops().user(&ada.id).await.unwrap().unwrap().deleting_keys);
+
+    let failed = sign_in(&n, &idp, "google", ada_person(), "/").await;
+    assert_eq!((failed.resp.status().as_u16(), failed.session), (500, None));
+    let user = n.ops().user(&ada.id).await.unwrap().unwrap();
+    assert!(user.deleting_keys && user.providers["google"].refused);
+
+    std::fs::remove_dir_all(&record).unwrap();
+    std::fs::write(&record, kept).unwrap();
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    assert_eq!((with_session(&n, &session).await, with_token(&n, &made.key).await), (200, 401));
+    assert_eq!(tokens_of(&n.ops(), Some(&ada.id)).await.len(), 0);
+    assert!(!n.ops().user(&ada.id).await.unwrap().unwrap().deleting_keys);
+    // the next sign-in deletes nothing
+    let token = new_token(&n.ops(), "ada@example.com").await.key;
+    sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    assert_eq!(with_token(&n, &token).await, 200);
+    n.shutdown().await;
+}
+
+/// A sign-out that cannot end the session says so with a 503 and leaves the cookie, and works when it is sent again.
+#[tokio::test]
+async fn a_sign_out_that_fails_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let idp = idp().await;
+    let n = site_full(&idp, "[lifetimes]\ncache = \"0s\"\n", "", "").await;
+    add_user(&n, "ada@example.com").await;
+    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let users = n.dir.path().join("store/users");
+    let set_mode = |mode| std::fs::set_permissions(&users, std::fs::Permissions::from_mode(mode)).unwrap();
+    let sign_out = || {
+        let request = client().post(n.url("/auth/logout")).header("cookie", format!("__Host-nauth={session}"));
+        request.header("sec-fetch-site", "same-origin").send()
+    };
+    // no record can be written
+    set_mode(0o500);
+    let r = sign_out().await.unwrap();
+    set_mode(0o700);
+    assert_eq!((r.status().as_u16(), set_cookie(&r, "__Host-nauth")), (503, None));
+    assert!(r.text().await.unwrap().contains("you are still signed in"));
+    assert_eq!(with_session(&n, &session).await, 200);
+    let r = sign_out().await.unwrap();
+    assert_eq!((r.status().as_u16(), set_cookie(&r, "__Host-nauth").as_deref()), (303, Some("")));
+    assert_eq!(with_session(&n, &session).await, 401);
+    n.shutdown().await;
+}
+
+/// A `next` that does not fit in the sign-in cookie is replaced by `/`, so that the browser keeps the cookie.
+#[tokio::test]
+async fn a_long_next_does_not_break_the_sign_in() {
+    let idp = idp().await;
+    let n = site(&idp, "").await;
+    add_user(&n, "ada@example.com").await;
+    for (length, kept) in [(2000, true), (3000, false), (6000, false)] {
+        let next = format!("/{}", "a".repeat(length));
+        let start = client().get(n.url(&format!("/auth/login/google?next={next}"))).send().await.unwrap();
+        assert!(start.headers()["set-cookie"].len() <= 4096, "{length}");
+        let done = provider_leg(&n, &idp, "google", ada_person(), &start).await;
+        assert!(done.session.is_some());
+        assert_eq!(done.resp.headers()["location"], if kept { next.as_str() } else { "/" });
     }
     n.shutdown().await;
 }

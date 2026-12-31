@@ -28,6 +28,8 @@ use crate::store::Version;
 
 pub const SIGNIN_COOKIE: &str = "__Host-nauth-signin";
 const SIGNIN_TTL: i64 = 600;
+/// The most bytes of a `Set-Cookie` value: browsers drop a cookie whose name and value are longer than this.
+const MOST_COOKIE: usize = 4096;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -267,6 +269,8 @@ pub async fn admit(
 /// A user that an earlier sign-in created must pass the rule again (`passes`), so that leaving the organization or
 /// the domain ends their access; one an admin added is not asked. A missing name and picture are filled in from the
 /// provider, and the GitHub organizations are replaced by the ones this sign-in read, also when it is then refused.
+/// When every provider had refused the person and deleting their keys did not finish, it finishes before the user is
+/// admitted again, and a failure of it is an error.
 #[allow(clippy::too_many_arguments)]
 async fn readmit(
     ops: &Ops,
@@ -289,7 +293,7 @@ async fn readmit(
     let linked =
         |u: &User| sealed.is_some() || u.providers.get(method.slug()).is_some_and(|link: &ProviderLink| !link.refused);
     // it runs again on the current record when that is not the one in `read`, so it checks what it is given
-    let change = |u: &mut User| {
+    let change = |u: &mut User, keys_deleted: bool| {
         // deactivated since it was cached
         if !u.active {
             return;
@@ -301,7 +305,10 @@ async fn readmit(
         u.picture = u.picture.take().or_else(|| v.picture.clone());
         // the provider is the only source of these, so the newest reading replaces the last
         u.github_orgs = v.github_orgs.clone().or_else(|| u.github_orgs.take());
-        if admitted(u) && linked(u) {
+        if keys_deleted {
+            u.deleting_keys = false;
+        }
+        if admitted(u) && linked(u) && !u.deleting_keys {
             let link = u.providers.entry(method.slug().to_string()).or_default();
             if let Some(sealed) = &sealed {
                 link.sealed.clone_from(sealed);
@@ -313,8 +320,18 @@ async fn readmit(
         }
     };
     let mut changed = read.0.clone();
-    change(&mut changed);
-    let user = if changed == read.0 { changed } else { ops.update_user_from(&read.0.id.clone(), read, change).await? };
+    change(&mut changed, false);
+    let user = if changed == read.0 {
+        changed
+    } else {
+        ops.update_user_from(&read.0.id.clone(), read, |u| change(u, false)).await?
+    };
+    let user = if user.active && user.deleting_keys && admitted(&user) && linked(&user) {
+        ops.delete_keys(&user.id).await?;
+        ops.update_user_retrying(&user.id, |u| change(u, true)).await?
+    } else {
+        user
+    };
     if !user.active {
         // deactivated since this instance cached them
         Err(Refused::Inactive)
@@ -363,6 +380,12 @@ pub fn cookie(name: &str, value: &str, max_age: i64) -> HeaderValue {
     let v = format!("{name}={value}; Max-Age={max_age}; Path=/; Secure; HttpOnly; SameSite=Lax");
     HeaderValue::from_str(&v)
         .unwrap_or_else(|_| HeaderValue::from_static("__Host-nauth-invalid=; Max-Age=0; Path=/; Secure"))
+}
+
+/// Whether a browser may drop the cookie of this `Set-Cookie` value for its length. The attributes count here, which a
+/// browser does not count.
+fn too_long(cookie: &HeaderValue) -> bool {
+    cookie.len() > MOST_COOKIE
 }
 
 /// The value of the first cookie called `name`.
@@ -518,7 +541,8 @@ fn login_page(s: &Shared, next: &str, message: Option<&str>, done: bool, status:
 }
 
 /// `GET {prefix}/login/{google,github}`: redirects to the provider's authorization page.
-/// The `state`, the nonce, the PKCE verifier and `next` are set in an encrypted cookie that lasts 10 minutes.
+/// The `state`, the nonce, the PKCE verifier and `next` are set in an encrypted cookie that lasts 10 minutes. A `next`
+/// that makes the cookie longer than a browser keeps is replaced by `/`.
 /// `consent` makes Google ask for consent again, which is when it gives a refresh token to an application the
 /// person has already allowed.
 pub fn start(s: &Shared, method: Method, next: Option<&str>, consent: bool) -> Response<Body> {
@@ -528,7 +552,7 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>, consent: bool) -> R
     let (Ok(state), Ok(nonce), Ok(verifier)) = (random_token(), random_token(), random_token()) else {
         return crate::server::plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
     };
-    let st = SignInState {
+    let mut st = SignInState {
         method,
         state,
         nonce,
@@ -537,9 +561,17 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>, consent: bool) -> R
         exp: now() + SIGNIN_TTL,
         consent,
     };
-    let Ok(sealed) =
-        s.auth.ops.secrets.encrypt(Purpose::SignInState, SIGNIN_COOKIE, &serde_json::to_vec(&st).unwrap_or_default())
-    else {
+    let seal = |st: &SignInState| {
+        let plain = serde_json::to_vec(st).unwrap_or_default();
+        let sealed = s.auth.ops.secrets.encrypt(Purpose::SignInState, SIGNIN_COOKIE, &plain);
+        sealed.map(|sealed| cookie(SIGNIN_COOKIE, &sealed, SIGNIN_TTL))
+    };
+    let mut sealed = seal(&st);
+    if sealed.as_ref().is_ok_and(too_long) {
+        st.next = "/".into();
+        sealed = seal(&st);
+    }
+    let Ok(state_cookie) = sealed else {
         return crate::server::plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
     };
     let redirect_uri = callback_url(&s.config, method);
@@ -585,7 +617,7 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>, consent: bool) -> R
         ),
     };
     let mut r = redirect(&url);
-    r.headers_mut().append(header::SET_COOKIE, cookie(SIGNIN_COOKIE, &sealed, SIGNIN_TTL));
+    r.headers_mut().append(header::SET_COOKIE, state_cookie);
     r
 }
 
@@ -903,14 +935,17 @@ fn login_for_path(login: &str) -> bool {
 const ORGS_PER_PAGE: usize = 100;
 const ORGS_PAGES: usize = 10;
 
-/// Whether a GitHub API answer that is not a success says nothing about the person: a 5xx, or a rate limit, which
-/// is a 429, a `Retry-After` header, or no requests left in `X-RateLimit-Remaining`.
-/// Every other status is a refusal: 401 for a token GitHub no longer accepts, 403 for what the token may not read.
-fn github_says_nothing(status: StatusCode, headers: &HeaderMap) -> bool {
-    status.is_server_error()
-        || status == StatusCode::TOO_MANY_REQUESTS
-        || headers.contains_key(header::RETRY_AFTER)
-        || headers.get("x-ratelimit-remaining").is_some_and(|left| left == "0")
+/// Whether a GitHub API answer that is not a success refuses the token: a 401 for one that GitHub no longer accepts,
+/// or a 403 for what the token may not read. A 403 is also GitHub's answer to too many requests, which has a
+/// `Retry-After` header, no requests left in `X-RateLimit-Remaining`, or only a message that says so.
+/// Every other status says nothing about the person.
+fn github_refuses(status: StatusCode, headers: &HeaderMap, body: &str) -> bool {
+    let limited = || {
+        headers.contains_key(header::RETRY_AFTER)
+            || headers.get("x-ratelimit-remaining").is_some_and(|left| left == "0")
+            || body.to_ascii_lowercase().contains("rate limit")
+    };
+    status == StatusCode::UNAUTHORIZED || (status == StatusCode::FORBIDDEN && !limited())
 }
 
 /// Reads what GitHub says about the account that `token` is for: the primary email from `/user/emails`, and with
@@ -933,10 +968,11 @@ async fn github_verified(login: &Login, p: &Provider, token: &str, profile: bool
         let why = format!("GitHub answered {} to {}", r.status(), r.url().path());
         if r.status().is_success() {
             Ok(r)
-        } else if github_says_nothing(r.status(), r.headers()) {
-            Err(Failure::Unknown(why))
         } else {
-            Err(Failure::Refused(why))
+            let (status, headers) = (r.status(), r.headers().clone());
+            // without its body, a 403 may be a rate limit
+            let refused = r.text().await.is_ok_and(|body| github_refuses(status, &headers, &body));
+            Err(if refused { Failure::Refused(why) } else { Failure::Unknown(why) })
         }
     };
     let unknown = |e: reqwest::Error| Failure::Unknown(e.to_string());
@@ -1105,7 +1141,8 @@ pub async fn read_person(login: &Login, p: &Provider, method: Method, renewed: &
 
 /// `POST {prefix}/logout`: revokes the session in the cookie, deletes the cookie and redirects (303) to the sign-in
 /// page, which then says that the person has signed out.
-/// 403 unless the request comes from one of this site's own pages.
+/// 403 unless the request comes from one of this site's own pages. 503 when the session could not be revoked, and the
+/// browser then keeps the cookie, with which the person can try again.
 pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Body> {
     if !same_origin(&headers, &s.config.site.origin) {
         return s.pages.error(StatusCode::FORBIDDEN, "Not allowed", "Signing out must come from this site.");
@@ -1120,7 +1157,14 @@ pub async fn logout(State(s): State<Shared>, headers: HeaderMap) -> Response<Bod
                 tracing::info!(user, "signed out");
             }
             Ok(None) => {}
-            Err(e) => tracing::error!(error = %e, "ending a session failed"),
+            Err(e) => {
+                tracing::error!(error = %e, "ending a session failed");
+                return s.pages.error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Not signed out",
+                    "Something went wrong, and you are still signed in. Please try again.",
+                );
+            }
         }
     }
     let mut r = redirect(&format!("{}?{SIGNED_OUT}", s.config.paths.login()));
@@ -1228,6 +1272,13 @@ mod tests {
     }
 
     #[test]
+    fn cookies_that_browsers_keep() {
+        let of = |len: usize| HeaderValue::from_str(&"a".repeat(len)).unwrap();
+        assert!(!too_long(&of(4096)));
+        assert!(too_long(&of(4097)));
+    }
+
+    #[test]
     fn page_loads() {
         let h = |pairs: &[(&'static str, &'static str)]| {
             pairs.iter().map(|(k, v)| (http::HeaderName::from_static(k), HeaderValue::from_static(v))).collect()
@@ -1254,22 +1305,27 @@ mod tests {
         }
     }
 
-    /// A 5xx and each sign of a rate limit say nothing about the person; any other failure is GitHub's refusal.
+    /// Only a 401, and a 403 with no sign of a rate limit, is GitHub's refusal.
     #[test]
     fn github_answers() {
         let with = |name: &'static str, value: &'static str| {
             HeaderMap::from_iter([(http::HeaderName::from_static(name), HeaderValue::from_static(value))])
         };
         let none = HeaderMap::new();
-        for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY, StatusCode::TOO_MANY_REQUESTS] {
-            assert!(github_says_nothing(status, &none), "{status}");
+        for status in [302, 400, 404, 408, 410, 422, 429, 451, 500, 502] {
+            assert!(!github_refuses(StatusCode::from_u16(status).unwrap(), &none, ""), "{status}");
         }
-        assert!(github_says_nothing(StatusCode::FORBIDDEN, &with("retry-after", "60")));
-        assert!(github_says_nothing(StatusCode::FORBIDDEN, &with("x-ratelimit-remaining", "0")));
-        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
-            assert!(!github_says_nothing(status, &none), "{status}");
-            assert!(!github_says_nothing(status, &with("x-ratelimit-remaining", "4999")), "{status}");
+        assert!(!github_refuses(StatusCode::FORBIDDEN, &with("retry-after", "60"), ""));
+        assert!(!github_refuses(StatusCode::FORBIDDEN, &with("x-ratelimit-remaining", "0"), ""));
+        for message in ["You have exceeded a secondary rate limit.", "API Rate Limit exceeded for user ID 1."] {
+            assert!(!github_refuses(StatusCode::FORBIDDEN, &none, message), "{message}");
         }
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            assert!(github_refuses(status, &none, "Resource not accessible"), "{status}");
+            assert!(github_refuses(status, &with("x-ratelimit-remaining", "4999"), ""), "{status}");
+        }
+        // a rate limit is not a 401, so the token is refused whatever else the answer says
+        assert!(github_refuses(StatusCode::UNAUTHORIZED, &with("x-ratelimit-remaining", "0"), "rate limit"));
     }
 
     #[test]

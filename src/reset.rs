@@ -89,6 +89,7 @@ pub async fn reset_secret(ops: &Ops, confirm: bool) -> Result<SecretReset, OpErr
             ops.update_user_retrying(&user.id, |u| {
                 u.providers.clear();
                 u.end_sessions();
+                u.deleting_keys = false;
             })
             .await?;
         }

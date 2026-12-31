@@ -67,16 +67,17 @@ impl Auth {
     /// * `path`, `method` - the request's path and method, compared with the limits of a token or a link
     ///   ([`crate::gateway::model::Token::allows`])
     pub async fn check(&self, presented: &str, source: Source, path: &str, method: &Method) -> Option<Identity> {
-        self.check_with(presented, source, path, method, false).await
+        self.check_with(presented, source, path, method, false).await.ok()
     }
 
     /// [`Auth::check`], reading the credential and its user from the store itself and not from the cache.
     /// For a step that issues a new credential: a session another instance revoked seconds ago must not count.
     pub async fn check_fresh(&self, presented: &str, source: Source, path: &str, method: &Method) -> Option<Identity> {
-        self.check_with(presented, source, path, method, true).await
+        self.check_with(presented, source, path, method, true).await.ok()
     }
 
-    /// The check behind [`Auth::check`] and [`Auth::check_fresh`]. `fresh` reads past the cache.
+    /// The check behind [`Auth::check`] and [`Auth::check_fresh`]. `fresh` reads past the cache. A store error is
+    /// logged and gives [`Inactive::Unknown`].
     async fn check_with(
         &self,
         presented: &str,
@@ -84,25 +85,28 @@ impl Auth {
         path: &str,
         method: &Method,
         fresh: bool,
-    ) -> Option<Identity> {
-        let key = Key::parse(presented).filter(|key| source.accepts(key.kind))?;
-        match self.identity(&key, path, method, fresh).await {
-            Ok(found) => found,
-            Err(e) => {
-                tracing::error!(error = %e, "reading a credential failed");
-                None
-            }
-        }
+    ) -> Result<Identity, Inactive> {
+        let key = Key::parse(presented).filter(|key| source.accepts(key.kind)).ok_or(Inactive::Ended)?;
+        self.identity(&key, path, method, fresh).await.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "reading a credential failed");
+            Err(Inactive::Unknown)
+        })
     }
 
-    /// Who the key makes a request from, or `None` if it does not work for this request.
-    async fn identity(&self, key: &Key, path: &str, method: &Method, fresh: bool) -> Result<Option<Identity>, OpError> {
+    /// Who the key makes a request from, or why it does not work for this request.
+    async fn identity(
+        &self,
+        key: &Key,
+        path: &str,
+        method: &Method,
+        fresh: bool,
+    ) -> Result<Result<Identity, Inactive>, OpError> {
         let ops = &self.ops;
         let found = match key.kind {
             Kind::Session => {
                 let read = credentials::session(ops, key, fresh).await?.filter(|(.., held)| !held.expired(now()));
-                let Some((user, ..)) = read else { return Ok(None) };
-                self.confirm(user).await.ok().map(|user| Identity {
+                let Some((user, ..)) = read else { return Ok(Err(Inactive::Ended)) };
+                self.confirm(user).await.map(|user| Identity {
                     user,
                     client_id: "nauth-session".into(),
                     via: Via::Session,
@@ -112,10 +116,12 @@ impl Auth {
             }
             Kind::Token | Kind::Link => {
                 let read = credentials::token(ops, key, fresh).await?;
-                let Some(token) = read.filter(|t| !t.expired(now()) && t.allows(path, method)) else { return Ok(None) };
+                let Some(token) = read.filter(|t| !t.expired(now()) && t.allows(path, method)) else {
+                    return Ok(Err(Inactive::Ended));
+                };
                 let (client_id, via) =
                     if key.kind == Kind::Link { ("nauth-link", Via::Link) } else { ("nauth-token", Via::Token) };
-                self.holder(&token.user_id, None, fresh).await.ok().map(|user| Identity {
+                self.holder(&token.user_id, None, fresh).await.map(|user| Identity {
                     user,
                     client_id: client_id.into(),
                     via,
@@ -125,10 +131,10 @@ impl Auth {
             }
             Kind::Access => {
                 let read = credentials::access(ops, key, fresh).await?.filter(|(_, held)| !held.expired(now()));
-                let Some((grant, _)) = read else { return Ok(None) };
+                let Some((grant, _)) = read else { return Ok(Err(Inactive::Ended)) };
                 // the app must still exist: deleting it ends its grants
-                let Some(app) = ops.app(&grant.client_id).await? else { return Ok(None) };
-                self.holder(&grant.user_id, Some(grant.revocations), fresh).await.ok().map(|user| Identity {
+                let Some(app) = ops.app(&grant.client_id).await? else { return Ok(Err(Inactive::Ended)) };
+                self.holder(&grant.user_id, Some(grant.revocations), fresh).await.map(|user| Identity {
                     user,
                     client_id: app.client_id.into(),
                     via: Via::Oauth,
@@ -136,7 +142,7 @@ impl Auth {
                     link: None,
                 })
             }
-            Kind::Refresh | Kind::Code => None,
+            Kind::Refresh | Kind::Code => Err(Inactive::Ended),
         };
         Ok(found)
     }
@@ -211,15 +217,17 @@ impl Auth {
         let method = req.method().clone();
         let mut clear_cookie = false;
         if let Some((key, source)) = presented {
-            match self.check(&key, source, &path, &method).await {
-                Some(id) => {
+            match self.check_with(&key, source, &path, &method, false).await {
+                Ok(id) => {
                     trace(&id);
                     return self.forward(app, req, peer, &path_and_query, &path, key, source, id).await;
                 }
                 // a stale session is treated as no session (and cleared), so an old cookie does not break
-                // open pages or stop a browser being sent to sign in
-                None if source == Source::Cookie => clear_cookie = true,
-                None => return unauthorized(app, Some("invalid_token")),
+                // open pages or stop a browser being sent to sign in. The browser keeps a session that only cannot be
+                // checked now, because it works again once the store or the provider answers.
+                Err(why) if source == Source::Cookie => clear_cookie = why == Inactive::Ended,
+                Err(Inactive::Unknown) => return unavailable(),
+                Err(Inactive::Ended) => return unauthorized(app, Some("invalid_token")),
             }
         }
         let mut resp = if app.config.access.is_open(&path) {
@@ -375,6 +383,14 @@ pub fn unauthorized(app: &App, error: Option<&str>) -> Response<Body> {
     if let Ok(v) = HeaderValue::from_str(&challenge) {
         r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
     }
+    r
+}
+
+/// A plain text 503 for a key that cannot be checked now, because the store or the sign-in provider gives no answer. It
+/// has no `invalid_token` challenge, at which a client would discard a key that may work again.
+fn unavailable() -> Response<Body> {
+    let mut r = plain(StatusCode::SERVICE_UNAVAILABLE, "temporarily unavailable");
+    r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
     r
 }
 
