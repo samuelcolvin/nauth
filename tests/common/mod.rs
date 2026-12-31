@@ -151,15 +151,15 @@ fn log_to_test_output() {
         .try_init();
 }
 
-/// In `extra` of [`nauth_with`]: sets `site.redirect_to_login` to false.
-pub const NO_SIGN_IN_PAGE: &str = "site.redirect_to_login = false\n";
+/// In `extra` of [`nauth_with`]: sets `site.login_page` to false.
+pub const NO_LOGIN_PAGE: &str = "site.login_page = false\n";
 
 /// Starts nauth on a free loopback port, with that address as its site, and waits until it serves its JWKS.
 ///
 /// # Arguments
 /// * `upstream` - the body of the `[upstream]` table, such as `url = "http://127.0.0.1:9000"`
 /// * `access` - `site.access`
-/// * `extra` - TOML appended to the config; a line that is [`NO_SIGN_IN_PAGE`] goes to `[site]`
+/// * `extra` - TOML appended to the config; a line that is [`NO_LOGIN_PAGE`] goes to `[site]`
 /// * `env` - the `NAUTH_*` variables; `NAUTH_SECRET` is set to [`SECRET`] unless given
 pub async fn nauth_with(upstream: &str, access: &[&str], extra: &str, mut env: BTreeMap<String, String>) -> Nauth {
     log_to_test_output();
@@ -170,8 +170,8 @@ pub async fn nauth_with(upstream: &str, access: &[&str], extra: &str, mut env: B
     // the test upstream has a WebSocket route, so the upgrade is on unless the test sets it
     let upstream =
         if upstream.contains("websockets") { upstream.to_string() } else { format!("{upstream}\nwebsockets = true") };
-    let site = if extra.contains(NO_SIGN_IN_PAGE) { "redirect_to_login = false\n" } else { "" };
-    let extra = extra.replace(NO_SIGN_IN_PAGE, "");
+    let site = if extra.contains(NO_LOGIN_PAGE) { "login_page = false\n" } else { "" };
+    let extra = extra.replace(NO_LOGIN_PAGE, "");
     let text = format!(
         "[site]\nurl = \"{origin}\"\nlisten = \"{addr}\"\naccess = {access:?}\n{site}\
          [upstream]\n{upstream}\n[store]\nurl = \"file://{}\"\n{extra}\n",

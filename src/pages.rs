@@ -108,8 +108,8 @@ pub struct Pages {
     favicon_href: Option<String>,
     /// `pages.secured_by`: whether `base.html` ends with the "Secured by nauth" link
     secured_by: bool,
-    /// `site.redirect_to_login`: whether `error.html` links to the sign-in page
-    sign_in_page: bool,
+    /// `site.login_page`: whether `error.html` links to the sign-in page
+    login_page: bool,
     /// `pages.unauthorized_heading`
     unauthorized_heading: String,
     /// `pages.unauthorized_message`
@@ -154,12 +154,12 @@ impl Pages {
     ///
     /// # Arguments
     /// * `favicon` - what [`Favicon::fetch`] returned for a `pages.favicon` that is a URL, and `None` otherwise
-    /// * `sign_in_page` - `site.redirect_to_login`
+    /// * `login_page` - `site.login_page`
     pub fn load(
         config: &PagesConfig,
         paths: &crate::config::Paths,
         favicon: Option<Favicon>,
-        sign_in_page: bool,
+        login_page: bool,
     ) -> Result<Arc<Self>, PagesError> {
         let mut env = Environment::new();
         // every template is HTML, so every one escapes its variables
@@ -211,7 +211,7 @@ impl Pages {
             favicon,
             favicon_href,
             secured_by: config.secured_by,
-            sign_in_page,
+            login_page,
             unauthorized_heading: config.unauthorized_heading.clone(),
             unauthorized_message: config.unauthorized_message.clone(),
         };
@@ -228,7 +228,7 @@ impl Pages {
     }
 
     /// Renders the template `name` with `ctx`, plus what every page gets: the site name, the sign-in heading and
-    /// subheading, the logo, the theme, the favicon's address, `secured_by`, `sign_in_page`, and the login, static and
+    /// subheading, the logo, the theme, the favicon's address, `secured_by`, `login_page`, and the login, static and
     /// OAuth paths.
     fn render(&self, name: &str, ctx: minijinja::Value) -> Result<String, PagesError> {
         let base = minijinja::context! {
@@ -239,7 +239,7 @@ impl Pages {
             theme => self.theme,
             favicon => self.favicon_href.as_deref(),
             secured_by => self.secured_by,
-            sign_in_page => self.sign_in_page,
+            login_page => self.login_page,
             login_path => self.login_path.as_str(),
             static_path => self.static_path.as_str(),
             oauth_path => self.oauth_path.as_str(),
@@ -260,7 +260,7 @@ impl Pages {
     }
 
     /// The page with `pages.unauthorized_heading` and `pages.unauthorized_message`, for a browser on a site where
-    /// `site.redirect_to_login` is false.
+    /// `site.login_page` is false.
     pub fn unauthorized(&self, status: StatusCode) -> Response<Body> {
         let (title, message) = (self.unauthorized_heading.as_str(), self.unauthorized_message.as_str());
         self.page(status, "unauthorized.html", minijinja::context! { title, message })

@@ -420,7 +420,7 @@ async fn signed_in(
 }
 
 /// `GET {prefix}/login/oauth/authorize`: validates the request, sends a browser that is not signed in to the login
-/// page (or shows it here if `site.redirect_to_login` is false), and otherwise shows the consent page.
+/// page (or shows it here if `site.login_page` is false), and otherwise shows the consent page.
 /// An invalid request gets an error page here and is never redirected to the client.
 /// 403 for a request the browser says is not a page load, such as a script's `fetch`.
 pub async fn authorize(
@@ -470,7 +470,7 @@ pub async fn authorize(
     let Some((id, session_id)) = signed_in(&s, &headers, false).await else {
         let authorize = format!("{}/authorize", s.config.paths.oauth());
         let next = uri.path_and_query().map_or(authorize.as_str(), |p| p.as_str());
-        return if s.config.redirect_to_login {
+        return if s.config.login_page {
             let enc = percent_encoding::utf8_percent_encode(next, percent_encoding::NON_ALPHANUMERIC);
             found(&format!("{}?next={enc}", s.config.paths.login()))
         } else {

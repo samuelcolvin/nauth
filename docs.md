@@ -336,7 +336,7 @@ With no credential, a private path gets a 302 to the sign-in page for a browser 
 (a `GET` with `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`).
 Anything else, such as a `fetch`, an XHR, a stylesheet, an image, a script, an `<iframe>` or a client that is not a
 browser, gets a plain text 401 whose body is `pages.unauthorized_message`.
-With `redirect_to_login = false` a browser page load gets a 401 too, see [below](#a-site-with-no-sign-in-page).
+With `login_page = false` a browser page load gets a 401 too, see [below](#a-site-with-no-sign-in-page).
 nauth's plain text responses have `X-Content-Type-Options: nosniff`, so a browser does not read the text as HTML.
 The 401 has `WWW-Authenticate: Bearer resource_metadata=...`, which starts an MCP client's OAuth flow.
 
@@ -896,7 +896,7 @@ theme = "auto"                          # "light", "dark", or "auto" to follow t
 # favicon = "https://example.com/favicon.png" # a URL nauth fetches once at start, or an open path; see below
 # secured_by = false                    # removes the "Secured by nauth" link at the foot of nauth's pages
 # unauthorized_message = "Sign in at https://app.example.com/" # what the 401 says; by default "unauthorized", or how
-                                        # to connect with redirect_to_login = false
+                                        # to connect with login_page = false
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 
 [paths]
@@ -1002,7 +1002,7 @@ For an application that is not used in a browser, such as an MCP server or an AP
 
 ```toml
 [site]
-redirect_to_login = false
+login_page = false
 
 [pages]
 unauthorized_heading = "Nothing to see here"   # by default "Authorization required"
@@ -1013,15 +1013,17 @@ unauthorized_message = "Add https://mcp.example.com/mcp to your MCP client."
   `pages.unauthorized_heading` and `pages.unauthorized_message`, which keeps its line breaks.
   Anything else gets the message as a plain text 401.
   Without a message of your own, it says to use an OAuth app, a token or a link.
-- `/auth/login` shows the same page with a 404.
+- `/auth/login`, `/auth/login/google` and `/auth/login/github` show the same page with a 404.
 - Signing in is only a step of something else.
   An OAuth app sends the person to `/auth/login/oauth/authorize`, which shows the sign-in buttons itself, and the link of
   an [invitation](#invitations) opens the sign-in page.
-- After either of them the browser has a session, and the application accepts it until it expires.
+  The buttons hold an encrypted value from nauth, without which the addresses of the two providers do not work.
+- The session cookie does not work for the application, on open paths either.
+  The browser still gets one when a person signs in, and it only saves them signing in again to allow another app.
 - Tokens, links and `site.access` work as before.
 - The page shows `pages.logo`, or a padlock if there is none.
 - `unauthorized.html` in `pages.dir` replaces the page, and gets the two as `{{ title }}` and `{{ message }}`.
-  Every template gets `{{ sign_in_page }}`, which is this setting.
+  Every template gets `{{ login_page }}`, which is this setting.
 
 ### Running without a file
 

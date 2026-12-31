@@ -31,9 +31,10 @@ access = [
   "open:/public/*",
   "open:/docs/*",
 ]
-# send a browser with no credential to the sign-in page; false shows it `pages.unauthorized_message`, and people sign in
-# only to allow an OAuth app or to accept an invitation; default value `true`
-redirect_to_login = true
+# people sign in to use the site in a browser; false shows a browser `pages.unauthorized_message`, refuses the session
+# cookie for the application, and leaves signing in only to allow an OAuth app or to accept an invitation; default
+# value `true`
+login_page = true
 
 # leave the table out to give the upstream on the command line: nauth serve -- uv run server.py
 [upstream]
@@ -160,10 +161,10 @@ logo = "https://example.com/logo.svg"
 favicon = "https://example.com/favicon.png"
 # the "Secured by nauth" link at the foot of nauth's pages; false removes it; default value `true`
 secured_by = true
-# the heading of the page a browser gets when `redirect_to_login` is false; default value `Authorization required`
+# the heading of the page a browser gets when `login_page` is false; default value `Authorization required`
 unauthorized_heading = "Authorization required"
 # what the 401 for a request with no valid credential says; default value `unauthorized`, or how to connect when
-# `redirect_to_login` is false
+# `login_page` is false
 unauthorized_message = "unauthorized"
 # templates here replace the built-in ones of the same name; unset by default
 dir = "./pages"

@@ -1269,8 +1269,7 @@ async fn launch(
         Some(url) => Favicon::fetch(&http, url).await.map_err(|e| warning(&format!("pages.favicon: {e}"))).ok(),
         None => None,
     };
-    let pages =
-        crate::pages::Pages::load(&config.pages, &config.paths, favicon, config.redirect_to_login).map_err(other)?;
+    let pages = crate::pages::Pages::load(&config.pages, &config.paths, favicon, config.login_page).map_err(other)?;
     let login = crate::gateway::login::shared_login(http.clone());
     let recheck = Arc::new(crate::gateway::recheck::Rechecker::new(config.clone(), login.clone()));
     let auth = Arc::new(Auth { ops, signer, recheck: Some(recheck), store_timeout: config.limits.store_timeout });

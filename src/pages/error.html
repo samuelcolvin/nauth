@@ -3,8 +3,8 @@
 {% block content %}
 <h1>{{ title }}</h1>
 <p>{{ message }}</p>
-{% if link or sign_in_page %}<ul class="actions">
+{% if link or login_page %}<ul class="actions">
   {% if link %}<li><a class="button" href="{{ link.url }}" target="_blank" rel="noopener noreferrer">{{ link.text }}</a></li>{% endif %}
-  {% if sign_in_page %}<li><a class="button" href="{{ login_path }}">Back to sign in</a></li>{% endif %}
+  {% if login_page %}<li><a class="button" href="{{ login_path }}">Back to sign in</a></li>{% endif %}
 </ul>{% endif %}
 {% endblock %}

@@ -319,11 +319,11 @@
           "type": "string"
         },
         "unauthorized_heading": {
-          "description": "The heading of the page that a browser gets when `site.redirect_to_login` is false. Default:\n`Authorization required`.",
+          "description": "The heading of the page that a browser gets when `site.login_page` is false. Default:\n`Authorization required`.",
           "type": "string"
         },
         "unauthorized_message": {
-          "description": "What the 401 for a request with no valid credential says. Default: `unauthorized`, or how to connect when\n`site.redirect_to_login` is false.",
+          "description": "What the 401 for a request with no valid credential says. Default: `unauthorized`, or how to connect when\n`site.login_page` is false.",
           "type": "string"
         }
       },
@@ -399,15 +399,15 @@
           "description": "The address nauth binds to. Default: `0.0.0.0:8080`.",
           "type": "string"
         },
+        "login_page": {
+          "description": "People sign in to use the site in a browser. With false there is no sign-in page and no session cookie works for\nthe application: a browser gets a page with `pages.unauthorized_message`, and people sign in only to allow an\nOAuth app or to accept an invitation. Default: true.",
+          "type": "boolean"
+        },
         "port": {
           "description": "The port to listen on, on every IPv4 address. It replaces `listen`, and nauth refuses both together.",
           "maximum": 65535,
           "minimum": 0,
           "type": "integer"
-        },
-        "redirect_to_login": {
-          "description": "Send a browser with no credential to the sign-in page. With false it gets a page with\n`pages.unauthorized_message`, and people sign in only to allow an OAuth app or to accept an invitation.\nDefault: true.",
-          "type": "boolean"
         },
         "url": {
           "description": "The public address of the site, such as `https://app.example.com`. Default: `http://localhost:<port>`.",

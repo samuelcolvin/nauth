@@ -2704,13 +2704,13 @@ async fn navigate(n: &Nauth, path: &str, cookie: Option<&str>) -> reqwest::Respo
     r.send().await.unwrap()
 }
 
-/// With `site.redirect_to_login = false` a browser gets the message on a page, also for a key that does not work, and
+/// With `site.login_page = false` a browser gets the message on a page, also for a key that does not work, and
 /// anything else gets it as plain text. The message is escaped. An open path and a token work as before.
 #[tokio::test]
 async fn no_sign_in_page_for_a_browser() {
     let idp = idp().await;
     let extra = format!(
-        "{NO_SIGN_IN_PAGE}[pages]\nunauthorized_message = \"Use <mcp> & a token\"\n\
+        "{NO_LOGIN_PAGE}[pages]\nunauthorized_message = \"Use <mcp> & a token\"\n\
          unauthorized_heading = \"Nothing <here>\"\n"
     );
     let n = site(&idp, &extra).await;
@@ -2735,12 +2735,12 @@ async fn no_sign_in_page_for_a_browser() {
     n.shutdown().await;
 }
 
-/// With `site.redirect_to_login = false` nobody signs in at `/auth/login`, whether signed in already or not, and no
-/// address of a provider's start gets around it.
+/// With `site.login_page = false` nobody signs in at `/auth/login`, whether signed in already or not, and a provider's
+/// address starts a sign-in only from the buttons that nauth shows for an authorization request.
 #[tokio::test]
 async fn sign_in_page_off() {
     let idp = idp().await;
-    let n = site(&idp, &format!("{NO_SIGN_IN_PAGE}[signup]\nmode = \"open\"\n")).await;
+    let n = site(&idp, &format!("{NO_LOGIN_PAGE}[signup]\nmode = \"open\"\n")).await;
     let u = n.ops().create_user(new_user("ada@example.com")).await.unwrap();
     let hour = Some(std::time::Duration::from_secs(3600));
     let session = issue(&n.ops(), nauth::gateway::keys::Kind::Session, &u.id, "", hour).await.reveal().to_string();
@@ -2750,13 +2750,31 @@ async fn sign_in_page_off() {
         ("/auth/login?next=%2Fauth%2Flogin%2Foauth%2Fauthorize%3Fclient_id%3Dx", None),
         ("/auth/login/google", None),
         ("/auth/login/github?next=%2Fprivate", None),
-        ("/auth/login/google?next=%2Fauth%2Flogin%2Foauth%2Fauthorizex", None),
-        ("/auth/login/google?next=%2Fx%3F%2Fauth%2Flogin%2Foauth%2Fauthorize", None),
+        ("/auth/login/google", Some(session.as_str())),
+        ("/auth/login/google?next=%2Fauth%2Flogin%2Foauth%2Fauthorize", None),
+        ("/auth/login/google?next=%2Fauth%2Flogin%2Foauth%2Fauthorize&request=", None),
+        ("/auth/login/google?request=AAAA", None),
     ] {
         let r = navigate(&n, path, cookie).await;
         assert_eq!(r.status(), 404, "{path}");
         assert!(r.headers().get("set-cookie").is_none(), "{path}");
         assert!(!r.text().await.unwrap().contains("Continue with"), "{path}");
+    }
+    // what nauth sealed for another use, or with another secret, is not a link of its buttons
+    let link = json!({"next": "/", "exp": nauth::clock::now() + 60}).to_string();
+    let ours = nauth::crypto::Secrets::new(SECRET).unwrap();
+    let other = nauth::crypto::Secrets::new("another secret that is long enough to use").unwrap();
+    let start = nauth::gateway::login::START_CONTEXT;
+    let seal = |secrets: &nauth::crypto::Secrets, context: &str| {
+        secrets.encrypt(nauth::crypto::Purpose::SignInState, context, link.as_bytes()).unwrap()
+    };
+    for (sealed, status) in [
+        (seal(&ours, nauth::gateway::login::SIGNIN_COOKIE), 404),
+        (seal(&ours, nauth::gateway::oauth::CONSENT_CONTEXT), 404),
+        (seal(&other, start), 404),
+        (seal(&ours, start), 302),
+    ] {
+        assert_eq!(navigate(&n, &format!("/auth/login/google?request={sealed}"), None).await.status(), status);
     }
     // an invitation that does not work opens nothing, and the error page does not offer to sign in
     for path in ["/auth/login?invitation=x", "/auth/login/google?invitation=x"] {
@@ -2767,12 +2785,12 @@ async fn sign_in_page_off() {
     n.shutdown().await;
 }
 
-/// With `site.redirect_to_login = false` a person can still sign in to allow an app, on the page at the address of the
+/// With `site.login_page = false` a person can still sign in to allow an app, on the page at the address of the
 /// authorization request, and with an invitation.
 #[tokio::test]
 async fn sign_in_for_an_app_or_an_invitation_only() {
     let idp = idp().await;
-    let n = site(&idp, &format!("{NO_SIGN_IN_PAGE}[signup]\nmode = \"open\"\n")).await;
+    let n = site(&idp, &format!("{NO_LOGIN_PAGE}[signup]\nmode = \"open\"\n")).await;
     let body = json!({"client_name": "Test", "redirect_uris": ["http://127.0.0.1:33418/callback"]});
     let r = client().post(n.url("/auth/login/oauth/register")).json(&body).send().await.unwrap();
     let app: Value = r.json().await.unwrap();
@@ -2790,12 +2808,26 @@ async fn sign_in_for_an_app_or_an_invitation_only() {
     };
     let r = navigate(&n, &authorize, None).await;
     assert_eq!(r.status(), 200);
-    let start = navigate(&n, &provider_link(&r.text().await.unwrap()), None).await;
+    let link = provider_link(&r.text().await.unwrap());
+    let start = navigate(&n, &link, None).await;
     let out = provider_leg(&n, &idp, "google", ada(), &start).await;
     assert_eq!(out.resp.headers()["location"], authorize);
     let r = navigate(&n, &authorize, out.session.as_deref()).await;
     assert_eq!(r.status(), 200);
     assert!(r.text().await.unwrap().contains("name=\"request\""), "the Allow page");
+
+    // a button of a page that was open for too long goes back to the authorization request
+    let secrets = nauth::crypto::Secrets::new(SECRET).unwrap();
+    let (purpose, context) = (nauth::crypto::Purpose::SignInState, nauth::gateway::login::START_CONTEXT);
+    let mut sealed: Value =
+        serde_json::from_slice(&secrets.decrypt(purpose, context, link.split_once('=').unwrap().1).unwrap()).unwrap();
+    let left = sealed["exp"].as_i64().unwrap() - nauth::clock::now();
+    assert!((590..=600).contains(&left), "{left}");
+    sealed["exp"] = json!(nauth::clock::now() - 1);
+    let old = secrets.encrypt(purpose, context, sealed.to_string().as_bytes()).unwrap();
+    let r = navigate(&n, &format!("/auth/login/google?request={old}"), None).await;
+    assert_eq!((r.status().as_u16(), r.headers()["location"].to_str().unwrap()), (302, authorize.as_str()));
+    assert!(r.headers().get("set-cookie").is_none());
 
     let invited = new_invitation(&n.ops(), 1).await;
     let r = navigate(&n, &format!("/auth/login?invitation={}", invited.key), None).await;
@@ -2803,4 +2835,25 @@ async fn sign_in_for_an_app_or_an_invitation_only() {
     let start = navigate(&n, &provider_link(&r.text().await.unwrap()), None).await;
     assert_eq!(start.status(), 302);
     n.shutdown().await;
+}
+
+/// With `site.login_page = false` a session works for the Allow page and not for the application: a private path is
+/// refused, and an open one gets no identity and not the cookie.
+#[tokio::test]
+async fn no_session_for_the_application_without_a_login_page() {
+    let idp = idp().await;
+    for (extra, works) in [(NO_LOGIN_PAGE, false), ("", true)] {
+        let n = site(&idp, extra).await;
+        let u = n.ops().create_user(new_user("ada@example.com")).await.unwrap();
+        let hour = Some(std::time::Duration::from_secs(3600));
+        let session = issue(&n.ops(), nauth::gateway::keys::Kind::Session, &u.id, "", hour).await.reveal().to_string();
+        assert_eq!(navigate(&n, "/private", Some(&session)).await.status(), if works { 200 } else { 401 });
+        let cookie = format!("__Host-nauth={session}");
+        let r = client().post(n.url("/private")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(r.status(), if works { 200 } else { 401 });
+        let echo: Value = navigate(&n, "/public/x", Some(&session)).await.json().await.unwrap();
+        assert_eq!(echo["headers"].get("nauth-jwt-assertion").is_some(), works, "{echo}");
+        assert!(!echo.to_string().contains(&session), "{echo}");
+        n.shutdown().await;
+    }
 }

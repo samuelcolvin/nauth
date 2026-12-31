@@ -129,6 +129,7 @@ A request goes through these steps:
    except for a `GET` of the JWKS from this machine.
 3. Any other path goes to `gateway::auth::Auth::proxy`, which takes one credential from the bearer header, the
    `auth` query parameter or the session cookie, and validates it with `Auth::check`.
+   With `site.login_page = false` it ignores the cookie, which then works only for the pages of `login` and `oauth`.
 4. With a valid credential, `identity::Signer` signs a short-lived RS256 JWT that says who the request is from.
 5. `proxy::Proxy::forward` sends the request to the upstream.
    `headers::to_upstream` and `headers::to_client` rewrite the headers in each direction.
