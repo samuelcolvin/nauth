@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use url::Url;
 
-use crate::access::Access;
+use crate::access::{Access, Pattern};
 use crate::front::{BehindProxy, Front};
 
 #[derive(Debug, thiserror::Error)]
@@ -537,6 +537,11 @@ struct OtelFile {
     /// `respect` continues the trace of a request's `traceparent` header, and `ignore` starts a new one.
     #[serde(default)]
     incoming_traceparent: IncomingTraceparent,
+    /// Paths whose requests get no span, such as `/health`. A `*` at the end matches any text, and a path matches only
+    /// as it is written. Warnings and errors of these requests are still exported.
+    #[serde(default)]
+    #[cfg_attr(test, schemars(inner(regex(pattern = r"^/[^*?#;\\\x00-\x1f\x7f]*\*?$"))))]
+    exclude_paths: Vec<String>,
     /// Record in spans the JSON and form bodies of nauth's requests to other services. This exports personal data, such
     /// as the names and email addresses of the people who sign in.
     #[serde(default)]
@@ -1087,7 +1092,7 @@ pub(crate) fn command_text(argv: &[String]) -> String {
 
 /// The settings of the file in the order [`Config::setup`] lists them. A name here also stands for the names
 /// under it, as `otel.headers` does for each header.
-const ORDER: [&str; 59] = [
+const ORDER: [&str; 60] = [
     "env_file",
     "secret",
     "site.url",
@@ -1126,6 +1131,7 @@ const ORDER: [&str; 59] = [
     "otel.endpoint",
     "otel.headers",
     "otel.incoming_traceparent",
+    "otel.exclude_paths",
     "otel.record_http_bodies",
     "pages.name",
     "pages.heading",
@@ -1490,6 +1496,8 @@ pub struct Config {
     pub environment: Option<String>,
     pub lifetimes: Lifetimes,
     pub incoming_traceparent: IncomingTraceparent,
+    /// `otel.exclude_paths`: a request for one of these gets no span
+    pub exclude_paths: Vec<Pattern>,
     /// `otel.record_http_bodies`: whether the spans of requests to other services have the bodies, see
     /// [`crate::outbound`]
     pub record_http_bodies: bool,
@@ -1755,6 +1763,11 @@ impl Config {
             _ => None,
         };
         let incoming_traceparent = otel_file.incoming_traceparent;
+        let exclude_paths = otel_file
+            .exclude_paths
+            .iter()
+            .map(|p| Pattern::parse(p).map_err(|e| invalid(format!("otel.exclude_paths {p:?}: {e}"))))
+            .collect::<Result<_, _>>()?;
         let record_http_bodies = otel_file.record_http_bodies;
         let environment = set_value(otel_file.environment.as_ref()).map(str::to_string);
         let named_by_env = set_value(over.otel_env.service_name.as_ref());
@@ -1921,6 +1934,7 @@ impl Config {
             env_file: over.env_file.clone().or(file.env_file),
             lifetimes,
             incoming_traceparent,
+            exclude_paths,
             record_http_bodies,
             pages,
             limits,
@@ -2023,6 +2037,7 @@ impl Config {
             None => add("otel.endpoint", NOT_SET.to_string()),
         }
         add("otel.incoming_traceparent", format!("{:?}", self.incoming_traceparent).to_lowercase());
+        add("otel.exclude_paths", list(&self.exclude_paths.iter().map(Pattern::to_string).collect::<Vec<_>>()));
         add("otel.record_http_bodies", self.record_http_bodies.to_string());
         add("pages.name", self.pages.name.clone());
         add("pages.heading", self.pages.heading.clone());
@@ -3296,6 +3311,12 @@ url = "memory://"
         let c = at("incoming_traceparent = \"respect\"\n", &Env::default(), &none).unwrap();
         assert_eq!(c.incoming_traceparent, IncomingTraceparent::Respect);
         assert_eq!(shown(&c, "otel.incoming_traceparent"), Some(("respect".to_string(), true)));
+        // every request has a span unless the file excludes its path
+        assert!(c.exclude_paths.is_empty());
+        let c = at("exclude_paths = [\"/health\", \"/static/*\"]\n", &Env::default(), &none).unwrap();
+        assert_eq!(shown(&c, "otel.exclude_paths"), Some(("/health, /static/*".to_string(), true)));
+        let e = at("exclude_paths = [\"health\"]\n", &Env::default(), &none).unwrap_err().to_string();
+        assert!(e.contains("otel.exclude_paths \"health\""), "{e}");
         // the bodies of outbound requests are recorded only when the file says so
         assert!(!c.record_http_bodies);
         let c = at("record_http_bodies = true\n", &Env::default(), &none).unwrap();

@@ -62,6 +62,13 @@ fn push(path: &mut String, segment: &str) {
     }
 }
 
+/// The pattern as the configuration has it, such as `/docs/*`.
+impl std::fmt::Display for Pattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.path, if self.wildcard { "*" } else { "" })
+    }
+}
+
 impl Pattern {
     /// Parses a pattern such as `/docs/*`. The error says what is wrong with it, without naming the pattern.
     pub fn parse(text: &str) -> Result<Self, String> {

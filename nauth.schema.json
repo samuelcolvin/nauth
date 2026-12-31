@@ -240,6 +240,15 @@
           "description": "The deployment environment of the traces, such as `production`.",
           "type": "string"
         },
+        "exclude_paths": {
+          "default": [],
+          "description": "Paths whose requests get no span, such as `/health`. A `*` at the end matches any text, and a path matches only\nas it is written. Warnings and errors of these requests are still exported.",
+          "items": {
+            "pattern": "^/[^*?#;\\\\\\x00-\\x1f\\x7f]*\\*?$",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "headers": {
           "additionalProperties": {
             "type": "string"

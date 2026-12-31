@@ -412,7 +412,8 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
         Command::Remote(command) => remote(command).await,
-        _ => run_configured(cli).await,
+        // boxed because the future holds the whole configuration
+        _ => Box::pin(run_configured(cli)).await,
     }
 }
 

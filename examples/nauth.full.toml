@@ -138,6 +138,8 @@ endpoint = "https://logfire-us.pydantic.dev"
 headers = { X-Tenant = "example" }
 # "respect" continues the trace of a request's traceparent header; default value `ignore`
 incoming_traceparent = "ignore"
+# paths whose requests get no span; a * at the end matches any text; default value `[]`
+exclude_paths = ["/healthz"]
 # record JSON and form bodies, up to 256 KiB, of requests to other services (Google, GitHub, the store) and of their
 # responses in spans; requests to the application are never recorded; default value `false`
 # WARNING: this exports personal data, such as the names and email addresses of the people who sign in. Fields with a
