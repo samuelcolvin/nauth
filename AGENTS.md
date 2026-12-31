@@ -203,7 +203,7 @@ Include a regression test with every behavior change.
 - A test that needs a private item stays in a `mod tests` at the end of the module it tests.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
-  twenty-five.
+  twenty-six.
 - The files in `tests/` are modules of one binary, `tests/main.rs`, so that a change to `src` compiles and links the
   tests once.
   Add a `mod` line there for a new file; a test fails without it.

@@ -844,6 +844,7 @@ mod identity {
 
     fn user() -> User {
         User {
+            deleting_keys: false,
             id: "0197c3a2-7d1e-7c53-b1a4-6f0e2d9b8a11".into(),
             email: "ada@example.com".into(),
             name: Some("Ada".into()),

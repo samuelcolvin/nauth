@@ -100,12 +100,13 @@ nauth finds a user by the verified email address a provider reports, and does no
 provider account it was.
 A GitHub account whose verified primary email is a user's address signs in as that user, whatever provider they used
 before.
-With `signup.mode = "organizations"`, the Google Workspace domain (`hd`) is checked at every sign-in of a user that a
-sign-in created, and never for a user an admin added.
+With `signup.mode = "organizations"`, a user that a sign-in created with an address in one of `signup.domains` can sign
+in only with Google, which has to give that Workspace domain (`hd`).
+Neither is asked of a user an admin added, or of anyone with `signup.mode = "open"`.
 An address that is given to someone else later belongs to the old user's record.
 
-**Potential impact: a user an admin added who is removed from the Workspace, or someone who receives a recycled
-address, signs in as the existing user until an admin deactivates it.**
+**Potential impact: a user an admin added, or any user with `open`, who is removed from the Workspace and has the
+address at GitHub, or someone who receives a recycled address, signs in as the existing user until an admin deactivates it.**
 
 ## A person who leaves keeps access until the next check
 
@@ -114,7 +115,8 @@ nauth asks Google or GitHub about a person again only once their last confirmati
 While a provider gives no answer, the keys work until `lifetimes.recheck_limit` (2 hours) after the last
 confirmation.
 A user who has never signed in, or who last signed in before nauth kept provider tokens, is never asked about.
-A person who has signed in with both providers is kept by either one.
+A person who has signed in with both providers is kept by either one, except a user that a sign-in created with an
+address in one of `signup.domains`, whom only Google keeps.
 What Google and GitHub do with a suspended account's tokens is not in their documentation: nauth treats a refused
 token as a refusal of the person, and an account whose tokens a provider still honors is not noticed.
 

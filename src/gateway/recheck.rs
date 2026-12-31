@@ -7,6 +7,9 @@
 //! only once the one there is half of `lifetimes.recheck_limit` old, for the other instances and the next start. A
 //! provider that gives no answer changes nothing until `lifetimes.recheck_limit` has passed since the last
 //! confirmation; from then the user is refused, and their keys are kept for when the provider answers again.
+//!
+//! One provider that confirms the person is enough for their keys. Only GitHub can say which organizations they are in,
+//! so it is asked for those after `lifetimes.recheck` also when Google has confirmed the person.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -15,7 +18,7 @@ use std::time::{Duration, Instant};
 use tracing::Instrument as _;
 
 use crate::clock::{now, secs, within};
-use crate::config::Config;
+use crate::config::{Config, ReadOrgs};
 use crate::gateway::login::{Failure, Login, Method, ProviderTokens, Verified};
 use crate::gateway::manage::{OpError, Ops};
 use crate::gateway::model::{ProviderLink, User};
@@ -64,10 +67,10 @@ pub fn standing(links: &BTreeMap<String, ProviderLink>, at: i64, recheck: i64, l
     }
 }
 
-/// Why a user's keys do not work now.
+/// Why a key, or every key of a user, does not work now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Inactive {
-    /// the user is gone or deactivated, or every provider has refused them
+    /// the key is not valid, the user is gone or deactivated, or every provider has refused them
     Ended,
     /// nothing says so: the store failed, or no provider has answered for `lifetimes.recheck_limit`. The keys are
     /// kept, and may work again.
@@ -77,6 +80,12 @@ pub enum Inactive {
 /// The user, if they are active, else [`Inactive::Ended`].
 fn active(user: User) -> Result<User, Inactive> {
     if user.active { Ok(user) } else { Err(Inactive::Ended) }
+}
+
+/// What [`Rechecker::note_attempt`] calls the attempts to read a user's organizations from GitHub, which are counted
+/// apart from the attempts to have the user confirmed.
+fn orgs_attempt(user_id: &str) -> String {
+    format!("{user_id}/github_orgs")
 }
 
 /// What one provider's answer changes in a user's link to it.
@@ -120,7 +129,8 @@ pub struct Rechecker {
     /// An entry whose lock nobody holds or waits for is removed when the next lock is taken.
     asking: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// when a user's providers were last asked without a confirmation, so that a provider that is down is not
-    /// asked again by every request. Holds only the attempts of the last retry time.
+    /// asked again by every request. Also by [`orgs_attempt`], when GitHub last gave no organizations. Holds only the
+    /// attempts of the last retry time.
     attempted: Mutex<HashMap<String, Instant>>,
     /// by user id and provider, the tokens with which this instance last had the person confirmed, and when
     confirmed: Mutex<HashMap<(String, String), (String, i64)>>,
@@ -157,21 +167,38 @@ impl Rechecker {
         }
     }
 
+    /// Whether to ask GitHub for the user's organizations now, although another provider may have confirmed the user.
+    /// The identity JWT lists them only when `login.github.read_orgs` is on.
+    fn orgs_due(&self, user: &User) -> bool {
+        self.config.github.as_ref().is_some_and(|p| p.read_orgs != ReadOrgs::Off)
+            && user.github_orgs_due(now(), self.spans().0)
+            && !self.attempted_lately(&orgs_attempt(&user.id))
+    }
+
+    /// The user, if they are active, without organizations that are too old to tell the application.
+    fn passed(&self, mut user: User) -> Result<User, Inactive> {
+        if user.github_orgs_outdated(now(), self.spans().1) {
+            user.github_orgs = None;
+        }
+        active(user)
+    }
+
     /// Whether a user's keys work now: the user's current record, or why not.
     ///
-    /// A user confirmed within `lifetimes.recheck`, or one with no links, passes without a request. Otherwise the
-    /// providers are asked, at most once at a time for a user and at most once in `lifetimes.recheck` (a minute, if
-    /// that is longer) after an attempt that confirmed nothing.
+    /// A user confirmed within `lifetimes.recheck`, or one with no links, passes without a request, unless GitHub's
+    /// answer about their organizations is older than that. Otherwise the providers are asked, at most once at a time
+    /// for a user and at most once in `lifetimes.recheck` (a minute, if that is longer) after an attempt that confirmed
+    /// nothing.
     pub async fn confirm(self: &Arc<Self>, ops: &Ops, mut user: User) -> Result<User, Inactive> {
         let (recheck, limit) = self.spans();
         self.recall(&mut user);
         match standing(&user.providers, now(), recheck, limit) {
-            Standing::NoLinks | Standing::Confirmed => Ok(user),
+            Standing::NoLinks | Standing::Confirmed if !self.orgs_due(&user) => self.passed(user),
             Standing::Refused => Err(Inactive::Ended),
             // These two save the lock and a read of the store; `ask_all` gives the same answers.
-            Standing::Due if self.attempted_lately(&user.id) => Ok(user),
+            Standing::Due if self.attempted_lately(&user.id) => self.passed(user),
             Standing::Overdue if self.attempted_lately(&user.id) => Err(Inactive::Unknown),
-            Standing::Due | Standing::Overdue => {
+            Standing::NoLinks | Standing::Confirmed | Standing::Due | Standing::Overdue => {
                 let asking = self.lock_for(&user.id).lock_owned().await;
                 let (this, ops) = (self.clone(), ops.clone());
                 // A task of its own, because the request's future is dropped when the client disconnects. That
@@ -222,8 +249,9 @@ impl Rechecker {
         }
     }
 
-    /// Asks the providers about a user, most recently confirmed first, until one confirms; writes what they said
-    /// to the user's record; and returns the user if their keys work now. The caller holds the user's lock.
+    /// Asks the providers about a user, most recently confirmed first, until one confirms, and GitHub also when the
+    /// user's organizations are due; writes what they said to the user's record; and returns the user if their keys
+    /// work now. The caller holds the user's lock.
     async fn ask_all(&self, ops: &Ops, user_id: &str) -> Result<User, Inactive> {
         let (recheck, limit) = self.spans();
         // the record as the store has it: another request or instance may have changed it while this one waited
@@ -237,20 +265,27 @@ impl Rechecker {
         };
         let mut user = stored.clone();
         self.recall(&mut user);
-        match standing(&user.providers, now(), recheck, limit) {
+        let stands = standing(&user.providers, now(), recheck, limit);
+        let orgs_due = self.orgs_due(&user);
+        match stands {
             // the user may have been deactivated since the cached record was read
-            Standing::NoLinks | Standing::Confirmed => return active(user),
+            // mutants-equivalent: `replace match guard !orgs_due with false` nobody is then asked, and nothing written
+            Standing::NoLinks | Standing::Confirmed if !orgs_due => return self.passed(user),
             Standing::Refused => return Err(Inactive::Ended),
             // the request that held the lock before this one has asked, and learnt nothing
-            Standing::Due if self.attempted_lately(user_id) => return active(user),
+            Standing::Due if self.attempted_lately(user_id) => return self.passed(user),
             Standing::Overdue if self.attempted_lately(user_id) => return Err(Inactive::Unknown),
-            Standing::Due | Standing::Overdue => {}
+            Standing::NoLinks | Standing::Confirmed | Standing::Due | Standing::Overdue => {}
         }
         let mut open: Vec<(&String, &ProviderLink)> = user.providers.iter().filter(|(_, link)| !link.refused).collect();
         open.sort_by_key(|(_, link)| std::cmp::Reverse(link.checked));
         let mut changes = Vec::new();
+        let mut confirmed = stands == Standing::Confirmed;
         for (slug, link) in open {
             let Some(method) = Method::from_slug(slug) else { continue };
+            if confirmed && !(orgs_due && method == Method::Github) {
+                continue;
+            }
             let asked = self.ask_one(ops, &user, method, link).await;
             match &asked.answer {
                 Ok(_) => {}
@@ -262,34 +297,43 @@ impl Rechecker {
                     tracing::warn!(user = %user.id, provider, error = %why, "the provider gave no answer");
                 }
             }
-            let confirmed = asked.answer.is_ok();
+            confirmed |= asked.answer.is_ok();
             changes.push(Change::new(method.slug(), asked));
-            if confirmed {
-                break;
-            }
         }
         let at = now();
         for change in changes.iter().filter(|change| change.confirmed) {
             self.remember(&user.id, change.slug, &change.read, at);
         }
+        let no_orgs = changes.iter().any(|change| change.refused && change.slug == Method::Github.slug());
         let mut user = match apply(ops, (stored, version), changes, at, limit / 2).await {
             Ok(user) => user,
             Err(e) => {
                 // nothing was written, so the next request asks again
                 tracing::error!(error = %e, "writing a provider's answer failed");
+                // without the refused list no attempt is noted below, so that the next request asks GitHub again too
+                user.github_orgs = user.github_orgs.take().filter(|_| !no_orgs);
                 user
             }
         };
         self.recall(&mut user);
         let now_stands = standing(&user.providers, now(), recheck, limit);
         self.note_attempt(&user.id, now_stands != Standing::Confirmed);
+        if orgs_due {
+            self.note_attempt(&orgs_attempt(&user.id), user.github_orgs_due(now(), recheck));
+        }
         match now_stands {
-            Standing::NoLinks | Standing::Confirmed | Standing::Due => active(user),
+            Standing::NoLinks | Standing::Confirmed | Standing::Due => self.passed(user),
             Standing::Overdue => Err(Inactive::Unknown),
             Standing::Refused => {
                 // every provider has said no: what the person holds goes, as when a user is deactivated
-                match ops.delete_keys(&user.id).await {
+                let deleted = async {
+                    let n = ops.delete_keys(&user.id).await?;
+                    ops.update_user_retrying(&user.id, |u| u.deleting_keys = false).await?;
+                    Ok::<_, OpError>(n)
+                };
+                match deleted.await {
                     Ok(n) => tracing::info!(user = %user.id, revoked = n, "no provider confirms the user any more"),
+                    // the record says so, and the person's next sign-in deletes what is left
                     Err(e) => tracing::error!(error = %e, "revoking a user's keys failed"),
                 }
                 Err(Inactive::Ended)
@@ -390,7 +434,8 @@ async fn keep_tokens(
 ///
 /// Nothing is written to a link whose tokens are no longer the ones that were used: another instance has
 /// replaced them, and what the provider said about the old ones says nothing about the new.
-/// A user whom every provider has refused loses their sessions and grants in the same write.
+/// A user whom every provider has refused loses their sessions and grants in the same write, which also sets
+/// [`User::deleting_keys`]. A refusal by GitHub removes the organizations it listed.
 ///
 /// # Arguments
 /// * `at` - when the providers answered
@@ -417,6 +462,9 @@ async fn apply(
             }
             if change.refused {
                 link.refused = true;
+                if change.slug == Method::Github.slug() {
+                    u.github_orgs = None;
+                }
             }
             if change.confirmed {
                 if at.saturating_sub(link.checked) >= keep_for {
@@ -430,6 +478,7 @@ async fn apply(
         let open = u.providers.values().any(|link| !link.refused);
         if !open && changes.iter().any(|c| c.refused) {
             u.end_sessions();
+            u.deleting_keys = true;
         }
     };
     let mut result = read.0.clone();
@@ -544,6 +593,17 @@ mod tests {
         assert_eq!(ops.store.reads(), 0);
     }
 
+    /// A user whom a provider confirmed within `recheck` passes with no request to the store or a provider.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which the HTTP client uses")]
+    async fn requests_after_a_confirmation_read_nothing() {
+        let (rechecker, ops) = (Arc::new(rechecker()), ops());
+        let link = ProviderLink { checked: now(), ..ProviderLink::default() };
+        let found = rechecker.confirm(&ops, user("ada", BTreeMap::from([("google".into(), link)]))).await;
+        assert!(found.is_ok());
+        assert_eq!(ops.store.reads(), 0);
+    }
+
     /// The answer is written with one request, also when replacing the tokens has written the record since it was read.
     #[tokio::test]
     #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
@@ -572,6 +632,26 @@ mod tests {
             assert_eq!((after.providers["google"].checked, after.providers["google"].sealed.as_str()), (1000, sealed));
             assert_eq!(ops.store.puts() - before, 1, "replaced: {replaced}");
         }
+    }
+
+    /// With a recheck time of 10 and a limit of 30, at time 100.
+    #[test]
+    fn ages_of_github_organizations() {
+        let at = |slug: &str, checked, refused, orgs: Option<&str>| {
+            let link = ProviderLink { checked, refused, ..ProviderLink::default() };
+            let github_orgs = orgs.map(|org| vec![org.to_string()]);
+            let user = User { github_orgs, ..user("ada", BTreeMap::from([(slug.to_string(), link)])) };
+            (user.github_orgs_due(100, 10), user.github_orgs_outdated(100, 30))
+        };
+        assert_eq!(at("github", 91, false, Some("acme")), (false, false));
+        assert_eq!(at("github", 90, false, Some("acme")), (true, false));
+        assert_eq!(at("github", 71, false, Some("acme")), (true, false));
+        assert_eq!(at("github", 70, false, Some("acme")), (true, true));
+        assert_eq!(at("github", 99, true, Some("acme")), (false, true));
+        assert_eq!(at("github", 0, true, Some("acme")), (false, true));
+        // nothing to ask GitHub for
+        assert_eq!(at("github", 71, false, None), (false, false));
+        assert_eq!(at("google", 0, false, Some("acme")), (false, true));
     }
 
     /// A link is claimed by the first caller that holds its current tokens, and again only five minutes later.

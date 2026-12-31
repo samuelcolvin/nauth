@@ -41,6 +41,10 @@ pub struct User {
     /// confirms the person, their keys work; with none here the user has never signed in and is not asked.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderLink>,
+    /// every provider has refused the person, and deleting their tokens has not finished. If it stopped part way, the
+    /// next sign-in deletes what is left, which would otherwise work again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleting_keys: bool,
     pub active: bool,
     /// the user's sessions, by the part of the key's id that is the session's own
     /// ([`crate::gateway::keys::Key::own_id`])
@@ -122,6 +126,21 @@ pub struct ProviderLink {
 }
 
 impl User {
+    /// Whether to ask GitHub again for the organizations in the record: its last answer is `recheck` seconds old or
+    /// older. False without a list, and without a link that GitHub has not refused.
+    pub fn github_orgs_due(&self, at: i64, recheck: i64) -> bool {
+        let link = self.providers.get("github").filter(|_| self.github_orgs.is_some());
+        link.is_some_and(|link| !link.refused && at.saturating_sub(link.checked) >= recheck)
+    }
+
+    /// Whether the organizations in the record are too old to tell the application: GitHub has refused the person, its
+    /// last answer is `limit` seconds old or older, or there is no link with which to ask again, as after a GitHub
+    /// sign-in that was refused.
+    pub fn github_orgs_outdated(&self, at: i64, limit: i64) -> bool {
+        let link = self.providers.get("github");
+        link.is_none_or(|link| link.refused || at.saturating_sub(link.checked) >= limit)
+    }
+
     /// The store path of a user's record: `users/<id>.json`.
     pub fn path(id: &str) -> String {
         format!("users/{id}.json")
