@@ -1153,8 +1153,8 @@ Its `traceparent` header names the span of the request that nauth received.
 exclude_paths = ["/health", "/static/*"]
 ```
 
-An entry matches a path as it is written, and one that ends in `*` matches every path that starts with the text before
-it.
+An entry matches a path as it is written, as an `open:` entry of `site.access` does.
+One that ends in `*` matches every path that starts with the text before it, and `/static/*` also matches `/static`.
 nauth still exports the warnings and errors of these requests, and the spans of requests that it sends to other services
 for them, each as a trace of its own.
 The application gets no `traceparent` header with these requests, so it decides itself whether to trace them.
