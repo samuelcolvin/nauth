@@ -182,7 +182,8 @@ Do not conclude from it that the person joined again.
 
 Only a sign-in creates a user (`login::admit`): `signup.mode` admits the person, or a `model::Invitation` does.
 An invitation is a key of its own kind that is no credential: `credentials::take_use` alone takes a use of one.
-Its record lists the people who took a use, in one conditional write for each, before their user is created.
+Its record lists the people who took a use, in one conditional write for each, before their user is created, or
+changed if they have one that `signup.mode` no longer admits.
 Each use holds the `User::record` that the person's record had then (`Use::user_record`), and counts only while the
 record still has it.
 So a sign-in that stops in between finds the use again, and a use from before the user was deleted does not count for
@@ -235,7 +236,7 @@ Include a regression test with every behavior change.
 - A test that needs a private item stays in a `mod tests` at the end of the module it tests.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
-  thirty-one.
+  thirty-two.
 - The files in `tests/` are modules of one binary, `tests/main.rs`, so that a change to `src` compiles and links the
   tests once.
   Add a `mod` line there for a new file; a test fails without it.

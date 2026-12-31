@@ -27,12 +27,12 @@ use crate::config::{Config, Env, Overrides, Setting, Upstream};
 use crate::crypto::Secrets;
 use crate::gateway::auth::Auth;
 use crate::gateway::identity::Signer;
-use crate::gateway::manage::Ops;
+use crate::gateway::manage::{OpError, Ops};
 use crate::gateway::proxy::Proxy;
 use crate::outbound::Http;
 use crate::pages::Favicon;
 use crate::server::App;
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 use crate::table::{Column, Show, printable, printable_lines, table};
 use crate::upstream::{ChildEnv, Upstreams};
 
@@ -713,13 +713,19 @@ async fn check_store(config: &Config) -> Found {
     let url = &config.store_url;
     let cloud = store_needs_credentials(url);
     let ops = ops(config)?;
-    ops.store
-        .probe_within(CHECK_STORE_TIMEOUT)
-        .await
-        .map_err(|e| other(store_failure(url, &config.store_options, &e.to_string())))?;
-    ops.check_users().await.map_err(other)?;
+    let failed = |e: &StoreError| other(store_failure(url, &config.store_options, &e.to_string()));
+    ops.store.probe_within(CHECK_STORE_TIMEOUT).await.map_err(|e| failed(&e))?;
+    check_users_within(&ops, CHECK_STORE_TIMEOUT).await.map_err(|e| match e {
+        OpError::Store(e) => failed(&e),
+        e => other(e),
+    })?;
     let with = if cloud { "credentials accepted, " } else { "" };
     Ok((Mark::Passed, format!("{url}\n{with}conditional writes enforced")))
+}
+
+/// [`Ops::check_users`], stopped after `limit` with [`StoreError::TimedOut`].
+async fn check_users_within(ops: &Ops, limit: std::time::Duration) -> Result<(), OpError> {
+    tokio::time::timeout(limit, ops.check_users()).await.unwrap_or(Err(StoreError::TimedOut(limit).into()))
 }
 
 /// What `nauth check` says of a store that failed with `error`. For a cloud store it says where the credentials came
@@ -1300,6 +1306,21 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `nauth check` does not wait for a store that answers nothing to the listing of the users.
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    async fn checking_the_users_has_a_time_limit() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let slow =
+            ThrottleConfig { wait_list_per_call: std::time::Duration::from_secs(3600), ..ThrottleConfig::default() };
+        let store = Store::on(Arc::new(ThrottledStore::new(object_store::memory::InMemory::new(), slow)));
+        let ops = Ops::new(store, Arc::new(Secrets::new(TEST_SECRET).unwrap()));
+        let began = tokio::time::Instant::now();
+        let checked = check_users_within(&ops, CHECK_STORE_TIMEOUT).await;
+        assert!(matches!(checked, Err(OpError::Store(StoreError::TimedOut(CHECK_STORE_TIMEOUT)))));
+        assert_eq!(began.elapsed().as_secs(), CHECK_STORE_TIMEOUT.as_secs());
+    }
 
     #[test]
     fn children_reach_nauth_where_it_listens() {

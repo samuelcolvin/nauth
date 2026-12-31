@@ -1000,7 +1000,8 @@ The only lines printed without this are the output of `nauth secret` and the sec
 
 If you lose `NAUTH_SECRET`, set a new one and run `nauth reset-secret --confirm`.
 It deletes every session, token, link, invitation, OAuth grant, app, admin and signing key, because only the lost secret
-could use them, and keeps the users: who is deactivated, and who joined by an invitation.
+could use them.
+It keeps every user, and whether they are deactivated and joined by an invitation.
 It also deletes the provider tokens kept in each user's record, so nobody is asked about again until they sign in.
 Everyone signs in again, admins, tokens, links and invitations have to be created again, and `serve` makes a new signing key.
 Without `--confirm` the command prints how many of each it would delete and changes nothing.

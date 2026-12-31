@@ -58,7 +58,9 @@ mod records {
         for s in [Store::memory(), file] {
             s.create("a.json", &cred("first")).await.unwrap();
             let (_, version) = s.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
-            s.update("a.json", &cred("second"), version.clone()).await.unwrap();
+            s.update("a.json", &cred("second"), version).await.unwrap();
+            // the current version, so that only the overwrite can make it an old one
+            let (_, version) = s.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
             let puts = s.puts();
             s.overwrite("a.json", &cred("third")).await.unwrap();
             assert_eq!(s.puts(), puts + 1);
@@ -70,34 +72,26 @@ mod records {
         }
     }
 
-    /// In a directory an update reads the record, compares it and writes. An overwrite does not come between the read
-    /// and the write of an update of another process, which would write over it.
+    /// In a directory an update reads the record, compares it and writes, and holds the lock on `.lock` meanwhile. An
+    /// overwrite waits for the lock: between the read and the write of the update, it would be written over.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_overwrite_is_not_lost_to_an_update_in_a_directory() {
-        for round in 0..100 {
-            let dir = tempfile::tempdir().unwrap();
-            let (a, b) = two(&dir, Duration::ZERO);
-            a.create("a.json", &cred("0")).await.unwrap();
-            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop = done.clone();
-            // it changes the record for as long as the record is not the overwritten one
-            let updates = tokio::spawn(async move {
-                let mut n = 0;
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    let (now, version) = a.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
-                    if now.kind != "overwritten" {
-                        n += 1;
-                        let _ = a.update("a.json", &cred(&n.to_string()), version).await;
-                    }
-                }
-            });
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            b.overwrite("a.json", &cred("overwritten")).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(2)).await;
-            done.store(true, std::sync::atomic::Ordering::SeqCst);
-            updates.await.unwrap();
-            assert_eq!(b.get_fresh::<Cred>("a.json").await.unwrap().unwrap().0.kind, "overwritten", "{round}");
-        }
+    async fn an_overwrite_waits_for_an_update_in_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _) = two(&dir, Duration::ZERO);
+        s.create("a.json", &cred("first")).await.unwrap();
+        // as another process holds it during an update
+        let lock = std::fs::OpenOptions::new().create(true).append(true).open(dir.path().join(".lock")).unwrap();
+        lock.lock().unwrap();
+        let overwriting = {
+            let s = s.clone();
+            tokio::spawn(async move { s.overwrite("a.json", &cred("overwritten")).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!overwriting.is_finished());
+        assert_eq!(s.get_fresh::<Cred>("a.json").await.unwrap().unwrap().0.kind, "first");
+        drop(lock);
+        overwriting.await.unwrap().unwrap();
+        assert_eq!(s.get_fresh::<Cred>("a.json").await.unwrap().unwrap().0.kind, "overwritten");
     }
 
     #[tokio::test(flavor = "multi_thread")]
