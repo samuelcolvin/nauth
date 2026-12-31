@@ -16,7 +16,7 @@ use http::{HeaderValue, Request, Response, StatusCode, Uri, header};
 use http_body::{Frame, SizeHint};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio_util::sync::CancellationToken;
 
 use crate::front::BehindProxy;
@@ -69,12 +69,14 @@ impl Proxy {
     ///
     /// # Arguments
     /// * `timeout` - bounds the wait for the upstream's response headers, not for the body
+    /// * `idle_timeout` - how long an idle connection to the upstream is kept for another request
     /// * `websockets` - whether a WebSocket upgrade is passed on; without it one gets a 403
     /// * `behind` - the proxy whose header has the client's address, if there is one in front of nauth
     /// * `blocked` - the request headers that the configuration removes
     pub fn new(
         upstreams: Arc<Upstreams>,
         timeout: Duration,
+        idle_timeout: Duration,
         websockets: bool,
         behind: Option<BehindProxy>,
         blocked: Blocked,
@@ -82,7 +84,11 @@ impl Proxy {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
-        let client = Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector);
+        let client = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(idle_timeout)
+            // without a timer an idle connection stays open until the next request
+            .pool_timer(TokioTimer::new())
+            .build(connector);
         Self { client, upstreams, timeout, websockets, behind, blocked: Arc::new(blocked) }
     }
 

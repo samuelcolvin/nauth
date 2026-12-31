@@ -892,6 +892,57 @@ async fn nauths_error_responses_are_not_stored() {
     n.shutdown().await;
 }
 
+/// An upstream that answers the first request on each connection, and closes the connection without an answer when a
+/// second one arrives. That is what nauth sees when an application closes an idle connection as a request is sent on it.
+async fn upstream_answering_once() -> std::net::SocketAddr {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                if s.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                    let _ = s.read(&mut buf).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A connection to the upstream is used again only within `limits.upstream_idle_timeout`, whose default is shorter than
+/// the 2 seconds after which gunicorn closes one.
+#[tokio::test]
+async fn an_idle_upstream_connection_is_not_used_again() {
+    let up = format!("url = \"http://{}\"", upstream_answering_once().await);
+    for (limits, second) in [("", 200), ("[limits]\nupstream_idle_timeout = \"30s\"\n", 502)] {
+        let n = nauth(&up, limits).await;
+        let get = || async { client().get(n.url("/x")).send().await.unwrap().status() };
+        assert_eq!(get().await, 200);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(get().await, second, "{limits:?}");
+        n.shutdown().await;
+    }
+}
+
+/// nauth closes an idle connection to the upstream itself, with no later request to make it do so.
+#[tokio::test]
+async fn an_idle_upstream_connection_is_closed() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let n = nauth_for(l.local_addr().unwrap()).await;
+    let get = tokio::spawn(client().get(n.url("/x")).send());
+    let (mut s, _) = l.accept().await.unwrap();
+    let mut buf = [0u8; 4096];
+    assert!(s.read(&mut buf).await.unwrap() > 0);
+    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+    assert_eq!(get.await.unwrap().unwrap().status(), 200);
+    // the pool looks for idle connections once in each timeout, so one is closed within twice the default of 1 s
+    let end = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await.expect("still open");
+    assert_eq!(end.unwrap(), 0);
+    n.shutdown().await;
+}
+
 /// A shutdown waits for a response that is still being sent, which the client gets whole.
 #[tokio::test]
 async fn a_shutdown_waits_for_requests_in_flight() {
