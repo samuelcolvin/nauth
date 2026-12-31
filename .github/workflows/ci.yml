@@ -429,7 +429,10 @@ jobs:
   release-pypi:
     name: release to PyPI
     needs: [check, inspect-assets, test-builds]
-    if: success() && startsWith(github.ref, 'refs/tags/')
+    # `success()` is false on every tag: it also looks at the jobs that `check` needs, and `mutants` is skipped there
+    if: >-
+      !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.check.result == 'success' &&
+      needs.inspect-assets.result == 'success' && needs.test-builds.result == 'success'
     runs-on: ubuntu-latest
 
     environment:
@@ -470,7 +473,10 @@ jobs:
   release-crates:
     name: release to crates.io
     needs: [check, release-pypi]
-    if: success() && startsWith(github.ref, 'refs/tags/')
+    # not `success()`, as in release-pypi
+    if: >-
+      !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.check.result == 'success' &&
+      needs.release-pypi.result == 'success'
     runs-on: ubuntu-latest
 
     environment:
