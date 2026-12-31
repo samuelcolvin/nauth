@@ -204,6 +204,46 @@ async fn an_invented_invitation_costs_no_request() {
     assert_eq!(ops.store.reads(), before);
 }
 
+#[derive(Clone, Default)]
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The traces have an event for each user whom an invitation admits, new or not, and none for a sign-in that needed no
+/// invitation.
+#[tokio::test]
+async fn an_event_says_whom_an_invitation_admitted() {
+    let cap = Capture::default();
+    let w = cap.clone();
+    let log = tracing_subscriber::fmt().with_writer(move || w.clone()).with_ansi(false).finish();
+    let _subscriber = tracing::subscriber::set_default(log);
+    let events = || {
+        let text = String::from_utf8(std::mem::take(&mut *cap.0.lock().unwrap())).unwrap();
+        let of = |line: &str| line.split_once("an invitation admitted ").map(|(_, rest)| rest.to_string());
+        text.lines().filter_map(of).collect::<Vec<_>>()
+    };
+    let ops = ops_on(Store::memory());
+    let (open, invite_only) = (config(OPEN), config(""));
+    let key = invite(&ops, 2).await;
+    join(&ops, &open, &person("bob"), &key).await.unwrap();
+    assert_eq!(events(), Vec::<String>::new());
+    let ids = |name: &str| format!("user=google:{name} invitation={}", key.id);
+    join(&ops, &invite_only, &person("bob"), &key).await.unwrap();
+    assert_eq!(events(), [format!("an existing user {}", ids("bob"))]);
+    join(&ops, &invite_only, &person("ada"), &key).await.unwrap();
+    assert_eq!(events(), [format!("a new user {}", ids("ada"))]);
+    join(&ops, &invite_only, &person("ada"), &key).await.unwrap();
+    assert_eq!(events(), Vec::<String>::new());
+}
+
 /// Two sign-ins of one person race the deletion of the user: whoever is a user in the end has a use that counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deletion_during_a_sign_in_does_not_give_the_use_back() {

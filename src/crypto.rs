@@ -250,6 +250,7 @@ pub const SHORT_HASH_LEN: usize = 2 * ID_TAG;
 /// goes into it, so it stays the same when `NAUTH_SECRET` changes, and anyone can test a guess at `text`.
 pub fn short_hash(text: &str) -> String {
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+    // mutants-equivalent: `| with ^` the shift leaves zeros where the byte goes
     let half = |bytes: &[u8]| bytes.iter().fold(0, |n: u64, byte| (n << 8) | u64::from(*byte));
     digest.as_ref().chunks(8).take(2).flat_map(|bytes| base62(half(bytes))).map(char::from).collect()
 }

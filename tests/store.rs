@@ -516,6 +516,11 @@ mod ops {
         nauth::gateway::identity::rotate(&o.store, &o.secrets, minute, minute).await.unwrap();
         assert!(reset_secret(&o, true).await.is_err());
         assert_eq!(reset_secret(&other(&o), false).await.unwrap().signing_keys, 1);
+
+        let o = ops();
+        new_invitation(&o, 1).await;
+        assert!(reset_secret(&o, true).await.is_err());
+        assert_eq!(reset_secret(&other(&o), false).await.unwrap().credentials, 1);
         for kind in [Kind::Token, Kind::Link] {
             let o = ops();
             issue(&o, kind, "u", "", None).await;
