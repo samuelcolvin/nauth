@@ -8,7 +8,7 @@ fail-fast = { max-fail = 1, terminate = "immediate" }
 
 # most of these tests take milliseconds
 [[profile.mutants.overrides]]
-filter = 'kind(lib) | test(/^(access|admin|cli|oauth|store)::/)'
+filter = 'kind(lib) | test(/^(access|admin|cli|oauth|store|users)::/)'
 priority = 50
 
 # tests that wait for a timeout, a process or the cache to get old, or that try many inputs

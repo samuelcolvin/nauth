@@ -79,8 +79,9 @@ pub async fn start_grant(ops: &Ops, consent: Consent, ttl: Duration) -> Result<K
     Ok(key)
 }
 
-/// The record at `path` if it holds the key `own_id`: from the store itself with `fresh`, else through the cache.
-async fn holding<T: serde::de::DeserializeOwned>(
+/// The record at `path` if it holds the key `own_id`: from the store itself with `fresh`, else through the cache
+/// ([`crate::store::Store::get_holding`]).
+pub async fn holding<T: serde::de::DeserializeOwned>(
     ops: &Ops,
     path: &str,
     own_id: &str,
@@ -149,9 +150,10 @@ pub async fn is_open_invitation(ops: &Ops, key: &Key) -> Result<bool, OpError> {
     if i.has_free_use() {
         return Ok(true);
     }
-    let taken: Vec<_> = i.used_by.iter().filter(|u| !u.user_deleted).collect();
-    let users = ops.store.get_all::<User>(&taken.iter().map(|u| User::path(&u.user_id)).collect::<Vec<_>>()).await?;
-    Ok(taken.iter().zip(users).any(|(u, user)| match user.filter(|user| !user.deleted) {
+    let users =
+        ops.store.get_all::<User>(&i.used_by.iter().map(|u| User::path(&u.user_id)).collect::<Vec<_>>()).await?;
+    // a use counts while the person's record is the one it was taken for, and no invitation has admitted the user
+    Ok(i.used_by.iter().zip(users).any(|(u, user)| match user {
         Some(user) => user.invitation.is_none() && u.user_record.as_ref() == Some(&user.record),
         None => u.user_record.is_none(),
     }))
@@ -163,7 +165,7 @@ pub async fn is_open_invitation(ops: &Ops, key: &Key) -> Result<bool, OpError> {
 /// person can try again.
 ///
 /// # Arguments
-/// * `record` - [`User::record`] of the user with this id, or `None` if there is none
+/// * `record` - [`User::record`] in the person's record, also that of a deleted user, or `None` if there is no record
 pub async fn take_use(ops: &Ops, key: &Key, user_id: &str, record: Option<&str>) -> Result<bool, OpError> {
     if key.kind != Kind::Invitation || !key.issued(&ops.secrets) {
         return Ok(false);
@@ -175,7 +177,7 @@ pub async fn take_use(ops: &Ops, key: &Key, user_id: &str, record: Option<&str>)
             (false, true)
         } else if i.has_free_use() {
             let user_record = record.map(ToString::to_string);
-            i.used_by.push(Use { user_id: user_id.into(), user_record, user_deleted: false });
+            i.used_by.push(Use { user_id: user_id.into(), user_record });
             (true, true)
         } else {
             (false, false)

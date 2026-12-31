@@ -835,7 +835,6 @@ mod identity {
 
     fn user() -> User {
         User {
-            deleting_keys: false,
             id: "github:583231".into(),
             record: "r".into(),
             email: "ada@example.com".into(),

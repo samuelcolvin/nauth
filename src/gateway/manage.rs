@@ -54,8 +54,9 @@ pub const DEFAULT_INVITATION_TTL: Duration = Duration::from_hours(7 * 24);
 /// The most uses of an invitation. Its record names everyone who has used it, and is written again for each of them.
 pub const MOST_USES: u32 = 100;
 
-/// How often deleting a user is tried while others change the record, such as sign-ins of the same person.
-const DELETE_TRIES: u32 = 5;
+/// How many times a change to a user is tried when others change the record at the same time, such as sign-ins and
+/// sign-outs of the same person. [`retry_delay`] is waited in between, which is 1.9 seconds at most in all.
+const USER_TRIES: u32 = 8;
 
 /// How many times a change to an invitation is tried when others change it at the same time, and for how long: as many
 /// people as it has uses can open one link at once. A person waits for it at a sign-in, and a proxy in front of nauth
@@ -435,10 +436,17 @@ impl Ops {
     /// The user with that id, as the store has the record now. `Invalid` for text that is not a user's id, such as an
     /// email address.
     pub async fn current_user(&self, id: &str) -> Result<User, OpError> {
-        if provider_of(id).is_none() {
-            return invalid(format!("{id:?} is not a user's id, such as github:583231; the list of users shows them"));
-        }
+        Self::check_id(id)?;
         Ok(self.live_user(id).await?.0)
+    }
+
+    /// `Invalid` for text that is not a user's id.
+    fn check_id(id: &str) -> Result<(), OpError> {
+        if provider_of(id).is_none() {
+            invalid(format!("{id:?} is not a user's id, such as github:583231; the list of users shows them"))
+        } else {
+            Ok(())
+        }
     }
 
     /// The user's record as the store has it now, and its version. `NotFound` for a deleted user too.
@@ -468,7 +476,6 @@ impl Ops {
             github_orgs: new.github_orgs,
             invitation: new.invitation,
             link: new.link,
-            deleting_keys: false,
             active: true,
             deleted: false,
             sessions: BTreeMap::new(),
@@ -522,25 +529,15 @@ impl Ops {
         Ok(part.with(users.into_iter().flatten().filter(|user| !user.deleted).collect()))
     }
 
-    /// Activates or deactivates a user. Deactivating revokes everything they hold. When that
-    /// stopped part way, tokens and links are left which would work again, so activating a user who is not active
-    /// deletes them first.
+    /// Activates or deactivates a user. Deactivating ends everything they hold in one write (`Ops::write_user`), and
+    /// activating brings none of it back.
     pub async fn set_active(&self, id: &str, active: bool) -> Result<User, OpError> {
-        let was_active = self.current_user(id).await?.active;
-        if active && !was_active {
-            self.delete_keys(id).await?;
-        }
-        let user = self.update_user_retrying(id, |u| u.active = active).await?;
-        if !active {
-            // `update_user` did this if the user was active, but not if an earlier try had made them inactive
-            self.delete_keys(id).await?;
-        }
-        Ok(user)
+        Self::check_id(id)?;
+        self.update_user_retrying(id, |u| u.active = active).await
     }
 
     /// Changes a user, refusing to overwrite a concurrent change. `change` edits the record; a change it makes to `id`
-    /// or `record` is discarded. Making the user inactive ends their sessions and grants in the same write, and then
-    /// deletes their tokens.
+    /// or `record` is discarded.
     pub async fn update_user<F>(&self, id: &str, change: F) -> Result<User, OpError>
     where
         F: FnOnce(&mut User) -> Result<(), OpError>,
@@ -549,45 +546,56 @@ impl Ops {
     }
 
     /// What [`Ops::update_user`] does with the record once it is read.
+    ///
+    /// A change that makes the user inactive, or their link refused, gives the record a new [`User::record`], so
+    /// every token and grant of the user stops working in this write, and stays so when the user is active again.
+    /// Making the user inactive ends their sessions in it too. The records of the tokens and grants are deleted after
+    /// the write ([`Ops::delete_left`]).
     async fn write_user<F>(&self, (before, version): (User, Version), change: F) -> Result<User, OpError>
     where
         F: FnOnce(&mut User) -> Result<(), OpError>,
     {
         let mut user = before.clone();
         change(&mut user)?;
-        user.id = before.id;
-        user.record = before.record;
-        user.updated = now();
+        let refused = |u: &User| u.link.as_ref().is_some_and(|link| link.refused);
         let ended = before.active && !user.active;
+        let revoked = ended || (!refused(&before) && refused(&user));
+        user.id = before.id;
+        user.record = if revoked { random_id()? } else { before.record };
+        user.updated = now();
         if ended {
             user.end_sessions();
         }
+        // listed before the write, so that none of them is a key that was made for the new `record`
+        let keys = if revoked { self.keys_to_delete(&user.id).await } else { Vec::new() };
         match self.store.update(&User::path(&user.id), &user, version).await {
             Ok(()) => {}
             Err(StoreError::Precondition) => return Err(OpError::Conflict("the user changed; try again".into())),
             Err(e) => return Err(e.into()),
         }
-        if ended {
-            self.delete_keys(&user.id).await?;
-        }
+        self.delete_left(&user.id, &keys).await;
         Ok(user)
     }
 
-    /// [`Ops::update_user`] for a change that cannot fail, made up to three times when another writer changed the
-    /// record in between. `change` runs once for each try, on the record as the store then has it.
+    /// [`Ops::update_user`] for a change that cannot fail, made up to `USER_TRIES` times when another writer changed
+    /// the record in between, with a random and growing delay before each new try. `change` runs once for each try, on
+    /// the record as the store then has it.
     pub async fn update_user_retrying<F>(&self, id: &str, change: F) -> Result<User, OpError>
     where
         F: Fn(&mut User) + Send + Sync,
     {
         let mut last = OpError::Conflict("the user changed; try again".into());
-        for _ in 0..3 {
-            let tried = self
+        for tried in 0..USER_TRIES {
+            if let Some(before) = tried.checked_sub(1) {
+                tokio::time::sleep(retry_delay(before, u16::from_ne_bytes(random_bytes()?))).await;
+            }
+            let written = self
                 .update_user(id, |u| {
                     change(u);
                     Ok(())
                 })
                 .await;
-            match tried {
+            match written {
                 Err(e @ OpError::Conflict(_)) => last = e,
                 other => return other,
             }
@@ -611,50 +619,24 @@ impl Ops {
         }
     }
 
-    /// Deletes a user and every key they hold, and leaves [`User::remains`] in place of the record. Before that it marks
-    /// their use of the invitation that admitted them, so that the use does not admit the same person again. It starts
-    /// again when the record was changed meanwhile. A user who was created with the same id since then stays.
-    pub async fn delete_user(&self, id: &str) -> Result<(), OpError> {
-        let record = self.current_user(id).await?.record;
-        for _ in 0..DELETE_TRIES {
-            // listed before the user is read, so that none of them can be a later user's
-            let keys = self.keys_of(id).await?;
-            match self.live_user(id).await {
-                Ok(read) if read.0.record == record => {
-                    if self.delete_read(read, &keys).await? {
-                        return Ok(());
-                    }
-                }
-                Ok(_) | Err(OpError::NotFound(_)) => return Ok(()),
-                Err(e) => return Err(e),
-            }
-        }
-        Err(OpError::Conflict("the user changed; try again".into()))
-    }
-
-    /// One try of [`Ops::delete_user`]. False when the record is no longer the one that was `read`.
+    /// Deletes a user, and leaves [`User::remains`] in place of the record. `NotFound` if there is no such user.
     ///
-    /// # Arguments
-    /// * `keys` - the markers of the user's keys, listed before the record was read. The record goes last, so that a
-    ///   deletion that stopped can be tried again.
-    async fn delete_read(&self, (user, version): (User, Version), keys: &[String]) -> Result<bool, OpError> {
-        if let Some(invitation) = &user.invitation {
-            self.change_invitation(invitation, |i| {
-                let theirs = i.used_by.iter_mut().filter(|u| u.user_id == user.id && !u.user_deleted);
-                (theirs.map(|u| u.user_deleted = true).count() > 0, ())
-            })
-            .await?;
-        }
-        self.delete_marked(keys).await?;
-        match self.store.update(&User::path(&user.id), &user.remains(now()), version).await {
-            Ok(()) => Ok(true),
-            Err(StoreError::Precondition) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+    /// The write has no condition, so that nothing the user does can make it fail: each of their sign-ins and
+    /// sign-outs writes the record. It deletes whoever has the id when it is applied, which is a user who joined again
+    /// if another deletion came between the read and the write. The tokens and grants do not work after the write,
+    /// and their records are deleted after it (`Ops::delete_left`).
+    pub async fn delete_user(&self, id: &str) -> Result<(), OpError> {
+        Self::check_id(id)?;
+        // listed before the read, so that none of them is a key of someone who joins again after the write
+        let keys = self.keys_to_delete(id).await;
+        let (user, _) = self.live_user(id).await?;
+        self.store.overwrite(&User::path(id), &user.remains(now(), random_id()?)).await?;
+        self.delete_left(id, &keys).await;
+        Ok(())
     }
 
-    /// Whether a token or a grant is one that a deleted user left: the user with the id is deleted, or was created
-    /// since.
+    /// Whether a token or a grant does not work any more because of its user's record: the user is deleted, or the
+    /// record has another [`User::record`] than the one the token or grant was made for.
     ///
     /// # Arguments
     /// * `record` - [`User::record`] in the token or the grant
@@ -736,15 +718,26 @@ impl Ops {
         Ok(true)
     }
 
-    /// Deletes the records of a user's tokens and grants, and returns how many. The caller has ended the
-    /// grants already, by changing the user's record.
-    pub async fn delete_keys(&self, user_id: &str) -> Result<usize, OpError> {
-        self.delete_marked(&self.keys_of(user_id).await?).await
-    }
-
     /// The index markers of a user's tokens and grants.
     async fn keys_of(&self, user_id: &str) -> Result<Vec<String>, StoreError> {
         self.store.list(&index_prefix(&store_key(user_id))).await
+    }
+
+    /// [`Ops::keys_of`] for [`Ops::delete_left`]. When the listing fails, the error is logged and there are none.
+    async fn keys_to_delete(&self, user_id: &str) -> Vec<String> {
+        self.keys_of(user_id).await.unwrap_or_else(|e| {
+            tracing::warn!(user = user_id, error = %e, "listing a user's tokens and grants failed; the sweep deletes them");
+            Vec::new()
+        })
+    }
+
+    /// Deletes the tokens and grants that `markers` name, after the write to their user's record that ended them: the
+    /// record has another [`User::record`] now, or says that the user is deleted. This only frees space, so a failure
+    /// is logged and is no error of the caller: the sweep deletes what is left.
+    async fn delete_left(&self, user_id: &str, markers: &[String]) {
+        if let Err(e) = self.delete_marked(markers).await {
+            tracing::warn!(user = user_id, error = %e, "deleting a user's tokens and grants failed; the sweep deletes them");
+        }
     }
 
     /// Deletes these index markers and the tokens and grants that they name, and returns how many.
@@ -767,8 +760,8 @@ impl Ops {
 
     // ---- tokens ----
 
-    /// Creates a token or a link for a user. Refused for a user who is not active:
-    /// [`Ops::set_active`] deletes what such a user holds.
+    /// Creates a token or a link for a user. Refused for a user who is not active, so that no token is waiting for
+    /// the user to be activated.
     pub async fn create_token(
         &self,
         user_id: &str,
@@ -798,7 +791,9 @@ impl Ops {
         Ok(CreatedToken { key: key.reveal().to_string(), token: TokenInfo::new(&key.id, token) })
     }
 
-    /// Part of the tokens and links: of all of them, or only of those of the user with this id.
+    /// Part of the tokens and links: of all of them, or only of those of the user with this id. A token that does not
+    /// work any more because its user's record has another [`User::record`], or says that the user is deleted, is left
+    /// out: its record is there until it is deleted, which the sweep does if nothing else has.
     pub async fn list_tokens(&self, user: Option<&str>, listing: &Listing) -> Result<Page<TokenInfo>, OpError> {
         let user = match user {
             Some(id) => Some(self.current_user(id).await?),
@@ -808,15 +803,27 @@ impl Ops {
             Some(user) => self.store.list(&format!("{}/{TOKEN_KIND}", index_prefix(&store_key(&user.id)))).await?,
             None => self.store.list_record_paths(TOKENS).await?,
         };
-        // what a deleted user with the same id left is not this one's
-        let theirs = |t: &Token| user.as_ref().is_none_or(|user| t.user_record == user.record);
         let part = listing.part_of(paths);
         let records: Vec<String> = part.items.iter().map(|p| Token::path(id_of(p))).collect();
         // a marker whose token is gone is left for the sweep: a listing writes nothing
         let tokens = part.items.iter().zip(self.store.get_all::<Token>(&records).await?);
-        let tokens =
-            tokens.filter_map(|(path, token)| token.filter(theirs).map(|t| TokenInfo::new(id_of(path), t))).collect();
+        let tokens: Vec<(&String, Token)> = tokens.filter_map(|(path, token)| Some((path, token?))).collect();
+        let current = match user {
+            Some(user) => BTreeMap::from([(user.id, user.record)]),
+            None => self.records_of(tokens.iter().map(|(_, token)| token.user_id.as_str()).collect()).await?,
+        };
+        let works = |t: &Token| current.get(&t.user_id) == Some(&t.user_record);
+        let tokens = tokens.into_iter().filter(|(_, t)| works(t)).map(|(path, t)| TokenInfo::new(id_of(path), t));
+        let tokens: Vec<TokenInfo> = tokens.collect();
         Ok(part.with(tokens))
+    }
+
+    /// [`User::record`] of each of these users who is not deleted, by their id. The records are read from the store
+    /// itself, one request for each user, and the cache stays as it is.
+    async fn records_of(&self, ids: std::collections::BTreeSet<&str>) -> Result<BTreeMap<String, String>, OpError> {
+        let paths: Vec<String> = ids.iter().map(|id| User::path(id)).collect();
+        let users = self.store.get_all_uncached::<User>(&paths).await?;
+        Ok(users.into_iter().flatten().filter(|user| !user.deleted).map(|user| (user.id, user.record)).collect())
     }
 
     /// Deletes a token or a link. Returns false if `id` was not issued under this `NAUTH_SECRET`, or it is already
@@ -1031,28 +1038,6 @@ mod tests {
         let half = |tried| retry_delay(tried, 32768).as_millis();
         assert_eq!([0, 1, 4, 5, 6, 24].map(half), [10, 20, 160, 320, 320, 320]);
         assert_eq!((retry_delay(3, 0), retry_delay(24, u16::MAX).as_millis()), (Duration::ZERO, 639));
-    }
-
-    /// A deletion writes only over the record that it read. One that is late does nothing to a user who was created
-    /// since with the same id, nor to their keys.
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
-    async fn a_late_deletion_leaves_the_next_user_alone() {
-        let ops = Ops::new(Store::memory(), Arc::new(Secrets::new(crate::cli::TEST_SECRET).unwrap()));
-        let new = || NewUser { id: "google:1".into(), ..NewUser::default() };
-        ops.create_user(new()).await.unwrap();
-        let late = (ops.keys_of("google:1").await.unwrap(), ops.live_user("google:1").await.unwrap());
-        ops.delete_user("google:1").await.unwrap();
-        let version = ops.store.get_fresh::<User>(&User::path("google:1")).await.unwrap().map(|(_, version)| version);
-        let next = ops.create_user(NewUser { replaces: version, ..new() }).await.unwrap();
-        let paths = crate::config::Paths::default();
-        let limits = TokenLimits { link_max: Duration::from_secs(60), own_paths: &paths };
-        let token = NewToken { name: Some("a"), ..NewToken::default() };
-        ops.create_token("google:1", token, &limits).await.unwrap();
-
-        assert!(!ops.delete_read(late.1, &late.0).await.unwrap());
-        assert_eq!(ops.current_user("google:1").await.unwrap(), next);
-        assert_eq!(ops.list_tokens(Some("google:1"), &Listing::default()).await.unwrap().items.len(), 1);
     }
 
     /// A deletion is tried again when somebody else changed the user during it.

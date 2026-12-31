@@ -25,6 +25,7 @@ mod secrets;
 mod sides;
 mod store;
 mod telemetry;
+mod users;
 
 /// Every file in `tests/` is a module of this one.
 #[test]

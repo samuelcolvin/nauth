@@ -133,13 +133,19 @@ impl Auth {
         }
     }
 
-    /// The user who holds a token or a grant, if [`Auth::confirmed_user`] gives them and the key still works for them.
+    /// The user who holds a token or a grant, if the key still works for them, they are active, and their provider
+    /// still confirms them ([`crate::gateway::recheck::Rechecker::confirm`]); otherwise whether that is final. A store
+    /// error is logged and gives [`Inactive::Unknown`].
+    ///
+    /// A cached record that refuses the key is not believed: the store is read, at most once in 5 seconds for a user's
+    /// `record` and `revocations` ([`crate::store::Store::get_holding`]), so for all the keys that one write ended.
     ///
     /// # Arguments
-    /// * `record` - [`User::record`] when the key was made. Another value in the user's record means that the user was
-    ///   deleted since, and that the person has signed up again.
+    /// * `record` - [`User::record`] when the key was made. Another value in the user's record means that the key was
+    ///   ended since: the user was deleted, deactivated, or refused by their provider.
     /// * `revocations` - for a key of an OAuth grant, [`User::revocations`] when the grant was made. Another number in
     ///   the user's record means that the user's grants were ended since.
+    /// * `fresh` - reads the store itself, not the cache
     pub async fn holder(
         &self,
         id: &str,
@@ -147,29 +153,25 @@ impl Auth {
         revocations: Option<u64>,
         fresh: bool,
     ) -> Result<User, Inactive> {
-        let user = self.confirmed_user(id, fresh).await?;
-        // the key was made after this instance read the user
-        let newer = user.record != record || revocations.is_some_and(|made| made > user.revocations);
-        let user = if newer && !fresh { self.confirmed_user(id, true).await? } else { user };
-        if user.record == record && revocations.is_none_or(|made| made == user.revocations) {
-            Ok(user)
-        } else {
-            Err(Inactive::Ended)
-        }
-    }
-
-    /// The user with that id, if the record exists, is active, and their provider still confirms
-    /// them ([`crate::gateway::recheck::Rechecker::confirm`]); otherwise whether that is final. A store error is logged
-    /// and gives [`Inactive::Unknown`]. `fresh` reads the store itself, not the cache.
-    pub async fn confirmed_user(&self, id: &str, fresh: bool) -> Result<User, Inactive> {
-        let path = User::path(id);
-        let read = if fresh {
-            self.ops.store.get_fresh::<User>(&path).await.map(|found| found.map(|(u, _)| u))
-        } else {
-            self.ops.store.get(&path).await
+        // What the cached record must say. If it does not, it may be older than the key, or than the activation or the
+        // sign-in after which the key works again: neither of those two changes `record`.
+        let holds = |u: &User| {
+            u.record == record
+                && revocations.is_none_or(|made| made <= u.revocations)
+                && u.active
+                && u.link.as_ref().is_none_or(|link| !link.refused)
         };
-        match read {
-            Ok(Some(user)) => self.confirm(user).await,
+        let generation = format!("{id}/{record}/{}", revocations.unwrap_or_default());
+        match credentials::holding(&self.ops, &User::path(id), &generation, fresh, holds).await {
+            Ok(Some((user, _))) => {
+                // the provider's answer can come with a newer record
+                let user = self.confirm(user).await?;
+                if user.record == record && revocations.is_none_or(|made| made == user.revocations) {
+                    Ok(user)
+                } else {
+                    Err(Inactive::Ended)
+                }
+            }
             Ok(None) => Err(Inactive::Ended),
             Err(e) => {
                 tracing::error!(error = %e, "reading a user failed");
@@ -178,7 +180,9 @@ impl Auth {
         }
     }
 
-    /// What [`Auth::confirmed_user`] does with the user's record once it is read.
+    /// The user, if they are active and their provider still confirms them
+    /// ([`crate::gateway::recheck::Rechecker::confirm`]); otherwise whether that is final. Every key that names a user
+    /// passes through it.
     async fn confirm(&self, user: User) -> Result<User, Inactive> {
         match &self.recheck {
             _ if !user.active => Err(Inactive::Ended),

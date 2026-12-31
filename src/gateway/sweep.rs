@@ -96,7 +96,8 @@ pub async fn sweep(ops: &Ops, at: i64, idle: i64) -> Result<Swept, OpError> {
     Ok(out)
 }
 
-/// Deletes the token or link at `path` if it has expired or a deleted user left it, and returns how many that is.
+/// Deletes the token or link at `path` if it has expired or its user's record has ended it ([`Ops::is_left_over`]),
+/// and returns how many that is.
 async fn sweep_token(ops: &Ops, path: &str, at: i64) -> Result<usize, OpError> {
     let id = path.rsplit('/').next().and_then(|file| file.strip_suffix(".json")).unwrap_or_default();
     let Some((token, _)) = ops.store.get_fresh::<Token>(path).await? else { return Ok(0) };
@@ -113,7 +114,8 @@ async fn sweep_invitation(ops: &Ops, path: &str, at: i64) -> Result<usize, OpErr
     Ok(usize::from(expired))
 }
 
-/// Deletes the grant at `path` if every key in it is used or expired, or a deleted user left it.
+/// Deletes the grant at `path` if every key in it is used or expired, or its user's record has ended it
+/// ([`Ops::is_left_over`]).
 async fn sweep_grant(ops: &Ops, path: &str, at: i64) -> Result<usize, OpError> {
     let Some((grant, _)) = ops.store.get_fresh::<Grant>(path).await? else { return Ok(0) };
     let useless = grant.expired(at) || ops.is_left_over(&grant.user_id, &grant.user_record).await?;

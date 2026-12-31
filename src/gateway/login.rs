@@ -267,15 +267,21 @@ pub async fn admit(
     let path = User::path(&v.user_id);
     for _ in 0..ADMIT_TRIES {
         // not from the cache, which may remember that there was no user, or have one that is deleted
-        let replaces = match ops.store.get_fresh::<User>(&path).await.map_err(OpError::from)? {
-            Some(read) if !read.0.deleted => return readmit(ops, config, a, read).await,
-            deleted => deleted.map(|(_, version)| version),
+        let done = match ops.store.get_fresh::<User>(&path).await.map_err(OpError::from)? {
+            Some(read) if !read.0.deleted => match readmit(ops, config, a, read).await {
+                // the user was deleted since the record was read, and the person is someone new now
+                Err(Refused::Op(OpError::NotFound(_))) => None,
+                done => Some(done),
+            },
+            deleted => match create(ops, config, a, deleted).await {
+                // the person's record is no longer what was read: another sign-in of theirs has created the user, who
+                // may also be deleted already. The use of the invitation may not count any more.
+                Err(Refused::Op(OpError::Conflict(_))) => None,
+                done => Some(done),
+            },
         };
-        match create(ops, config, a, replaces).await {
-            // the person's record is no longer what was read: another sign-in of theirs has created the user, who may
-            // also be deleted already. The use of the invitation may not count any more, so it starts again.
-            Err(Refused::Op(OpError::Conflict(_))) => {}
-            done => return done,
+        if let Some(done) = done {
+            return done;
         }
     }
     Err(OpError::Conflict("the user changed; try again".into()).into())
@@ -289,14 +295,21 @@ const ADMIT_TRIES: u32 = 3;
 /// sign-in does not come back by the use that they had.
 ///
 /// # Arguments
-/// * `replaces` - [`NewUser::replaces`]
-async fn create(ops: &Ops, config: &Config, a: &Arrival<'_>, replaces: Option<Version>) -> Result<Admitted, Refused> {
+/// * `deleted` - what a deleted user left as the person's record ([`User::remains`]), and its version. `None` when
+///   there is no record.
+async fn create(
+    ops: &Ops,
+    config: &Config,
+    a: &Arrival<'_>,
+    deleted: Option<(User, Version)>,
+) -> Result<Admitted, Refused> {
     let v = a.v;
+    let (record, replaces) = deleted.map(|(left, version)| (left.record, version)).unzip();
     let accepted = if a.passes {
         None
     } else {
         let Some(key) = a.invitation else { return Err(a.refused()) };
-        if !take_use(ops, key, &v.user_id, None).await.map_err(Refused::Busy)? {
+        if !take_use(ops, key, &v.user_id, record.as_deref()).await.map_err(Refused::Busy)? {
             return Err(a.refused());
         }
         Some(key)
@@ -337,9 +350,8 @@ async fn create(ops: &Ops, config: &Config, a: &Arrival<'_>, replaces: Option<Ve
 /// A user whom no invitation admitted must pass the rule again, so that leaving the organization or the domain ends
 /// their access. If they do not, a use of the invitation that they come with admits them, and they count as invited
 /// from then on. The address is replaced by the one that the provider gives now, and a missing name and picture are
-/// filled in. The GitHub organizations are replaced
-/// by the ones this sign-in read, also when it is then refused. When the provider had refused the person and deleting
-/// their keys did not finish, it finishes before the user is admitted again, and a failure of it is an error.
+/// filled in. The GitHub organizations are replaced by the ones this sign-in read, also when it is then refused.
+/// `NotFound` when the user was deleted since `read`.
 async fn readmit(ops: &Ops, config: &Config, a: &Arrival<'_>, read: (User, Version)) -> Result<Admitted, Refused> {
     if !read.0.active {
         return Err(Refused::Inactive);
@@ -360,12 +372,13 @@ async fn readmit(ops: &Ops, config: &Config, a: &Arrival<'_>, read: (User, Versi
     // with no new tokens, the ones of a link that the provider has not refused stay
     let linked = |u: &User| sealed.is_some() || u.link.as_ref().is_some_and(|link| !link.refused);
     // it runs again on the current record when that is not the one in `read`, so it checks what it is given
-    let change = |u: &mut User, keys_deleted: bool| {
+    let change = |u: &mut User| {
         // deactivated since it was read
         if !u.active {
             return;
         }
-        // the use was taken for this record, and not for a user created since
+        // the use counts only for the `record` that it was taken for, which a user who was created, deactivated or
+        // refused since does not have
         if let Some(key) = accepted
             && u.invitation.is_none()
             && u.record == record
@@ -383,10 +396,7 @@ async fn readmit(ops: &Ops, config: &Config, a: &Arrival<'_>, read: (User, Versi
             // could not ask for them again, and they would stay as they are.
             u.github_orgs = v.github_orgs.clone().or_else(|| u.github_orgs.take());
         }
-        if keys_deleted {
-            u.deleting_keys = false;
-        }
-        if admitted(u) && linked(u) && !u.deleting_keys {
+        if admitted(u) && linked(u) {
             let link = u.link.get_or_insert_default();
             if let Some(sealed) = &sealed {
                 link.sealed.clone_from(sealed);
@@ -398,27 +408,13 @@ async fn readmit(ops: &Ops, config: &Config, a: &Arrival<'_>, read: (User, Versi
         }
     };
     let mut changed = read.0.clone();
-    change(&mut changed, false);
-    let user = if read.0.deleting_keys {
-        // Taking a use can have taken seconds, and another sign-in may have finished the deletion since `read`. Only the
-        // record as it is now says that keys are left: without it this sign-in would delete keys made after that.
-        ops.update_user_retrying(&read.0.id, |u| change(u, false)).await?
-    } else if changed == read.0 {
-        changed
-    } else {
-        ops.update_user_from(&read.0.id.clone(), read, |u| change(u, false)).await?
-    };
+    change(&mut changed);
+    let user = if changed == read.0 { changed } else { ops.update_user_from(&read.0.id.clone(), read, change).await? };
     if let Some(key) = accepted
         && user.invitation.as_ref() == Some(&key.id)
     {
         tracing::info!(user = %user.id, invitation = %key.id, "an invitation admitted an existing user");
     }
-    let user = if user.active && user.deleting_keys && admitted(&user) && linked(&user) {
-        ops.delete_keys(&user.id).await?;
-        ops.update_user_retrying(&user.id, |u| change(u, true)).await?
-    } else {
-        user
-    };
     if !user.active {
         // deactivated since this sign-in read the record
         Err(Refused::Inactive)

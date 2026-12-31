@@ -234,6 +234,29 @@ Open streams and WebSockets are rechecked once a minute.
 **Potential impact: a revoked credential works for up to `lifetimes.cache` longer, and an open stream for up to a
 minute more.**
 
+## A user can make their deactivation fail
+
+Deactivating a user is a write to their record on the condition that nobody else has written it meanwhile, and each
+sign-in and sign-out of the user is such a write.
+nauth tries the deactivation eight times within about two seconds, and then answers with a conflict.
+A user who signs in and out again and again for that long, which a script with several sessions can do, keeps their
+access until an admin tries again.
+Removing the user has no such condition, and cannot be made to fail.
+
+**Potential impact: a user whom an admin deactivates keeps their access for as long as they keep writing their own
+record, until the admin removes them instead.**
+
+## A late removal removes a user who has just joined again
+
+Removing a user writes their record whatever it holds then.
+When two removals of one user overlap, or the store applied a removal whose answer was lost and the request is sent
+again, and the person joins again in between, the later write removes the new user too.
+They can join again, and need another use of an invitation unless `signup.mode` admits them.
+Nobody gets access by this.
+
+**Potential impact: a person who joins again while a second removal of their earlier user is under way is removed
+again, and may need a new invitation.**
+
 ## Refresh token chains have no absolute lifetime
 
 Each use of a refresh token issues a new one valid for `lifetimes.refresh_token` (30 days).
@@ -243,17 +266,19 @@ the grant is revoked.
 **Potential impact: access granted once to a client, including one a person allowed by mistake, lasts indefinitely
 if nobody revokes it.**
 
-## A directory store cannot make updates conditional
+## A directory store's conditional updates depend on a file lock
 
-A `file://` store has no update-if-unchanged, so updates are last write wins.
-An update that overlaps a deletion or a deactivation can write the old record back, such as that of a user
-deactivated during their own sign-in.
-Two instances, or an instance and `nauth admins` or `nauth reset-secret`, using one directory make this more likely.
+A `file://` store has no update-if-unchanged of its own.
+nauth and its commands lock the file `.lock` in the directory for each update, overwrite and delete, and an update
+reads the record and compares it while it holds the lock.
+On a file system whose locks do not work between processes or between machines, as on some network file systems,
+updates are last write wins: an update that overlaps a deletion or a deactivation can then write the old record back,
+such as that of a user deactivated during their own sign-in.
 Codes and refresh tokens are still single use.
 A reused refresh token revokes its chain on every store, but that race has no deterministic test.
 
-**Potential impact: on a directory store, a deletion or deactivation made at the same moment as another write to the
-record may not take effect.**
+**Potential impact: on a directory store whose file system has no working locks, a deletion or deactivation made at
+the same moment as another write to the record may not take effect.**
 
 ## The conditional-write check at start is sequential
 

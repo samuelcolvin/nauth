@@ -67,9 +67,10 @@ async fn record(ops: &Ops, key: &Key) -> Invitation {
     ops.store.get_fresh::<Invitation>(&key.path()).await.unwrap().unwrap().0
 }
 
-/// Whether a use still counts for the person, if they are no user.
+/// Whether a use still counts for the person: one that was taken for what their record has now, if they have one.
 async fn holds_use(ops: &Ops, key: &Key, user_id: &str) -> bool {
-    record(ops, key).await.has_use_of(user_id, None)
+    let read = ops.store.get_fresh::<User>(&User::path(user_id)).await.unwrap();
+    record(ops, key).await.has_use_of(user_id, read.as_ref().map(|(user, _)| user.record.as_str()))
 }
 
 /// How many uses are taken.
@@ -183,7 +184,79 @@ async fn a_deleted_user_needs_another_use() {
     assert!(matches!(join(&ops, &config, &person("bob"), &key).await, Err(Refused::Invitation)));
 }
 
-/// Deleting a user leaves the uses of other people alone, also of one whose sign-in stopped after taking it.
+/// A use counts for a person only while their record has the `record` that the use was taken for: the one of a
+/// user, the one that a deleted user left, or none. So a sign-in that stopped goes on with its use, and a use from
+/// before the user was created, deleted, deactivated or refused is worth nothing.
+#[tokio::test]
+async fn a_use_counts_for_the_record_it_was_taken_for() {
+    let ops = ops_on(Store::memory());
+    let (config, open) = (config(""), self::config(OPEN));
+    let refused = |joined: Result<User, Refused>| matches!(joined, Err(Refused::Invitation));
+    let left = async |id: &str| ops.store.get_fresh::<User>(&User::path(id)).await.unwrap().unwrap().0;
+
+    // a person who was deleted before, and whose next sign-in stopped after it took the use
+    let ada = join(&ops, &config, &person("ada"), &invite(&ops, 1).await).await.unwrap();
+    ops.delete_user(&ada.id).await.unwrap();
+    let key = invite(&ops, 1).await;
+    assert!(take_use(&ops, &key, &ada.id, Some(&left(&ada.id).await.record)).await.unwrap());
+    assert!(is_open_invitation(&ops, &key).await.unwrap() && holds_use(&ops, &key, &ada.id).await);
+    assert_eq!(join(&ops, &config, &person("ada"), &key).await.unwrap().invitation.as_ref(), Some(&key.id));
+    assert_eq!(used(&ops, &key).await, 1);
+
+    // a use of one invitation that was taken before another invitation admitted the person, who was then deleted
+    let key = invite(&ops, 1).await;
+    assert!(take_use(&ops, &key, "google:bob", None).await.unwrap());
+    let bob = join(&ops, &config, &person("bob"), &invite(&ops, 1).await).await.unwrap();
+    ops.delete_user(&bob.id).await.unwrap();
+    assert!(!is_open_invitation(&ops, &key).await.unwrap());
+    assert!(refused(join(&ops, &config, &person("bob"), &key).await));
+
+    // a use that was taken before `signup.mode` admitted the person, which it does no more
+    let key = invite(&ops, 1).await;
+    assert!(take_use(&ops, &key, "google:carol", None).await.unwrap());
+    assert_eq!(join(&ops, &open, &person("carol"), &key).await.unwrap().invitation, None);
+    assert!(!is_open_invitation(&ops, &key).await.unwrap());
+    assert!(refused(join(&ops, &config, &person("carol"), &key).await));
+
+    // a use that was taken for a user who was then deactivated, or refused by their provider
+    for end in ["deactivated", "refused"] {
+        let id = format!("google:{end}");
+        let user = join(&ops, &open, &person(end), &key).await.unwrap();
+        let key = invite(&ops, 1).await;
+        assert!(take_use(&ops, &key, &id, Some(&user.record)).await.unwrap());
+        assert!(is_open_invitation(&ops, &key).await.unwrap());
+        if end == "deactivated" {
+            ops.set_active(&id, false).await.unwrap();
+            ops.set_active(&id, true).await.unwrap();
+        } else {
+            ops.update_user_retrying(&id, |u| u.link.get_or_insert_default().refused = true).await.unwrap();
+        }
+        assert!(!is_open_invitation(&ops, &key).await.unwrap(), "{end}");
+        assert!(refused(join(&ops, &config, &person(end), &key).await), "{end}");
+        assert_eq!((used(&ops, &key).await, left(&id).await.invitation), (1, None), "{end}");
+    }
+}
+
+/// Ada opens an invitation with one use in two tabs. The sign-in of the first creates her user, an admin deletes the
+/// user, and only then does the sign-in of the second write: it creates nothing, because the use that the two shared
+/// was for a person with no record.
+#[tokio::test]
+async fn a_slow_sign_in_does_not_create_a_deleted_user_again() {
+    let (t, config) = (TwoInstances::new(Duration::ZERO), config(""));
+    let key = invite(&t.fast, 1).await;
+    let held = t.hold("put", "users/");
+    let (slow, again, with) = (t.slow.clone(), config.clone(), key.clone());
+    let slow = tokio::spawn(async move { join(&slow, &again, &person("ada"), &with).await });
+    held.reached().await;
+    join(&t.fast, &config, &person("ada"), &key).await.unwrap();
+    t.fast.delete_user("google:ada").await.unwrap();
+    held.release();
+    assert!(matches!(slow.await.unwrap(), Err(Refused::Invitation)));
+    assert_eq!((t.fast.list_users().await.unwrap(), used(&t.fast, &key).await), (vec![], 1));
+}
+
+/// Deleting a user leaves the uses of other people alone, also of one whose sign-in stopped after taking it. It
+/// writes the user's record and not the invitation.
 #[tokio::test]
 async fn a_deletion_keeps_the_uses_of_others() {
     let ops = ops_on(Store::memory());
@@ -196,13 +269,10 @@ async fn a_deletion_keeps_the_uses_of_others() {
     join(&ops, &config, &person("bob"), &key).await.unwrap();
     assert_eq!(used(&ops, &key).await, 2);
 
-    // a deletion that stopped after marking the use writes nothing when it is tried again
-    ops.change_invitation(&key.id, |i| (i.used_by.iter_mut().map(|u| u.user_deleted = true).count() > 0, ()))
-        .await
-        .unwrap();
-    let before = ops.store.puts();
+    let before = (ops.store.puts(), ops.store.get_fresh::<Invitation>(&key.path()).await.unwrap());
     ops.delete_user("google:bob").await.unwrap();
-    assert_eq!(ops.store.puts(), before + 1, "only what is left of the user");
+    assert_eq!(ops.store.puts(), before.0 + 1, "only what is left of the user");
+    assert_eq!(ops.store.get_fresh::<Invitation>(&key.path()).await.unwrap(), before.1);
 }
 
 /// An invitation that this nauth did not issue is refused without asking the store, which charges for each request.

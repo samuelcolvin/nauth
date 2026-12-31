@@ -262,17 +262,8 @@ impl Rechecker {
             Standing::NoLink | Standing::Confirmed | Standing::Due => active(user),
             Standing::Overdue => Err(Inactive::Unknown),
             Standing::Refused => {
-                // what the person holds goes, as when a user is deactivated
-                let deleted = async {
-                    let n = ops.delete_keys(user_id).await?;
-                    ops.update_user_retrying(user_id, |u| u.deleting_keys = false).await?;
-                    Ok::<_, OpError>(n)
-                };
-                match deleted.await {
-                    Ok(n) => tracing::info!(user = user_id, revoked = n, "the provider does not confirm the user"),
-                    // the record says so, and the person's next sign-in deletes what is left
-                    Err(e) => tracing::error!(error = %e, "revoking a user's keys failed"),
-                }
+                // the write of the refusal ended what the person holds, as when a user is deactivated
+                tracing::info!(user = user_id, "the provider does not confirm the user");
                 Err(Inactive::Ended)
             }
         }
@@ -375,8 +366,8 @@ async fn keep_tokens(
 ///
 /// Nothing is written to a link whose tokens are no longer the ones that were used: another instance has replaced
 /// them, and what the provider said about the old ones says nothing about the new. A user whom the provider has
-/// refused loses their sessions, their grants and the list of their organizations in the same write, which also sets
-/// [`User::deleting_keys`].
+/// refused loses their sessions and the list of their organizations in the same write, which also gives the record a
+/// new [`User::record`] (`Ops::write_user`), so that their tokens and grants do not work again after a new sign-in.
 ///
 /// # Arguments
 /// * `at` - when the provider answered
@@ -405,7 +396,6 @@ async fn apply(ops: &Ops, read: (User, Version), asked: Asked, at: i64, keep_for
                 link.refused = true;
                 u.github_orgs = None;
                 u.end_sessions();
-                u.deleting_keys = true;
             }
             Err(Failure::Unknown(_)) => {}
         }
@@ -562,8 +552,9 @@ mod tests {
         for (read, refused) in [("older tokens", false), ("tokens", true)] {
             let stored = ops.store.get_fresh::<User>(&path).await.unwrap().unwrap();
             let asked = Asked { read: read.into(), answer: Err(Failure::Refused("no".into())), claimed: false };
+            let before = stored.0.record.clone();
             let after = apply(&ops, stored, asked, 1000, 0).await.unwrap();
-            assert_eq!((after.link.unwrap().refused, after.deleting_keys), (refused, refused));
+            assert_eq!((after.link.unwrap().refused, after.record != before), (refused, refused));
             assert_eq!((after.github_orgs.is_none(), after.revocations), (refused, u64::from(refused)));
         }
     }

@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -443,5 +444,208 @@ pub async fn issue(ops: &Ops, kind: Kind, user: &str, app: &str, ttl: Option<Dur
         }
         // for nobody in particular
         Kind::Invitation => Key::parse(&new_invitation(ops, 1).await.key).unwrap(),
+    }
+}
+
+/// A request that [`TwoInstances::hold`] stopped, until the test lets it go on.
+#[derive(Debug, Default)]
+pub struct Stopped {
+    reached: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+impl Stopped {
+    /// Waits until the request has arrived.
+    pub async fn reached(&self) {
+        let arrived = tokio::time::timeout(Duration::from_secs(10), self.reached.notified()).await;
+        arrived.expect("no request was held");
+    }
+
+    /// Lets the request go on.
+    pub fn release(&self) {
+        self.go.notify_one();
+    }
+}
+
+/// What [`Slowed`] does with requests.
+#[derive(Debug, Default)]
+struct Rules {
+    /// the kind of the request to hold, part of its path, and where it waits
+    hold: Option<(&'static str, &'static str, Arc<Stopped>)>,
+    fail_deletes: bool,
+}
+
+/// An in-memory backend that waits before each request, holds one that a test chooses, and can refuse to delete.
+#[derive(Debug)]
+struct Slowed {
+    inner: Arc<object_store::memory::InMemory>,
+    rules: Arc<Mutex<Rules>>,
+    delay: Duration,
+}
+
+impl std::fmt::Display for Slowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Slowed")
+    }
+}
+
+impl Slowed {
+    /// What a request of this kind for `path` waits for before it is sent on.
+    fn pass(&self, kind: &'static str, path: &str) -> futures_util::future::BoxFuture<'static, ()> {
+        let mut rules = self.rules.lock().unwrap();
+        let chosen = rules.hold.as_ref().is_some_and(|(held, part, _)| *held == kind && path.contains(part));
+        let held = if chosen { rules.hold.take().map(|(_, _, held)| held) } else { None };
+        let delay = self.delay;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            if let Some(held) = held {
+                held.reached.notify_one();
+                held.go.notified().await;
+            }
+        })
+    }
+}
+
+type Stored<T> = object_store::Result<T>;
+type PathStream<'a> = futures_util::stream::BoxStream<'a, Stored<object_store::path::Path>>;
+
+// what `async_trait` makes of the trait's `async fn`s, which is how it declares them
+impl object_store::ObjectStore for Slowed {
+    fn put_opts<'a, 'b, 't>(
+        &'a self,
+        path: &'b object_store::path::Path,
+        payload: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> futures_util::future::BoxFuture<'t, Stored<object_store::PutResult>>
+    where
+        'a: 't,
+        'b: 't,
+        Self: 't,
+    {
+        let pass = self.pass("put", path.as_ref());
+        Box::pin(async move {
+            pass.await;
+            self.inner.put_opts(path, payload, options).await
+        })
+    }
+
+    fn put_multipart_opts<'a, 'b, 't>(
+        &'a self,
+        path: &'b object_store::path::Path,
+        options: object_store::PutMultipartOptions,
+    ) -> futures_util::future::BoxFuture<'t, Stored<Box<dyn object_store::MultipartUpload>>>
+    where
+        'a: 't,
+        'b: 't,
+        Self: 't,
+    {
+        self.inner.put_multipart_opts(path, options)
+    }
+
+    fn get_opts<'a, 'b, 't>(
+        &'a self,
+        path: &'b object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> futures_util::future::BoxFuture<'t, Stored<object_store::GetResult>>
+    where
+        'a: 't,
+        'b: 't,
+        Self: 't,
+    {
+        let pass = self.pass("get", path.as_ref());
+        Box::pin(async move {
+            pass.await;
+            self.inner.get_opts(path, options).await
+        })
+    }
+
+    fn delete_stream(&self, paths: PathStream<'static>) -> PathStream<'static> {
+        let (pass, inner) = (self.pass("delete", ""), self.inner.clone());
+        let fail = self.rules.lock().unwrap().fail_deletes;
+        let deleted = async move {
+            pass.await;
+            if fail {
+                let refuse = |_| Err(object_store::Error::Generic { store: "Slowed", source: "kept".into() });
+                paths.map(refuse).boxed()
+            } else {
+                inner.delete_stream(paths)
+            }
+        };
+        futures_util::stream::once(deleted).flatten().boxed()
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, Stored<object_store::ObjectMeta>> {
+        let pass = self.pass("list", prefix.map_or("", |prefix| prefix.as_ref()));
+        let (inner, prefix) = (self.inner.clone(), prefix.cloned());
+        let listed = async move {
+            pass.await;
+            inner.list(prefix.as_ref())
+        };
+        futures_util::stream::once(listed).flatten().boxed()
+    }
+
+    fn list_with_delimiter<'a, 'b, 't>(
+        &'a self,
+        prefix: Option<&'b object_store::path::Path>,
+    ) -> futures_util::future::BoxFuture<'t, Stored<object_store::ListResult>>
+    where
+        'a: 't,
+        'b: 't,
+        Self: 't,
+    {
+        self.inner.list_with_delimiter(prefix)
+    }
+
+    fn copy_opts<'a, 'b, 'c, 't>(
+        &'a self,
+        from: &'b object_store::path::Path,
+        to: &'c object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> futures_util::future::BoxFuture<'t, Stored<()>>
+    where
+        'a: 't,
+        'b: 't,
+        'c: 't,
+        Self: 't,
+    {
+        self.inner.copy_opts(from, to, options)
+    }
+}
+
+/// Two instances on one in-memory store, each with a cache of its own, for tests of two requests at once.
+pub struct TwoInstances {
+    /// its requests to the store wait for the delay, and for [`TwoInstances::hold`]
+    pub slow: Ops,
+    pub fast: Ops,
+    rules: Arc<Mutex<Rules>>,
+}
+
+impl TwoInstances {
+    /// # Arguments
+    /// * `delay` - how long each request of `slow` to the store takes
+    pub fn new(delay: Duration) -> Self {
+        let (inner, rules) = (Arc::new(object_store::memory::InMemory::new()), Arc::<Mutex<Rules>>::default());
+        let secrets = Arc::new(nauth::crypto::Secrets::new(SECRET).unwrap());
+        let slowed = Slowed { inner: inner.clone(), rules: rules.clone(), delay };
+        let slow = Ops::new(nauth::store::Store::on(Arc::new(slowed)), secrets.clone());
+        Self { slow, fast: Ops::new(nauth::store::Store::on(inner), secrets), rules }
+    }
+
+    /// Holds the next request of `slow` to the store that is of this kind and whose path contains `path`.
+    ///
+    /// # Arguments
+    /// * `kind` - `get`, `put`, `list` or `delete`
+    pub fn hold(&self, kind: &'static str, path: &'static str) -> Arc<Stopped> {
+        let held = Arc::<Stopped>::default();
+        self.rules.lock().unwrap().hold = Some((kind, path, held.clone()));
+        held
+    }
+
+    /// Makes every request of `slow` to delete fail from now on.
+    pub fn fail_deletes(&self) {
+        self.rules.lock().unwrap().fail_deletes = true;
     }
 }

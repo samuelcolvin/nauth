@@ -29,8 +29,9 @@ pub fn user_path(key: &str) -> String {
 pub struct User {
     /// the provider and the person's permanent id there ([`crate::gateway::user_id`]), which never changes
     pub id: String,
-    /// a random value that no other record has. A person who was deleted and signs up again gets the same `id`, and
-    /// each token and grant holds this value, so those of the deleted user do not work for the new one.
+    /// a random value that no other record has, and each token and grant holds the one of the record it was made for.
+    /// Creating, deleting and deactivating a user makes a new one, and so does a provider's refusal, so the tokens and
+    /// grants from before do not work afterwards. A person who was deleted and signs up again gets the same `id`.
     pub record: String,
     /// the address that the provider gave as verified when it last confirmed the person, in lower case. Nothing is
     /// looked up by it, and two users can have the same.
@@ -55,13 +56,9 @@ pub struct User {
     /// `nauth reset-secret`, and then nauth cannot ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<ProviderLink>,
-    /// the provider has refused the person, and deleting their tokens has not finished. If it stopped part way, the
-    /// next sign-in deletes what is left, which would otherwise work again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub deleting_keys: bool,
     pub active: bool,
-    /// The user is deleted, and this is what is left of the record ([`User::remains`]). It stays, so that a sign-in or
-    /// a deletion that began before cannot write over what came after: its write is conditional on what it read.
+    /// The user is deleted, and this is what is left of the record ([`User::remains`]). It stays, so that a sign-in
+    /// that began before cannot write over what came after: its write is conditional on what it read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
     /// the user's sessions, by the part of the key's id that is the session's own
@@ -147,13 +144,16 @@ impl User {
     }
 
     /// What the record of this user becomes when they are deleted: nothing about the person, and not active, so that
-    /// code which does not look at `deleted` refuses them too. It keeps `record`, so that no two of these are equal:
-    /// a store can tell versions apart by the content.
+    /// code which does not look at `deleted` refuses them too.
+    ///
+    /// # Arguments
+    /// * `record` - a new [`User::record`], so that no use of an invitation that was taken for the user counts for
+    ///   the person afterwards ([`Use::user_record`]), and no two of these are equal
     #[must_use]
-    pub fn remains(&self, at: i64) -> Self {
+    pub fn remains(&self, at: i64, record: String) -> Self {
         Self {
             id: String::new(),
-            record: self.record.clone(),
+            record,
             email: String::new(),
             name: None,
             given_name: None,
@@ -162,7 +162,6 @@ impl User {
             github_orgs: None,
             invitation: None,
             link: None,
-            deleting_keys: false,
             active: false,
             deleted: true,
             sessions: BTreeMap::new(),
@@ -380,12 +379,11 @@ pub struct Invitation {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Use {
     pub user_id: String,
-    /// [`User::record`] of the user who had this id when the use was taken. `None` for a person who was no user.
+    /// [`User::record`] in the person's record when the use was taken: that of a user, or of what a deleted user left.
+    /// `None` when there was no record. The use counts for the person only while their record has this value, so not
+    /// after the user that it admitted was deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_record: Option<String>,
-    /// the user whom it admitted is deleted, or was about to be, so the person needs another use
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub user_deleted: bool,
 }
 
 /// The directory of the invitations' records.
@@ -410,11 +408,9 @@ impl Invitation {
     /// Whether this person has a use that still counts for them.
     ///
     /// # Arguments
-    /// * `record` - [`User::record`] of the user with this id, if there is one
+    /// * `record` - [`User::record`] in the record of the person with this id, if there is a record
     pub fn has_use_of(&self, user_id: &str, record: Option<&str>) -> bool {
-        self.used_by.iter().any(|u| {
-            u.user_id == user_id && !u.user_deleted && (u.user_record.is_none() || u.user_record.as_deref() == record)
-        })
+        self.used_by.iter().any(|u| u.user_id == user_id && u.user_record.as_deref() == record)
     }
 }
 

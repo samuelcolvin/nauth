@@ -417,6 +417,10 @@ nauth invitations revoke ID
   From then on they count as invited.
 - A deactivated user stays refused with an invitation.
   A person whose user was removed can join again with an invitation that has a use left, unless you revoke it.
+  The use that admitted them before does not count again.
+- A person whose sign-in stopped after it took a use goes on with that use at their next sign-in.
+  That use does not count any more once their user was created by `signup.mode`, removed, deactivated, or refused by
+  the provider in between.
 - Revoking an invitation does not remove the users whom it admitted: use `nauth users remove`.
 - The page for an invitation that is expired, used up, revoked or unknown is the same, and does not say which it is.
 - When many people use one link at the same moment, their writes to its record wait for each other, for at most 10
@@ -447,8 +451,10 @@ What happens next depends on the answer:
 
 - The provider confirms the person: their keys work for another `lifetimes.recheck`.
 - The provider refuses the token, as Google does for a disabled account and for one that has withdrawn nauth's
-  access, or its answer no longer passes: nauth deletes every session, token, link and OAuth grant the person holds.
-  If a store error stops that part way, nothing they hold works, and their next sign-in deletes the rest first.
+  access, or its answer no longer passes: nauth ends every session, token, link and OAuth grant the person holds,
+  with one write to their record.
+  None of them works again, also after the person has signed in again.
+  nauth then deletes their records, and the daily sweep deletes the ones that a store error left.
   A token made for them afterwards does not work until they sign in again.
 - The provider gives no answer (it cannot be reached, limits the rate, or answers with a status that says nothing about
   the person, such as a 5xx): nothing changes while the last confirmation is younger than `lifetimes.recheck_limit`
@@ -607,7 +613,15 @@ nauth sessions list|revoke          # sessions, and the grants of OAuth apps
 nauth keys list|rotate
 ```
 
-Deactivating or deleting a user revokes everything they hold.
+Deactivating or removing a user ends everything they hold with one write to their record: every session, token, link
+and OAuth grant.
+Activating the user again brings none of it back.
+nauth then deletes the records of the tokens, links and grants, and the daily sweep deletes the ones that a store error
+left, which no list shows meanwhile.
+Nothing that the user does can make `nauth users remove` fail.
+`nauth users deactivate` can fail with a conflict while the user signs in and out again and again: remove the user then.
+A removal applies to whoever has the id when it is written, so when two removals of one user overlap and the person
+joins again between them, the second removes the new user too.
 The commands and the admin API name a user by the whole id, such as `github:583231`, and never by an address or a
 username, which can be another person's later.
 `nauth users list` shows the id, the provider and the address of each user.
@@ -1157,7 +1171,8 @@ With more than 5,000 objects, or when a listing would take as many requests as t
 each record in use again instead.
 
 Once a day one of the instances sweeps the store: it deletes expired tokens, links and invitations, tokens, links
-and grants that a removed user left, OAuth grants in which every key is used or expired, apps that registered themselves
+and grants that a user left who was removed, deactivated or refused by their provider, OAuth grants in which every key
+is used or expired, apps that registered themselves
 and are no longer used, signing keys that were rotated out, and what earlier versions of nauth left in the store.
 An expired credential is refused whether or not it has been swept.
 

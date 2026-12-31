@@ -142,21 +142,20 @@ async fn each_change_is_logged_once() {
     call(t, Method::PATCH, &user, json!({"active": true})).await;
     expect(vec![format!("{by} change=\"activate user\" id=\"{ada}\"")]);
 
-    // a change that the store stops part way: a directory in place of the token's record cannot be deleted as a file
+    // A token that the store does not delete: a directory in place of its record cannot be deleted as a file. The
+    // write to the user's record has ended the token, so the change is made, and what is left is only logged.
     let made = new_token(&ops, &ada).await;
     secrets.push(made.key.clone());
     let record = store.join(nauth::gateway::model::Token::path(&made.token.id));
     std::fs::remove_file(&record).unwrap();
     std::fs::create_dir_all(record.join("x")).unwrap();
-    assert_eq!(call(t, Method::PATCH, &user, json!({"active": false})).await.0, 500);
+    assert_eq!(call(t, Method::PATCH, &user, json!({"active": false})).await.0, 200);
     assert!(!ops.current_user(&ada).await.unwrap().active);
     let (changes, text) = logged();
-    assert!(changes.is_empty(), "{text}");
-    let failed = format!("may be partly made {by} change=\"deactivate user\" id=\"{ada}\"");
-    assert!(text.contains(&failed) && !text.contains("ada@"), "{text}");
-    // the user is not activated while their token cannot be deleted
-    assert_eq!(call(t, Method::PATCH, &user, json!({"active": true})).await.0, 500);
-    assert!(!ops.current_user(&ada).await.unwrap().active);
+    assert_eq!(changes, vec![format!("{by} change=\"deactivate user\" id=\"{ada}\"")]);
+    assert!(text.contains("deleting a user's tokens and grants failed") && !text.contains("ada@"), "{text}");
+    assert_eq!(call(t, Method::PATCH, &user, json!({"active": true})).await.0, 200);
+    assert!(ops.current_user(&ada).await.unwrap().active);
     std::fs::remove_dir_all(&record).unwrap();
     logged();
 

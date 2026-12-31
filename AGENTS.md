@@ -172,22 +172,37 @@ from a username or an address, and `User::path` from a hash of the id.
 Nothing finds a user by email address.
 A person who was deleted and joins again gets the same id, so each token and grant holds `User::record`, a random value
 of the record it was made for, and `Auth::holder` compares the two.
+Four events give a person's record a new `User::record`: creating the user, deleting them, deactivating them, and a
+provider's refusal (`Ops::write_user` for the last two).
+That one write ends every token and grant of the user, and activating the user or a new sign-in brings none back.
+Deleting their records afterwards only frees space: a failure of it is logged and is no error, and the sweep deletes
+what is left.
+Another `User::record` means that a token, a grant or a use of an invitation is dead.
+Do not conclude from it that the person joined again.
 
 Only a sign-in creates a user (`login::admit`): `signup.mode` admits the person, or a `model::Invitation` does.
 An invitation is a key of its own kind that is no credential: `credentials::take_use` alone takes a use of one.
 Its record lists the people who took a use, in one conditional write for each, before their user is created.
-A sign-in that stops in between finds the use again, and `Ops::delete_user` marks it so that it does not count for the
-person any more.
-The record of a deleted user is never removed: `User::remains` replaces it, and `NewUser::replaces` is its version when
-the person joins again.
-So each write of a user is conditional on what the sign-in or the deletion read, and a late one fails.
+Each use holds the `User::record` that the person's record had then (`Use::user_record`), and counts only while the
+record still has it.
+So a sign-in that stops in between finds the use again, and a use from before the user was deleted does not count for
+the person any more.
+The record of a deleted user is never removed: `User::remains` replaces it, with a new `User::record`, and
+`NewUser::replaces` is its version when the person joins again.
+Each write of a user is conditional on what was read, so a late one fails.
+The one exception is the write of `Ops::delete_user`, which has no condition (`Store::overwrite`): a user's own
+sign-ins and sign-outs write the record, and with a condition they could make their deletion fail.
+It deletes whoever has the id when it is applied, so a second deletion that is late deletes a user who joined again.
+Do not make another write of a user unconditional: it could write a live record over that of a deleted user.
 Code that reads a `User` from the store itself must treat one with `deleted` as missing.
 A user with `User::invitation` is not asked for the rule of `signup.mode`.
 
 A user's record keeps the provider's tokens from the last sign-in, encrypted (`model::ProviderLink`).
-`recheck::Rechecker::confirm` runs in `Auth::confirmed_user`, which every key that names a user passes through, and asks
+`recheck::Rechecker::confirm` runs in `Auth::confirm`, which every key that names a user passes through, and asks
 the provider about the person again once `lifetimes.recheck` has passed.
-Code that accepts a user's key by another route must call `Auth::confirmed_user` too.
+Code that accepts a user's token or grant by another route must call `Auth::holder` too.
+`Auth::holder` does not believe a cached record that refuses the key, because the record can be older than the key, an
+activation or a sign-in: it reads the store, at most once in 5 seconds for all the keys that one write ended.
 
 `gateway::manage::Ops` holds the operations on users, tokens, invitations, sessions, grants and signing keys.
 The admin API calls it, so a new operation goes there and not in a handler.
@@ -220,7 +235,7 @@ Include a regression test with every behavior change.
 - A test that needs a private item stays in a `mod tests` at the end of the module it tests.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
-  thirty-two.
+  thirty-one.
 - The files in `tests/` are modules of one binary, `tests/main.rs`, so that a change to `src` compiles and links the
   tests once.
   Add a `mod` line there for a new file; a test fails without it.

@@ -2375,10 +2375,10 @@ async fn an_unusual_answer_from_github_is_not_a_refusal() {
     n.shutdown().await;
 }
 
-/// A token whose deletion failed when every provider refused the person is deleted by their next sign-in, which fails
-/// while the deletion does.
+/// A token whose record could not be deleted when the provider refused the person does not work again: the refusal
+/// gave the user a new `record`. The refusal and the next sign-in do not fail because of the record that is left.
 #[tokio::test]
-async fn a_sign_in_deletes_what_a_refusal_left() {
+async fn a_refusal_ends_a_token_that_it_cannot_delete() {
     let idp = idp().await;
     let n = site_rechecking(&idp, "", "").await;
     let ada = add_user(&n, "ada@example.com").await;
@@ -2392,51 +2392,19 @@ async fn a_sign_in_deletes_what_a_refusal_left() {
     idp.state.lock().unwrap().refresh.clear();
     tokio::time::sleep(AFTER_RECHECK).await;
     assert_eq!(with_session(&n, &session).await, 401);
-    assert!(n.ops().current_user(&ada.id).await.unwrap().deleting_keys);
-
-    let failed = sign_in(&n, &idp, "google", ada_person(), "/").await;
-    assert_eq!((failed.resp.status().as_u16(), failed.session), (500, None));
-    let user = n.ops().current_user(&ada.id).await.unwrap();
-    assert!(user.deleting_keys && user.link.as_ref().unwrap().refused);
+    let refused = n.ops().current_user(&ada.id).await.unwrap();
+    assert!(refused.link.as_ref().unwrap().refused && refused.record != ada.record);
 
     std::fs::remove_dir_all(&record).unwrap();
     std::fs::write(&record, kept).unwrap();
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
     assert_eq!((with_session(&n, &session).await, with_token(&n, &made.key).await), (200, 401));
+    // the sign-in made no new `record`, and no list shows the token that is left
+    assert_eq!(n.ops().current_user(&ada.id).await.unwrap().record, refused.record);
     assert_eq!(tokens_of(&n.ops(), Some(&ada.id)).await.len(), 0);
-    assert!(!n.ops().current_user(&ada.id).await.unwrap().deleting_keys);
-    // the next sign-in deletes nothing
     let token = new_token(&n.ops(), &id_of("ada@example.com")).await.key;
     sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
     assert_eq!(with_token(&n, &token).await, 200);
-    n.shutdown().await;
-}
-
-/// A sign-in on an instance whose cache still says that keys are left to delete, after another instance has deleted
-/// them, deletes nothing: a token made since goes on working.
-#[tokio::test]
-async fn a_sign_in_deletes_nothing_that_another_instance_has_deleted() {
-    let idp = idp().await;
-    let n = site_rechecking(&idp, "", "").await;
-    let ada = add_user(&n, "ada@example.com").await;
-    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
-    let made = new_token(&n.ops(), &id_of("ada@example.com")).await;
-    let record = n.dir.path().join("store").join(nauth::gateway::model::Token::path(&made.token.id));
-    // a directory in place of the record, so that deleting it fails
-    std::fs::remove_file(&record).unwrap();
-    std::fs::create_dir_all(record.join("x")).unwrap();
-    idp.state.lock().unwrap().refresh.clear();
-    tokio::time::sleep(AFTER_RECHECK).await;
-    assert_eq!(with_session(&n, &session).await, 401);
-    assert!(n.ops().current_user(&ada.id).await.unwrap().deleting_keys);
-
-    // another instance finishes the deletion, which the cache of the first does not see
-    std::fs::remove_dir_all(&record).unwrap();
-    n.ops().delete_keys(&ada.id).await.unwrap();
-    n.ops().update_user_retrying(&ada.id, |u| u.deleting_keys = false).await.unwrap();
-    let token = new_token(&n.ops(), &id_of("ada@example.com")).await.key;
-    let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
-    assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (200, 200));
     n.shutdown().await;
 }
 

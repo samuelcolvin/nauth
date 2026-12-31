@@ -49,6 +49,57 @@ mod records {
         assert_eq!(won, [now.kind]);
     }
 
+    /// An overwrite needs no version, replaces what is there or creates it, and is what a later read gives. An update
+    /// from a version that was read before it is refused.
+    #[tokio::test]
+    async fn an_overwrite_has_no_condition() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, _) = two(&dir, Duration::from_secs(30));
+        for s in [Store::memory(), file] {
+            s.create("a.json", &cred("first")).await.unwrap();
+            let (_, version) = s.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
+            s.update("a.json", &cred("second"), version.clone()).await.unwrap();
+            let puts = s.puts();
+            s.overwrite("a.json", &cred("third")).await.unwrap();
+            assert_eq!(s.puts(), puts + 1);
+            assert_eq!(s.get::<Cred>("a.json").await.unwrap().unwrap().kind, "third");
+            assert!(matches!(s.update("a.json", &cred("late"), version).await, Err(StoreError::Precondition)));
+            assert_eq!(s.get_fresh::<Cred>("a.json").await.unwrap().unwrap().0.kind, "third");
+            s.overwrite("b.json", &cred("new")).await.unwrap();
+            assert_eq!(s.get_fresh::<Cred>("b.json").await.unwrap().unwrap().0.kind, "new");
+        }
+    }
+
+    /// In a directory an update reads the record, compares it and writes. An overwrite does not come between the read
+    /// and the write of an update of another process, which would write over it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overwrite_is_not_lost_to_an_update_in_a_directory() {
+        for round in 0..100 {
+            let dir = tempfile::tempdir().unwrap();
+            let (a, b) = two(&dir, Duration::ZERO);
+            a.create("a.json", &cred("0")).await.unwrap();
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = done.clone();
+            // it changes the record for as long as the record is not the overwritten one
+            let updates = tokio::spawn(async move {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let (now, version) = a.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
+                    if now.kind != "overwritten" {
+                        n += 1;
+                        let _ = a.update("a.json", &cred(&n.to_string()), version).await;
+                    }
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            b.overwrite("a.json", &cred("overwritten")).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            updates.await.unwrap();
+            assert_eq!(b.get_fresh::<Cred>("a.json").await.unwrap().unwrap().0.kind, "overwritten", "{round}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn one_update_wins_in_memory() {
         let s = Store::memory();
@@ -370,7 +421,7 @@ mod ops {
     use nauth::gateway::credentials;
     use nauth::gateway::keys::Kind;
     use nauth::gateway::manage::*;
-    use nauth::gateway::model::{GRANT_KIND, TOKEN_KIND, Token, index_path};
+    use nauth::gateway::model::{GRANT_KIND, TOKEN_KIND, TOKENS, Token, index_path};
     use nauth::reset::{SecretReset, reset_secret};
     use nauth::store::Store;
 
@@ -400,7 +451,7 @@ mod ops {
         nauth::gateway::identity::rotate(&old.store, &old.secrets, minute, minute).await.unwrap();
         // tokens of a sign-in, which only the old secret opens
         let link =
-            nauth::gateway::model::ProviderLink { sealed: "sealed".into(), checked: 1, refused: true, rotating: None };
+            nauth::gateway::model::ProviderLink { sealed: "sealed".into(), checked: 1, refused: false, rotating: None };
         let linked = link.clone();
         old.update_user(&ada.id, move |u| {
             u.link = Some(linked);
@@ -492,7 +543,7 @@ mod ops {
             })
             .await;
         assert!(matches!(lost, Err(OpError::Conflict(_))), "{lost:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
         assert_eq!(o.current_user(&ada.id).await.unwrap().picture.as_deref(), Some("mine"));
     }
 
@@ -790,29 +841,43 @@ mod ops {
         assert_eq!(o.store.list("").await.unwrap(), Vec::<String>::new());
     }
 
-    /// A deactivation that stopped after it wrote the user's record leaves their tokens, which must not work again:
-    /// deactivating again deletes them, and so does activating.
+    /// Deactivating a user gives the record a new `record` and deletes their tokens. A token whose record is left does
+    /// not work when the user is active again, and no list shows it. A second deactivation, and the activation, leave
+    /// `record` as it is.
     #[tokio::test]
-    async fn tokens_left_by_a_deactivation_are_deleted() {
+    async fn a_deactivation_ends_the_tokens_for_good() {
         let o = ops();
         let u = o.create_user(new_user("a@b.com")).await.unwrap();
-        let count = async || tokens_of(&o, None).await.len();
-        // a token as such a deactivation leaves it, which `create_token` refuses to make for an inactive user
-        let leave_token = async || {
-            issue(&o, Kind::Token, &u.id, "", None).await;
-            assert_eq!(count().await, 1);
-        };
-        assert!(!o.set_active(&id_of("a@b.com"), false).await.unwrap().active);
-        leave_token().await;
-        o.set_active(&u.id, false).await.unwrap();
-        assert_eq!(count().await, 0);
-        leave_token().await;
-        assert!(o.set_active(&u.id, true).await.unwrap().active);
-        assert_eq!(count().await, 0);
-        leave_token().await;
-        assert!(o.set_active(&u.id, true).await.unwrap().active);
-        assert_eq!(count().await, 1, "a user who is active already keeps their tokens");
+        let left = issue(&o, Kind::Token, &u.id, "", None).await;
+        let kept = o.store.get_fresh::<Token>(&left.path()).await.unwrap().unwrap().0;
+        assert_eq!(tokens_of(&o, None).await.len(), 1);
+        // the record in the cache says that the token works, and the store is not asked
+        let reads = o.store.reads();
+        assert!(!o.is_left_over(&u.id, &u.record).await.unwrap() && o.store.reads() == reads);
+
+        let off = o.set_active(&id_of("a@b.com"), false).await.unwrap();
+        assert!(!off.active && off.record != u.record);
+        assert_eq!(o.store.list(TOKENS).await.unwrap(), Vec::<String>::new());
+        assert_eq!(o.store.list("index").await.unwrap(), Vec::<String>::new());
+        // as if the deletion had failed
+        o.store.create(&left.path(), &kept).await.unwrap();
+        o.store.create_marker(&index_path(&u.id, TOKEN_KIND, &left.id)).await.unwrap();
+
+        assert_eq!(o.set_active(&u.id, false).await.unwrap().record, off.record);
+        let on = o.set_active(&u.id, true).await.unwrap();
+        assert!(on.active && on.record == off.record);
+        assert_eq!(o.set_active(&u.id, true).await.unwrap().record, off.record);
+        assert_eq!(o.store.list(TOKENS).await.unwrap().len(), 1, "only a deactivation deletes tokens");
+        // the record in the cache says that it does not, which the store has to confirm
+        let reads = o.store.reads();
+        assert!(o.is_left_over(&u.id, &u.record).await.unwrap() && o.store.reads() == reads + 1);
+        assert_eq!((tokens_of(&o, None).await.len(), tokens_of(&o, Some(&u.id)).await.len()), (0, 0));
+        let new = new_token(&o, &u.id).await.token.id;
+        let listed = |tokens: Vec<TokenInfo>| tokens.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(listed(tokens_of(&o, None).await), std::slice::from_ref(&new));
+        assert_eq!(listed(tokens_of(&o, Some(&u.id)).await), [new]);
         assert!(matches!(o.set_active(&id_of("b@b.com"), true).await, Err(OpError::NotFound(_))));
+        assert!(matches!(o.set_active("a@b.com", false).await, Err(OpError::Invalid(_))));
     }
 
     /// An instance whose cache still has a user who was deleted elsewhere changes nothing for that user, and creates no
@@ -1060,8 +1125,10 @@ mod ops {
         issue(&o, Kind::Session, &u.id, "", None).await;
         // the session is in the user's record, and the token has one of its own
         assert_eq!(o.current_user(&u.id).await.unwrap().sessions.len(), 1);
-        assert_eq!(o.delete_keys(&u.id).await.unwrap(), 1);
+        // deactivating deletes the token, and its marker
+        o.set_active(&u.id, false).await.unwrap();
         assert_eq!(o.store.list("index").await.unwrap(), Vec::<String>::new());
+        assert_eq!(o.store.list(nauth::gateway::model::TOKENS).await.unwrap(), Vec::<String>::new());
         // the person can be a user again
         o.delete_user(&u.id).await.unwrap();
         crate::common::create_again(&o, new_user("a@b.com")).await;

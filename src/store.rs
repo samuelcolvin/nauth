@@ -118,7 +118,7 @@ const MAX_PAGES: usize = 5;
 /// How long the time of the last write to a path is kept, which is longer than any read of it takes.
 const WRITTEN_TTL: Duration = Duration::from_secs(600);
 
-/// The file in a local directory that is locked for each update and delete.
+/// The file in a local directory that is locked for each update, overwrite and delete.
 const LOCK_FILE: &str = ".lock";
 
 /// Values kept for a fixed time. When full it drops what has expired, and everything if that is not enough:
@@ -352,6 +352,11 @@ impl Store {
     /// An in-memory store with a 30 second cache.
     pub fn memory() -> Self {
         Self::from_parts(Arc::new(object_store::memory::InMemory::new()), None, Duration::from_secs(30))
+    }
+
+    /// A store on `inner` with a 30 second cache, for tests that change what the backend does.
+    pub fn on(inner: Arc<dyn ObjectStore>) -> Self {
+        Self::from_parts(inner, None, Duration::from_secs(30))
     }
 
     /// Wraps a backend. `local` is the file to lock for a directory store, which cannot update a record only if it
@@ -623,11 +628,11 @@ impl Store {
         Bytes::from(serde_json::to_vec(value).unwrap_or_default())
     }
 
-    /// [`Store::put_now`]. An update in a local directory is a task of its own, which a canceled request does not stop:
-    /// the write would go on without the lock, and after the cache was updated.
+    /// [`Store::put_now`]. A write in a local directory that takes the lock is a task of its own, which a canceled
+    /// request does not stop: the write would go on without the lock, and after the cache was updated.
     async fn put_mode(&self, path: &str, bytes: Bytes, mode: PutMode) -> Result<(), StoreError> {
         match (&self.local, &mode) {
-            (Some(_), PutMode::Update(_)) => {
+            (Some(_), PutMode::Update(_) | PutMode::Overwrite) => {
                 let (store, path) = (self.clone(), path.to_string());
                 finished(tokio::spawn(async move { store.put_now(&path, bytes, mode).await }).await)?
             }
@@ -649,6 +654,12 @@ impl Store {
                 if expected.version != Some(crate::crypto::sha256_hex(&current)) {
                     return Err(StoreError::Precondition);
                 }
+                self.count_put();
+                self.inner.put_opts(&location, payload, PutOptions::from(PutMode::Overwrite)).await
+            }
+            (Some(lock), PutMode::Overwrite) => {
+                // not between the read and the write of an update, which would write over this one
+                let _locked = lock.take().await?;
                 self.count_put();
                 self.inner.put_opts(&location, payload, PutOptions::from(PutMode::Overwrite)).await
             }
@@ -676,6 +687,12 @@ impl Store {
     /// Writes a record only if it has not changed since `version` was read.
     pub async fn update<T: Serialize>(&self, path: &str, value: &T, version: Version) -> Result<(), StoreError> {
         self.put_mode(path, Self::encode(value), PutMode::Update(version.0)).await
+    }
+
+    /// Writes a record whatever is at `path`, also when others have written there since this instance read it. No
+    /// other writer can make it fail, and an [`Store::update`] that read the record before it is refused.
+    pub async fn overwrite<T: Serialize>(&self, path: &str, value: &T) -> Result<(), StoreError> {
+        self.put_mode(path, Self::encode(value), PutMode::Overwrite).await
     }
 
     /// Deletes the object at `path`. Deleting a path that holds nothing is not an error.

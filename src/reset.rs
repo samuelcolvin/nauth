@@ -93,7 +93,6 @@ pub async fn reset_secret(ops: &Ops, confirm: bool) -> Result<SecretReset, OpErr
                 u.link = None;
                 u.github_orgs = None;
                 u.end_sessions();
-                u.deleting_keys = false;
             })
             .await?;
         }
