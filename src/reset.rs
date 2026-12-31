@@ -9,7 +9,8 @@ use crate::admin::admins::{ADMINS, ID_KIND};
 use crate::crypto::Purpose;
 use crate::gateway::keys::Kind;
 use crate::gateway::manage::{OpError, Ops};
-use crate::gateway::model::{APP_KIND, APPS, GRANT_KIND, SigningKeys, TOKENS, User};
+use crate::gateway::model::{APP_KIND, APPS, GRANT_KIND, INVITATIONS, SigningKeys, TOKENS, User};
+use crate::gateway::user_id::store_key;
 
 /// What [`reset_secret`] kept and deleted, or would delete with `confirm`.
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
@@ -21,16 +22,15 @@ pub struct SecretReset {
     pub admins: usize,
     /// the OAuth apps that registered themselves
     pub apps: usize,
-    /// the tokens, links, OAuth grants and sessions that are deleted
+    /// the tokens, links, invitations, OAuth grants and sessions that are deleted
     pub credentials: usize,
     pub signing_keys: usize,
 }
 
 /// Whether this secret made one of the user's sessions.
 fn has_session_made_here(ops: &Ops, user: &User) -> bool {
-    uuid::Uuid::parse_str(&user.id).map(crate::crypto::uuid_text).is_ok_and(|owner| {
-        user.sessions.keys().any(|own_id| Kind::Session.issued(&ops.secrets, &format!("{owner}{own_id}")))
-    })
+    let owner = store_key(&user.id);
+    user.sessions.keys().any(|own_id| Kind::Session.issued(&ops.secrets, &format!("{owner}{own_id}")))
 }
 
 /// Whether this secret issued the id in the name of the record at `path`.
@@ -40,6 +40,7 @@ fn issued_here(ops: &Ops, path: &str) -> bool {
         ADMINS => &[ID_KIND][..],
         APPS => &[APP_KIND],
         "grants" => &[GRANT_KIND],
+        INVITATIONS => &[Kind::Invitation.as_str()],
         TOKENS => &[Kind::Token.as_str(), Kind::Link.as_str()],
         _ => &[],
     };
@@ -48,17 +49,19 @@ fn issued_here(ops: &Ops, path: &str) -> bool {
 
 /// Makes a store that was written under a lost `NAUTH_SECRET` usable under this one, keeping the users.
 ///
-/// Deletes what only the old secret could use: every admin, app, credential and signing key, and the provider tokens in
-/// each user's record, so that every user counts again as one who has not signed in. The rest of a user's record and
-/// the email index do not depend on the secret. Without `confirm` it counts and changes nothing. Refuses with
-/// `Conflict` when anything in the store was made under this secret.
+/// Deletes what only the old secret could use: every admin, app, credential and signing key, and the provider's tokens
+/// in each user's record, so that every user counts again as one who has not signed in. Their GitHub organizations go
+/// too, because nauth can no longer ask whether they are current. A user whom an invitation admitted still counts as
+/// invited. Without `confirm` it counts and changes nothing.
+/// Refuses with `Conflict` when anything in the store was made under this secret, or by an earlier version of nauth.
 pub async fn reset_secret(ops: &Ops, confirm: bool) -> Result<SecretReset, OpError> {
     let store = &ops.store;
+    ops.check_users().await?;
     let signing_keys = store.get_fresh::<SigningKeys>(SigningKeys::PATH).await?;
     let signing_keys = signing_keys.map(|(record, _)| record.keys).unwrap_or_default();
     let admins = store.list(ADMINS).await?;
     let apps = store.list(APPS).await?;
-    let credentials = [store.list(TOKENS).await?, store.list("grants").await?].concat();
+    let credentials = [store.list(TOKENS).await?, store.list("grants").await?, store.list(INVITATIONS).await?].concat();
     let users = ops.list_users().await?;
     let sessions = users.iter().map(|user| user.sessions.len()).sum::<usize>();
     let current = admins.iter().chain(&apps).chain(&credentials).any(|path| issued_here(ops, path))
@@ -85,9 +88,10 @@ pub async fn reset_secret(ops: &Ops, confirm: bool) -> Result<SecretReset, OpErr
         let index = store.list("index").await?;
         store.delete_all(&[credentials, index, admins, apps].concat()).await?;
         store.delete(SigningKeys::PATH).await?;
-        for user in users.iter().filter(|user| !user.providers.is_empty() || !user.sessions.is_empty()) {
+        for user in users.iter().filter(|user| user.link.is_some() || !user.sessions.is_empty()) {
             ops.update_user_retrying(&user.id, |u| {
-                u.providers.clear();
+                u.link = None;
+                u.github_orgs = None;
                 u.end_sessions();
                 u.deleting_keys = false;
             })

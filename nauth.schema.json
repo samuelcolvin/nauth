@@ -332,17 +332,17 @@
       "additionalProperties": false,
       "description": "Who gets a user at their first sign-in.",
       "properties": {
-        "domains": {
+        "github_orgs": {
           "default": [],
-          "description": "The Google Workspace domains whose members may join. A person with an address in one of them can join only with\nGoogle, also if they are in one of `github_orgs`. Only with `mode = \"organizations\"`.",
+          "description": "The GitHub organizations whose members may join with a GitHub sign-in, whatever their address. Only with\n`mode = \"organizations\"`.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
-        "github_orgs": {
+        "google_domains": {
           "default": [],
-          "description": "The GitHub organizations whose members may join, except those with an address in one of `domains`. Only with\n`mode = \"organizations\"`.",
+          "description": "The Google Workspace domains whose members may join with a Google sign-in. A GitHub sign-in is not admitted by\nthem, whatever its address. Only with `mode = \"organizations\"`.",
           "items": {
             "type": "string"
           },
@@ -350,7 +350,7 @@
         },
         "mode": {
           "default": "invite",
-          "description": "Who gets a user at their first sign-in: `invite` (only those an admin added), `organizations` (members of\n`domains` and `github_orgs`) or `open` (anyone with a verified email).",
+          "description": "Who can join without an invitation: `invite` (nobody), `organizations` (members of `google_domains` and\n`github_orgs`) or `open` (anyone with a verified email).",
           "enum": [
             "invite",
             "organizations",

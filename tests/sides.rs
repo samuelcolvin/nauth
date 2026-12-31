@@ -105,6 +105,8 @@ fn the_api_has_no_route_for_admins() {
         "{admin}/users",
         "{admin}/tokens",
         "{admin}/tokens/{{id}}",
+        "{admin}/invitations",
+        "{admin}/invitations/{{id}}",
         "{admin}/sessions",
         "{admin}/sessions/{{id}}",
         "{admin}/keys",

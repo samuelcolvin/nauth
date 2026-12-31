@@ -13,14 +13,11 @@ use serde_json::Value;
 const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
 
 async fn user(n: &Nauth, email: &str) -> nauth::gateway::model::User {
-    n.ops()
-        .create_user(NewUser { email: email.into(), name: Some("Ada".into()), active: true, ..NewUser::default() })
-        .await
-        .unwrap()
+    n.ops().create_user(NewUser { name: Some("Ada".into()), ..new_user(email) }).await.unwrap()
 }
 
 async fn token(n: &Nauth, email: &str) -> String {
-    new_token(&n.ops(), email).await.key
+    new_token(&n.ops(), &id_of(email)).await.key
 }
 
 async fn get(n: &Nauth, path: &str, bearer: Option<&str>) -> reqwest::Response {
@@ -467,7 +464,7 @@ mod keys {
             let owner = match kind {
                 Kind::Session => 22,
                 Kind::Access | Kind::Refresh | Kind::Code => ID_LEN,
-                Kind::Token | Kind::Link => 0,
+                Kind::Token | Kind::Link | Kind::Invitation => 0,
             };
             assert_eq!((k.owner().len(), k.own_id().len(), rest.len()), (owner, ID_LEN, owner + ID_LEN + SECRET_LEN));
             assert!(rest.bytes().all(|b| b.is_ascii_alphanumeric()), "{rest}");
@@ -479,9 +476,10 @@ mod keys {
             let other = Key { secret: Key::generate(kind, &s).unwrap().secret, ..p.clone() };
             assert_eq!(other.issued(&s), kind != Kind::Refresh);
             let path = match kind {
-                Kind::Session => format!("users/{}.json", session_user(&k.id).unwrap()),
+                Kind::Session => format!("users/{}.json", k.owner()),
                 Kind::Access | Kind::Refresh | Kind::Code => format!("grants/{}.json", k.owner()),
                 Kind::Token | Kind::Link => format!("tokens/{}.json", k.id),
+                Kind::Invitation => format!("invitations/{}.json", k.id),
             };
             assert_eq!(p.path(), path);
         }
@@ -501,10 +499,9 @@ mod keys {
         let access = Key::generate(Kind::Access, &s).unwrap();
         assert!(!Kind::Refresh.issued(&s, &access.id));
         // a session names its user
-        let user = "0197c3a2-7d1e-7c53-b1a4-6f0e2d9b8a11";
-        let key = Key::for_session(user, &s).unwrap().unwrap();
-        assert_eq!(session_user(&key.id).as_deref(), Some(user));
-        assert!(Key::for_session("ada", &s).unwrap().is_none());
+        let key = Key::for_session("github:1", &s).unwrap();
+        assert_eq!(key.path(), nauth::gateway::model::User::path("github:1"));
+        assert_ne!(key.path(), Key::for_session("google:1", &s).unwrap().path());
         // only the grant is shown of a refresh token
         let refresh = Key::generate(Kind::Refresh, &s).unwrap();
         assert!(!format!("{refresh:?}").contains(refresh.own_id()));
@@ -566,10 +563,12 @@ mod holder {
 
     use nauth::crypto::Secrets;
     use nauth::gateway::auth::Auth;
-    use nauth::gateway::manage::{NewUser, Ops};
+    use nauth::gateway::manage::Ops;
     use nauth::gateway::model::User;
     use nauth::gateway::recheck::Inactive;
     use nauth::store::Store;
+
+    use crate::common::new_user;
 
     /// A grant works while its number of revocations is the user's. When it has a higher number than the cached user,
     /// it was made after this instance read the user, whose record is then read again, once.
@@ -586,12 +585,14 @@ mod holder {
         let signer =
             nauth::gateway::identity::Signer::load(ops.store.clone(), secrets.clone(), "https://a".into(), minute);
         let auth = Auth { ops: ops.clone(), signer: Arc::new(signer.await.unwrap()), recheck: None };
-        let new = NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() };
-        let id = other.create_user(new).await.unwrap().id;
+        let new = new_user("ada@example.com");
+        let made = other.create_user(new).await.unwrap();
+        let (id, record) = (made.id, std::cell::RefCell::new(made.record));
         // whether a grant works, and how many reads that took
         let holder = async |made: u64, fresh: bool| {
             let before = ops.store.reads();
-            let works = match auth.holder(&id, Some(made), fresh).await {
+            let of = record.borrow().clone();
+            let works = match auth.holder(&id, &of, Some(made), fresh).await {
                 Ok(user) => user.id == id,
                 Err(Inactive::Ended) => false,
                 Err(e) => panic!("{e:?}"),
@@ -608,6 +609,19 @@ mod holder {
         assert_eq!(holder(2, false).await, (false, 1));
         assert_eq!(holder(2, true).await, (false, 1));
         assert_eq!(holder(1, true).await, (true, 1));
+
+        // the user is deleted and created again by another instance: nothing of the first record works, and what is
+        // made for the second does, also here where the first is cached
+        other.delete_user(&id).await.unwrap();
+        let again = other.create_user(new_user("ada@example.com")).await.unwrap();
+        assert_eq!(holder(1, false).await, (true, 0), "the cache has the old record");
+        let first = record.replace(again.record);
+        assert_eq!(holder(0, false).await, (true, 1));
+        assert_eq!(holder(0, false).await, (true, 0));
+        record.replace(first);
+        assert_eq!(holder(0, false).await, (false, 1));
+        // a higher number of revocations does not make up for it
+        assert_eq!(holder(1, true).await, (false, 1));
     }
 }
 
@@ -621,18 +635,6 @@ mod crypto {
     #[test]
     fn debug_redacts() {
         assert_eq!(format!("{:?}", s()), "Secrets(..)");
-    }
-
-    /// The index name is the SHA-256 of the address in lower-case hex, with no key in it.
-    #[test]
-    fn email_index_is_an_unkeyed_hash() {
-        use nauth::crypto::email_index;
-        // the digest `printf ada@example.com | shasum -a 256` gives
-        assert_eq!(email_index("ada@example.com"), "b5fc85e55755f9e0d030a10ab4429b6b2944855f9a0d60077fe832becbc41d72");
-        assert_ne!(email_index("ada@example.com"), email_index("bob@example.com"));
-        let name = email_index("");
-        assert_eq!(name.len(), 64);
-        assert!(name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{name}");
     }
 
     #[test]
@@ -738,17 +740,6 @@ mod crypto {
     }
 
     #[test]
-    fn email_index_hashes_the_address_as_given() {
-        // the caller normalizes: two addresses that normalize differently must not share an index entry
-        let s = nauth::crypto::email_index;
-        let norm = |e: &str| nauth::gateway::manage::normalize_email(e).unwrap();
-        assert_eq!(s(&norm("Ada@Example.com ")), s("ada@example.com"));
-        assert_ne!(s(&norm("\u{c9}ric@x.com")), s(&norm("\u{e9}ric@x.com")));
-        assert_ne!(s(&norm("\u{212a}ate@x.com")), s(&norm("kate@x.com")));
-        assert_ne!(s("Ada@example.com"), s("ada@example.com"));
-    }
-
-    #[test]
     fn pkce_rfc7636_example() {
         assert_eq!(
             pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
@@ -845,19 +836,19 @@ mod identity {
     fn user() -> User {
         User {
             deleting_keys: false,
-            id: "0197c3a2-7d1e-7c53-b1a4-6f0e2d9b8a11".into(),
+            id: "github:583231".into(),
+            record: "r".into(),
             email: "ada@example.com".into(),
             name: Some("Ada".into()),
             given_name: None,
             family_name: None,
             picture: None,
             github_orgs: None,
-            signed_up: false,
-            providers: std::collections::BTreeMap::new(),
+            invitation: None,
+            link: None,
             active: true,
             sessions: std::collections::BTreeMap::new(),
             revocations: 0,
-            created_by: None,
             created: 0,
             updated: 0,
         }

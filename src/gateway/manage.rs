@@ -1,4 +1,4 @@
-//! Changing the gateway side's records: users, their tokens and sessions, and the keys that sign the identity JWT.
+//! Changing the gateway side's records: users, tokens, invitations, sessions, and the keys that sign the identity JWT.
 //!
 //! This is the only module of the gateway side that the admin side uses. A function here takes ids and returns records:
 //! none takes a credential, or says whether a caller is allowed to do what it does.
@@ -10,17 +10,18 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::access::Pattern;
-use crate::clock::now;
+use crate::clock::{now, secs};
 use crate::config::Paths;
-use crate::crypto::{CryptoError, ID_LEN, Secrets, UUID_TEXT_LEN};
+use crate::crypto::{CryptoError, ID_LEN, Secrets, random_bytes, random_id};
 use crate::gateway::credentials;
 use crate::gateway::identity::IdentityError;
 use crate::gateway::keys::{Key, Kind};
 use crate::gateway::model::{
-    APP_KIND, App, EmailIndex, GRANT_KIND, Grant, SignIn, SigningKey, SigningKeys, TOKEN_KIND, TOKENS, Token,
-    index_path, index_prefix,
+    APP_KIND, App, GRANT_KIND, Grant, Held, INVITATIONS, Invitation, ProviderLink, SignIn, SigningKey, SigningKeys,
+    TOKEN_KIND, TOKENS, Token, USERS, index_path, index_prefix,
 };
 pub use crate::gateway::model::{CreatedBy, SentIn, User};
+use crate::gateway::user_id::{STORE_KEY_LEN, is_store_key, provider_of, store_key};
 use crate::store::{Store, StoreError, Version};
 
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +47,26 @@ pub struct Ops {
 
 /// How long a link works when the caller does not say, unless `lifetimes.link_max` is less.
 pub const DEFAULT_LINK_TTL: Duration = Duration::from_hours(1);
+
+/// How long an invitation works when the caller does not say.
+pub const DEFAULT_INVITATION_TTL: Duration = Duration::from_hours(7 * 24);
+
+/// The most uses of an invitation. Its record names everyone who has used it, and is written again for each of them.
+pub const MOST_USES: u32 = 100;
+
+/// How many times a change to an invitation is tried when others change it at the same time, and for how long: as many
+/// people as it has uses can open one link at once. A person waits for it at a sign-in, and a proxy in front of nauth
+/// can give up after 30 seconds, which the provider's answers need some of.
+const INVITATION_TRIES: u32 = 25;
+const INVITATION_WAIT: Duration = Duration::from_secs(10);
+
+/// How long to wait after the try with this number, from 0: a random part of 20 ms, doubled with each try up to 640 ms.
+///
+/// # Arguments
+/// * `random` - which part, of 65536
+fn retry_delay(tried: u32, random: u16) -> Duration {
+    Duration::from_millis(20 << tried.min(5)) * u32::from(random) / 65536
+}
 
 /// The most bytes of JSON in a token's `paths`, and in its `data`. The record is read for each request that uses it.
 const MOST_JSON: usize = 4096;
@@ -90,7 +111,7 @@ fn too_long(value: &impl Serialize) -> bool {
 }
 
 /// Refuses a name of more than [`MOST_NAME`] characters.
-fn check_name(name: Option<&str>) -> Result<(), OpError> {
+pub fn check_name(name: Option<&str>) -> Result<(), OpError> {
     if name.is_some_and(|name| name.chars().count() > MOST_NAME) {
         invalid(format!("a name must be at most {MOST_NAME} characters"))
     } else {
@@ -152,6 +173,7 @@ impl NewToken<'_> {
             send,
             hash: String::new(),
             user_id: String::new(),
+            user_record: String::new(),
             paths,
             name,
             data: self.data,
@@ -191,8 +213,39 @@ pub struct TokenInfo {
 impl TokenInfo {
     /// The fields of a record that may be listed. `id` is the key's id, which the record does not hold.
     fn new(id: &str, token: Token) -> Self {
-        let Token { send, hash: _, user_id, paths, name, data, created_by, created, expires } = token;
+        let Token { send, hash: _, user_id, user_record: _, paths, name, data, created_by, created, expires } = token;
         Self { id: id.to_string(), send, user_id, name, paths, data, created_by, created, expires }
+    }
+}
+
+/// An invitation just created. `key` is the only copy of its secret.
+#[derive(Debug, Serialize)]
+pub struct CreatedInvitation {
+    pub key: String,
+    pub invitation: InvitationInfo,
+}
+
+/// What listing an invitation shows: never the hash.
+#[derive(Debug, Clone, Serialize)]
+pub struct InvitationInfo {
+    pub id: String,
+    /// how many people it admits
+    pub uses: u32,
+    /// how many of the uses are taken
+    pub used: usize,
+    /// the ids of the users who took them, oldest first
+    pub used_by: Vec<String>,
+    pub created_by: CreatedBy,
+    pub created: i64,
+    pub expires: i64,
+}
+
+impl InvitationInfo {
+    /// The fields of a record that may be listed. `id` is the key's id, which the record does not hold.
+    fn new(id: &str, invitation: Invitation) -> Self {
+        let Invitation { hash: _, uses, used_by, created_by, created, expires } = invitation;
+        let used_by: Vec<_> = used_by.into_iter().map(|u| u.user_id).collect();
+        Self { id: id.to_string(), uses, used: used_by.len(), used_by, created_by, created, expires }
     }
 }
 
@@ -221,7 +274,7 @@ pub struct SessionInfo {
 impl SessionInfo {
     /// The sessions in a user's record that have not expired.
     fn of_user(user: &User) -> Vec<Self> {
-        let owner = uuid::Uuid::parse_str(&user.id).map(crate::crypto::uuid_text).unwrap_or_default();
+        let owner = store_key(&user.id);
         let open = user.sessions.iter().filter(|(_, held)| !held.expired(now()));
         let info = open.map(|(own_id, held)| Self {
             kind: Kind::Session.as_str(),
@@ -265,7 +318,7 @@ pub struct SigningKeyInfo {
 /// How many records a listing returns when the caller does not say.
 pub const PAGE_SIZE: usize = 50;
 
-/// Which records of a listing to return. They are in the order of their ids.
+/// Which records of a listing to return. They are in the order of the names of their records in the store.
 #[derive(Debug, Clone)]
 pub struct Listing {
     /// the most records to return, at least 1
@@ -278,7 +331,7 @@ pub struct Listing {
 pub enum Start {
     /// the page with this number, from 1
     Page(usize),
-    /// after the record with this id, which need not exist any more
+    /// after the record with this name, a [`Page::next`]. The record need not exist any more.
     After(String),
 }
 
@@ -297,7 +350,7 @@ pub struct Page<T> {
     pub page: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages: Option<usize>,
-    /// the id to give to [`Start::After`] for the records after these; `None` when there are none
+    /// what to give to [`Start::After`] for the records after these; `None` when there are none
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
 }
@@ -309,14 +362,14 @@ impl<T> Page<T> {
     }
 }
 
-/// The id that the path of a record or of an index marker ends with.
+/// The name that the path of a record or of an index marker ends with: the id of a token or a grant.
 fn id_of(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or_default();
     name.strip_suffix(".json").unwrap_or(name)
 }
 
 impl Listing {
-    /// The part of `paths` to return. The paths are sorted, and so are their ids, which all have one length.
+    /// The part of `paths` to return. The paths are sorted, and so are their names, which all have one length.
     fn part_of(&self, paths: Vec<String>) -> Page<String> {
         let total = paths.len();
         let (first, page, pages) = match &self.start {
@@ -346,18 +399,23 @@ pub fn normalize_email(email: &str) -> Result<String, OpError> {
     if valid { Ok(e) } else { Err(OpError::Invalid(format!("not an email address: {email:?}"))) }
 }
 
+/// A user to create at their first sign-in. They are active.
 #[derive(Debug, Clone, Default)]
 pub struct NewUser {
+    /// [`User::id`]
+    pub id: String,
+    /// normalized
     pub email: String,
     pub name: Option<String>,
     pub given_name: Option<String>,
     pub family_name: Option<String>,
     pub picture: Option<String>,
     pub github_orgs: Option<Vec<String>>,
-    pub signed_up: bool,
-    pub active: bool,
-    /// the admin that adds the user; `None` when the user signs up
-    pub created_by: Option<CreatedBy>,
+    /// [`User::invitation`]
+    pub invitation: Option<String>,
+    pub link: Option<ProviderLink>,
+    /// the session of this sign-in, as [`User::add_session`] takes it
+    pub session: Option<(String, Held)>,
 }
 
 impl Ops {
@@ -368,153 +426,105 @@ impl Ops {
 
     // ---- users ----
 
-    /// The user with that id. `None` if there is none, or if `id` is not a UUID.
-    pub async fn user(&self, id: &str) -> Result<Option<User>, OpError> {
-        if uuid::Uuid::parse_str(id).is_ok() { Ok(self.store.get(&User::path(id)).await?) } else { Ok(None) }
-    }
-
-    /// The user with that email, found through the email index. `None` if there is none, or the address is not valid.
-    pub async fn user_by_email(&self, email: &str) -> Result<Option<User>, OpError> {
-        Ok(self.user_by_email_versioned(email).await?.map(|(user, _)| user))
-    }
-
-    /// [`Ops::user_by_email`], with the version of the record, for [`Ops::update_user_from`].
-    pub async fn user_by_email_versioned(&self, email: &str) -> Result<Option<(User, Version)>, OpError> {
-        let Ok(email) = normalize_email(email) else { return Ok(None) };
-        let Some(ix) = self.store.get::<EmailIndex>(&EmailIndex::path(&crate::crypto::email_index(&email))).await?
-        else {
-            return Ok(None);
-        };
-        // an entry that was released names no user
-        if uuid::Uuid::parse_str(&ix.user_id).is_ok() {
-            Ok(self.store.get_versioned::<User>(&User::path(&ix.user_id)).await?.filter(|(u, _)| u.email == email))
-        } else {
-            Ok(None)
+    /// The user with that id, as the store has the record now. `Invalid` for text that is not a user's id, such as an
+    /// email address.
+    pub async fn current_user(&self, id: &str) -> Result<User, OpError> {
+        if provider_of(id).is_none() {
+            return invalid(format!("{id:?} is not a user's id, such as github:583231; the list of users shows them"));
         }
+        let read = self.store.get_fresh::<User>(&User::path(id)).await?;
+        read.map(|(user, _)| user).ok_or_else(|| OpError::NotFound(format!("user {id}")))
     }
 
-    /// A user by id or email.
-    pub async fn find_user(&self, who: &str) -> Result<User, OpError> {
-        let u = if who.contains('@') { self.user_by_email(who).await? } else { self.user(who).await? };
-        u.ok_or_else(|| OpError::NotFound(format!("user {who}")))
-    }
-
-    /// Creates a user with a new UUIDv7 id. Fails with `Conflict` if another user has the email, and with `Invalid` if
-    /// the name is too long.
+    /// Creates a user. `Conflict` if there is one with the id, and `Invalid` if the id is not one.
     ///
-    /// The user record is written before the email index entry. So an entry always names a record that exists,
-    /// unless a deletion stopped half way, and only such an entry is taken over.
+    /// A user who was deleted can have left tokens and grants, when the deletion stopped half way or one was made
+    /// during it. They do not work for the new record ([`User::record`]), and are deleted first so that no list shows
+    /// them as the new user's.
     pub async fn create_user(&self, new: NewUser) -> Result<User, OpError> {
-        // not for a sign-in, which uses `create_user_with`: a long name at the provider must not lock its owner out
-        check_name(new.name.as_deref())?;
-        self.create_user_with(new, |_| Ok(())).await
-    }
-
-    /// [`Ops::create_user`], where `fill` adds to the record before it is written what depends on the user's new id:
-    /// the link to a sign-in provider and the first session.
-    pub async fn create_user_with<F>(&self, new: NewUser, fill: F) -> Result<User, OpError>
-    where
-        F: FnOnce(&mut User) -> Result<(), OpError>,
-    {
-        let email = normalize_email(&new.email)?;
-        let ix_path = EmailIndex::path(&crate::crypto::email_index(&email));
+        if provider_of(&new.id).is_none() {
+            return invalid(format!("{:?} is not a user's id", new.id));
+        }
         let t = now();
-        let id = uuid::Uuid::now_v7().to_string();
         let mut user = User {
-            providers: BTreeMap::new(),
-            deleting_keys: false,
-            sessions: BTreeMap::new(),
-            revocations: 0,
-            id,
-            email,
+            id: new.id,
+            record: random_id()?,
+            email: new.email,
             name: new.name,
             given_name: new.given_name,
             family_name: new.family_name,
             picture: new.picture,
             github_orgs: new.github_orgs,
-            signed_up: new.signed_up,
-            active: new.active,
-            created_by: new.created_by,
+            invitation: new.invitation,
+            link: new.link,
+            deleting_keys: false,
+            active: true,
+            sessions: BTreeMap::new(),
+            revocations: 0,
             created: t,
             updated: t,
         };
-        fill(&mut user)?;
+        if let Some((own_id, held)) = new.session {
+            user.add_session(&own_id, held);
+        }
         let path = User::path(&user.id);
-        self.store.create(&path, &user).await?;
-        // the email index entry, created only if absent, is what makes an email unique
-        let entry = EmailIndex { user_id: user.id.clone() };
-        let claimed = match self.store.create(&ix_path, &entry).await {
-            Ok(()) => Ok(true),
-            Err(StoreError::AlreadyExists) => self.take_over_index(&ix_path, &entry).await,
-            Err(e) => Err(e.into()),
-        };
-        match claimed {
-            Ok(true) => Ok(user),
-            Ok(false) => {
-                self.store.delete(&path).await?;
-                Err(OpError::Conflict(format!("a user with email {} already exists", user.email)))
-            }
-            Err(e) => {
-                let _ = self.store.delete(&path).await;
-                Err(e)
-            }
+        let taken = |id: &str| OpError::Conflict(format!("user {id} already exists"));
+        if self.store.get_fresh::<User>(&path).await?.is_some() {
+            return Err(taken(&user.id));
         }
-    }
-
-    /// Points an existing email index entry at `entry`'s user, if the user it names has no record. Returns
-    /// false when that user exists, or another caller changed the entry first.
-    async fn take_over_index(&self, ix_path: &str, entry: &EmailIndex) -> Result<bool, OpError> {
-        let Some((existing, version)) = self.store.get_fresh::<EmailIndex>(ix_path).await? else {
-            // deleted since the create was refused
-            return match self.store.create(ix_path, entry).await {
-                Ok(()) => Ok(true),
-                Err(StoreError::AlreadyExists) => Ok(false),
-                Err(e) => Err(e.into()),
-            };
-        };
-        // also when their record has another email, which an earlier version of nauth could change
-        if self.store.get_fresh::<User>(&User::path(&existing.user_id)).await?.is_some() {
-            return Ok(false);
-        }
-        match self.store.update(ix_path, entry, version).await {
-            Ok(()) => Ok(true),
-            Err(StoreError::Precondition) => Ok(false),
+        self.delete_keys(&user.id).await?;
+        match self.store.create(&path, &user).await {
+            Ok(()) => Ok(user),
+            Err(StoreError::AlreadyExists) => Err(taken(&user.id)),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Every user, sorted by email.
+    /// Every user.
     pub async fn list_users(&self) -> Result<Vec<User>, OpError> {
-        let mut users: Vec<User> = self.store.list_records("users").await?;
-        users.sort_by(|a, b| a.email.cmp(&b.email));
-        Ok(users)
+        Ok(self.store.list_records(USERS).await?)
     }
 
-    /// Part of the users. An id is a UUIDv7, so they are in the order in which they were created.
+    /// Refuses a store with users of an earlier version of nauth, whose ids were not a provider's. Nothing is changed.
+    pub async fn check_users(&self) -> Result<(), OpError> {
+        let old = |path: &String| !is_store_key(id_of(path));
+        let found = self.store.list_record_paths(USERS).await?.iter().filter(|path| old(path)).count();
+        if found == 0 {
+            Ok(())
+        } else {
+            Err(OpError::Conflict(format!(
+                "the store has {found} users that an earlier version of nauth made, which this version cannot read: a \
+                 user's id is now that of their GitHub or Google account. nauth has changed nothing. Set store.url to \
+                 an empty store, then run `nauth admins add` and invite the people again"
+            )))
+        }
+    }
+
+    /// Part of the users, in the order of the hashes that name their records ([`store_key`]).
     pub async fn page_of_users(&self, listing: &Listing) -> Result<Page<User>, OpError> {
-        let part = listing.part_of(self.store.list_record_paths("users").await?);
+        let part = listing.part_of(self.store.list_record_paths(USERS).await?);
         let users = self.store.get_all::<User>(&part.items).await?;
         Ok(part.with(users.into_iter().flatten().collect()))
     }
 
-    /// Activates or deactivates a user, given by id or email. Deactivating revokes everything they hold. When that
+    /// Activates or deactivates a user. Deactivating revokes everything they hold. When that
     /// stopped part way, tokens and links are left which would work again, so activating a user who is not active
     /// deletes them first.
-    pub async fn set_active(&self, who: &str, active: bool) -> Result<User, OpError> {
-        let User { id, active: was_active, .. } = self.current_user(who).await?;
+    pub async fn set_active(&self, id: &str, active: bool) -> Result<User, OpError> {
+        let was_active = self.current_user(id).await?.active;
         if active && !was_active {
-            self.delete_keys(&id).await?;
+            self.delete_keys(id).await?;
         }
-        let user = self.update_user_retrying(&id, |u| u.active = active).await?;
+        let user = self.update_user_retrying(id, |u| u.active = active).await?;
         if !active {
             // `update_user` did this if the user was active, but not if an earlier try had made them inactive
-            self.delete_keys(&id).await?;
+            self.delete_keys(id).await?;
         }
         Ok(user)
     }
 
     /// Changes a user, refusing to overwrite a concurrent change. `change` edits the record; a change it makes to `id`
-    /// or `email` is discarded. Making the user inactive ends their sessions and grants in the same write, and then
+    /// or `record` is discarded. Making the user inactive ends their sessions and grants in the same write, and then
     /// deletes their tokens.
     pub async fn update_user<F>(&self, id: &str, change: F) -> Result<User, OpError>
     where
@@ -534,7 +544,7 @@ impl Ops {
         let mut user = before.clone();
         change(&mut user)?;
         user.id = before.id;
-        user.email = before.email;
+        user.record = before.record;
         user.updated = now();
         let ended = before.active && !user.active;
         if ended {
@@ -589,16 +599,19 @@ impl Ops {
         }
     }
 
-    /// Deletes a user: revokes every key they hold, then deletes the record and the email index entry.
+    /// Deletes a user: revokes every key they hold, then deletes the record. First it marks their use of the invitation
+    /// that admitted them, so that the use does not admit the same person again.
     pub async fn delete_user(&self, id: &str) -> Result<(), OpError> {
         let user = self.current_user(id).await?;
-        self.delete_keys(&user.id).await?;
-        self.store.delete(&User::path(&user.id)).await?;
-        let ix = EmailIndex::path(&crate::crypto::email_index(&user.email));
-        if self.store.get_fresh::<EmailIndex>(&ix).await?.is_some_and(|(e, _)| e.user_id == user.id) {
-            self.store.delete(&ix).await?;
+        if let Some(invitation) = &user.invitation {
+            self.change_invitation(invitation, |i| {
+                let theirs = i.used_by.iter_mut().filter(|u| u.user_id == user.id && !u.user_deleted);
+                (theirs.map(|u| u.user_deleted = true).count() > 0, ())
+            })
+            .await?;
         }
-        Ok(())
+        self.delete_keys(&user.id).await?;
+        Ok(self.store.delete(&User::path(&user.id)).await?)
     }
 
     // ---- sessions and grants ----
@@ -631,19 +644,20 @@ impl Ops {
         }
         let path = crate::gateway::keys::record_path(Kind::Session, id);
         let Some(read) = self.store.get_fresh::<User>(&path).await? else { return Ok(None) };
-        let ended = self.remove_session(read, id.get(UUID_TEXT_LEN..).unwrap_or_default()).await?;
+        let ended = self.remove_session(read, id.get(STORE_KEY_LEN..).unwrap_or_default()).await?;
         Ok(ended.then_some(Kind::Session.as_str()))
     }
 
-    /// Whether a grant still works for its user: they have not ended it, and a key of it can be used.
+    /// Whether a grant still works for its user: it was made for this record of them, they have not ended it, and a key
+    /// of it can be used.
     fn is_open(user: &User, grant: &Grant) -> bool {
-        grant.revocations == user.revocations && !grant.expired(now())
+        grant.user_record == user.record && grant.revocations == user.revocations && !grant.expired(now())
     }
 
     /// The OAuth grants of a user that still work, each with its app.
     async fn grants_of(&self, user: &User) -> Result<Vec<(Grant, App)>, OpError> {
         let mut out = Vec::new();
-        for marker in self.store.list(&format!("{}/{GRANT_KIND}", index_prefix(&user.id))).await? {
+        for marker in self.store.list(&format!("{}/{GRANT_KIND}", index_prefix(&store_key(&user.id)))).await? {
             if let Some((grant, _)) = self.store.get_fresh::<Grant>(&Grant::path(id_of(&marker))).await?
                 && Self::is_open(user, &grant)
                 && let Some(app) = self.app(&grant.client_id).await?
@@ -673,7 +687,7 @@ impl Ops {
     /// Deletes the records of a user's tokens and grants, and returns how many. The caller has ended the
     /// grants already, by changing the user's record.
     pub async fn delete_keys(&self, user_id: &str) -> Result<usize, OpError> {
-        let markers = self.store.list(&index_prefix(user_id)).await?;
+        let markers = self.store.list(&index_prefix(&store_key(user_id))).await?;
         let record = |marker: &String| {
             let mut parts = marker.rsplit('/');
             let (id, kind) = (parts.next()?, parts.next()?);
@@ -692,35 +706,42 @@ impl Ops {
 
     // ---- tokens ----
 
-    /// Creates a token or a link for a user, given by id or email. Refused for a user who is not active:
+    /// Creates a token or a link for a user. Refused for a user who is not active:
     /// [`Ops::set_active`] deletes what such a user holds.
     pub async fn create_token(
         &self,
-        user: &str,
+        user_id: &str,
         new: NewToken<'_>,
         limits: &TokenLimits<'_>,
     ) -> Result<CreatedToken, OpError> {
         // not from the cache, in which the user can still be active
-        let user = self.current_user(user).await?;
+        let user = self.current_user(user_id).await?;
         if !user.active {
-            return Err(OpError::Invalid(format!("{} is not active", user.email)));
+            return Err(OpError::Invalid(format!("{} is not active", user.id)));
         }
         let (token, ttl) = new.checked(limits)?;
         let kind = if token.send == SentIn::Url { Kind::Link } else { Kind::Token };
         let key = Key::generate(kind, &self.secrets)?;
         let held = credentials::held(self, &key, ttl);
-        let token = Token { hash: held.hash, user_id: user.id, created: held.created, expires: held.expires, ..token };
+        let token = Token {
+            hash: held.hash,
+            user_id: user.id,
+            user_record: user.record,
+            created: held.created,
+            expires: held.expires,
+            ..token
+        };
         // The record is written first, so that a marker never names a record still to be written.
         self.store.create(&Token::path(&key.id), &token).await?;
         self.store.create_marker(&index_path(&token.user_id, TOKEN_KIND, &key.id)).await?;
         Ok(CreatedToken { key: key.reveal().to_string(), token: TokenInfo::new(&key.id, token) })
     }
 
-    /// Part of the tokens and links: of all of them, or only of those of one user (an id or an email).
+    /// Part of the tokens and links: of all of them, or only of those of the user with this id.
     pub async fn list_tokens(&self, user: Option<&str>, listing: &Listing) -> Result<Page<TokenInfo>, OpError> {
         let paths = match user {
-            Some(who) => {
-                let owner = self.find_user(who).await?.id;
+            Some(id) => {
+                let owner = store_key(&self.current_user(id).await?.id);
                 self.store.list(&format!("{}/{TOKEN_KIND}", index_prefix(&owner))).await?
             }
             None => self.store.list_record_paths(TOKENS).await?,
@@ -745,6 +766,90 @@ impl Ops {
         Ok(true)
     }
 
+    // ---- invitations ----
+
+    /// Creates an invitation. `Invalid` if it would admit nobody, or more than [`MOST_USES`] people.
+    ///
+    /// # Arguments
+    /// * `uses` - how many people it admits; 1 when the caller does not say
+    /// * `ttl` - how long it works; [`DEFAULT_INVITATION_TTL`] when the caller does not say
+    pub async fn create_invitation(
+        &self,
+        uses: Option<u32>,
+        ttl: Option<Duration>,
+        created_by: CreatedBy,
+    ) -> Result<CreatedInvitation, OpError> {
+        let (uses, ttl) = (uses.unwrap_or(1), ttl.unwrap_or(DEFAULT_INVITATION_TTL));
+        if !(1..=MOST_USES).contains(&uses) {
+            return invalid(format!("an invitation can have from 1 to {MOST_USES} uses"));
+        }
+        if ttl.is_zero() {
+            return invalid("an invitation must expire after more than zero seconds");
+        }
+        let key = Key::generate(Kind::Invitation, &self.secrets)?;
+        let Held { hash, created, .. } = credentials::held(self, &key, None);
+        let expires = created.saturating_add(secs(ttl));
+        let invitation = Invitation { hash, uses, used_by: Vec::new(), created_by, created, expires };
+        self.store.create(&Invitation::path(&key.id), &invitation).await?;
+        let invitation = InvitationInfo::new(&key.id, invitation);
+        Ok(CreatedInvitation { key: key.reveal().to_string(), invitation })
+    }
+
+    /// Part of the invitations. One that is used up or expired is among them until the sweep or an admin deletes it.
+    pub async fn list_invitations(&self, listing: &Listing) -> Result<Page<InvitationInfo>, OpError> {
+        let part = listing.part_of(self.store.list_record_paths(INVITATIONS).await?);
+        let read = part.items.iter().zip(self.store.get_all::<Invitation>(&part.items).await?);
+        let items = read.filter_map(|(path, found)| found.map(|i| InvitationInfo::new(id_of(path), i))).collect();
+        Ok(part.with(items))
+    }
+
+    /// Deletes an invitation, so that it admits nobody else. The users whom it admitted stay. Returns false if `id` was
+    /// not issued under this `NAUTH_SECRET`, or it is already gone.
+    pub async fn revoke_invitation(&self, id: &str) -> Result<bool, OpError> {
+        let path = Invitation::path(id);
+        let found =
+            Kind::Invitation.issued(&self.secrets, id) && self.store.get_fresh::<Invitation>(&path).await?.is_some();
+        if found {
+            self.store.delete(&path).await?;
+        }
+        Ok(found)
+    }
+
+    /// Changes the record of an invitation, on the condition that nobody else has since it was read. When somebody has,
+    /// it reads the new record and tries again, up to [`INVITATION_TRIES`] times and for at most [`INVITATION_WAIT`],
+    /// with a random and growing delay in between. `None` if there is no such invitation.
+    ///
+    /// # Arguments
+    /// * `change` - edits the record, and returns whether it is to be written, and what to return
+    pub async fn change_invitation<T, F>(&self, id: &str, change: F) -> Result<Option<T>, OpError>
+    where
+        F: Fn(&mut Invitation) -> (bool, T) + Send + Sync,
+        T: Send,
+    {
+        let path = Invitation::path(id);
+        let tries = async {
+            for tried in 0..INVITATION_TRIES {
+                let Some((mut invitation, version)) = self.store.get_fresh::<Invitation>(&path).await? else {
+                    return Ok(None);
+                };
+                let (write, out) = change(&mut invitation);
+                if !write {
+                    return Ok(Some(out));
+                }
+                match self.store.update(&path, &invitation, version).await {
+                    Ok(()) => return Ok(Some(out)),
+                    Err(StoreError::Precondition) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                tokio::time::sleep(retry_delay(tried, u16::from_ne_bytes(random_bytes()?))).await;
+            }
+            Err(OpError::Conflict("the invitation is in use by others; try again".into()))
+        };
+        // the store's own retries, when it limits the rate, go on for longer than a person waits
+        let ended = tokio::time::timeout(INVITATION_WAIT, tries).await;
+        ended.unwrap_or(Err(OpError::Store(StoreError::TimedOut(INVITATION_WAIT))))
+    }
+
     // ---- lists of sessions ----
 
     /// A user's sessions and OAuth grants that still work, oldest first.
@@ -762,25 +867,27 @@ impl Ops {
     /// Nothing that it reads is put in the cache, where it could push out the records that requests use. The grants
     /// are found with one listing of the index from the page's first user on, and not one for each user.
     pub async fn all_sessions(&self, listing: &Listing) -> Result<Page<SessionInfo>, OpError> {
-        let part = listing.part_of(self.store.list_record_paths("users").await?);
+        let part = listing.part_of(self.store.list_record_paths(USERS).await?);
         let users: Vec<User> = self.store.get_all_uncached(&part.items).await?.into_iter().flatten().collect();
         let Some(first) = part.items.first().map(|path| id_of(path).to_string()) else {
             return Ok(part.with(Vec::new()));
         };
-        let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // with an entry for each user of the page
+        let mut grants: BTreeMap<String, Vec<String>> =
+            users.iter().map(|user| (store_key(&user.id), Vec::new())).collect();
         for marker in self.store.list_after("index", &index_prefix(&first)).await? {
             let mut parts = marker.split('/').skip(1);
             if let (Some(user), Some(GRANT_KIND), Some(id)) = (parts.next(), parts.next(), parts.next())
-                && users.iter().any(|u| u.id == user)
+                && let Some(grants) = grants.get_mut(user)
             {
-                grants.entry(user.to_string()).or_default().push(Grant::path(id));
+                grants.push(Grant::path(id));
             }
         }
         let mut apps: BTreeMap<String, Option<App>> = BTreeMap::new();
         let mut out = Vec::new();
         for user in &users {
             let mut sessions = SessionInfo::of_user(user);
-            let paths = grants.remove(&user.id).unwrap_or_default();
+            let paths = grants.remove(&store_key(&user.id)).unwrap_or_default();
             let read = self.store.get_all_uncached::<Grant>(&paths).await?;
             for grant in read.into_iter().flatten().filter(|grant| Self::is_open(user, grant)) {
                 if !apps.contains_key(&grant.client_id) {
@@ -809,13 +916,6 @@ impl Ops {
             self.delete_grant(grant).await?;
         }
         Ok(sessions + grants.len())
-    }
-
-    /// [`Ops::find_user`], as the store has the record now.
-    pub async fn current_user(&self, who: &str) -> Result<User, OpError> {
-        let id = self.find_user(who).await?.id;
-        let read = self.store.get_fresh::<User>(&User::path(&id)).await?;
-        read.map(|(user, _)| user).ok_or_else(|| OpError::NotFound(format!("user {who}")))
     }
 
     // ---- apps ----
@@ -858,5 +958,12 @@ mod tests {
         for bad in ["a<b@c.com", "a>b@c.com", "a\"b@c.com", "a\u{1}b@c.com", "a b@c.com"] {
             assert!(normalize_email(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_delay_between_tries_grows() {
+        let half = |tried| retry_delay(tried, 32768).as_millis();
+        assert_eq!([0, 1, 4, 5, 6, 24].map(half), [10, 20, 160, 320, 320, 320]);
+        assert_eq!((retry_delay(3, 0), retry_delay(24, u16::MAX).as_millis()), (Duration::ZERO, 639));
     }
 }

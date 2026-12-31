@@ -1,7 +1,7 @@
 //! Keys derived from `NAUTH_SECRET` with HKDF, and the operations that use them: hashing the secret part of a
 //! key, tagging ids, and encrypting signing keys with AES-256-GCM and sign-in state and provider
 //! tokens with AES-256-GCM-SIV.
-//! Also the email index name, random bytes, the PKCE challenge and constant-time string comparison.
+//! Also hashes that name records, random bytes, the PKCE challenge and constant-time string comparison.
 //!
 //! Every primitive comes from `aws-lc-rs`; nothing cryptographic is written here.
 
@@ -203,14 +203,6 @@ impl Secrets {
     }
 }
 
-/// The name of an email's index entry: the SHA-256 of the address as 64 hex digits. No key goes into it, so the
-/// index does not depend on `NAUTH_SECRET`, and anyone who can list the store can test a guess at an address.
-/// `email` is hashed as it is, so the caller passes it through `ops::normalize_email` first. Lowercasing here
-/// would give two addresses that normalize differently (`É@x.com`, `é@x.com`) the same index entry.
-pub fn email_index(email: &str) -> String {
-    sha256_hex(email.as_bytes())
-}
-
 /// The SHA-256 of `data` as 64 hex digits.
 pub fn sha256_hex(data: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -251,26 +243,15 @@ fn base62(mut n: u64) -> [u8; ID_TAG] {
     out
 }
 
-/// Reverses [`base62`]. `None` for text that it does not give.
-fn from_base62(text: &[u8]) -> Option<u64> {
-    let digit = |c: &u8| ALPHANUMERIC.iter().position(|a| a == c).and_then(|n| u64::try_from(n).ok());
-    let n = text.iter().try_fold(0u64, |n, c| n.checked_mul(62)?.checked_add(digit(c)?))?;
-    (base62(n) == text).then_some(n)
-}
+/// The length of [`short_hash`].
+pub const SHORT_HASH_LEN: usize = 2 * ID_TAG;
 
-/// The length of [`uuid_text`].
-pub const UUID_TEXT_LEN: usize = 2 * ID_TAG;
-
-/// A UUID as [`UUID_TEXT_LEN`] letters and digits: each half in base 62.
-pub fn uuid_text(id: uuid::Uuid) -> String {
-    let (high, low) = id.as_u64_pair();
-    [high, low].into_iter().flat_map(base62).map(char::from).collect()
-}
-
-/// Reverses [`uuid_text`]. `None` for text that it does not give.
-pub fn uuid_from_text(text: &str) -> Option<uuid::Uuid> {
-    let (high, low) = text.as_bytes().split_at_checked(ID_TAG)?;
-    Some(uuid::Uuid::from_u64_pair(from_base62(high)?, from_base62(low)?))
+/// The first 128 bits of the SHA-256 of `text`, as [`SHORT_HASH_LEN`] letters and digits: each half in base 62. No key
+/// goes into it, so it stays the same when `NAUTH_SECRET` changes, and anyone can test a guess at `text`.
+pub fn short_hash(text: &str) -> String {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+    let half = |bytes: &[u8]| bytes.iter().fold(0, |n: u64, byte| (n << 8) | u64::from(*byte));
+    digest.as_ref().chunks(8).take(2).flat_map(|bytes| base62(half(bytes))).map(char::from).collect()
 }
 
 /// Appends the letter or digit of each of `bytes` that has one to `out`, and stops when `out` has `len`
@@ -362,11 +343,16 @@ mod tests {
             (u64::MAX, "V8qRkBGKRiP"),
         ] {
             assert_eq!(std::str::from_utf8(&base62(n)), Ok(want), "{n}");
-            assert_eq!(from_base62(want.as_bytes()), Some(n));
         }
-        // one more than the largest, a character that is not one, and text that is too short
-        for bad in ["V8qRkBGKRiQ", "99999999999", "AAAAAAAAAA-", "A"] {
-            assert_eq!(from_base62(bad.as_bytes()), None, "{bad}");
-        }
+    }
+
+    /// The hash is in the paths of the store, so it must never change. The SHA-256 of `abc` begins with
+    /// `ba7816bf8f01cfea` and `414140de5dae2223`.
+    #[test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    fn short_hashes() {
+        let halves = [0xba78_16bf_8f01_cfea, 0x4141_40de_5dae_2223].map(base62).concat();
+        assert_eq!(short_hash("abc").as_bytes(), halves);
+        assert_eq!(short_hash("abc").len(), SHORT_HASH_LEN);
     }
 }

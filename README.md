@@ -60,10 +60,11 @@ nauth admins add me
 nauth serve
 ```
 
-In another terminal, add the people who may sign in:
+In another terminal, create an invitation, which prints a link.
+Whoever opens it and signs in becomes a user:
 
 ```bash
-nauth users add ada@example.com
+nauth invitations create
 ```
 
 With `command`, nauth starts your application and gives it the port to listen on in `PORT`.

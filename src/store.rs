@@ -798,7 +798,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Checks that the store enforces conditional writes, which single use and unique emails depend on.
+    /// Checks that the store enforces conditional writes, which single use and unique ids depend on.
     /// GCS through its S3 API, for one, accepts the headers and ignores them.
     pub async fn probe(&self) -> Result<(), StoreError> {
         self.probe_at(&Self::probe_path()?).await

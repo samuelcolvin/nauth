@@ -243,7 +243,8 @@ fn urls(s: &str) {
     }
 }
 
-/// Values nauth decodes from clients: keys, sealed state, JWTs and email addresses.
+/// Values nauth decodes from clients, providers and admins: keys, sealed state, JWTs, email addresses, and the ids of
+/// users.
 fn decode(s: &str) {
     if let Some(k) = nauth::gateway::keys::Key::parse(s) {
         assert_eq!(k.reveal().as_str(), s);
@@ -258,9 +259,26 @@ fn decode(s: &str) {
         assert_eq!(nauth::gateway::manage::normalize_email(&e).ok().as_deref(), Some(e.as_str()), "{s:?}");
         assert_eq!(e, e.to_ascii_lowercase());
     }
+    user_id(s);
     // no input verifies as a JWT: the key is not one anything was signed with
     let _ = nauth::jwt::decode_header(s);
     let _ = nauth::jwt::decode_claims(s);
     let expect = nauth::jwt::Expect { issuers: &["https://i"], audiences: &["a"], leeway: 0 };
     assert!(nauth::jwt::verify(s, "AQAB", "AQAB", &expect, 0).is_err(), "{s:?} verified");
+}
+
+/// A user has one id, which is the provider and the account and nothing else, and a path in the store that no id can
+/// lead out of.
+fn user_id(s: &str) {
+    use nauth::gateway::user_id::{provider_of, user_id};
+    if let Some(method) = provider_of(s) {
+        let (slug, account) = s.split_once(':').unwrap();
+        assert_eq!((method.slug(), user_id(method, account).as_deref()), (slug, Some(s)));
+        assert!(account.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)), "{s:?}");
+        // another way to write the number would be a second user for one account
+        assert!(slug != "github" || account.parse::<u64>().unwrap().to_string() == account, "{s:?}");
+    }
+    let path = nauth::gateway::model::User::path(s);
+    let key = path.strip_prefix("users/").and_then(|rest| rest.strip_suffix(".json")).unwrap();
+    assert!(key.len() == 22 && key.bytes().all(|b| b.is_ascii_alphanumeric()), "{s:?} is at {path}");
 }

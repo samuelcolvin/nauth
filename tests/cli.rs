@@ -100,7 +100,7 @@ fn check_stops_without_certificates() {
 }
 
 /// With no `nauth.toml` every command uses the defaults: the site is `http://localhost:8080` and the store is
-/// `./nauth-store`, which `users add` writes and `users list` then reads.
+/// `./nauth-store`.
 #[test]
 fn runs_without_a_configuration_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -360,14 +360,13 @@ fn reset_secret_command() {
     // makes the store's directory
     assert!(run('a', &["admins", "list"]).status.success());
     with_ops(&store, &secret('a'), async |ops| {
-        let ada =
-            nauth::gateway::manage::NewUser { email: "ada@example.com".into(), active: true, ..Default::default() };
+        let ada = nauth::gateway::manage::NewUser { id: "github:1".into(), ..Default::default() };
         ops.create_user(ada).await.unwrap();
         let paths = nauth::config::Paths::default();
         let limits =
             nauth::gateway::manage::TokenLimits { link_max: std::time::Duration::from_hours(1), own_paths: &paths };
         let token = nauth::gateway::manage::NewToken { name: Some("ci"), ..Default::default() };
-        ops.create_token("ada@example.com", token, &limits).await.unwrap();
+        ops.create_token("github:1", token, &limits).await.unwrap();
     });
     let o = run('a', &["reset-secret", "--confirm"]);
     assert!(!o.status.success() && stderr(&o).contains("there is nothing to reset"), "{}", stderr(&o));
@@ -382,7 +381,7 @@ fn reset_secret_command() {
     let done: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
     assert_eq!((&done["done"], &done["users"], &done["credentials"]), (&true.into(), &1.into(), &1.into()));
     assert!(!stderr(&o).contains("nothing was changed"), "{}", stderr(&o));
-    with_ops(&store, &secret('b'), async |ops| ops.find_user("ada@example.com").await.unwrap());
+    with_ops(&store, &secret('b'), async |ops| ops.current_user("github:1").await.unwrap());
     assert_eq!(tokens('b'), 0);
 }
 

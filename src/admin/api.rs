@@ -1,5 +1,6 @@
-//! The admin API under `{prefix}/admin`, `/auth/admin` by default: users, tokens, sessions and signing keys. Admins are
-//! managed only with `nauth admins`: nothing here lists, creates, changes or removes one.
+//! The admin API under `{prefix}/admin`, `/auth/admin` by default: users, tokens, invitations, sessions and signing keys.
+//! Admins are managed only with `nauth admins`: nothing here lists, creates, changes or removes one. Nothing here creates
+//! a user either: a person becomes one by signing in.
 //!
 //! Requests and responses are JSON. [`crate::admin::caller`] checks who a request is from before a handler runs, and
 //! lets a read-only admin send only `GET`. So a `GET` here changes nothing and returns no secret. Each handler calls
@@ -19,9 +20,7 @@ use serde_json::{Value, json};
 
 use crate::admin::caller::{Caller, Gate, protect};
 use crate::config::Config;
-use crate::gateway::manage::{
-    CreatedBy, Listing, NewToken, NewUser, OpError, Ops, PAGE_SIZE, SentIn, Start, TokenLimits, User,
-};
+use crate::gateway::manage::{CreatedBy, Listing, NewToken, OpError, Ops, PAGE_SIZE, SentIn, Start, TokenLimits, User};
 
 type R = Response<Body>;
 
@@ -76,9 +75,11 @@ pub fn router(shared: Shared) -> Router {
         audience: shared.config.site.url(&admin),
     };
     let routes = Router::new()
-        .route(&format!("{admin}/users"), get(list_users).post(create_user).patch(change_user).delete(delete_user))
+        .route(&format!("{admin}/users"), get(list_users).patch(change_user).delete(delete_user))
         .route(&format!("{admin}/tokens"), get(list_tokens).post(create_token))
         .route(&format!("{admin}/tokens/{{id}}"), delete(revoke_token))
+        .route(&format!("{admin}/invitations"), get(list_invitations).post(create_invitation))
+        .route(&format!("{admin}/invitations/{{id}}"), delete(revoke_invitation))
         .route(&format!("{admin}/sessions"), get(list_sessions).delete(revoke_sessions))
         .route(&format!("{admin}/sessions/{{id}}"), delete(revoke_session))
         .route(&format!("{admin}/keys"), get(list_keys))
@@ -104,7 +105,7 @@ fn log_change(by: &Caller, change: &'static str, id: &str, user: Option<&str>) {
 }
 
 /// Records that a change failed after it may have been partly made. Like [`log_change`] it holds ids only, so `id` is
-/// `None` when the request named the user by email.
+/// `None` when the request gave an email address or something that is not an id.
 fn log_failure(by: &Caller, change: &'static str, id: Option<&str>) {
     tracing::warn!(admin = %by.0.id, change, id, "an admin's change failed and may be partly made");
 }
@@ -157,25 +158,24 @@ impl ListQuery {
 
 // ---- users ----
 
-/// A user as the API returns one: without their sessions, and without the providers' tokens.
+/// A user as the API returns one: without their sessions, and without the provider's tokens. `checked` is when the
+/// provider last confirmed the person, which is null when nauth cannot ask it until they sign in again.
 fn user_json(u: &User) -> Value {
-    let providers: serde_json::Map<String, Value> = u
-        .providers
-        .iter()
-        .map(|(name, link)| (name.clone(), json!({"checked": link.checked, "refused": link.refused})))
-        .collect();
+    let link = u.link.as_ref();
+    let provider = u.id.split_once(':').map(|(provider, _)| provider);
     json!({
-        "id": u.id, "email": u.email, "name": u.name, "given_name": u.given_name, "family_name": u.family_name,
-        "picture": u.picture, "github_orgs": u.github_orgs, "signed_up": u.signed_up, "active": u.active,
-        "providers": providers, "created_by": u.created_by, "created": u.created, "updated": u.updated,
+        "id": u.id, "provider": provider, "email": u.email, "name": u.name,
+        "given_name": u.given_name, "family_name": u.family_name, "picture": u.picture, "github_orgs": u.github_orgs,
+        "invitation": u.invitation, "active": u.active, "checked": link.map(|l| l.checked),
+        "refused": link.is_some_and(|l| l.refused), "created": u.created, "updated": u.updated,
     })
 }
 
-/// `GET {admin}/users`: a page of the users, or with `?user=` the one with that id or email.
+/// `GET {admin}/users`: a page of the users, or with `?user=` the one with that id.
 async fn list_users(State(s): State<Shared>, Query(q): Query<ListQuery>) -> R {
     match (&q.user, q.is_paged()) {
         (Some(_), true) => error(StatusCode::BAD_REQUEST, "one user has no pages"),
-        (Some(who), false) => s.ops.current_user(who).await.map_or_else(|e| op_error(&e), |u| ok(user_json(&u))),
+        (Some(id), false) => s.ops.current_user(id).await.map_or_else(|e| op_error(&e), |u| ok(user_json(&u))),
         (None, _) => {
             let listing = match q.listing() {
                 Ok(listing) => listing,
@@ -192,37 +192,15 @@ async fn list_users(State(s): State<Shared>, Query(q): Query<ListQuery>) -> R {
     }
 }
 
-/// The body of a request for a new user. It refuses every other field of [`User`], such as `signed_up`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NewUserBody {
-    email: String,
-    name: Option<String>,
-    active: Option<bool>,
-}
-
-/// `POST {admin}/users`: adds a user, active unless `active` is false. 409 if the email is taken.
-async fn create_user(State(s): State<Shared>, Extension(by): Extension<Caller>, Json(b): Json<NewUserBody>) -> R {
-    let new = NewUser {
-        email: b.email,
-        name: b.name,
-        active: b.active.unwrap_or(true),
-        created_by: Some(creator(&by)),
-        ..NewUser::default()
-    };
-    match s.ops.create_user(new).await {
-        Ok(u) => {
-            log_change(&by, "create user", &u.id, None);
-            created(user_json(&u))
-        }
-        Err(e) => change_error(&by, "create user", None, &e),
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UserChange {
     active: bool,
+}
+
+#[derive(Deserialize)]
+struct NeedUser {
+    user: String,
 }
 
 /// `PATCH {admin}/users?user=`: activates or deactivates a user. Deactivating revokes everything they hold.
@@ -280,7 +258,7 @@ async fn list_tokens(State(s): State<Shared>, Query(mut q): Query<ListQuery>) ->
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewTokenBody {
-    /// the user's id or email
+    /// the user's id
     user: String,
     send: SentIn,
     name: Option<String>,
@@ -338,12 +316,56 @@ async fn revoke_token(State(s): State<Shared>, Extension(by): Extension<Caller>,
     revoked(&by, "revoke token", &id, s.ops.revoke_token(&id).await)
 }
 
-// ---- sessions ----
+// ---- invitations ----
+
+/// `GET {admin}/invitations`: a page of the invitations, each with who has used it.
+async fn list_invitations(State(s): State<Shared>, Query(q): Query<ListQuery>) -> R {
+    if q.user.is_some() {
+        return error(StatusCode::BAD_REQUEST, "an invitation is for no user in particular");
+    }
+    match q.listing() {
+        Ok(listing) => s.ops.list_invitations(&listing).await.map_or_else(|e| op_error(&e), ok),
+        Err(r) => r,
+    }
+}
 
 #[derive(Deserialize)]
-struct NeedUser {
-    user: String,
+#[serde(deny_unknown_fields)]
+struct NewInvitationBody {
+    /// how many people it admits, 1 if absent
+    uses: Option<i64>,
+    /// as in `nauth.toml`, such as `7d`, which it is if absent
+    expires: Option<String>,
 }
+
+/// `POST {admin}/invitations`: creates an invitation. The response holds its URL, whose secret is not stored.
+async fn create_invitation(
+    State(s): State<Shared>,
+    Extension(by): Extension<Caller>,
+    Json(b): Json<NewInvitationBody>,
+) -> R {
+    let ttl = match ttl(b.expires.as_deref()) {
+        Ok(ttl) => ttl,
+        Err(r) => return r,
+    };
+    // a number that is not a u32 is outside the limits, which 0 is too
+    let uses = b.uses.map(|uses| u32::try_from(uses).unwrap_or(0));
+    match s.ops.create_invitation(uses, ttl, creator(&by)).await {
+        Ok(c) => {
+            log_change(&by, "create invitation", &c.invitation.id, None);
+            let url = s.config.site.url(&format!("{}?invitation={}", s.config.paths.login(), c.key));
+            created(json!({"url": url, "invitation": c.invitation}))
+        }
+        Err(e) => change_error(&by, "create invitation", None, &e),
+    }
+}
+
+/// `DELETE {admin}/invitations/{id}`: revokes an invitation. The users whom it admitted stay.
+async fn revoke_invitation(State(s): State<Shared>, Extension(by): Extension<Caller>, Path(id): Path<String>) -> R {
+    revoked(&by, "revoke invitation", &id, s.ops.revoke_invitation(&id).await)
+}
+
+// ---- sessions ----
 
 /// `GET {admin}/sessions`: with `?user=` that user's sessions and OAuth grants, as a list. Without it those of
 /// everyone, as a page, whose `limit` counts users.

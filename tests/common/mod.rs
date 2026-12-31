@@ -20,7 +20,9 @@ use nauth::clock::now;
 use nauth::config::{Config, Env, Paths};
 use nauth::gateway::credentials;
 use nauth::gateway::keys::{Key, Kind};
-use nauth::gateway::manage::{CreatedToken, Listing, NewToken, Ops, SentIn, TokenInfo, TokenLimits};
+use nauth::gateway::manage::{
+    CreatedBy, CreatedInvitation, CreatedToken, Listing, NewToken, NewUser, Ops, SentIn, TokenInfo, TokenLimits,
+};
 use nauth::gateway::model::{
     APP_KIND, APP_PREFIX, App, Code, GRANT_KIND, Grant, SignIn, TOKEN_KIND, Token, index_path,
 };
@@ -319,6 +321,26 @@ pub fn limits() -> TokenLimits<'static> {
     TokenLimits { link_max: Duration::from_hours(24), own_paths: &PATHS }
 }
 
+/// The id of the Google user that the tests give this address: the address with a `.` for the `@`.
+pub fn id_of(email: &str) -> String {
+    format!("google:{}", email.replace('@', "."))
+}
+
+/// The id of the GitHub user that the tests give this address: a number that depends only on it.
+pub fn github_id_of(email: &str) -> String {
+    format!("github:{}", email.bytes().fold(7u64, |n, b| (n * 31 + u64::from(b)) % 1_000_000_007))
+}
+
+/// A Google user whom an invitation admitted, so that no rule of `signup.mode` is asked about them.
+pub fn new_user(email: &str) -> NewUser {
+    NewUser { id: id_of(email), email: email.into(), invitation: Some("gone".into()), ..NewUser::default() }
+}
+
+/// [`new_user`] at GitHub.
+pub fn new_github_user(email: &str) -> NewUser {
+    NewUser { id: github_id_of(email), ..new_user(email) }
+}
+
 /// A new header token of a user for every path.
 pub async fn new_token(ops: &Ops, user: &str) -> CreatedToken {
     let new = NewToken { name: Some("test"), ..NewToken::default() };
@@ -333,6 +355,12 @@ pub async fn new_link(ops: &Ops, user: &str, page: &str) -> CreatedToken {
 /// Every token and link, or those of one user.
 pub async fn tokens_of(ops: &Ops, user: Option<&str>) -> Vec<TokenInfo> {
     ops.list_tokens(user, &Listing::default()).await.unwrap().items
+}
+
+/// A new invitation, which works for an hour.
+pub async fn new_invitation(ops: &Ops, uses: u32) -> CreatedInvitation {
+    let by = CreatedBy { id: "0".into(), name: "ops".into() };
+    ops.create_invitation(Some(uses), Some(Duration::from_hours(1)), by).await.unwrap()
 }
 
 /// Stores a key of any kind for a user as nauth stores it, with any lifetime, and with no check of the user or the app.
@@ -350,10 +378,13 @@ pub async fn issue(ops: &Ops, kind: Kind, user: &str, app: &str, ttl: Option<Dur
         Kind::Token | Kind::Link => {
             let key = Key::generate(kind, &ops.secrets).unwrap();
             let held = credentials::held(ops, &key, ttl);
+            // empty for a user who does not exist, which some tests need no more than
+            let user_record = ops.current_user(user).await.map_or_else(|_| String::new(), |u| u.record);
             let token = Token {
                 send: if kind == Kind::Link { SentIn::Url } else { SentIn::Header },
                 hash: held.hash,
                 user_id: user.into(),
+                user_record,
                 paths: vec!["/*".into()],
                 name: None,
                 data: None,
@@ -369,11 +400,13 @@ pub async fn issue(ops: &Ops, kind: Kind, user: &str, app: &str, ttl: Option<Dur
             let id = ops.secrets.new_id(GRANT_KIND).unwrap();
             let key = Key::generate_for(kind, &id, &ops.secrets).unwrap();
             let held = credentials::held(ops, &key, ttl);
-            let revocations = ops.user(user).await.unwrap().map_or(0, |u| u.revocations);
+            let user_now = ops.current_user(user).await.map(|u| (u.record, u.revocations));
+            let (user_record, revocations) = user_now.unwrap_or_default();
             let mut grant = Grant {
                 id,
                 client_id: app.into(),
                 user_id: user.into(),
+                user_record,
                 revocations,
                 created: held.created,
                 ..Grant::default()
@@ -390,5 +423,7 @@ pub async fn issue(ops: &Ops, kind: Kind, user: &str, app: &str, ttl: Option<Dur
             ops.store.create_marker(&index_path(user, GRANT_KIND, &grant.id)).await.unwrap();
             key
         }
+        // for nobody in particular
+        Kind::Invitation => Key::parse(&new_invitation(ops, 1).await.key).unwrap(),
     }
 }

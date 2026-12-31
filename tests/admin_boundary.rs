@@ -14,24 +14,26 @@ use nauth::admin::caller::{Caller, Gate, protect};
 use nauth::admin::signing::PrivateKey;
 use nauth::clock::now;
 use nauth::gateway::keys::Kind;
-use nauth::gateway::manage::{NewUser, Ops};
+use nauth::gateway::manage::Ops;
 use reqwest::Method;
 use serde_json::{Value, json};
 
 const NO_CACHE: &str = "[lifetimes]\ncache = \"0s\"\n";
 
 /// Every operation of the admin API. `{}` is the id of something of the kind that the operation is for.
-const ROUTES: [(&str, &str); 13] = [
+const ROUTES: [(&str, &str); 15] = [
     ("GET", "/users"),
-    ("POST", "/users"),
-    ("PATCH", "/users?user=ada@example.com"),
-    ("DELETE", "/users?user=ada@example.com"),
+    ("PATCH", "/users?user=google:ada.example.com"),
+    ("DELETE", "/users?user=google:ada.example.com"),
     ("GET", "/tokens"),
     ("POST", "/tokens"),
     ("DELETE", "/tokens/{}"),
+    ("GET", "/invitations"),
+    ("POST", "/invitations"),
+    ("DELETE", "/invitations/{}"),
     ("GET", "/sessions"),
-    ("GET", "/sessions?user=ada@example.com"),
-    ("DELETE", "/sessions?user=ada@example.com"),
+    ("GET", "/sessions?user=google:ada.example.com"),
+    ("DELETE", "/sessions?user=google:ada.example.com"),
     ("DELETE", "/sessions/{}"),
     ("GET", "/keys"),
     ("POST", "/keys/rotate"),
@@ -40,9 +42,9 @@ const ROUTES: [(&str, &str); 13] = [
 /// A body that the route can parse, so that a refusal is for the caller and not for the body.
 fn body(method: &str, path: &str) -> Value {
     match (method, path) {
-        ("POST", "/users") => json!({"email": "eve@example.com"}),
         ("PATCH", _) => json!({"active": false}),
-        ("POST", "/tokens") => json!({"user": "ada@example.com", "send": "header", "name": "x"}),
+        ("POST", "/invitations") => json!({"uses": 2}),
+        ("POST", "/tokens") => json!({"user": "google:ada.example.com", "send": "header", "name": "x"}),
         _ => Value::Null,
     }
 }
@@ -79,7 +81,7 @@ async fn counting_upstream() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
 }
 
 async fn ada(ops: &Ops) -> String {
-    let new = NewUser { email: "ada@example.com".into(), active: true, ..NewUser::default() };
+    let new = new_user("ada@example.com");
     ops.create_user(new).await.unwrap().id
 }
 
@@ -172,7 +174,7 @@ async fn only_an_admins_jwt_is_accepted() {
         Duration::from_secs(60),
     );
     let identity = nauth::gateway::identity::Identity {
-        user: ops.user(&user).await.unwrap().unwrap(),
+        user: ops.current_user(&user).await.unwrap(),
         client_id: "nauth-session".into(),
         via: nauth::gateway::identity::Via::Session,
         credential_id: String::new(),
@@ -231,7 +233,9 @@ async fn a_read_only_admin_only_reads() {
     let gone = new_token(&ops, &user).await.token.id;
     ops.store.delete(&nauth::gateway::model::Token::path(&gone)).await.unwrap();
 
-    let secrets = [token.key.as_str(), &link.key, &session.reveal(), &access.reveal()].map(|key| {
+    let invitation = new_invitation(&ops, 1).await;
+
+    let secrets = [token.key.as_str(), &link.key, &session.reveal(), &access.reveal(), &invitation.key].map(|key| {
         let (id, secret) = key.split_at(key.len() - nauth::gateway::keys::SECRET_LEN);
         assert!(id.starts_with("nauth_"));
         secret.to_string()
@@ -245,11 +249,12 @@ async fn a_read_only_admin_only_reads() {
         })
         .filter_map(|hash| hash.as_str().map(str::to_string))
         .collect();
-    assert_eq!(hashes.len(), 3);
+    assert_eq!(hashes.len(), 4);
 
     let before = snapshot(&n);
     let fill = |path: &str| match path.split('/').nth(1) {
         Some("tokens") => path.replace("{}", &token.token.id),
+        Some("invitations") => path.replace("{}", &invitation.invitation.id),
         _ => path.replace("{}", &session.id),
     };
     let send = async |jwt: String, method: &str, path: &str| {
@@ -385,7 +390,7 @@ async fn admins_are_not_in_the_api() {
     assert!(snapshot(&n) == before, "the store changed");
     // a path under the prefix that nauth does not have never reaches the application, whoever asks
     ada(&n.ops()).await;
-    let token = new_token(&n.ops(), "ada@example.com").await.key;
+    let token = new_token(&n.ops(), &id_of("ada@example.com")).await.key;
     for path in ["/auth", "/auth/", "/auth/other", "/auth/admin/other", "/auth/login/other"] {
         assert_eq!(client().get(n.url(path)).bearer_auth(&token).send().await.unwrap().status(), 404, "{path}");
     }

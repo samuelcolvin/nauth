@@ -2,7 +2,8 @@
 //!
 //! [`start`] redirects to the provider with a `state`, a nonce and a PKCE challenge, and keeps them in an
 //! encrypted cookie for 10 minutes. [`callback`] exchanges the code and verifies who the person is, and [`admit`]
-//! decides whether they may sign in: an existing active user may, and a new person only as `signup.mode` allows.
+//! decides whether they may sign in: an existing active user may, and a new person only as
+//! `signup.mode` or an invitation allows. The user is found by the account's permanent id at the provider, never by an email address.
 //! A sign-in that succeeds creates a session key and sets it as the `__Host-nauth` cookie.
 
 use std::sync::Arc;
@@ -18,11 +19,12 @@ use tokio::sync::RwLock;
 use crate::clock::{now, secs};
 use crate::config::{Config, Provider, ReadOrgs, SignupMode};
 use crate::crypto::{Purpose, pkce_challenge, random_token};
-use crate::gateway::credentials::new_session;
+use crate::gateway::credentials::{holds_use, is_open_invitation, new_session, take_use};
 use crate::gateway::keys::{Key, Kind};
 use crate::gateway::manage::{NewUser, OpError, Ops};
 use crate::gateway::model::{ProviderLink, SignIn, USER_AGENT_LEN, User};
 use crate::gateway::router::Shared;
+use crate::gateway::user_id::user_id;
 use crate::outbound::Http;
 use crate::store::Version;
 
@@ -62,7 +64,9 @@ impl Method {
 
 /// What a sign-in carries between the redirect out and the callback: in an encrypted cookie, so nothing is
 /// written to the store until a sign-in succeeds.
-#[derive(Debug, Serialize, Deserialize)]
+///
+/// It has no `Debug`, because it holds secrets.
+#[derive(Serialize, Deserialize)]
 struct SignInState {
     method: Method,
     state: String,
@@ -73,11 +77,16 @@ struct SignInState {
     /// the sign-in asks Google for consent again, to be given a refresh token
     #[serde(default)]
     consent: bool,
+    /// the invitation whose link the person opened, as a whole key
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invitation: Option<String>,
 }
 
 /// What a provider says about the person.
 #[derive(Debug, Clone, Default)]
 pub struct Verified {
+    /// the id of the user that the account is ([`crate::gateway::user_id`])
+    pub user_id: String,
     pub email: String,
     pub email_verified: bool,
     /// Google's Workspace domain claim
@@ -157,8 +166,14 @@ impl ProviderTokens {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Refused {
-    #[error("{0} is not allowed to sign in to this site. Ask its administrator to add you.")]
+    #[error("{0} is not allowed to sign in to this site. Ask its administrator to invite you.")]
     NotInvited(String),
+    /// one message for every reason
+    #[error("This invitation does not work. Ask the person who sent it to you for a new one.")]
+    Invitation,
+    /// a use of the invitation could not be taken now, and it may work later
+    #[error("the invitation could not be read or changed: {0}")]
+    Busy(OpError),
     #[error("This account has been deactivated.")]
     Inactive,
     #[error("Your email address is not verified with {0}.")]
@@ -167,17 +182,9 @@ pub enum Refused {
     Op(#[from] OpError),
 }
 
-/// Whether only a Google sign-in can admit this address: with `mode = "organizations"`, when its domain is one of
-/// `signup.domains`. A subdomain is another domain. `email` is normalized.
-fn needs_google(config: &Config, email: &str) -> bool {
-    let domain = email.rsplit_once('@').map_or("", |(_, domain)| domain);
-    config.signup_mode == SignupMode::Organizations
-        && config.signup_domains.iter().any(|d| d.eq_ignore_ascii_case(domain))
-}
-
-/// Whether `signup.mode` admits what a provider says about a person. Asked of a new person, and of a user that a
-/// sign-in created at every sign-in and every later check. GitHub does not know who is still in a Workspace, so
-/// membership of an organization does not admit an address in one of `signup.domains`.
+/// Whether `signup.mode` admits what a provider says about a person. Asked of a new person, and of a user whom
+/// no invitation admitted at every sign-in and every later check. `signup.google_domains` is only for Google sign-ins, and
+/// `signup.github_orgs` only for GitHub sign-ins, whatever the person's address is.
 ///
 /// # Arguments
 /// * `email` - the person's address, normalized
@@ -186,11 +193,10 @@ pub fn passes(config: &Config, method: Method, email: &str, v: &Verified) -> boo
         && v.hd.as_deref().is_some_and(|hd| {
             // hd is Google's assertion of the Workspace; the email must also be in it
             let hd = hd.to_ascii_lowercase();
-            config.signup_domains.iter().any(|d| d.eq_ignore_ascii_case(&hd))
+            config.signup_google_domains.contains(&hd)
                 && email.strip_suffix(hd.as_str()).is_some_and(|local| local.ends_with('@'))
         });
     let org_ok = method == Method::Github
-        && !needs_google(config, email)
         && v.github_orgs.iter().flatten().any(|org| config.signup_github_orgs.iter().any(|o| o == org));
     match config.signup_mode {
         SignupMode::Invite => false,
@@ -209,15 +215,38 @@ pub struct Admitted {
     pub session: Option<Key>,
 }
 
-/// Decides whether a verified person may sign in, creating them when the sign-up mode allows. One write to the user's
-/// record keeps the provider's tokens, that it confirmed the person now, and the new session.
+/// A sign-in whose provider has verified the person, as [`admit`] and [`readmit`] use it.
+struct Arrival<'a> {
+    method: Method,
+    v: &'a Verified,
+    /// the person's address, normalized
+    email: String,
+    /// `signup.mode` admits the person
+    passes: bool,
+    /// the invitation that the sign-in started with
+    invitation: Option<&'a Key>,
+    tokens: Option<&'a ProviderTokens>,
+    from: &'a SignIn,
+}
+
+impl Arrival<'_> {
+    /// The refusal of a person whom neither `signup.mode` nor an invitation admits.
+    fn refused(&self) -> Refused {
+        if self.invitation.is_some() { Refused::Invitation } else { Refused::NotInvited(self.email.clone()) }
+    }
+}
+
+/// Decides whether a verified person may sign in, creating their user when `signup.mode` ([`passes`]) or an invitation
+/// admits them. One write to the user's record keeps the provider's tokens, that it confirmed the person now, and the
+/// new session.
 ///
-/// Refuses an email the provider has not verified, an inactive user, and a new person that `signup.mode` does not
-/// admit: `invite` admits none, `organizations` a Google Workspace account in `signup.domains` or, with an address in
-/// none of those domains, a GitHub member of an organization in `signup.github_orgs`, and `open` anyone. An existing user goes through `readmit`.
+/// Refuses an email the provider has not verified, an inactive user, and a new person whom nothing admits. An existing
+/// user goes through [`readmit`]. A use of the invitation is taken only for a person whom nothing else admits.
 ///
 /// # Arguments
 /// * `v` - what the provider says about the person
+/// * `invitation` - the invitation that the sign-in started with. One that does not work changes nothing for a person
+///   who is admitted without it.
 /// * `tokens` - the provider's tokens, if it gave the ones that nauth needs to ask it again
 /// * `from` - what the record of the session says about the sign-in, whose `method` is the provider
 pub async fn admit(
@@ -225,6 +254,7 @@ pub async fn admit(
     config: &Config,
     method: Method,
     v: &Verified,
+    invitation: Option<&Key>,
     tokens: Option<&ProviderTokens>,
     from: &SignIn,
 ) -> Result<Admitted, Refused> {
@@ -233,93 +263,132 @@ pub async fn admit(
     }
     let email = crate::gateway::manage::normalize_email(&v.email)?;
     let passes = passes(config, method, &email, v);
-    if let Some(read) = ops.user_by_email_versioned(&email).await? {
-        return readmit(ops, config, method, v, passes, tokens, from, read).await;
+    let a = &Arrival { method, v, email, passes, invitation, tokens, from };
+    let path = User::path(&v.user_id);
+    // not from the cache, which may remember that there was no user, or have one that is deleted
+    if let Some(read) = ops.store.get_fresh(&path).await.map_err(OpError::from)? {
+        return readmit(ops, config, a, read).await;
     }
-    if !passes {
-        return Err(Refused::NotInvited(email));
-    }
+    let accepted = if a.passes {
+        None
+    } else {
+        let Some(key) = a.invitation else { return Err(a.refused()) };
+        if !take_use(ops, key, &v.user_id, None).await.map_err(Refused::Busy)? {
+            return Err(a.refused());
+        }
+        Some(key)
+    };
+    // without the provider's tokens there is no session, and the person has to sign in again
+    let (link, session, held) = match a.tokens {
+        Some(t) => {
+            let sealed = t.seal(&ops.secrets, &v.user_id, a.method)?;
+            let link = ProviderLink { sealed, checked: now(), ..Default::default() };
+            let (key, held) = new_session(ops, &v.user_id, Some(config.lifetimes.session), a.from.clone())?;
+            let held = (key.own_id().to_string(), held);
+            (Some(link), Some(key), Some(held))
+        }
+        None => (None, None, None),
+    };
     let new = NewUser {
-        email: email.clone(),
+        id: v.user_id.clone(),
+        email: a.email.clone(),
         name: v.name.clone(),
         given_name: v.given_name.clone(),
         family_name: v.family_name.clone(),
         picture: v.picture.clone(),
         github_orgs: v.github_orgs.clone(),
-        signed_up: true,
-        active: true,
-        created_by: None,
+        invitation: accepted.map(|key| key.id.clone()),
+        link,
+        session: held,
     };
-    let (mut session, ttl) = (None, Some(config.lifetimes.session));
-    let fill = |user: &mut User| {
-        if let Some(t) = tokens {
-            let sealed = t.seal(&ops.secrets, &user.id, method)?;
-            let link = ProviderLink { sealed, checked: now(), ..Default::default() };
-            user.providers.insert(method.slug().to_string(), link);
-            let (key, held) = new_session(ops, &user.id, ttl, from.clone())?;
-            user.add_session(key.own_id(), held);
-            session = Some(key);
+    match ops.create_user(new).await {
+        Ok(user) => {
+            if let Some(key) = accepted {
+                check_new(ops, key, &user).await?;
+            }
+            Ok(Admitted { user, session })
         }
-        Ok(())
-    };
-    match ops.create_user_with(new, fill).await {
-        Ok(user) => Ok(Admitted { user, session }),
-        // Two first sign-ins at once: the other one created the user. Or the user was added elsewhere while this
-        // instance still remembered the address as unknown, and that user may be inactive.
+        // two first sign-ins at once
         Err(OpError::Conflict(_)) => {
-            let read = ops.user_by_email_versioned(&email).await?.ok_or(Refused::Inactive)?;
-            readmit(ops, config, method, v, passes, tokens, from, read).await
+            let read = ops.store.get_fresh(&path).await.map_err(OpError::from)?.ok_or(Refused::Inactive)?;
+            readmit(ops, config, a, read).await
         }
         Err(e) => Err(e.into()),
     }
 }
 
-/// [`admit`] for a user who has a record, `read` from the store or the cache.
+/// Checks that the use of the invitation still counts for the `user` just created with it. When another sign-in of the
+/// same person was faster, and its user was deleted before this one was created, this one is deleted too. So is one
+/// whose invitation was revoked during the sign-in.
+async fn check_new(ops: &Ops, key: &Key, user: &User) -> Result<(), Refused> {
+    if holds_use(ops, key, &user.id).await.map_err(Refused::Busy)? {
+        tracing::info!(user = %user.id, invitation = %key.id, "an invitation admitted a new user");
+        return Ok(());
+    }
+    match ops.current_user(&user.id).await {
+        Ok(now) if now.record == user.record => ops.delete_user(&user.id).await?,
+        Ok(_) | Err(OpError::NotFound(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+    Err(Refused::Invitation)
+}
+
+/// [`admit`] for a user who has a record, which was `read` from the store.
 ///
-/// A user that an earlier sign-in created must pass the rule again (`passes`), so that leaving the organization or
-/// the domain ends their access; one an admin added is not asked. A missing name and picture are filled in from the
-/// provider, and the GitHub organizations are replaced by the ones this sign-in read, also when it is then refused.
-/// When every provider had refused the person and deleting their keys did not finish, it finishes before the user is
-/// admitted again, and a failure of it is an error.
-#[allow(clippy::too_many_arguments)]
-async fn readmit(
-    ops: &Ops,
-    config: &Config,
-    method: Method,
-    v: &Verified,
-    passes: bool,
-    tokens: Option<&ProviderTokens>,
-    from: &SignIn,
-    read: (User, Version),
-) -> Result<Admitted, Refused> {
+/// A user whom no invitation admitted must pass the rule again, so that leaving the organization or the domain ends
+/// their access. If they do not, a use of the invitation that they come with admits them, and they count as invited
+/// from then on. The address is replaced by the one that the provider gives now, and a missing name and picture are
+/// filled in. The GitHub organizations are replaced
+/// by the ones this sign-in read, also when it is then refused. When the provider had refused the person and deleting
+/// their keys did not finish, it finishes before the user is admitted again, and a failure of it is an error.
+async fn readmit(ops: &Ops, config: &Config, a: &Arrival<'_>, read: (User, Version)) -> Result<Admitted, Refused> {
     if !read.0.active {
         return Err(Refused::Inactive);
     }
-    let sealed = tokens.map(|t| t.seal(&ops.secrets, &read.0.id, method)).transpose()?;
-    let (session, held) = new_session(ops, &read.0.id, Some(config.lifetimes.session), from.clone())?;
+    let v = a.v;
+    let sealed = a.tokens.map(|t| t.seal(&ops.secrets, &read.0.id, a.method)).transpose()?;
+    let (session, held) = new_session(ops, &read.0.id, Some(config.lifetimes.session), a.from.clone())?;
     let at = now();
-    let admitted = |u: &User| passes || !u.signed_up;
+    let record = read.0.record.clone();
+    let accepted = match a.invitation {
+        Some(key) if !a.passes && read.0.invitation.is_none() => {
+            let taken = take_use(ops, key, &read.0.id, Some(&record)).await.map_err(Refused::Busy)?;
+            taken.then_some(key)
+        }
+        _ => None,
+    };
+    let admitted = |u: &User| a.passes || u.invitation.is_some();
     // with no new tokens, the ones of a link that the provider has not refused stay
-    let linked =
-        |u: &User| sealed.is_some() || u.providers.get(method.slug()).is_some_and(|link: &ProviderLink| !link.refused);
+    let linked = |u: &User| sealed.is_some() || u.link.as_ref().is_some_and(|link| !link.refused);
     // it runs again on the current record when that is not the one in `read`, so it checks what it is given
     let change = |u: &mut User, keys_deleted: bool| {
-        // deactivated since it was cached
+        // deactivated since it was read
         if !u.active {
             return;
         }
-        // fill in what the user record lacks; never overwrite what an admin set
+        // the use was taken for this record, and not for a user created since
+        if let Some(key) = accepted
+            && u.invitation.is_none()
+            && u.record == record
+        {
+            u.invitation = Some(key.id.clone());
+        }
+        u.email.clone_from(&a.email);
+        // fill in what the user record lacks
         u.name = u.name.take().or_else(|| v.name.clone());
         u.given_name = u.given_name.take().or_else(|| v.given_name.clone());
         u.family_name = u.family_name.take().or_else(|| v.family_name.clone());
         u.picture = u.picture.take().or_else(|| v.picture.clone());
-        // the provider is the only source of these, so the newest reading replaces the last
-        u.github_orgs = v.github_orgs.clone().or_else(|| u.github_orgs.take());
+        if admitted(u) || u.link.is_some() {
+            // The provider is the only source of these, so the newest reading replaces the last. Without a link nauth
+            // could not ask for them again, and they would stay as they are.
+            u.github_orgs = v.github_orgs.clone().or_else(|| u.github_orgs.take());
+        }
         if keys_deleted {
             u.deleting_keys = false;
         }
         if admitted(u) && linked(u) && !u.deleting_keys {
-            let link = u.providers.entry(method.slug().to_string()).or_default();
+            let link = u.link.get_or_insert_default();
             if let Some(sealed) = &sealed {
                 link.sealed.clone_from(sealed);
                 link.refused = false;
@@ -340,6 +409,11 @@ async fn readmit(
     } else {
         ops.update_user_from(&read.0.id.clone(), read, |u| change(u, false)).await?
     };
+    if let Some(key) = accepted
+        && user.invitation.as_ref() == Some(&key.id)
+    {
+        tracing::info!(user = %user.id, invitation = %key.id, "an invitation admitted an existing user");
+    }
     let user = if user.active && user.deleting_keys && admitted(&user) && linked(&user) {
         ops.delete_keys(&user.id).await?;
         ops.update_user_retrying(&user.id, |u| change(u, true)).await?
@@ -347,10 +421,10 @@ async fn readmit(
         user
     };
     if !user.active {
-        // deactivated since this instance cached them
+        // deactivated since this sign-in read the record
         Err(Refused::Inactive)
     } else if !admitted(&user) {
-        Err(Refused::NotInvited(user.email))
+        Err(a.refused())
     } else {
         Ok(Admitted { session: linked(&user).then_some(session), user })
     }
@@ -502,8 +576,9 @@ pub fn provider(config: &Config, m: Method) -> Option<&Provider> {
 }
 
 #[derive(Deserialize)]
-pub struct NextQuery {
+pub struct PageQuery {
     next: Option<String>,
+    invitation: Option<String>,
 }
 
 /// The parameter [`logout`] adds to the sign-in page's address, and what the page says when it is there.
@@ -517,11 +592,32 @@ pub fn notice(query: Option<&str>) -> Option<&'static str> {
     named.then_some(SIGNED_OUT_NOTICE)
 }
 
+/// The parameter of the sign-in page that holds an invitation, and what the page then says.
+pub const INVITATION: &str = "invitation";
+const INVITED_NOTICE: &str = "You have been invited. Sign in to accept.";
+
+/// The invitation in the text of [`INVITATION`]. `None` for anything that this `NAUTH_SECRET` did not issue as one.
+fn invitation(s: &Shared, text: &str) -> Option<Key> {
+    Key::parse(text).filter(|key| key.kind == Kind::Invitation && key.issued(&s.auth.ops.secrets))
+}
+
+/// The page for an invitation that does not work, whatever the reason.
+fn bad_invitation(s: &Shared) -> Response<Body> {
+    s.pages.error(StatusCode::FORBIDDEN, "Not allowed", &Refused::Invitation.to_string())
+}
+
+/// The page for when an invitation could not be read, or a use of it not be taken: the person can try again.
+fn busy(s: &Shared) -> Response<Body> {
+    let text = "The site is busy, and could not check your invitation. Open its link again in a minute.";
+    s.pages.error(StatusCode::SERVICE_UNAVAILABLE, "Try again", text)
+}
+
 /// `GET {prefix}/login`: the sign-in page, or straight on when already signed in. After [`logout`] the page says
-/// that the person has signed out.
+/// that the person has signed out. With an invitation in the query, the links of the page carry it. Opening the page
+/// uses nothing up, because mail scanners and previews open links too.
 pub async fn page(
     State(s): State<Shared>,
-    Query(q): Query<NextQuery>,
+    Query(q): Query<PageQuery>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
 ) -> Response<Body> {
@@ -530,24 +626,46 @@ pub async fn page(
         && s.auth.check(&k, crate::gateway::auth::Source::Cookie, "/", &http::Method::GET).await.is_some()
     {
         redirect(next)
+    } else if let Some(text) = &q.invitation {
+        let open = match invitation(&s, text) {
+            Some(key) => is_open_invitation(&s.auth.ops, &key).await,
+            None => Ok(false),
+        };
+        match open {
+            Ok(true) => login_page(&s, next, Some(text), Some(INVITED_NOTICE), true, StatusCode::OK),
+            Ok(false) => bad_invitation(&s),
+            Err(e) => {
+                tracing::error!(error = %e, "an invitation could not be read");
+                busy(&s)
+            }
+        }
     } else {
         let done = notice(raw.as_deref());
-        login_page(&s, next, done, done.is_some(), StatusCode::OK)
+        login_page(&s, next, None, done, done.is_some(), StatusCode::OK)
     }
 }
 
 /// The sign-in page, with a link for each configured provider and an optional message.
 ///
 /// # Arguments
+/// * `invitation` - the invitation that the links carry
 /// * `message` - the notice above the buttons
 /// * `done` - whether the message reports something that worked (`role="status"`) and not a refusal (`alert`)
-fn login_page(s: &Shared, next: &str, message: Option<&str>, done: bool, status: StatusCode) -> Response<Body> {
+fn login_page(
+    s: &Shared,
+    next: &str,
+    invitation: Option<&str>,
+    message: Option<&str>,
+    done: bool,
+    status: StatusCode,
+) -> Response<Body> {
+    let params: Vec<_> = [("next", next)].into_iter().chain(invitation.map(|text| (INVITATION, text))).collect();
     let providers: Vec<_> = [Method::Google, Method::Github]
         .into_iter()
         .filter(|m| provider(&s.config, *m).is_some())
         .map(|m| crate::pages::Provider {
             name: m.name(),
-            url: form_url(&format!("{}/{}", s.config.paths.login(), m.slug()), &[("next", next)]),
+            url: form_url(&format!("{}/{}", s.config.paths.login(), m.slug()), &params),
         })
         .collect();
     let providers = minijinja::Value::from(minijinja::value::Serde(providers));
@@ -557,12 +675,18 @@ fn login_page(s: &Shared, next: &str, message: Option<&str>, done: bool, status:
 /// `GET {prefix}/login/{google,github}`: redirects to the provider's authorization page.
 /// The `state`, the nonce, the PKCE verifier and `next` are set in an encrypted cookie that lasts 10 minutes. A `next`
 /// that makes the cookie longer than a browser keeps is replaced by `/`.
-/// `consent` makes Google ask for consent again, which is when it gives a refresh token to an application the
-/// person has already allowed.
-pub fn start(s: &Shared, method: Method, next: Option<&str>, consent: bool) -> Response<Body> {
+///
+/// # Arguments
+/// * `with` - the invitation that the person has, which goes into the cookie and not to the provider
+/// * `consent` - makes Google ask for consent again, which is when it gives a refresh token to an application the person
+///   has already allowed
+pub fn start(s: &Shared, method: Method, next: Option<&str>, with: Option<&str>, consent: bool) -> Response<Body> {
     let Some(p) = provider(&s.config, method) else {
         return s.pages.error(StatusCode::NOT_FOUND, "Not available", "That sign-in method is not configured.");
     };
+    if with.is_some_and(|text| invitation(s, text).is_none()) {
+        return bad_invitation(s);
+    }
     let (Ok(state), Ok(nonce), Ok(verifier)) = (random_token(), random_token(), random_token()) else {
         return crate::server::plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
     };
@@ -574,6 +698,7 @@ pub fn start(s: &Shared, method: Method, next: Option<&str>, consent: bool) -> R
         next: safe_next(next, &s.config.paths).to_string(),
         exp: now() + SIGNIN_TTL,
         consent,
+        invitation: with.map(ToString::to_string),
     };
     let seal = |st: &SignInState| {
         let plain = serde_json::to_vec(st).unwrap_or_default();
@@ -710,7 +835,8 @@ async fn callback_inner(
     }
     if let Some(e) = q.error {
         tracing::info!(provider = method.slug(), error = %e, "the provider refused the sign-in");
-        return login_page(s, &st.next, Some("Sign-in was canceled."), false, StatusCode::OK);
+        let with = st.invitation.as_deref();
+        return login_page(s, &st.next, with, Some("Sign-in was canceled."), false, StatusCode::OK);
     }
     let Some(code) = q.code else { return bad("The provider sent no code.") };
     let redirect_uri = callback_url(&s.config, method);
@@ -722,7 +848,7 @@ async fn callback_inner(
             None => Err("no id_token".into()),
         },
         (Method::Github, Ok(t)) => match t.access_token.as_deref() {
-            Some(access) => github_verified(&s.login, p, access, true).await.map_err(|e| e.to_string()),
+            Some(access) => github_verified(&s.login, p, access).await.map_err(|e| e.to_string()),
             None => Err("no access_token".into()),
         },
     };
@@ -736,10 +862,12 @@ async fn callback_inner(
     let tokens = tokens.ok().and_then(|t| ProviderTokens::from_response(method, &t));
     let client = s.config.front.as_ref().and_then(|front| front.kind.client(headers));
     let from = sign_in(method, headers, client.unwrap_or(peer));
-    let (user, session) = match admit(&s.auth.ops, &s.config, method, &v, tokens.as_ref(), &from).await {
+    let key = st.invitation.as_deref().and_then(|text| invitation(s, text));
+    let admitted = admit(&s.auth.ops, &s.config, method, &v, key.as_ref(), tokens.as_ref(), &from).await;
+    let (user, session) = match admitted {
         Ok(Admitted { user, session: Some(session) }) => (user, session),
         // Google gives a refresh token at the first consent only, and nauth holds none that it accepts
-        Ok(_) if !st.consent => return start(s, method, Some(&st.next), true),
+        Ok(_) if !st.consent => return start(s, method, Some(&st.next), st.invitation.as_deref(), true),
         Ok(_) => {
             tracing::warn!(provider = method.slug(), "the provider gave no refresh token after consent");
             return bad("The provider did not give what nauth needs to keep you signed in. Please try again.");
@@ -752,11 +880,18 @@ async fn callback_inner(
                 "Something went wrong. Please try again.",
             );
         }
+        Err(Refused::Busy(e)) => {
+            tracing::warn!(provider = method.slug(), error = %e, "an invitation could not be used");
+            return busy(s);
+        }
+        Err(Refused::Invitation) => {
+            tracing::info!(provider = method.slug(), "sign-in refused: the invitation does not work");
+            return bad_invitation(s);
+        }
         Err(e) => {
             tracing::info!(provider = method.slug(), reason = %e, "sign-in refused");
-            // an address that only Google can admit is not helped by what the person could change at GitHub
-            let not_member = matches!((&e, method), (Refused::NotInvited(email), Method::Github)
-                if !s.config.signup_github_orgs.is_empty() && !needs_google(&s.config, email));
+            let not_member = matches!((&e, method), (Refused::NotInvited(_), Method::Github)
+                if !s.config.signup_github_orgs.is_empty());
             return if not_member {
                 not_a_member(s, p)
             } else {
@@ -871,6 +1006,7 @@ async fn refresh(login: &Login, p: &Provider, refresh_token: &str) -> Result<Tok
 
 #[derive(Deserialize)]
 struct GoogleClaims {
+    sub: Option<String>,
     email: Option<String>,
     #[serde(default)]
     email_verified: bool,
@@ -901,7 +1037,9 @@ async fn google_verified(login: &Login, p: &Provider, id_token: &str, nonce: Opt
     if nonce.is_some_and(|want| !c.nonce.as_deref().is_some_and(|n| crate::crypto::eq(n, want))) {
         return Err("nonce mismatch".into());
     }
+    let sub = c.sub.ok_or("no sub")?;
     Ok(Verified {
+        user_id: user_id(Method::Google, &sub).ok_or("the sub is not one that Google gives")?,
         email: c.email.ok_or("no email")?,
         email_verified: c.email_verified,
         hd: c.hd,
@@ -922,6 +1060,8 @@ struct GithubEmail {
 
 #[derive(Deserialize)]
 struct GithubUser {
+    /// the account's permanent id
+    id: u64,
     name: Option<String>,
     login: Option<String>,
     avatar_url: Option<String>,
@@ -968,12 +1108,12 @@ fn github_refuses(status: StatusCode, headers: &HeaderMap, body: &str) -> bool {
     status == StatusCode::UNAUTHORIZED || (status == StatusCode::FORBIDDEN && !limited())
 }
 
-/// Reads what GitHub says about the account that `token` is for: the primary email from `/user/emails`, and with
-/// `profile` the name and avatar from `/user`. With `login.github.read_orgs`, also the person's organizations: `all`
+/// Reads what GitHub says about the account that `token` is for: the primary email from `/user/emails`, and the
+/// permanent id, the name and the avatar from `/user`. With `login.github.read_orgs`, also the person's organizations: `all`
 /// reads the active memberships from `/user/memberships/orgs`, and `public` the public ones from
 /// `/users/{login}/orgs`, which needs `/user` for the login. Requests that do not need each other's answer are sent
-/// together. A failure to read the email or the organizations is an error.
-async fn github_verified(login: &Login, p: &Provider, token: &str, profile: bool) -> Result<Verified, Failure> {
+/// together. A failure of any of them is an error.
+async fn github_verified(login: &Login, p: &Provider, token: &str) -> Result<Verified, Failure> {
     let api = p.api_url.trim_end_matches('/');
     let get = async |path: &str| {
         let request = login
@@ -1031,13 +1171,11 @@ async fn github_verified(login: &Login, p: &Provider, token: &str, profile: bool
         Ok(orgs)
     };
     let read_account = async {
-        // a sign-in goes on without the name and avatar when GitHub does not give them
-        let read_profile = async { if profile { read_user().await.ok() } else { None } };
         match p.read_orgs {
-            ReadOrgs::Off => Ok((read_profile.await, None)),
+            ReadOrgs::Off => Ok((read_user().await?, None)),
             ReadOrgs::All => {
-                let (user, orgs) = join(read_profile, read_orgs("/user/memberships/orgs?state=active&")).await;
-                Ok((user, Some(orgs?)))
+                let (user, orgs) = join(read_user(), read_orgs("/user/memberships/orgs?state=active&")).await;
+                Ok((user?, Some(orgs?)))
             }
             ReadOrgs::Public => {
                 // GitHub lists only public memberships here, whatever the token; the login is the token's own account
@@ -1046,7 +1184,7 @@ async fn github_verified(login: &Login, p: &Provider, token: &str, profile: bool
                     return Err(Failure::Refused("GitHub did not return the account's login".into()));
                 };
                 let orgs = read_orgs(&format!("/users/{name}/orgs?")).await?;
-                Ok((Some(user), Some(orgs)))
+                Ok((user, Some(orgs)))
             }
         }
     };
@@ -1054,14 +1192,16 @@ async fn github_verified(login: &Login, p: &Provider, token: &str, profile: bool
     // the email first: when both failed, which failure counts does not depend on which answer came first
     let primary = primary?;
     let (user, github_orgs) = account?;
+    let id = user_id(Method::Github, &user.id.to_string());
     Ok(Verified {
+        user_id: id.ok_or_else(|| Failure::Unknown("GitHub did not return the account's id".into()))?,
         email: primary.email,
         email_verified: primary.verified,
         hd: None,
-        name: user.as_ref().and_then(|u| u.name.clone().or_else(|| u.login.clone())),
+        name: user.name.or(user.login),
         given_name: None,
         family_name: None,
-        picture: user.and_then(|u| u.avatar_url),
+        picture: user.avatar_url,
         github_orgs,
     })
 }
@@ -1145,7 +1285,7 @@ pub async fn renew(login: &Login, p: &Provider, method: Method, tokens: Provider
 }
 
 /// The second step: what the provider says about the person now. Google: the ID token that [`renew`] got. GitHub:
-/// the account, read as at sign-in but for the name and avatar.
+/// the account, read as at sign-in.
 pub async fn read_person(login: &Login, p: &Provider, method: Method, renewed: &Renewed) -> Result<Verified, Failure> {
     match method {
         Method::Google => match renewed.id_token.as_deref() {
@@ -1153,8 +1293,7 @@ pub async fn read_person(login: &Login, p: &Provider, method: Method, renewed: &
             None => Err(Failure::Unknown("the refresh gave no id_token".into())),
         },
         Method::Github => match renewed.tokens.access.as_deref() {
-            // the name and avatar are only kept at a sign-in
-            Some(access) => github_verified(login, p, access, false).await,
+            Some(access) => github_verified(login, p, access).await,
             None => Err(Failure::Refused("no access token is kept".into())),
         },
     }
@@ -1210,6 +1349,65 @@ mod tests {
         assert_eq!(html(&["a"]), "<code>a</code>");
         assert_eq!(html(&["a", "b"]), "<code>a</code> or <code>b</code>");
         assert_eq!(html(&["a", "b", "c"]), "<code>a</code>, <code>b</code> or <code>c</code>");
+    }
+
+    /// Operations on an empty store, an invitation, and the user that Google's account 1 has with `invitation`.
+    async fn invited(uses: u32) -> (Ops, Key, NewUser) {
+        let secrets = Arc::new(crate::crypto::Secrets::new(crate::cli::TEST_SECRET).unwrap());
+        let ops = Ops::new(crate::store::Store::memory(), secrets);
+        let by = crate::gateway::manage::CreatedBy { id: "0".into(), name: "ops".into() };
+        let key = Key::parse(&ops.create_invitation(Some(uses), None, by).await.unwrap().key).unwrap();
+        let new = NewUser { id: "google:1".into(), email: "ada@example.com".into(), ..NewUser::default() };
+        (ops, key, new)
+    }
+
+    /// A sign-in found the person's use before their user was deleted, and creates the user after it. It is refused, and
+    /// deletes only the user that it created.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    async fn a_use_does_not_create_a_user_twice() {
+        let (ops, key, new) = invited(1).await;
+        let new = || NewUser { invitation: Some(key.id.clone()), ..new.clone() };
+        assert!(take_use(&ops, &key, "google:1", None).await.unwrap());
+        let first = ops.create_user(new()).await.unwrap();
+        check_new(&ops, &key, &first).await.unwrap();
+        assert_eq!(ops.current_user("google:1").await.unwrap(), first);
+        ops.delete_user("google:1").await.unwrap();
+        let second = ops.create_user(new()).await.unwrap();
+        assert!(matches!(check_new(&ops, &key, &first).await, Err(Refused::Invitation)));
+        assert_eq!(ops.current_user("google:1").await.unwrap(), second, "it is not the one that `first` was");
+        assert!(matches!(check_new(&ops, &key, &second).await, Err(Refused::Invitation)));
+        assert!(matches!(check_new(&ops, &key, &second).await, Err(Refused::Invitation)), "it is gone already");
+        assert_eq!(ops.list_users().await.unwrap(), vec![]);
+    }
+
+    /// A use that is taken for a user admits only them: not a user with the same id who was created since.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    async fn a_use_is_for_the_user_it_was_taken_for() {
+        let (ops, key, new) = invited(1).await;
+        let text = "[site]\nurl = \"https://a.example\"\n[store]\nurl = \"memory://\"\n";
+        let env = crate::config::Env::from_map(std::collections::BTreeMap::new());
+        let config = Config::parse(text, std::path::Path::new("nauth.toml"), &env).unwrap();
+        ops.create_user(new.clone()).await.unwrap();
+        let read = ops.store.get_fresh::<User>(&User::path("google:1")).await.unwrap().unwrap();
+        ops.delete_user("google:1").await.unwrap();
+        let second = ops.create_user(new).await.unwrap();
+        let v = Verified { user_id: "google:1".into(), ..Verified::default() };
+        let from = SignIn::default();
+        let email = "ada@example.com".to_string();
+        let a = Arrival {
+            method: Method::Google,
+            v: &v,
+            email,
+            passes: false,
+            invitation: Some(&key),
+            tokens: None,
+            from: &from,
+        };
+        assert!(matches!(readmit(&ops, &config, &a, read).await, Err(Refused::Invitation)));
+        let now = ops.current_user("google:1").await.unwrap();
+        assert_eq!((now.record, now.invitation), (second.record, None));
     }
 
     /// The notice needs a parameter named `signed_out`; the name in a value or in part of a name is not one.

@@ -153,7 +153,7 @@ So a record nauth reads for each request must be read through `Store::get`, `get
 
 Every credential has the form `nauth_<kind>_<id><secret>` (`keys`), in letters and digits.
 The secret is the last 43, and the key's own id the 32 before it.
-The id of a session begins with the user's id, and that of an OAuth key with the grant's id.
+The id of a session begins with `user_id::store_key` of its user, and that of an OAuth key with the grant's id.
 The store holds an HMAC of the secret, never the secret, and every key in `crypto::Secrets` is derived from
 `NAUTH_SECRET`.
 A token and a link are one record, `model::Token`, whose `send` says whether the key comes in a header or a URL.
@@ -167,12 +167,25 @@ admin API, and the admin's record holds the public key and `Access`.
 A handler gets the admin as a `Caller`, and `Access::ReadOnly` allows only `GET`: a `GET` handler must change nothing
 and return no secret.
 
-A user's record keeps the provider's tokens from each sign-in, encrypted (`model::ProviderLink`).
+A user belongs to one provider: `gateway::user_id` makes the id from the provider's permanent id of the account, never
+from a username or an address, and `User::path` from a hash of the id.
+Nothing finds a user by email address.
+A person who was deleted and joins again gets the same id, so each token and grant holds `User::record`, a random value
+of the record it was made for, and `Auth::holder` compares the two.
+
+Only a sign-in creates a user (`login::admit`): `signup.mode` admits the person, or a `model::Invitation` does.
+An invitation is a key of its own kind that is no credential: `credentials::take_use` is the only code that accepts one.
+Its record lists the people who took a use, in one conditional write for each, before their user is created.
+A sign-in that stops in between finds the use again, and `Ops::delete_user` marks it so that it does not count for the
+person any more.
+A user with `User::invitation` is not asked for the rule of `signup.mode`.
+
+A user's record keeps the provider's tokens from the last sign-in, encrypted (`model::ProviderLink`).
 `recheck::Rechecker::confirm` runs in `Auth::confirmed_user`, which every key that names a user passes through, and asks
 the provider about the person again once `lifetimes.recheck` has passed.
 Code that accepts a user's key by another route must call `Auth::confirmed_user` too.
 
-`gateway::manage::Ops` holds the operations on users, tokens, sessions, grants and signing keys.
+`gateway::manage::Ops` holds the operations on users, tokens, invitations, sessions, grants and signing keys.
 The admin API calls it, so a new operation goes there and not in a handler.
 `gateway::credentials` finds the record of a key that a request presents, and the admin side does not use it.
 The CLI uses the store itself only for `admins` (`admin::admins`) and `reset-secret` (`reset`), which the API must not
@@ -203,7 +216,7 @@ Include a regression test with every behavior change.
 - A test that needs a private item stays in a `mod tests` at the end of the module it tests.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
-  twenty-six.
+  thirty-one.
 - The files in `tests/` are modules of one binary, `tests/main.rs`, so that a change to `src` compiles and links the
   tests once.
   Add a `mod` line there for a new file; a test fails without it.

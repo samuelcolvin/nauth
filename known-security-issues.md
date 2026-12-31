@@ -94,19 +94,28 @@ that changes something on `GET` can be driven by a page on another site.
 **Potential impact: a page on a sibling subdomain acts on the application as the signed-in person from a browser that
 sends neither header, and a page on any site makes the application's `GET` requests as that person.**
 
-## A person is identified by email address alone
+## Anyone who has an invitation's link can use it
 
-nauth finds a user by the verified email address a provider reports, and does not record which provider or which
-provider account it was.
-A GitHub account whose verified primary email is a user's address signs in as that user, whatever provider they used
-before.
-With `signup.mode = "organizations"`, a user that a sign-in created with an address in one of `signup.domains` can sign
-in only with Google, which has to give that Workspace domain (`hd`).
-Neither is asked of a user an admin added, or of anyone with `signup.mode = "open"`.
-An address that is given to someone else later belongs to the old user's record.
+An invitation is not for one person or address.
+Whoever gets the link, from a forwarded message or a shared screen, becomes a user while it has a use left and has not
+expired, with any Google or GitHub account that has a verified address.
+The link's secret is in the query of a URL, so the browser's history has it.
+nauth asks such a user for no Workspace domain or GitHub organization, then or later.
+An admin sees who joined in `nauth invitations list`, by id.
 
-**Potential impact: a user an admin added, or any user with `open`, who is removed from the Workspace and has the
-address at GitHub, or someone who receives a recycled address, signs in as the existing user until an admin deactivates it.**
+**Potential impact: someone who sees the link before the intended person uses it becomes a user, until an admin notices
+and removes them.**
+
+## An email address does not say who a person is
+
+nauth finds a user by the id of their account, and gives the application the address that the provider last reported as
+verified.
+Google reports as verified an address that is not its own once the person has confirmed it, and does not say when the
+address is given to someone else.
+GitHub does the same for every address.
+
+**Potential impact: an application that decides by `email`, or by its domain, and not by `sub`, gives access to someone
+who has lost that address, or to another user with the same one.**
 
 ## A person who leaves keeps access until the next check
 
@@ -114,9 +123,9 @@ nauth asks Google or GitHub about a person again only once their last confirmati
 (5 minutes), and only when one of their keys is used.
 While a provider gives no answer, the keys work until `lifetimes.recheck_limit` (2 hours) after the last
 confirmation.
-A user who has never signed in, or who last signed in before nauth kept provider tokens, is never asked about.
-A person who has signed in with both providers is kept by either one, except a user that a sign-in created with an
-address in one of `signup.domains`, whom only Google keeps.
+After `nauth reset-secret`, nauth cannot ask about a user until they sign in again.
+A person with a user at each provider is two users, and what ends one leaves the other: someone who loses their
+Workspace account keeps the user that their GitHub account has.
 What Google and GitHub do with a suspended account's tokens is not in their documentation: nauth treats a refused
 token as a refusal of the person, and an account whose tokens a provider still honors is not noticed.
 
@@ -126,11 +135,11 @@ without limit if nauth holds no provider tokens for them.**
 
 ## A provider's refusal can be wrong
 
-nauth deletes everything a person holds when no provider confirms them.
+nauth deletes everything a person holds when their provider refuses them.
 GitHub does not list an organization for a token that lacks a current SAML single sign-on authorization for it, or
 when the organization restricts OAuth apps and has not approved nauth's.
-A person who withdraws nauth's access at Google or GitHub, or whose primary GitHub address changes, is refused in
-the same way.
+A person who withdraws nauth's access at Google or GitHub, or whose new primary GitHub address is not verified yet, is
+refused in the same way.
 GitHub accepts a refresh token once.
 nauth loses the new tokens when it gets no answer to a refresh that GitHub did carry out, or when an instance stops
 between using a refresh token and writing the new ones to the store.
@@ -157,10 +166,11 @@ The default is the working directory.
 The application that `nauth serve` starts there runs as the same user and can read the file, and one that serves its
 own directory could publish it.
 It works until `nauth admins remove`.
-The holder can create a token without an expiry for any user, and add a user, who can then sign in whatever
+The holder can create a token without an expiry for any user, and an invitation, with which 100 people can join whatever
 `signup.mode` says.
 They can also delete every user.
-Removing the admin does not revoke the tokens, links and users it made. Their records name the admin that made them.
+Removing the admin does not revoke the tokens, links and invitations it made, whose records name it, nor the users who
+joined.
 What an admin did is recorded only when nauth exports traces.
 
 **Potential impact: someone who copies the file acts as every user toward the application, and keeps what access they
@@ -194,7 +204,7 @@ connections end.**
 
 ## An application that creates links holds a full admin key
 
-An admin is either `read-write` or `read-only`, so an application that creates links or adds users needs a `read-write`
+An admin is either `read-write` or `read-only`, so an application that creates links or invitations needs a `read-write`
 key.
 With it the application can also create tokens that do not expire for any user, delete users and rotate the signing
 keys.
@@ -252,8 +262,8 @@ The check makes its writes one after another, so it does not detect a backend wh
 not under concurrent writes.
 S3, GCS through `gs://` and Azure enforce them; other S3-compatible services have not been tested.
 
-**Potential impact: on such a backend, a code or refresh token could be exchanged twice, and one email could get two
-users.**
+**Potential impact: on such a backend, a code or refresh token could be exchanged twice, and an invitation could
+admit more people than it has uses.**
 
 ## Responses the application marks public are cached as it says
 

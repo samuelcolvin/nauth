@@ -15,6 +15,7 @@ mod behind_proxy;
 mod cli;
 mod client;
 mod examples;
+mod invitations;
 mod login;
 mod oauth;
 mod outbound;

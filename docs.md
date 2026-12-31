@@ -34,10 +34,14 @@ nauth -c examples/nauth.toml serve
 Then in another terminal, in the same directory:
 
 ```bash
-nauth users add ada@example.com
-nauth tokens create ada@example.com --name laptop
+nauth invitations create                     # prints a link; open it to sign in and become a user
+nauth users list                             # shows your id, such as github:583231
+nauth tokens create github:583231 --name laptop
 curl -H "Authorization: Bearer nauth_token_..." http://localhost:8080/api/whoami
 ```
+
+A person becomes a user only by signing in, so the file needs `[login.google]` or `[login.github]` first: see
+[Google and GitHub credentials](#google-and-github-credentials).
 
 `examples/nauth.toml` runs [`examples/server.py`](examples/server.py) as the upstream.
 It has a page that shows who is signed in, a public page, a JSON API and an MCP server, and `/api/whoami` returns
@@ -94,7 +98,7 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 {
   "iss": "https://app.example.com",
   "aud": "https://app.example.com",
-  "sub": "0197c3a2-7d1e-7c53-b1a4-6f0e2d9b8a11",
+  "sub": "github:583231",
   "exp": 1798000060,
   "client_id": "nauth-session",
   "email": "ada@example.com",
@@ -104,8 +108,14 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 }
 ```
 
-- `sub` is the user's id.
+- `sub` is the user's id: `github:` or `google:` and the permanent id of their account at that provider.
+  It never changes, and no other person gets it, so the application must identify people by `sub` alone.
+  One person who signs in with Google and with GitHub is two users.
   Every JWT names a user: a token or an app acts for one, and nauth has no accounts for machines.
+- `email` is information for people to read.
+  It is the address that the provider last gave as verified. It can change, and two users can have the same one.
+  Do not decide what someone may do by the domain of `email`: a GitHub account can have an address in your domain long
+  after its owner has left.
 - `client_id` is the app's for an OAuth access token, and `nauth-session`, `nauth-token` or `nauth-link` otherwise.
 - `nauth_via` is `session`, `token`, `oauth` or `link`. `nauth_link` holds a temporary link's JSON.
 - `github_orgs` is there only with `read_orgs` set to `"all"` or `"public"` in `[login.github]`, for a user who has
@@ -286,17 +296,18 @@ None works for the [admin API](#the-admin-api), and an admin's key does not work
 Every key has the form `nauth_<kind>_<id><secret>`.
 After the kind a key is letters and digits only.
 The last 43 are the secret, which is 256 random bits, and the 32 before them are the key's own id.
-In a session the user's id comes first, as 22 characters, and in an OAuth access token, refresh token or code the id
+In a session the same 22 characters that name the user's record come first, and in an OAuth access token, refresh token or code the id
 of its grant, which is 32.
 `nauth secret` prints `NAUTH_SECRET_` and a value of the same form as the secret.
 The store holds an HMAC of the secret, keyed from `NAUTH_SECRET`: for a session in the user's record
-(`users/<id>.json`), for the keys of an OAuth grant in the grant's (`grants/<id>.json`), and for a token or a link in
-a record of its own (`tokens/<id>.json`).
+(`users/<key>.json`), for the keys of an OAuth grant in the grant's (`grants/<id>.json`), for a token or a link in
+a record of its own (`tokens/<id>.json`), and for an [invitation](#invitations) in `invitations/<id>.json`.
+The `<key>` of a user is 22 letters and digits of a hash of their id, which does not depend on `NAUTH_SECRET`.
 A user has at most 100 sessions and a grant at most 10 access tokens; one more ends the oldest.
 Someone who can read the store gets no usable key.
 Someone who can write it cannot make a key, nor publish a signing key (the JWKS is made from the private keys, which
 are encrypted under `NAUTH_SECRET`), but can change who has access: records are not signed, so they could change a
-user's email or a token's owner, or add an admin.
+token's owner, add a user, or add an admin.
 Give write access to the store only to what you would let administer nauth.
 The id ends in a tag, an HMAC of the kind, the user or grant, and the id's random part, also keyed from
 `NAUTH_SECRET`.
@@ -357,22 +368,62 @@ nauth rechecks the credential once a minute on connections that stay open, and c
 
 `[signup] mode` sets who may sign in:
 
-- `invite`: only users that already exist (`nauth users add`).
-- `organizations`: as `invite`, and a person from one of your organizations gets a user at their first sign-in.
-  That is a Google sign-in whose Workspace domain (`hd`) is in `signup.domains`, or a GitHub sign-in by a member of
-  an organization in `signup.github_orgs`.
+- `invite`: only users that already exist, and people with an [invitation](#invitations).
+- `organizations`: also members of your organizations, who get a user at their first sign-in.
+  That is a Google sign-in whose Workspace domain (`hd`) is in `signup.google_domains`, or a GitHub sign-in by a member
+  of an organization in `signup.github_orgs`.
   At least one of the two lists must be set.
-  An address in one of `signup.domains` is admitted only by Google, also if the person is in one of the GitHub
-  organizations: GitHub does not know who has left the Workspace.
+  `google_domains` is only for Google sign-ins, whose address must be in the Workspace domain too, and `github_orgs` only
+  for GitHub sign-ins.
+  So a member of one of the GitHub organizations is admitted whatever their address, also one in `google_domains`.
   A subdomain counts as another domain.
-- `open`: any verified email creates a user.
+- `open`: anyone with a verified email.
 
-A user that a sign-in created must pass the rule again at every sign-in, with the `signup` settings then in force.
+A user whom this rule admitted must pass it again at every sign-in, with the `signup` settings then in force.
 So a person who leaves the organization or the Workspace domain is refused the next time they sign in, as is every
 such user once `mode` is `invite`.
-A user added with `nauth users add` or the admin API is never asked, whatever their address, and can sign in with
-either provider.
-Users made before nauth recorded how a user was created count as added by an admin.
+
+An invitation admits people in every mode.
+A user who joined by one is never asked for the rule, whatever their address and organizations: their provider only has
+to confirm the account, with a verified address.
+They keep access until an admin deactivates or removes them.
+
+A user belongs to one provider, and nauth finds them by the permanent id of their account there.
+Changing the username or the address at the provider changes nothing about who they are: nauth takes the new address at
+the next sign-in or check.
+
+### Invitations
+
+An invitation is a secret link.
+**Anyone who opens it and signs in becomes a user**, with Google or GitHub as they choose, until it expires or its uses
+run out.
+It is not for one address, so send it as you would a password.
+
+```bash
+nauth invitations create                          # one person, within 7 days
+nauth invitations create --uses 20 --expires 12h
+nauth invitations list                            # the uses, the expiry, who created it, and the ids of who joined
+nauth invitations revoke ID
+```
+
+- `--uses` is how many people it lets in, from 1 to 100.
+  To let in more, set `mode` to `organizations` or `open`.
+- `--expires` is how long it works, and has no upper limit.
+- Opening the link uses nothing up, because mail scanners and previews open links too.
+  A use is taken when the provider has confirmed the person and only the invitation admits them.
+  Someone who is a user already, or whom the rule of `signup.mode` admits, takes none.
+- A user whom the rule admitted once and admits no more can come back with an invitation, which takes a use.
+  From then on they count as invited.
+- A deactivated user stays refused with an invitation.
+  A person whose user was removed can join again with an invitation that has a use left, unless you revoke it.
+- Revoking an invitation does not remove the users whom it admitted: use `nauth users remove`.
+- The page for an invitation that is expired, used up, revoked or unknown is the same, and does not say which it is.
+- When many people use one link at the same moment, their writes to its record wait for each other, for at most 10
+  seconds.
+  A person who does not get a turn sees a page that says to open the link again, which has cost no second use.
+  Google Cloud Storage accepts about one write a second to one object, so there about 10 people can join at once.
+- nauth deletes the record of an expired invitation within about two days, and with it the list of who joined by it.
+  [Traces](#traces) have an event for each user whom an invitation admitted, with both ids.
 
 ### Asking the provider again
 
@@ -386,12 +437,11 @@ That covers the session cookie, tokens, OAuth access and refresh tokens, and lin
 - Google: nauth uses the refresh token and reads the ID token that comes back.
 - GitHub: nauth reads the account's primary email and organizations again, as at sign-in, and the identity JWT then
   lists the organizations it read.
-  When nauth has a list of the person's organizations, it asks GitHub for a new one after `lifetimes.recheck` also if
-  Google has confirmed the person since.
   GitHub accepts a refresh token once, so an instance first marks the user's record with a conditional write, and
   the others leave the token alone for five minutes.
 
-The answer must give the user's address as verified, and a user that a sign-in created must still pass `signup.mode`.
+The answer must be about the same account and give its address as verified, and a user whom `signup.mode` admitted must
+still pass it.
 What happens next depends on the answer:
 
 - The provider confirms the person: their keys work for another `lifetimes.recheck`.
@@ -412,22 +462,14 @@ An instance keeps confirmations in memory, and writes one to the user's record w
 So each instance asks the provider for itself, and after a restart nauth can count up to that much of the limit as
 already passed.
 
-A person who has signed in with both Google and GitHub keeps their keys while either confirms them.
-GitHub does not confirm a user that a sign-in created with an address in one of `signup.domains`, so for them a refusal
-by Google ends all access.
-If it is GitHub that refuses, the identity JWT no longer lists their organizations.
-A user who has never signed in, such as one made with `nauth users add` for a token, has no provider to ask
-and is not checked, and neither is a user whose last sign-in was with a version of nauth that kept no tokens.
+After `nauth reset-secret` nauth has no provider tokens, so it does not ask about a user until they sign in again.
 
 Google gives a refresh token only the first time a person allows an application.
 When a sign-in brings none and nauth holds none that works, nauth sends the person to Google once more with
 `prompt=consent`, and Google asks them to allow nauth again.
-If a sign-in method is removed from the configuration, the people who last signed in with it are refused after
-`lifetimes.recheck_limit`, until they sign in with a method that is configured.
+If a sign-in method is removed from the configuration, its users are refused after `lifetimes.recheck_limit`.
+With the other method the same people are other users.
 
-Both methods sign in the user with that email, and only verified emails count.
-The user is matched by email alone, not by Google or GitHub account, so whoever controls a verified address at either
-provider signs in as that user. With only one provider configured, only that provider's accounts count.
 Every Google sign-in shows Google's account chooser, because nauth sends `prompt=select_account`.
 With `select_account = false` in `[login.google]`, Google asks nothing of a person who has one Google account in
 the browser and has signed in to the site before.
@@ -548,7 +590,7 @@ nauth admins remove Samuel
 ```
 
 An admin is `read-write` and may do everything that the admin API does, or with `--read-only` may only read.
-A read-only admin sees every user, token and session, but no secret.
+A read-only admin sees every user, token, invitation and session, but no secret.
 `admins` and `reset-secret` use the store directly, so they also work while nauth is not running.
 The admin API has no endpoint for admins: creating one takes `NAUTH_SECRET` and write access to the store, and an
 admin's key is not enough.
@@ -557,14 +599,19 @@ The other commands need only the key and a running nauth.
 They read neither `nauth.toml` nor `NAUTH_SECRET`:
 
 ```bash
-nauth users add|list|show|deactivate|activate|remove
+nauth users list|show|deactivate|activate|remove
+nauth invitations create|list|revoke
 nauth tokens create|list|revoke     # tokens and links
 nauth sessions list|revoke          # sessions, and the grants of OAuth apps
 nauth keys list|rotate
 ```
 
 Deactivating or deleting a user revokes everything they hold.
-A user's email address cannot be changed: add a user with the new address, and remove the old one.
+The commands and the admin API name a user by the whole id, such as `github:583231`, and never by an address or a
+username, which can be another person's later.
+`nauth users list` shows the id, the provider and the address of each user.
+No command adds a user: create an [invitation](#invitations).
+A person who was removed and joins again has the same id, but no session, token, link or grant from before works.
 No endpoint or command accepts a secret chosen by the caller: nauth generates every secret and shows it once.
 
 ### Tokens and links
@@ -573,9 +620,9 @@ A token acts as one user, and works on the paths that it is created for.
 It is sent in the `Authorization` header, or it is a link, which has the secret in its URL.
 
 ```bash
-nauth tokens create ada@example.com --name laptop
-nauth tokens create ada@example.com --name ci --path '/api/*' --expires 90d
-nauth tokens create ada@example.com --link /reports/q3.pdf --expires 30m --data '{"mode": "view"}'
+nauth tokens create github:583231 --name laptop
+nauth tokens create github:583231 --name ci --path '/api/*' --expires 90d
+nauth tokens create github:583231 --link /reports/q3.pdf --expires 30m --data '{"mode": "view"}'
 ```
 
 The last one prints `https://app.example.com/reports/q3.pdf?auth=nauth_link_...`.
@@ -595,16 +642,16 @@ The last one prints `https://app.example.com/reports/q3.pdf?auth=nauth_link_...`
   A token works for every method.
 - `--data` is JSON for the application, which gets it as `nauth_link` in the JWT.
 - nauth removes the `auth` parameter before forwarding, and a link's responses carry `Referrer-Policy: no-referrer`.
-- A token or a link cannot be created for a user who is not active.
+- A token or a link cannot be created for a user who is not active, nor for a person who has never signed in.
 
 ### Sessions
 
-`nauth sessions list ada@example.com` lists a user's sessions and OAuth grants, and `nauth sessions list` those of
+`nauth sessions list github:583231` lists a user's sessions and OAuth grants, and `nauth sessions list` those of
 everyone.
 An entry's `kind` is `session` or `grant`, and a grant stands for one app's access with all its tokens.
 The browser and the app gave their own names, which nauth does not check.
 
-`nauth sessions revoke ada@example.com` ends all of a user's sessions and grants, with every access token, refresh token
+`nauth sessions revoke github:583231` ends all of a user's sessions and grants, with every access token, refresh token
 and code. Their tokens and links stay.
 `nauth sessions revoke --id ID` ends one session or grant.
 
@@ -636,7 +683,7 @@ user, so it can read the file.
 The file has the site's URL and the path of the admin API.
 After changing `site.url` or `paths.prefix`, edit the file or create a new admin.
 The URL must be `https`, except on `localhost` and loopback addresses, because the signed requests
-and the secrets of new tokens go over it.
+and the secrets of new tokens and invitations go over it.
 It is always the site's own URL: nauth refuses a request for any other host, such as another name of the same server.
 
 With `--key-file -` the key is printed and not written, which is how to get it out of a container:
@@ -647,11 +694,12 @@ With `--key-file -` the key is printed and not written, which is how to get it o
 
 If a key leaks, run `nauth admins remove`.
 That does not revoke what was made with the key.
-`nauth users list --json` and `nauth tokens list` show who created each user and token, in `created_by`.
+`nauth tokens list` and `nauth invitations list` show who created each token and invitation, in `created_by`, and
+`nauth users list --json` shows the `invitation` that admitted each user.
 
 ### Listings
 
-`users list` and `tokens list` print the first 50 records as a table.
+`users list`, `tokens list` and `invitations list` print the first 50 records as a table.
 `--page 2` prints the second 50, `--all` prints every record, and `--json` prints JSON:
 
 ```bash
@@ -660,15 +708,16 @@ nauth users list --all --json > users.json
 
 `sessions list` without a user takes `--page` and `--all` too, and counts users.
 If a request fails during `--all`, the command prints no records and exits 1.
-Records are in the order of their ids.
-For users that is the order in which they were added, and for tokens it has no meaning.
+The order of the records has no meaning, and stays the same.
 `sessions list USER`, `keys list` and `admins list` take `--json` too, and have no pages.
 
 ### The admin API
 
 Each request has a JWT that the admin signs, in the `Authorization` header.
 nauth has no token endpoint for admins.
-This adds a user from Python, as an application that manages its own users would:
+It has no request that adds a user.
+An application that manages its own users creates an invitation for each person and gives them its `url`, here from
+Python:
 
 ```python
 import json, time
@@ -685,7 +734,8 @@ def headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {jwt.encode(claims, key['private_key'], algorithm='RS256')}"}
 
 
-response = httpx.post(f"{api}/users", headers=headers(), json={"email": "ada@example.com"})
+response = httpx.post(f"{api}/invitations", headers=headers(), json={"uses": 1, "expires": "7d"})
+print(response.json()["url"])
 ```
 
 `iss` and `sub` are the admin's id, `aud` is the URL of the admin API, and `exp` is at most 60 seconds away.
@@ -693,23 +743,29 @@ nauth allows for 30 seconds between its clock and the admin's.
 It does not record a JWT, so one works again until it expires.
 A request that no admin signed gets a 401, and a read-only admin gets a 403 for every method but `GET`.
 
-| Endpoint               | Methods                                        |
-| ---------------------- | ---------------------------------------------- |
-| `/auth/admin/users`    | `GET`, `POST`; `GET`, `PATCH`, `DELETE ?user=` |
-| `/auth/admin/tokens`   | `GET`, `POST`; `DELETE /{id}`                  |
-| `/auth/admin/sessions` | `GET`; `GET`, `DELETE ?user=`; `DELETE /{id}`  |
-| `/auth/admin/keys`     | `GET`; `POST /rotate`                          |
+| Endpoint                  | Methods                                       |
+| ------------------------- | --------------------------------------------- |
+| `/auth/admin/users`       | `GET`; `GET`, `PATCH`, `DELETE ?user=`        |
+| `/auth/admin/invitations` | `GET`, `POST`; `DELETE /{id}`                 |
+| `/auth/admin/tokens`      | `GET`, `POST`; `DELETE /{id}`                 |
+| `/auth/admin/sessions`    | `GET`; `GET`, `DELETE ?user=`; `DELETE /{id}` |
+| `/auth/admin/keys`        | `GET`; `POST /rotate`                         |
 
-`user` is a user's id or email.
-`POST /auth/admin/users` takes `{"email", "name", "active"}`, of which only the email is required, and `PATCH` takes
-`{"active": false}` or `{"active": true}`.
+`user` is a user's whole id, such as `github:583231`.
+`PATCH /auth/admin/users` takes `{"active": false}` or `{"active": true}`.
+`POST /auth/admin/invitations` takes `{"uses", "expires"}`, both optional: from 1 to 100 uses, 1 by default, and a
+duration, `"7d"` by default.
+The answer has the `url`, which is not shown again, and the `invitation` as the list shows it: `uses`, how many are
+`used`, and `used_by` with the ids of the users.
+A person's id is not known before they join, so the application finds it in `used_by`, or in `sub` at their first
+request.
 `POST /auth/admin/tokens` takes `{"user", "send", "name", "page", "paths", "expires", "data"}`.
 `send` is `"header"` for a token, which needs a `name`, or `"url"` for a link, which needs the `page` that it opens.
 `paths` is a list, and `expires` a duration such as `"90d"`.
-The `name` of a user or a token has at most 200 characters.
+The `name` of a token has at most 200 characters.
 The answer has the `key`, the `token` as the list shows it, and for a link its `url`.
 
-`GET` on `users` and `tokens`, and on `sessions` without `user`, returns part of the listing:
+`GET` on `users`, `invitations` and `tokens`, and on `sessions` without `user`, returns part of the listing:
 
 ```json
 {"items": [], "page": 1, "pages": 7, "next": "<id>"}
@@ -727,7 +783,7 @@ The answer has the `key`, the `token` as the list shows it, and for a link its `
 Its requests count towards `limits.concurrency` as all others do.
 
 nauth records each change that an admin makes as an event in its [traces](#traces): the admin's id, what was done,
-and the id of the user, token, session or signing key.
+and the id of the user, token, invitation, session or signing key.
 The event has no email address and no secret.
 A change that failed because of the store has an event too, which says that it may be partly made.
 Without a place to export traces to, there is no record of the changes.
@@ -761,7 +817,7 @@ url = "s3://my-bucket/nauth"           # gs://..., az://..., file:///var/lib/nau
 
 [signup]
 mode = "organizations"
-domains = ["example.com"]         # Google Workspace domains; github_orgs lists GitHub organizations
+google_domains = ["example.com"]        # Google Workspace domains; github_orgs lists GitHub organizations
 
 [login.google]
 client_id = "..."
@@ -905,9 +961,11 @@ Then in another terminal, with the same `NAUTH_SECRET` and in the same directory
 
 ```bash
 nauth admins add Samuel
-nauth users add ada@example.com
-nauth tokens create ada@example.com --name laptop
+nauth invitations create
 ```
+
+Nobody can sign in without a provider, which only the file can configure: see
+[Google and GitHub credentials](#google-and-github-credentials).
 
 A file named with `-c` or `NAUTH_CONFIG` must exist.
 
@@ -922,15 +980,19 @@ So a secret in the wrong setting of `nauth.toml` is not shown in the list of set
 The only lines printed without this are the output of `nauth secret` and the secret that `serve` generates.
 
 If you lose `NAUTH_SECRET`, set a new one and run `nauth reset-secret --confirm`.
-It deletes every session, token, link, OAuth grant, app, admin and signing key, because only the lost secret could use
-them, and keeps the users: who is added, who is deactivated and who signed up.
+It deletes every session, token, link, invitation, OAuth grant, app, admin and signing key, because only the lost secret
+could use them, and keeps the users: who is deactivated, and who joined by an invitation.
 It also deletes the provider tokens kept in each user's record, so nobody is asked about again until they sign in.
-Everyone signs in again, admins, tokens and links have to be created again, and `serve` makes a new signing key.
+Everyone signs in again, admins, tokens, links and invitations have to be created again, and `serve` makes a new signing key.
 Without `--confirm` the command prints how many of each it would delete and changes nothing.
 It refuses to run when the secret it is given made anything in the store, so it cannot empty a store whose secret
 is not lost.
-A user's email is indexed under the SHA-256 of the address, without a key, so the index does not depend on the
-secret. Someone who can list the store's object names can test a guess at an address against it.
+The name of a user's record is a hash of their id without a key, so that it does not depend on the secret.
+Someone who can list the store's object names can test whether a certain Google or GitHub account is a user.
+
+nauth refuses to start on a store with users of a version that identified them by email address, and changes nothing in
+it.
+There is no migration: set `store.url` to an empty store, create an admin, and invite the people again.
 A run with another secret cannot read the signing keys in the store and stops with an error, and no key made
 under the first secret is valid under it.
 The warning is not sent to the traces, but anything that collects nauth's stderr gets the secret, so set
@@ -1089,7 +1151,7 @@ A listing takes one request for each 1,000 objects.
 With more than 5,000 objects, or when a listing would take as many requests as there are records in use, nauth reads
 each record in use again instead.
 
-Once a day one of the instances sweeps the store: it deletes expired tokens and links, OAuth grants in
+Once a day one of the instances sweeps the store: it deletes expired tokens, links and invitations, OAuth grants in
 which every key is used or expired, apps that registered themselves and are no longer used, signing keys that were
 rotated out, and what earlier versions of nauth left in the store.
 An expired credential is refused whether or not it has been swept.

@@ -106,7 +106,7 @@ impl Auth {
                 let token = read.filter(|t| !t.expired(now()) && t.allows(path, method)).ok_or(Inactive::Ended)?;
                 let (client_id, via) =
                     if key.kind == Kind::Link { ("nauth-link", Via::Link) } else { ("nauth-token", Via::Token) };
-                self.holder(&token.user_id, None, fresh).await.map(|user| Identity {
+                self.holder(&token.user_id, &token.user_record, None, fresh).await.map(|user| Identity {
                     user,
                     client_id: client_id.into(),
                     via,
@@ -119,34 +119,46 @@ impl Auth {
                 let (grant, _) = read.filter(|(_, held)| !held.expired(now())).ok_or(Inactive::Ended)?;
                 // the app must still exist: deleting it ends its grants
                 let app = ops.app(&grant.client_id).await.map_err(unreadable)?.ok_or(Inactive::Ended)?;
-                self.holder(&grant.user_id, Some(grant.revocations), fresh).await.map(|user| Identity {
-                    user,
-                    client_id: app.client_id.into(),
-                    via: Via::Oauth,
-                    credential_id: grant.id,
-                    link: None,
+                self.holder(&grant.user_id, &grant.user_record, Some(grant.revocations), fresh).await.map(|user| {
+                    Identity {
+                        user,
+                        client_id: app.client_id.into(),
+                        via: Via::Oauth,
+                        credential_id: grant.id,
+                        link: None,
+                    }
                 })
             }
-            Kind::Refresh | Kind::Code => Err(Inactive::Ended),
+            Kind::Refresh | Kind::Code | Kind::Invitation => Err(Inactive::Ended),
         }
     }
 
-    /// The user who holds a key, if [`Auth::confirmed_user`] gives them and the key still works for them.
+    /// The user who holds a token or a grant, if [`Auth::confirmed_user`] gives them and the key still works for them.
     ///
     /// # Arguments
+    /// * `record` - [`User::record`] when the key was made. Another value in the user's record means that the user was
+    ///   deleted since, and that the person has signed up again.
     /// * `revocations` - for a key of an OAuth grant, [`User::revocations`] when the grant was made. Another number in
     ///   the user's record means that the user's grants were ended since.
-    pub async fn holder(&self, id: &str, revocations: Option<u64>, fresh: bool) -> Result<User, Inactive> {
+    pub async fn holder(
+        &self,
+        id: &str,
+        record: &str,
+        revocations: Option<u64>,
+        fresh: bool,
+    ) -> Result<User, Inactive> {
         let user = self.confirmed_user(id, fresh).await?;
-        let user = match revocations {
-            // the grant was made after this instance read the user
-            Some(made) if made > user.revocations && !fresh => self.confirmed_user(id, true).await?,
-            _ => user,
-        };
-        if revocations.is_none_or(|made| made == user.revocations) { Ok(user) } else { Err(Inactive::Ended) }
+        // the key was made after this instance read the user
+        let newer = user.record != record || revocations.is_some_and(|made| made > user.revocations);
+        let user = if newer && !fresh { self.confirmed_user(id, true).await? } else { user };
+        if user.record == record && revocations.is_none_or(|made| made == user.revocations) {
+            Ok(user)
+        } else {
+            Err(Inactive::Ended)
+        }
     }
 
-    /// The user with that id, if the record exists, is active, and a provider they signed in with still confirms
+    /// The user with that id, if the record exists, is active, and their provider still confirms
     /// them ([`crate::gateway::recheck::Rechecker::confirm`]); otherwise whether that is final. A store error is logged
     /// and gives [`Inactive::Unknown`]. `fresh` reads the store itself, not the cache.
     pub async fn confirmed_user(&self, id: &str, fresh: bool) -> Result<User, Inactive> {
@@ -432,13 +444,13 @@ mod tests {
     fn sources() {
         assert!(Source::Bearer.accepts(Kind::Token));
         assert!(Source::Bearer.accepts(Kind::Access));
-        for k in [Kind::Session, Kind::Link, Kind::Refresh, Kind::Code] {
+        for k in [Kind::Session, Kind::Link, Kind::Refresh, Kind::Code, Kind::Invitation] {
             assert!(!Source::Bearer.accepts(k));
         }
         assert!(Source::Query.accepts(Kind::Link));
-        assert!(!Source::Query.accepts(Kind::Token));
+        assert!(!Source::Query.accepts(Kind::Token) && !Source::Query.accepts(Kind::Invitation));
         assert!(Source::Cookie.accepts(Kind::Session));
-        assert!(!Source::Cookie.accepts(Kind::Token));
+        assert!(!Source::Cookie.accepts(Kind::Token) && !Source::Cookie.accepts(Kind::Invitation));
     }
 
     #[test]

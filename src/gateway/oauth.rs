@@ -500,7 +500,12 @@ pub async fn authorize(
     let mut r = s.pages.page(
         StatusCode::OK,
         "consent.html",
-        minijinja::context! { client_name => app.name, email => id.user.email, redirect_host, request => sealed },
+        minijinja::context! {
+            client_name => app.name,
+            email => id.user.email,
+            redirect_host,
+            request => sealed,
+        },
     );
     // the page must never be framed: Allow is one click
     r.headers_mut().insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -569,7 +574,8 @@ pub async fn decide(
     }
     let consent = Consent {
         user_id: user.id,
-        // of the record just checked, so that sign-outs since then end this grant too
+        // both of the record just checked, so that a deletion or sign-outs since then end this grant too
+        user_record: user.record,
         revocations: user.revocations,
         client_id: req.client_id.clone(),
         redirect_uri: req.redirect_uri.clone(),
@@ -698,7 +704,7 @@ async fn exchange(s: &Shared, app: &App, form: &BTreeMap<String, String>, kind: 
         }
         // Asked before the token is used: when nothing can be said about the user now, the client keeps it. The user is
         // read from the store, so that one who was deactivated or signed out elsewhere gets no new tokens.
-        let user = s.auth.holder(&grant.user_id, Some(grant.revocations), true).await;
+        let user = s.auth.holder(&grant.user_id, &grant.user_record, Some(grant.revocations), true).await;
         if matches!(user, Err(Inactive::Unknown)) {
             return oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "try again later");
         }
