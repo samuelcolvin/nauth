@@ -19,8 +19,7 @@ summary: "supertokens-python: automatic account linking checked that the incomin
 When supertokens-python required verification for automatic account linking, the email branch only checked that a primary user's login method had the same email, not that it was verified, unlike the phone branch. A primary account holding an unverified copy of an email could therefore absorb an incoming identity whose provider verified that email, joining the verified login to an account possibly created by an attacker.
 
 ## Relevance to nauth
-
-nauth matches a signing-in person to an existing user by email in admit() (src/gateway/login.rs) and only proceeds when the provider reports the email verified. Users are created only from verified provider emails, by a sign-in that `signup.mode` admits or by `nauth users add`; an admin-created user with a mistyped or unowned email would be claimed by whoever verifies that email at Google or GitHub, which is by design but worth stating.
+nauth no longer finds a user by an email address. `user_id::user_id` makes the id from the provider and its permanent id of the account, Google's `sub` or GitHub's numeric id, and `login::admit` reads the user with that id, so no sign-in joins an account that another one made. `admit` still refuses an address that the provider does not report as verified, before it looks for a user: Google's `email_verified` in the signed ID token, or the `verified` flag of GitHub's primary address. No command adds a user, and an invitation is for no address. Checked at commit 17f928b, by reading the code and with its tests.
 
 ## References
 

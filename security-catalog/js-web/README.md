@@ -229,7 +229,7 @@ Most of these matter to nauth as faults of the application behind it.
   better-auth: Email OTP attempt limit can be raced and codes are loosely bound to addresses
 - **[GHSA-9hm7-xhfp-cx58](better-auth-ghsa-9hm7-xhfp-cx58.md)**: Better Auth (medium severity, 2026-11-03, authentication / authorization logic).
   better-auth: OAuth sign-in can treat an unverified provider email as verified
-- **[GHSA-fvxx-76fc-893x](better-auth-ghsa-fvxx-76fc-893x.md)**: Better Auth (medium severity, 2026-11-03, authentication / authorization logic).
+- **[CVE-2026-134321, GHSA-fvxx-76fc-893x](better-auth-ghsa-fvxx-76fc-893x.md)**: Better Auth (medium severity, 2026-11-03, authentication / authorization logic).
   better-auth: Revoked sessions can stay valid with secondary storage or the cookie cache
 - **[GHSA-g95c-wqvr-8c3j](better-auth-ghsa-g95c-wqvr-8c3j.md)**: Better Auth (medium severity, 2026-11-03, authentication / authorization logic).
   better-auth: Admin roles with user:update can change another user's phone number

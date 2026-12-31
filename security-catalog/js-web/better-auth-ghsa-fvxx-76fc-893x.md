@@ -1,5 +1,5 @@
 ---
-id: GHSA-fvxx-76fc-893x
+id: CVE-2026-134321, GHSA-fvxx-76fc-893x
 project: Better Auth
 category: js-web
 published: 2026-11-03
@@ -23,3 +23,4 @@ This is the same class of logic nauth implements itself for Google/GitHub sign-i
 ## References
 - https://github.com/better-auth/better-auth/security/advisories/GHSA-fvxx-76fc-893x
 - https://github.com/advisories/GHSA-fvxx-76fc-893x
+- https://nvd.nist.gov/vuln/detail/CVE-2026-134321

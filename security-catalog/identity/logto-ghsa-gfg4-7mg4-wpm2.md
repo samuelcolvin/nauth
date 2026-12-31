@@ -18,7 +18,7 @@ summary: "Logto Apple connector took the email from an unsigned form field inste
 Apple posts back both a signed ID token and a plain `user` form field, relayed by the browser. Logto's Apple connector preferred the email in the unsigned field, so the person signing in could replace it with any address. With their own Apple ID an attacker could sign into a victim's existing account matched by email, or register first under the victim's address.
 
 ## Relevance to nauth
-nauth matches users by email in `admit()` (src/gateway/login.rs), so where the email comes from is critical. The Google path reads email and `email_verified` only from the validated id_token claims, and the GitHub path from the authenticated `/user/emails` API; neither reads callback query fields beyond `code`, `state` and `error`. Any new provider must follow the same rule.
+nauth no longer finds a user by an email address. `user_id::user_id` makes the id from the provider and its permanent id of the account, Google's `sub` or GitHub's numeric id, and `login::admit` reads the user with that id, so no sign-in joins an account that another one made. `admit` still refuses an address that the provider does not report as verified, before it looks for a user: Google's `email_verified` in the signed ID token, or the `verified` flag of GitHub's primary address. No command adds a user, and an invitation is for no address. Checked at commit 17f928b, by reading the code and with its tests.
 
 ## References
 - https://github.com/logto-io/logto/security/advisories/GHSA-gfg4-7mg4-wpm2
