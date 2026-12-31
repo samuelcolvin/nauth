@@ -461,6 +461,30 @@ fn unavailable() -> Response<Body> {
 mod tests {
     use super::*;
 
+    /// An inactive user is refused also where no provider is asked, and though their record still has a session: this
+    /// check does not depend on the write that deactivated them having ended it.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    async fn an_inactive_user_is_not_confirmed() {
+        let secrets = Arc::new(crate::crypto::Secrets::new(crate::cli::TEST_SECRET).unwrap());
+        let ops = Ops::new(crate::store::Store::memory(), secrets.clone());
+        let signer = Signer::load(ops.store.clone(), secrets, "https://a.example".into(), Duration::from_secs(60));
+        let signer = Arc::new(signer.await.unwrap());
+        let auth = Auth { ops: ops.clone(), signer, recheck: None, store_timeout: Duration::from_secs(10) };
+        let (key, held) =
+            credentials::new_session(&ops, "github:1", None, crate::gateway::model::SignIn::default()).unwrap();
+        for active in [true, false] {
+            let record = serde_json::json!({
+                "id": "github:1", "record": "r", "email": "a@b.com", "active": active, "created": 0, "updated": 0,
+            });
+            let mut user: User = serde_json::from_value(record).unwrap();
+            user.add_session(key.own_id(), held.clone());
+            ops.store.overwrite(&User::path("github:1"), &user).await.unwrap();
+            let found = auth.check_with(&key.reveal(), Source::Cookie, "/", &Method::GET, false).await;
+            assert_eq!(found.err(), (!active).then_some(Inactive::Ended), "active: {active}");
+        }
+    }
+
     #[tokio::test]
     #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
     async fn ids_nauth_did_not_issue_cost_no_store_read() {
