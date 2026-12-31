@@ -192,6 +192,18 @@ async fn a_deletion_keeps_the_uses_of_others() {
     assert_eq!(used(&ops, &key).await, 2);
 }
 
+/// An invitation that this nauth did not issue is refused without asking the store, which charges for each request.
+#[tokio::test]
+async fn an_invented_invitation_costs_no_request() {
+    let ops = ops_on(Store::memory());
+    let other = nauth::crypto::Secrets::new("NAUTH_SECRET_of-another-nauth-that-is-long-enough-to-use").unwrap();
+    let key = Key::generate(Kind::Invitation, &other).unwrap();
+    let before = ops.store.reads();
+    assert!(!take_use(&ops, &key, "google:ada", None).await.unwrap());
+    assert!(!is_open_invitation(&ops, &key).await.unwrap());
+    assert_eq!(ops.store.reads(), before);
+}
+
 /// Two sign-ins of one person race the deletion of the user: whoever is a user in the end has a use that counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deletion_during_a_sign_in_does_not_give_the_use_back() {
