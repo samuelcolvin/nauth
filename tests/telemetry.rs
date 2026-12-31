@@ -142,6 +142,38 @@ async fn a_shutdown_is_one_trace() {
     assert_eq!(count.value.to_string(), "1");
 }
 
+/// A request for a path in `otel.exclude_paths` has no span, and the upstream gets no `traceparent` with it. Another
+/// spelling of the path is not excluded.
+#[tokio::test]
+async fn excluded_paths_have_no_span() {
+    exported();
+    let up = common::upstream().await;
+    let extra =
+        "[otel]\nincoming_traceparent = \"respect\"\nexclude_paths = [\"/public/health\", \"/public/static/*\"]\n";
+    let n = nauth_with(&format!("url = \"http://{up}\""), &["open:/*"], extra, BTreeMap::new()).await;
+    let cases = [
+        ("/public/health", true),
+        ("/public/static/a.css", true),
+        ("/public/healthz", false),
+        ("/public/%68ealth", false),
+        ("/public/x", false),
+    ];
+    for (path, excluded) in cases {
+        let request = common::client()
+            .get(n.url(path))
+            .header("traceparent", "00-11111111111111111111111111111111-2222222222222222-01");
+        let echo: serde_json::Value = request.send().await.unwrap().json().await.unwrap();
+        assert_eq!(echo["headers"].get("traceparent").is_none(), excluded, "{path}: {echo}");
+    }
+    // the requests were made one after the other, so once the last has a span the others would have theirs
+    named("GET /public/x", 1).await;
+    let spans = exported().0.lock().unwrap().clone();
+    for (path, excluded) in cases {
+        assert_eq!(!spans.iter().any(|s| s.name == format!("GET {path}")), excluded, "{path}");
+    }
+    n.shutdown().await;
+}
+
 /// A server that answers every request with an empty 200 and keeps what it was sent.
 fn collector() -> (String, Arc<Mutex<Vec<u8>>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -172,11 +204,12 @@ fn collector() -> (String, Arc<Mutex<Vec<u8>>>) {
 }
 
 /// With a Logfire token, for which the `logfire` crate defaults to `TRACE`, the spans of nauth are exported and what
-/// its dependencies log below `INFO` is not. `RUST_LOG` can ask for that.
+/// its dependencies log below `INFO` is not. `RUST_LOG` can ask for that. A request for an excluded path has no span, but
+/// the warning that it failed is exported.
 #[test]
 fn dependencies_are_not_traced() {
-    const CONFIG: &str =
-        "[site]\naccess = [\"open:/*\"]\n[otel]\nservice_name = \"sign-in\"\nenvironment = \"staging\"\n";
+    const CONFIG: &str = "[site]\naccess = [\"open:/*\"]\n[otel]\nservice_name = \"sign-in\"\nenvironment = \"staging\"\n\
+         exclude_paths = [\"/health\"]\n";
     for (rust_log, noise) in [(None, false), (Some("trace"), true)] {
         let (url, sent) = collector();
         let dir = tempfile::tempdir().unwrap();
@@ -210,14 +243,22 @@ fn dependencies_are_not_traced() {
             .find_map(|l| l.unwrap().strip_prefix("listening on ").map(str::to_string))
             .unwrap();
         let launched = wait(&|| has("nauth launch"));
-        let mut request = std::net::TcpStream::connect(address).unwrap();
-        request.write_all(b"GET /forwarded HTTP/1.1\r\nhost: localhost:1\r\nconnection: close\r\n\r\n").unwrap();
-        request.read_to_end(&mut Vec::new()).unwrap();
+        let get = |path: &str| {
+            let mut request = std::net::TcpStream::connect(&address).unwrap();
+            let head = format!("GET {path} HTTP/1.1\r\nhost: localhost:1\r\nconnection: close\r\n\r\n");
+            request.write_all(head.as_bytes()).unwrap();
+            request.read_to_end(&mut Vec::new()).unwrap();
+        };
+        // nothing listens on the upstream's port
+        get("/health");
+        let warned = wait(&|| has("the upstream request failed"));
+        get("/forwarded");
         let served = wait(&|| has("GET /forwarded"));
         let noisy = noise && wait(&|| has("hyper_util"));
         assert!(Command::new("kill").arg(child.id().to_string()).status().unwrap().success());
         child.wait().unwrap();
-        assert!(launched && served, "{rust_log:?}");
+        assert!(launched && warned && served, "{rust_log:?}");
+        assert!(!has("GET /health"), "{rust_log:?}");
         assert!(has("service.name") && has("deployment.environment.name"));
         // the setup in the launch span has both values too, so look for them as protobuf strings: tag, length, text
         assert!(has("\n\x07sign-in") && has("\n\x07staging"));

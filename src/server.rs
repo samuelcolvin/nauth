@@ -94,8 +94,8 @@ impl PermitSlot {
 pub struct Peer(pub SocketAddr);
 
 /// Handles one request from `peer`; every connection calls this for each request.
-/// Returns 503 when `limits.concurrency` requests are already in flight. Opens the `request` span, and continues
-/// the caller's trace when `otel.incoming_traceparent = "respect"`.
+/// Returns 503 when `limits.concurrency` requests are already in flight. Opens the `request` span, unless
+/// `otel.exclude_paths` has the path, and continues the caller's trace when `otel.incoming_traceparent = "respect"`.
 pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
     let Ok(permit) = app.limit.clone().try_acquire_owned() else {
         return plain(StatusCode::SERVICE_UNAVAILABLE, "too many concurrent requests");
@@ -120,18 +120,7 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> 
     let slot = PermitSlot::new(permit);
     req.extensions_mut().insert(slot.clone());
 
-    let span = tracing::info_span!(
-        "request",
-        otel.name = %format!("{} {}", req.method(), req.uri().path()),
-        http.request.method = %req.method(),
-        url.path = %req.uri().path(),
-        http.response.status_code = tracing::field::Empty,
-        nauth.via = tracing::field::Empty,
-        enduser.id = tracing::field::Empty,
-        session.id = tracing::field::Empty,
-        nauth.credential.id = tracing::field::Empty,
-        nauth.admin.id = tracing::field::Empty,
-    );
+    let span = request_span(&app.config, &req);
     let incoming_tp = req.headers().get("traceparent").and_then(|v| v.to_str().ok()).map(str::to_string);
     if app.config.incoming_traceparent == IncomingTraceparent::Respect
         && let Some(tp) = incoming_tp
@@ -142,6 +131,27 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> 
     span.record("http.response.status_code", resp.status().as_u16());
     // the permit is held until the last frame of the body, so streaming responses count as in flight
     resp.map(|b| Body::new(Held { inner: b, slot, upload }))
+}
+
+/// The `request` span, or a disabled one when `otel.exclude_paths` has the path.
+fn request_span<B>(config: &Config, req: &Request<B>) -> tracing::Span {
+    let path = req.uri().path();
+    if config.exclude_paths.iter().any(|p| p.matches_as_written(path)) {
+        tracing::Span::none()
+    } else {
+        tracing::info_span!(
+            "request",
+            otel.name = %format!("{} {}", req.method(), path),
+            http.request.method = %req.method(),
+            url.path = %path,
+            http.response.status_code = tracing::field::Empty,
+            nauth.via = tracing::field::Empty,
+            enduser.id = tracing::field::Empty,
+            session.id = tracing::field::Empty,
+            nauth.credential.id = tracing::field::Empty,
+            nauth.admin.id = tracing::field::Empty,
+        )
+    }
 }
 
 /// Refuses a request that still has both `Content-Length` and `Transfer-Encoding`, with an empty `Content-Length`, with
