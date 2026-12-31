@@ -755,6 +755,7 @@ websockets = true                      # pass WebSocket upgrades to the applicat
 # allow_headers = ["cf-access-*"] # forward these of the other proxies' headers nauth removes; see above
 # block_known_headers = false          # forward all of them
 # block_headers = ["x-tenant-id", "x-acme-*"] # more request headers to remove; a * at the end is a prefix
+# remove_env = ["DEPLOY_TOKEN", "OTEL_*"] # variables the command does not get; a * at the end is a prefix
 
 [store]
 url = "s3://my-bucket/nauth"           # gs://..., az://..., file:///var/lib/nauth
@@ -957,7 +958,8 @@ A relative directory in `--store`, such as `file://data`, is under the working d
 The commands other than `serve` do not see `serve`'s `--port` or `--listen`, so after `serve --port 9000` with no
 `site.url`, give `admins add` the `--site-url` for its key file to have the right port.
 
-Secrets come from `NAUTH_*` environment variables, or from an env file, which may hold only `NAUTH_*` keys.
+Secrets come from `NAUTH_*` environment variables, or from an env file.
+nauth passes the other variables of the env file to the upstream `command`, and does not use them itself.
 `--env-file` (`-e`) names the env file, or `env_file` at the top of `nauth.toml`, where a relative path is relative to
 `nauth.toml`.
 With neither, nauth reads `.env.nauth` beside `nauth.toml`, or in the working directory when there is no `nauth.toml`,
@@ -965,6 +967,7 @@ if that file is there.
 An env file that is named must exist.
 A variable in the environment replaces the same variable in the env file.
 The env file has `KEY=value` lines and `#` comments.
+It must not set `PORT`, which nauth sets for the `command`.
 A value may be in single quotes, taken as written, or double quotes, with `\n`, `\"` and `\\` escapes.
 Nothing is expanded, so a `$` in a secret is read as written.
 The variables:
@@ -997,8 +1000,11 @@ The store's settings are keys of `[store]` beside `url`.
 Each has the name of its `NAUTH_STORE_*` variable without the prefix, in lower case.
 nauth refuses a key that the kind of store in `url` does not read, and a directory store reads none.
 
-nauth passes none of its own `NAUTH_*` variables to a process it runs.
+nauth passes none of its own `NAUTH_*` variables to a process it runs, whether they come from its environment or
+from the env file.
 It sets `NAUTH_JWKS_URL` and `NAUTH_ISSUER` for the process, which are not secret.
+The process gets every other variable of both, except those in `remove_env` under `[upstream]`: see
+[Running the application](#running-the-application).
 
 ### Traces
 
@@ -1049,7 +1055,7 @@ in, and nauth's own records of them. Enable this only if everyone with access to
 - With `record_http_bodies`, a span ends when the response body has been read or dropped. Without it, a span ends when
   the response headers arrive.
 
-nauth also reads these OpenTelemetry variables, from the environment only and not from `--env-file`:
+nauth also reads these OpenTelemetry variables, from the environment only and not from the env file:
 
 | Variable                      | Effect                                                                       |
 | ----------------------------- | ---------------------------------------------------------------------------- |
@@ -1059,6 +1065,12 @@ nauth also reads these OpenTelemetry variables, from the environment only and no
 
 A Logfire token is sent to whichever endpoint is set, including one from `OTEL_EXPORTER_OTLP_ENDPOINT`.
 The headers of `OTEL_EXPORTER_OTLP_HEADERS` are used only when there is an endpoint.
+
+An upstream command gets these variables from nauth's environment too, so an application that exports traces sends
+them to the same collector with the same headers.
+One in the env file is passed to the command and has no effect on nauth.
+To keep a collector's credential from the application, give it to nauth as `NAUTH_LOGFIRE_TOKEN` or in `headers`
+under `[otel]`, or list `OTEL_EXPORTER_OTLP_HEADERS` in `upstream.remove_env`.
 
 nauth exports spans and events of level `info` and above.
 `RUST_LOG` overrides that, for example `RUST_LOG=debug`, which includes what nauth's HTTP libraries log.
@@ -1109,10 +1121,23 @@ nauth picks the port, closes it and passes the number on, and takes the copy as 
 connection there.
 So another process on the machine that binds the port first receives the requests, with their identity JWTs, until
 the copy exits because it cannot bind: run nauth with a `command` only where every local process is trusted.
-The copies get nauth's environment without its `NAUTH_*` variables, which hold every secret nauth uses.
-That keeps the secrets out of the application's logs and error pages, but not from an application an attacker has
-taken over: it runs as the same operating-system user, so it can read nauth's environment and use whatever the
-machine's cloud identity can.
+The copies get nauth's environment and the variables of the [env file](#configuration), without any `NAUTH_*` variable
+and without the variables in `remove_env`:
+
+```toml
+[upstream]
+command = ["uv", "run", "server.py"]
+remove_env = ["DEPLOY_TOKEN", "OTEL_*"]
+```
+
+An entry is a whole name, or the start of one and a `*` for every variable whose name starts with it.
+Names are case-sensitive, and nauth refuses `PORT`, a `NAUTH_*` name and a `*` alone.
+A variable in nauth's environment replaces the same variable in the env file, and `remove_env` removes it from both.
+The `NAUTH_*` variables hold nauth's own secrets, but not every credential nauth reads:
+`OTEL_EXPORTER_OTLP_HEADERS` can hold a collector's, and the copies get it unless `remove_env` has it.
+Withholding a variable keeps its value out of the application's logs and error pages, but not from an application an
+attacker has taken over: it runs as the same operating-system user, so it can read nauth's environment and use whatever
+the machine's cloud identity can.
 Run an application you do not trust as another user or in another container, and give nauth its `url`.
 On `SIGTERM` nauth stops accepting, waits up to 30 seconds for requests in flight, sends `SIGTERM` to the copies and
 kills any still running after 10 seconds.

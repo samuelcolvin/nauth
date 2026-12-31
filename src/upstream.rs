@@ -77,11 +77,28 @@ fn free_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
-/// What a child is given besides `PORT`.
-#[derive(Debug, Clone)]
+/// What a child is given besides `PORT`. It has no `Debug`, because the values of `file` can be secrets.
+#[derive(Clone)]
 pub struct ChildEnv {
     pub jwks_url: String,
     pub issuer: String,
+    /// the variables of the env file that are not `NAUTH_*`; one that is also in nauth's environment is not used
+    pub file: Vec<(String, String)>,
+    /// `upstream.remove_env`: the variables a child does not get, besides `NAUTH_*`. An entry is a name, or the start
+    /// of one and a `*`.
+    pub remove: Vec<String>,
+}
+
+impl ChildEnv {
+    /// Whether a child must not get this variable of nauth's environment or of the env file. Every `NAUTH_*` variable
+    /// is withheld, because nauth reads its own secrets from those.
+    fn withholds(&self, name: &str) -> bool {
+        name.starts_with("NAUTH_")
+            || self.remove.iter().any(|entry| match entry.strip_suffix('*') {
+                Some(start) => name.starts_with(start),
+                None => name == entry,
+            })
+    }
 }
 
 /// Starts `processes` copies of `argv` and keeps them running until `shutdown`.
@@ -91,7 +108,7 @@ pub struct ChildEnv {
 /// # Arguments
 /// * `argv` - the command and its arguments
 /// * `processes` - how many copies to run, each with its own `PORT`
-/// * `env` - the JWKS URL and issuer set in each child's environment
+/// * `env` - what is set in each child's environment and what is removed from it
 /// * `shutdown` - when canceled, each child gets SIGTERM, then SIGKILL after [`CHILD_GRACE`]
 pub fn supervise(
     argv: &[String],
@@ -176,9 +193,15 @@ async fn run_slot(
         target.port.store(port, Ordering::Release);
         let mut cmd = CommandWrap::with_new(&argv[0], |c| {
             c.args(&argv[1..]);
-            // no NAUTH_* variable reaches a child: every credential nauth holds uses that prefix
+            // A child gets the rest of nauth's environment, which can hold a credential nauth uses too, such as
+            // OTEL_EXPORTER_OTLP_HEADERS. nauth's environment replaces the env file, as it does for NAUTH_* variables.
+            for (k, v) in &env.file {
+                if !env.withholds(k) && std::env::var_os(k).is_none() {
+                    c.env(k, v);
+                }
+            }
             for (k, _) in std::env::vars_os() {
-                if k.to_string_lossy().starts_with("NAUTH_") {
+                if env.withholds(&k.to_string_lossy()) {
                     c.env_remove(k);
                 }
             }
@@ -266,6 +289,18 @@ async fn run_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withheld_variables() {
+        let remove = ["DEPLOY_TOKEN", "OTEL_*"].map(String::from).to_vec();
+        let env = ChildEnv { jwks_url: String::new(), issuer: String::new(), file: Vec::new(), remove };
+        for name in ["NAUTH_SECRET", "NAUTH_", "DEPLOY_TOKEN", "OTEL_", "OTEL_SERVICE_NAME"] {
+            assert!(env.withholds(name), "{name}");
+        }
+        for name in ["PATH", "DEPLOY_TOKEN_2", "DEPLOY_TOKE", "OTEL", "MY_OTEL_X", "otel_x", "NAUTH"] {
+            assert!(!env.withholds(name), "{name}");
+        }
+    }
 
     #[test]
     fn round_robin_skips_unhealthy() {

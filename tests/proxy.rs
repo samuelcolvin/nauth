@@ -523,8 +523,27 @@ async fn wait_json(url: &str) -> Value {
 
 #[tokio::test]
 async fn subprocesses_run_round_robin_and_restart() {
-    let n = nauth(&format!("{}\nprocesses = 2", child_command()), "").await;
+    let upstream =
+        format!("{}\nprocesses = 2\nremove_env = [\"CARGO_PKG_NAME\", \"CARGO_PKG_VERSION_*\"]", child_command());
+    // as if from the env file: only variables that are not nauth's, not removed, and not in the environment are used
+    let file = [
+        ("NAUTH_LOGFIRE_TOKEN", ""),
+        ("CARGO_PKG_ZZ", "from-file"),
+        ("CARGO_PKG_VERSION_ZZ", "from-file"),
+        ("CARGO_PKG_VERSION", "from-file"),
+    ];
+    let file = file.map(|(k, v)| (k.to_string(), v.to_string())).into();
+    let n = nauth_with(&upstream, &["open:/*"], "", file).await;
     let first = wait_json(&n.url("/public/x")).await;
+    // cargo sets these for this process
+    for name in ["CARGO_PKG_NAME", "CARGO_PKG_VERSION", "CARGO_PKG_VERSION_MAJOR"] {
+        assert!(std::env::var_os(name).is_some(), "{name}");
+    }
+    let cargo = first["cargo"].as_object().unwrap();
+    assert_eq!(cargo["CARGO_PKG_VERSION"], std::env::var("CARGO_PKG_VERSION").unwrap());
+    assert_eq!(cargo["CARGO_PKG_ZZ"], "from-file");
+    assert!(!cargo.contains_key("CARGO_PKG_NAME"), "{cargo:?}");
+    assert!(!cargo.keys().any(|k| k.starts_with("CARGO_PKG_VERSION_")), "{cargo:?}");
     let env = &first["env"];
     assert!(env["PORT"].as_str().unwrap().parse::<u16>().is_ok());
     assert_eq!(env["NAUTH_ISSUER"], n.origin);

@@ -48,8 +48,8 @@ pub struct Cli {
     /// The object store's URL, in place of store.url; without either, the directory ./nauth-store
     #[arg(long, global = true, value_name = "URL")]
     pub store: Option<String>,
-    /// A file of NAUTH_* variables, read into nauth's configuration (not its environment) [default: .env.nauth
-    /// beside the configuration file, if it is there]
+    /// A file of environment variables: nauth reads the NAUTH_* ones, and the upstream command gets the others
+    /// [default: .env.nauth beside the configuration file, if it is there]
     #[arg(long, short, global = true)]
     pub env_file: Option<PathBuf>,
     #[command(subcommand)]
@@ -1200,6 +1200,8 @@ async fn launch(
             let env = ChildEnv {
                 jwks_url: format!("http://{}{}", loopback_or(local), crate::path::JWKS),
                 issuer: config.site.origin.clone(),
+                file: config.upstream_env.clone(),
+                remove: config.remove_env.clone(),
             };
             let (u, done) = crate::upstream::supervise(argv, *processes, &env, &stop_children);
             (u, Some(done))
