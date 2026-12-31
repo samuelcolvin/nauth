@@ -2421,7 +2421,7 @@ async fn a_sign_in_deletes_nothing_that_another_instance_has_deleted() {
     let n = site_rechecking(&idp, "", "").await;
     let ada = add_user(&n, "ada@example.com").await;
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
-    let made = new_token(&n.ops(), "ada@example.com").await;
+    let made = new_token(&n.ops(), &id_of("ada@example.com")).await;
     let record = n.dir.path().join("store").join(nauth::gateway::model::Token::path(&made.token.id));
     // a directory in place of the record, so that deleting it fails
     std::fs::remove_file(&record).unwrap();
@@ -2429,13 +2429,13 @@ async fn a_sign_in_deletes_nothing_that_another_instance_has_deleted() {
     idp.state.lock().unwrap().refresh.clear();
     tokio::time::sleep(AFTER_RECHECK).await;
     assert_eq!(with_session(&n, &session).await, 401);
-    assert!(n.ops().user(&ada.id).await.unwrap().unwrap().deleting_keys);
+    assert!(n.ops().current_user(&ada.id).await.unwrap().deleting_keys);
 
     // another instance finishes the deletion, which the cache of the first does not see
     std::fs::remove_dir_all(&record).unwrap();
     n.ops().delete_keys(&ada.id).await.unwrap();
     n.ops().update_user_retrying(&ada.id, |u| u.deleting_keys = false).await.unwrap();
-    let token = new_token(&n.ops(), "ada@example.com").await.key;
+    let token = new_token(&n.ops(), &id_of("ada@example.com")).await.key;
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
     assert_eq!((with_session(&n, &session).await, with_token(&n, &token).await), (200, 200));
     n.shutdown().await;

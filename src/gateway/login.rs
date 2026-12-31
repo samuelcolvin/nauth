@@ -401,8 +401,8 @@ async fn readmit(ops: &Ops, config: &Config, a: &Arrival<'_>, read: (User, Versi
     let mut changed = read.0.clone();
     change(&mut changed, false);
     let user = if read.0.deleting_keys {
-        // `read` may be from the cache, and another instance may have finished the deletion since: only the store's
-        // own record says that keys are left, and without it this sign-in would delete keys made after that
+        // Taking a use can have taken seconds, and another sign-in may have finished the deletion since `read`. Only the
+        // record as it is now says that keys are left: without it this sign-in would delete keys made after that.
         ops.update_user_retrying(&read.0.id, |u| change(u, false)).await?
     } else if changed == read.0 {
         changed
