@@ -237,7 +237,7 @@
           "type": "string"
         },
         "environment": {
-          "description": "The deployment environment of the traces, such as `production`.",
+          "description": "The deployment environment of the traces, such as `production`. Without it, nauth uses `LOGFIRE_ENVIRONMENT`.",
           "type": "string"
         },
         "exclude_paths": {

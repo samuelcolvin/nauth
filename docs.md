@@ -1171,7 +1171,8 @@ The token is `NAUTH_LOGFIRE_TOKEN`, or `logfire_token` in `[otel]`.
 With neither of these and no endpoint, nauth uses `LOGFIRE_TOKEN`, so one variable is enough when the application sends
 its traces to the same Logfire project.
 `service_name` in `[otel]` is the service name of the traces, `nauth` by default.
-`environment` is their deployment environment, such as `production`, and is unset by default.
+`environment` is their deployment environment, such as `production`.
+Without it nauth uses `LOGFIRE_ENVIRONMENT`, and with neither the traces have no environment.
 `incoming_traceparent = "respect"` in `[otel]` continues the trace that a request's `traceparent` header names; by
 default nauth ignores the header and starts a trace.
 `nauth serve` and `nauth check` export traces.
@@ -1221,6 +1222,8 @@ nauth also reads these variables, from the environment only and not from the env
 | `OTEL_EXPORTER_OTLP_HEADERS`  | `name=value` pairs separated by commas; each replaces that name in `headers` |
 | `OTEL_SERVICE_NAME`           | replaces `otel.service_name`                                                 |
 | `LOGFIRE_TOKEN`               | the Logfire token, when there is no other token and no endpoint              |
+| `LOGFIRE_ENVIRONMENT`         | the environment, when `otel.environment` is not set                          |
+| `LOGFIRE_BASE_URL`            | with a token and no endpoint, the Logfire server, such as a self-hosted one  |
 
 `NAUTH_LOGFIRE_TOKEN` or `logfire_token` is sent to whichever endpoint is set, including one from
 `OTEL_EXPORTER_OTLP_ENDPOINT`.

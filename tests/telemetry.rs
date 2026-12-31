@@ -203,9 +203,9 @@ fn collector() -> (String, Arc<Mutex<Vec<u8>>>) {
     (url, sent)
 }
 
-/// With a Logfire token in either variable, for which the `logfire` crate defaults to `TRACE`, the spans of nauth are exported and what
-/// its dependencies log below `INFO` is not. `RUST_LOG` can ask for that. A request for an excluded path has no span, but
-/// the warning that it failed is exported.
+/// With a Logfire token in either variable, for which the `logfire` crate defaults to `TRACE`, the spans of nauth are
+/// exported and what its dependencies log below `INFO` is not. `RUST_LOG` can ask for that. A request for an excluded
+/// path has no span, but the warning that it failed is exported.
 #[test]
 fn dependencies_are_not_traced() {
     const CONFIG: &str = "[site]\naccess = [\"open:/*\"]\n[otel]\nservice_name = \"sign-in\"\nenvironment = \"staging\"\n\
@@ -237,6 +237,7 @@ fn dependencies_are_not_traced() {
                 .env("NAUTH_SECRET", common::SECRET)
                 .env_remove("NAUTH_LOGFIRE_TOKEN")
                 .env_remove("LOGFIRE_TOKEN")
+                .env_remove("LOGFIRE_ENVIRONMENT")
                 .env(token, "test-token")
                 .env("LOGFIRE_BASE_URL", &url)
                 .stdout(Stdio::null())

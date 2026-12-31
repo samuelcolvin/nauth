@@ -548,7 +548,7 @@ struct OtelFile {
     record_http_bodies: bool,
     /// The service name of the traces. `OTEL_SERVICE_NAME` replaces it. Default: `nauth`.
     service_name: Option<String>,
-    /// The deployment environment of the traces, such as `production`.
+    /// The deployment environment of the traces, such as `production`. Without it, nauth uses `LOGFIRE_ENVIRONMENT`.
     environment: Option<String>,
 }
 
@@ -758,9 +758,9 @@ pub struct Overrides {
     pub env_file: Option<PathBuf>,
 }
 
-/// The OpenTelemetry variables that replace settings of `[otel]`, and `LOGFIRE_TOKEN`. They are not `NAUTH_*`
-/// variables: a platform sets them for every program it runs, so they are read from the environment. One in
-/// `--env-file` is for the upstream command alone.
+/// The `OTEL_*` variables that replace settings of `[otel]`, and the `LOGFIRE_*` variables used when `[otel]` has no
+/// value. They are not `NAUTH_*` variables: a platform sets them for every program it runs, so they are read from the
+/// environment. One in `--env-file` is for the upstream command alone.
 #[derive(Clone, Default)]
 pub struct OtelEnv {
     /// `OTEL_EXPORTER_OTLP_ENDPOINT`, in place of `otel.endpoint`
@@ -771,6 +771,8 @@ pub struct OtelEnv {
     pub service_name: Option<String>,
     /// `LOGFIRE_TOKEN`, used when there is no other Logfire token and no endpoint
     pub logfire_token: Option<String>,
+    /// `LOGFIRE_ENVIRONMENT`, used when there is no `otel.environment`
+    pub environment: Option<String>,
 }
 
 impl OtelEnv {
@@ -782,16 +784,18 @@ impl OtelEnv {
             headers: var("OTEL_EXPORTER_OTLP_HEADERS"),
             service_name: var("OTEL_SERVICE_NAME"),
             logfire_token: var("LOGFIRE_TOKEN"),
+            environment: var("LOGFIRE_ENVIRONMENT"),
         }
     }
 }
 
-/// The headers and the token are credentials, so only the other two values are shown.
+/// The headers and the token are credentials, so only the other values are shown.
 impl std::fmt::Debug for OtelEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OtelEnv")
             .field("endpoint", &self.endpoint.as_deref().map(mask_url))
             .field("service_name", &self.service_name)
+            .field("environment", &self.environment)
             .finish_non_exhaustive()
     }
 }
@@ -1219,6 +1223,11 @@ pub fn setup_unchecked(text: &str, env: &Env, over: &Overrides) -> Vec<Setting> 
     if let Some(name) = set_value(over.otel_env.service_name.as_ref()) {
         values.insert("otel.service_name".into(), name.to_string());
     }
+    if set_value(values.get("otel.environment")).is_none()
+        && let Some(environment) = set_value(over.otel_env.environment.as_ref())
+    {
+        values.insert("otel.environment".into(), environment.to_string());
+    }
     // otel.headers is listed as the names of the headers, and as a mask when it is not a table
     let headers = table.get("otel").and_then(|otel| otel.get("headers"));
     let mut names: Vec<String> =
@@ -1499,7 +1508,7 @@ pub struct Config {
     pub otel: Option<Otel>,
     /// `OTEL_SERVICE_NAME` or `otel.service_name`, and otherwise `nauth`
     pub service_name: String,
-    /// `otel.environment`: the `deployment.environment.name` of the traces
+    /// `otel.environment` or `LOGFIRE_ENVIRONMENT`: the `deployment.environment.name` of the traces
     pub environment: Option<String>,
     pub lifetimes: Lifetimes,
     pub incoming_traceparent: IncomingTraceparent,
@@ -1776,7 +1785,9 @@ impl Config {
             .map(|p| Pattern::parse(p).map_err(|e| invalid(format!("otel.exclude_paths {p:?}: {e}"))))
             .collect::<Result<_, _>>()?;
         let record_http_bodies = otel_file.record_http_bodies;
-        let environment = set_value(otel_file.environment.as_ref()).map(str::to_string);
+        let environment = set_value(otel_file.environment.as_ref())
+            .or(set_value(over.otel_env.environment.as_ref()))
+            .map(str::to_string);
         let named_by_env = set_value(over.otel_env.service_name.as_ref());
         let named = named_by_env.or(set_value(otel_file.service_name.as_ref()));
         let service_name_given = named.is_some();
@@ -1905,6 +1916,10 @@ impl Config {
         } else {
             // the file can have it as an empty string, which counts as unset
             given.remove("otel.service_name");
+        }
+        if environment.is_some() {
+            // from LOGFIRE_ENVIRONMENT when not from the file
+            given.insert("otel.environment".into());
         }
         if logfire_token.is_some() {
             // from NAUTH_LOGFIRE_TOKEN or LOGFIRE_TOKEN when not from the file
@@ -3359,6 +3374,19 @@ url = "memory://"
         let c = at("service_name = \"\"\nenvironment = \"\"\n", &Env::default(), &none).unwrap();
         assert_eq!(shown(&c, "otel.service_name"), Some(("nauth".to_string(), false)));
         assert_eq!((c.service_name.as_str(), c.environment), ("nauth", None));
+
+        // LOGFIRE_ENVIRONMENT is used when the file has no environment
+        let over = Overrides {
+            otel_env: OtelEnv { environment: Some(" testing ".to_string()), ..OtelEnv::default() },
+            ..Overrides::default()
+        };
+        for (otel, want) in [("", "testing"), ("environment = \"\"\n", "testing"), (names, "staging")] {
+            let c = at(otel, &Env::default(), &over).unwrap();
+            assert_eq!(c.environment.as_deref(), Some(want), "{otel}");
+            assert_eq!(shown(&c, "otel.environment"), Some((want.to_string(), true)), "{otel}");
+            let unchecked = setup_unchecked(&format!("{MIN}\n[otel]\n{otel}"), &Env::default(), &over);
+            assert!(unchecked.iter().any(|s| s.name == "otel.environment" && s.value == want), "{unchecked:?}");
+        }
 
         // the token, from the variable or the file, alone or with an endpoint
         let c = at("", &token, &none).unwrap();
