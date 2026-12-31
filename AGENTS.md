@@ -317,9 +317,12 @@ and the reason is required.
 ## CI and releases
 
 `.github/workflows/ci.yml` is the only workflow.
-The `check` job passes when `lint`, `test`, `miri`, `fuzz`, `mutants` and `build-sdist` pass, and is the one to
-require in branch protection.
-`mutants` runs only on a pull request, and `check` accepts it as skipped on a push.
+The `check` job is the one to require in branch protection.
+It passes when `lint`, `test`, `miri`, `fuzz`, `mutants`, `build-sdist` and the jobs that build and test the wheels pass.
+It accepts `mutants` as skipped, which runs only on a pull request, and the wheel jobs, which a pull request runs only
+with the `Full Build` label.
+A job that needs `check` must test `needs.check.result` and not `success()`, which is false when any job further up the
+chain was skipped.
 `lint` runs every hook in `.pre-commit-config.yaml` with prek, which includes `make lint` and zizmor on the workflow.
 Actions are pinned to a commit hash with the version in a comment.
 Dependabot opens no version update pull requests for them (`.github/dependabot.yml`); update one by hand when there
