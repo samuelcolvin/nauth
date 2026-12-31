@@ -895,7 +895,8 @@ theme = "auto"                          # "light", "dark", or "auto" to follow t
 # logo = "https://example.com/logo.svg" # shown 36px high above the heading; without one, no logo is shown
 # favicon = "https://example.com/favicon.png" # a URL nauth fetches once at start, or an open path; see below
 # secured_by = false                    # removes the "Secured by nauth" link at the foot of nauth's pages
-# unauthorized_message = "Sign in at https://app.example.com/" # what the 401 says; by default "unauthorized"
+# unauthorized_message = "Sign in at https://app.example.com/" # what the 401 says; by default "unauthorized", or how
+                                        # to connect with redirect_to_login = false
 # dir = "./pages"                       # templates here replace the built-in ones of the same name
 
 [paths]
