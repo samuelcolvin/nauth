@@ -60,6 +60,10 @@ pub struct User {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleting_keys: bool,
     pub active: bool,
+    /// The user is deleted, and this is what is left of the record ([`User::remains`]). It stays, so that a sign-in or
+    /// a deletion that began before cannot write over what came after: its write is conditional on what it read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
     /// the user's sessions, by the part of the key's id that is the session's own
     /// ([`crate::gateway::keys::Key::own_id`])
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -140,6 +144,32 @@ impl User {
     /// The store path of a user's record ([`user_path`]).
     pub fn path(id: &str) -> String {
         user_path(&store_key(id))
+    }
+
+    /// What the record of this user becomes when they are deleted: nothing about the person, and not active, so that
+    /// code which does not look at `deleted` refuses them too. It keeps `record`, so that no two of these are equal:
+    /// a store can tell versions apart by the content.
+    #[must_use]
+    pub fn remains(&self, at: i64) -> Self {
+        Self {
+            id: String::new(),
+            record: self.record.clone(),
+            email: String::new(),
+            name: None,
+            given_name: None,
+            family_name: None,
+            picture: None,
+            github_orgs: None,
+            invitation: None,
+            link: None,
+            deleting_keys: false,
+            active: false,
+            deleted: true,
+            sessions: BTreeMap::new(),
+            revocations: 0,
+            created: self.created,
+            updated: at,
+        }
     }
 
     /// The provider that the user signs in with. `None` for an id that nauth does not make.

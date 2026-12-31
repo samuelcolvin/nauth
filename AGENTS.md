@@ -178,6 +178,10 @@ An invitation is a key of its own kind that is no credential: `credentials::take
 Its record lists the people who took a use, in one conditional write for each, before their user is created.
 A sign-in that stops in between finds the use again, and `Ops::delete_user` marks it so that it does not count for the
 person any more.
+The record of a deleted user is never removed: `User::remains` replaces it, and `NewUser::replaces` is its version when
+the person joins again.
+So each write of a user is conditional on what the sign-in or the deletion read, and a late one fails.
+Code that reads a `User` from the store itself must treat one with `deleted` as missing.
 A user with `User::invitation` is not asked for the rule of `signup.mode`.
 
 A user's record keeps the provider's tokens from the last sign-in, encrypted (`model::ProviderLink`).
@@ -216,7 +220,7 @@ Include a regression test with every behavior change.
 - A test that needs a private item stays in a `mod tests` at the end of the module it tests.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
-  thirty-one.
+  thirty-two.
 - The files in `tests/` are modules of one binary, `tests/main.rs`, so that a change to `src` compiles and links the
   tests once.
   Add a `mod` line there for a new file; a test fails without it.

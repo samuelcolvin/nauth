@@ -151,7 +151,7 @@ pub async fn is_open_invitation(ops: &Ops, key: &Key) -> Result<bool, OpError> {
     }
     let taken: Vec<_> = i.used_by.iter().filter(|u| !u.user_deleted).collect();
     let users = ops.store.get_all::<User>(&taken.iter().map(|u| User::path(&u.user_id)).collect::<Vec<_>>()).await?;
-    Ok(taken.iter().zip(users).any(|(u, user)| match user {
+    Ok(taken.iter().zip(users).any(|(u, user)| match user.filter(|user| !user.deleted) {
         Some(user) => user.invitation.is_none() && u.user_record.as_ref() == Some(&user.record),
         None => u.user_record.is_none(),
     }))
@@ -182,13 +182,6 @@ pub async fn take_use(ops: &Ops, key: &Key, user_id: &str, record: Option<&str>)
         }
     });
     Ok(taken.await?.unwrap_or(false))
-}
-
-/// Whether the invitation is still there and the use that [`take_use`] took for a new person still counts. It does not
-/// once a user with their id was deleted.
-pub async fn holds_use(ops: &Ops, key: &Key, user_id: &str) -> Result<bool, OpError> {
-    let read = ops.store.get_fresh::<Invitation>(&key.path()).await?;
-    Ok(read.is_some_and(|(i, _)| i.has_use_of(user_id, None)))
 }
 
 /// Ends a session that its holder presents, and returns the user's id. `None` if nauth did not issue the key, its

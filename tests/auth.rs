@@ -613,7 +613,7 @@ mod holder {
         // the user is deleted and created again by another instance: nothing of the first record works, and what is
         // made for the second does, also here where the first is cached
         other.delete_user(&id).await.unwrap();
-        let again = other.create_user(new_user("ada@example.com")).await.unwrap();
+        let again = crate::common::create_again(&other, new_user("ada@example.com")).await;
         assert_eq!(holder(1, false).await, (true, 0), "the cache has the old record");
         let first = record.replace(again.record);
         assert_eq!(holder(0, false).await, (true, 1));
@@ -847,6 +847,7 @@ mod identity {
             invitation: None,
             link: None,
             active: true,
+            deleted: false,
             sessions: std::collections::BTreeMap::new(),
             revocations: 0,
             created: 0,

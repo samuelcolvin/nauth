@@ -19,7 +19,7 @@ use tokio::sync::RwLock;
 use crate::clock::{now, secs};
 use crate::config::{Config, Provider, ReadOrgs, SignupMode};
 use crate::crypto::{Purpose, pkce_challenge, random_token};
-use crate::gateway::credentials::{holds_use, is_open_invitation, new_session, take_use};
+use crate::gateway::credentials::{is_open_invitation, new_session, take_use};
 use crate::gateway::keys::{Key, Kind};
 use crate::gateway::manage::{NewUser, OpError, Ops};
 use crate::gateway::model::{ProviderLink, SignIn, USER_AGENT_LEN, User};
@@ -265,10 +265,33 @@ pub async fn admit(
     let passes = passes(config, method, &email, v);
     let a = &Arrival { method, v, email, passes, invitation, tokens, from };
     let path = User::path(&v.user_id);
-    // not from the cache, which may remember that there was no user, or have one that is deleted
-    if let Some(read) = ops.store.get_fresh(&path).await.map_err(OpError::from)? {
-        return readmit(ops, config, a, read).await;
+    for _ in 0..ADMIT_TRIES {
+        // not from the cache, which may remember that there was no user, or have one that is deleted
+        let replaces = match ops.store.get_fresh::<User>(&path).await.map_err(OpError::from)? {
+            Some(read) if !read.0.deleted => return readmit(ops, config, a, read).await,
+            deleted => deleted.map(|(_, version)| version),
+        };
+        match create(ops, config, a, replaces).await {
+            // the person's record is no longer what was read: another sign-in of theirs has created the user, who may
+            // also be deleted already. The use of the invitation may not count any more, so it starts again.
+            Err(Refused::Op(OpError::Conflict(_))) => {}
+            done => return done,
+        }
     }
+    Err(OpError::Conflict("the user changed; try again".into()).into())
+}
+
+/// How often a sign-in starts again because the person's record was created or deleted during it.
+const ADMIT_TRIES: u32 = 3;
+
+/// [`admit`] for a person who is no user. A use of the invitation is taken before the user is created, and after the
+/// store was asked whether there is one. The write is conditional on that answer, so a user who is deleted during the
+/// sign-in does not come back by the use that they had.
+///
+/// # Arguments
+/// * `replaces` - [`NewUser::replaces`]
+async fn create(ops: &Ops, config: &Config, a: &Arrival<'_>, replaces: Option<Version>) -> Result<Admitted, Refused> {
+    let v = a.v;
     let accepted = if a.passes {
         None
     } else {
@@ -300,37 +323,13 @@ pub async fn admit(
         invitation: accepted.map(|key| key.id.clone()),
         link,
         session: held,
+        replaces,
     };
-    match ops.create_user(new).await {
-        Ok(user) => {
-            if let Some(key) = accepted {
-                check_new(ops, key, &user).await?;
-            }
-            Ok(Admitted { user, session })
-        }
-        // two first sign-ins at once
-        Err(OpError::Conflict(_)) => {
-            let read = ops.store.get_fresh(&path).await.map_err(OpError::from)?.ok_or(Refused::Inactive)?;
-            readmit(ops, config, a, read).await
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Checks that the use of the invitation still counts for the `user` just created with it. When another sign-in of the
-/// same person was faster, and its user was deleted before this one was created, this one is deleted too. So is one
-/// whose invitation was revoked during the sign-in.
-async fn check_new(ops: &Ops, key: &Key, user: &User) -> Result<(), Refused> {
-    if holds_use(ops, key, &user.id).await.map_err(Refused::Busy)? {
+    let user = ops.create_user(new).await?;
+    if let Some(key) = accepted {
         tracing::info!(user = %user.id, invitation = %key.id, "an invitation admitted a new user");
-        return Ok(());
     }
-    match ops.current_user(&user.id).await {
-        Ok(now) if now.record == user.record => ops.delete_user(&user.id).await?,
-        Ok(_) | Err(OpError::NotFound(_)) => {}
-        Err(e) => return Err(e.into()),
-    }
-    Err(Refused::Invitation)
+    Ok(Admitted { user, session })
 }
 
 /// [`admit`] for a user who has a record, which was `read` from the store.
@@ -1361,26 +1360,6 @@ mod tests {
         (ops, key, new)
     }
 
-    /// A sign-in found the person's use before their user was deleted, and creates the user after it. It is refused,
-    /// and deletes only the user that it created.
-    #[tokio::test]
-    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
-    async fn a_use_does_not_create_a_user_twice() {
-        let (ops, key, new) = invited(1).await;
-        let new = || NewUser { invitation: Some(key.id.clone()), ..new.clone() };
-        assert!(take_use(&ops, &key, "google:1", None).await.unwrap());
-        let first = ops.create_user(new()).await.unwrap();
-        check_new(&ops, &key, &first).await.unwrap();
-        assert_eq!(ops.current_user("google:1").await.unwrap(), first);
-        ops.delete_user("google:1").await.unwrap();
-        let second = ops.create_user(new()).await.unwrap();
-        assert!(matches!(check_new(&ops, &key, &first).await, Err(Refused::Invitation)));
-        assert_eq!(ops.current_user("google:1").await.unwrap(), second, "it is not the one that `first` was");
-        assert!(matches!(check_new(&ops, &key, &second).await, Err(Refused::Invitation)));
-        assert!(matches!(check_new(&ops, &key, &second).await, Err(Refused::Invitation)), "it is gone already");
-        assert_eq!(ops.list_users().await.unwrap(), vec![]);
-    }
-
     /// A use that is taken for a user admits only them: not a user with the same id who was created since.
     #[tokio::test]
     #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
@@ -1392,7 +1371,8 @@ mod tests {
         ops.create_user(new.clone()).await.unwrap();
         let read = ops.store.get_fresh::<User>(&User::path("google:1")).await.unwrap().unwrap();
         ops.delete_user("google:1").await.unwrap();
-        let second = ops.create_user(new).await.unwrap();
+        let replaces = ops.store.get_fresh::<User>(&User::path("google:1")).await.unwrap().map(|(_, version)| version);
+        let second = ops.create_user(NewUser { replaces, ..new }).await.unwrap();
         let v = Verified { user_id: "google:1".into(), ..Verified::default() };
         let from = SignIn::default();
         let email = "ada@example.com".to_string();

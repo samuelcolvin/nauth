@@ -363,6 +363,14 @@ pub async fn new_invitation(ops: &Ops, uses: u32) -> CreatedInvitation {
     ops.create_invitation(Some(uses), Some(Duration::from_hours(1)), by).await.unwrap()
 }
 
+/// Creates a user in place of one with the same id who was deleted, as a sign-in does.
+pub async fn create_again(ops: &Ops, new: nauth::gateway::manage::NewUser) -> nauth::gateway::model::User {
+    let path = nauth::gateway::model::User::path(&new.id);
+    let (old, version) = ops.store.get_fresh::<nauth::gateway::model::User>(&path).await.unwrap().unwrap();
+    assert!(old.deleted);
+    ops.create_user(nauth::gateway::manage::NewUser { replaces: Some(version), ..new }).await.unwrap()
+}
+
 /// `User::record` and `User::revocations` of a user, which are empty for one who does not exist.
 async fn user_now(ops: &Ops, user: &str) -> (String, u64) {
     match ops.current_user(user).await {

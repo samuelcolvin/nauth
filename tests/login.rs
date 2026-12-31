@@ -1518,8 +1518,8 @@ async fn admit(
         })
 }
 
-/// How often a sign-in, the requests after it and a sign-out read the store: once for a user, and three times for a new
-/// person. The requests and the sign-out find the record in the cache. Each writes the user's record once.
+/// How often a sign-in, the requests after it and a sign-out read the store: once, for a user and for a new person. The
+/// requests and the sign-out find the record in the cache. Each writes the user's record once.
 #[tokio::test]
 async fn signing_in_and_out_uses_the_store_as_little_as_possible() {
     use nauth::gateway::login::{Method, ProviderTokens, Verified};
@@ -1536,9 +1536,8 @@ async fn signing_in_and_out_uses_the_store_as_little_as_possible() {
         ..Verified::default()
     };
     let tokens = |access: &str| ProviderTokens { access: Some(access.into()), ..ProviderTokens::default() };
-    // each writes the user with the session; the first also looks for the user again, and for keys that a deleted user
-    // with the id left, right before it creates the record
-    for (access, reads, puts) in [("first", 3, 1), ("second", 1, 1)] {
+    // each writes the user with the session
+    for (access, reads, puts) in [("first", 1, 1), ("second", 1, 1)] {
         let (before, puts_before) = (store.reads(), store.puts());
         let admitted = nauth::gateway::login::admit(
             &ops,
@@ -1677,7 +1676,7 @@ async fn user_deleted_while_cached_is_not_signed_in() {
     .await
     .unwrap_err();
     assert!(matches!(e, Refused::NotInvited(_)), "{e:?}");
-    assert_eq!(other.store.list("users").await.unwrap(), Vec::<String>::new());
+    assert_eq!(other.list_users().await.unwrap(), vec![]);
 }
 
 /// The status of a request for a private path with that session cookie.

@@ -613,6 +613,8 @@ username, which can be another person's later.
 `nauth users list` shows the id, the provider and the address of each user.
 No command adds a user: create an [invitation](#invitations).
 A person who was removed and joins again has the same id, but no session, token, link or grant from before works.
+A small record stays in the store for each removed user, with no id, name or address in it.
+Without it, a sign-in that was under way during the removal could create the user again.
 No endpoint or command accepts a secret chosen by the caller: nauth generates every secret and shows it once.
 
 ### Tokens and links
@@ -710,6 +712,7 @@ nauth users list --all --json > users.json
 `sessions list` without a user takes `--page` and `--all` too, and counts users.
 If a request fails during `--all`, the command prints no records and exits 1.
 The order of the records has no meaning, and stays the same.
+A page of users has fewer than 50 when some of its records are what removed users left.
 `sessions list USER`, `keys list` and `admins list` take `--json` too, and have no pages.
 
 ### The admin API
@@ -773,6 +776,7 @@ The answer has the `key`, the `token` as the list shows it, and for a link its `
 ```
 
 - `limit` is how many records to return, and for `sessions` of how many users: 50 by default and at most 500.
+  Records that removed users left count, and are not returned, so a page can have fewer items and still not be the last.
 - `page` is the page to return, from 1.
 - `after` returns the records after the one with this id, instead of a page. Give it the `next` of the last answer to
   get every record once, although others are deleted meanwhile. The answer has no `next` when there are no more.
@@ -989,7 +993,7 @@ Without `--confirm` the command prints how many of each it would delete and chan
 It refuses to run when the secret it is given made anything in the store, so it cannot empty a store whose secret
 is not lost.
 The name of a user's record is a hash of their id without a key, so that it does not depend on the secret.
-Someone who can list the store's object names can test whether a certain Google or GitHub account is a user.
+Someone who can list the store's object names can test whether a certain Google or GitHub account is or was a user.
 
 nauth refuses to start on a store with users of a version that identified them by email address, and changes nothing in
 it.
@@ -1152,9 +1156,9 @@ A listing takes one request for each 1,000 objects.
 With more than 5,000 objects, or when a listing would take as many requests as there are records in use, nauth reads
 each record in use again instead.
 
-Once a day one of the instances sweeps the store: it deletes expired tokens, links and invitations, OAuth grants in
-which every key is used or expired, apps that registered themselves and are no longer used, signing keys that were
-rotated out, and what earlier versions of nauth left in the store.
+Once a day one of the instances sweeps the store: it deletes expired tokens, links and invitations, tokens, links
+and grants that a removed user left, OAuth grants in which every key is used or expired, apps that registered themselves
+and are no longer used, signing keys that were rotated out, and what earlier versions of nauth left in the store.
 An expired credential is refused whether or not it has been swept.
 
 ### Certificates

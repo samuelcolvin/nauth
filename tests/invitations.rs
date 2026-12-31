@@ -12,7 +12,7 @@ use futures_util::FutureExt as _;
 use login::{Person, idp, member, site};
 use nauth::admin::admins::Access;
 use nauth::config::Config;
-use nauth::gateway::credentials::{holds_use, is_open_invitation, take_use};
+use nauth::gateway::credentials::{is_open_invitation, take_use};
 use nauth::gateway::keys::{Key, Kind};
 use nauth::gateway::login::{Method, Refused, Verified, admit};
 use nauth::gateway::manage::{OpError, Ops};
@@ -65,6 +65,11 @@ async fn invite(ops: &Ops, uses: u32) -> Key {
 
 async fn record(ops: &Ops, key: &Key) -> Invitation {
     ops.store.get_fresh::<Invitation>(&key.path()).await.unwrap().unwrap().0
+}
+
+/// Whether a use still counts for the person, if they are no user.
+async fn holds_use(ops: &Ops, key: &Key, user_id: &str) -> bool {
+    record(ops, key).await.has_use_of(user_id, None)
 }
 
 /// How many uses are taken.
@@ -163,7 +168,7 @@ async fn a_deleted_user_needs_another_use() {
         assert_eq!(join(&ops, &config, &ada, &key).await.unwrap().record, user.record);
         assert_eq!(used(&ops, &key).await, n);
         ops.delete_user(&user.id).await.unwrap();
-        assert!(!holds_use(&ops, &key, &user.id).await.unwrap());
+        assert!(!holds_use(&ops, &key, &user.id).await);
     }
     assert!(matches!(join(&ops, &config, &ada, &key).await, Err(Refused::Invitation)));
     assert!(!is_open_invitation(&ops, &key).await.unwrap());
@@ -187,7 +192,7 @@ async fn a_deletion_keeps_the_uses_of_others() {
     let ada = join(&ops, &config, &person("ada"), &key).await.unwrap();
     assert!(take_use(&ops, &key, "google:bob", None).await.unwrap());
     ops.delete_user(&ada.id).await.unwrap();
-    assert!(holds_use(&ops, &key, "google:bob").await.unwrap());
+    assert!(holds_use(&ops, &key, "google:bob").await);
     join(&ops, &config, &person("bob"), &key).await.unwrap();
     assert_eq!(used(&ops, &key).await, 2);
 
@@ -197,7 +202,7 @@ async fn a_deletion_keeps_the_uses_of_others() {
         .unwrap();
     let before = ops.store.puts();
     ops.delete_user("google:bob").await.unwrap();
-    assert_eq!(ops.store.puts(), before);
+    assert_eq!(ops.store.puts(), before + 1, "only what is left of the user");
 }
 
 /// An invitation that this nauth did not issue is refused without asking the store, which charges for each request.
@@ -252,7 +257,8 @@ async fn an_event_says_whom_an_invitation_admitted() {
     assert_eq!(events(), Vec::<String>::new());
 }
 
-/// Two sign-ins of one person race the deletion of the user: whoever is a user in the end has a use that counts.
+/// Two sign-ins of one person race the deletion of the user. It ends the only use, so the slower sign-in cannot create
+/// the user again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deletion_during_a_sign_in_does_not_give_the_use_back() {
     let (config, ada) = (config(""), person("ada"));
@@ -270,7 +276,8 @@ async fn a_deletion_during_a_sign_in_does_not_give_the_use_back() {
             let _ = task.await.unwrap();
         }
         let left = ops.list_users().await.unwrap();
-        assert!(left.is_empty() || holds_use(&ops, &key, "google:ada").await.unwrap(), "{round}: {left:?}");
+        assert_eq!(left, vec![], "{round}");
+        assert!(!holds_use(&ops, &key, "google:ada").await && used(&ops, &key).await == 1);
     }
 }
 

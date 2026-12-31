@@ -1012,26 +1012,34 @@ mod ops {
         assert_eq!(o.store.list("grants").await.unwrap(), Vec::<String>::new());
     }
 
-    /// A user who is created again has the same id and another record. What was left of the first is deleted, also when
-    /// the first deletion stopped half way.
+    /// A user who is created again has the same id and another record. Keys that were made while the first was being
+    /// deleted are not listed as theirs, and the sweep deletes them and nothing else.
     #[tokio::test]
     async fn a_user_who_is_created_again_has_nothing_of_the_first() {
         let o = ops();
         let first = o.create_user(new_user("a@example.com")).await.unwrap();
         new_token(&o, &first.id).await;
         o.delete_user(&first.id).await.unwrap();
-        assert_eq!(o.store.list("").await.unwrap(), Vec::<String>::new());
+        let path = nauth::gateway::model::User::path(&first.id);
+        assert_eq!(o.store.list("").await.unwrap(), [path.as_str()]);
         // a token and a grant that were made while the user was being deleted
         issue(&o, Kind::Token, &first.id, "", None).await;
         issue(&o, Kind::Refresh, &first.id, "", None).await;
-        let again = o.create_user(new_user("a@example.com")).await.unwrap();
+        let again = crate::common::create_again(&o, new_user("a@example.com")).await;
         assert_eq!(again.id, first.id);
         assert_ne!(again.record, first.record);
-        assert_eq!(o.store.list("").await.unwrap(), [nauth::gateway::model::User::path(&again.id)]);
-        // a creation that is refused deletes nothing
-        new_token(&o, &again.id).await;
-        assert!(o.create_user(new_user("a@example.com")).await.is_err());
-        assert_eq!(tokens_of(&o, Some(&again.id)).await.len(), 1);
+        assert_eq!(tokens_of(&o, Some(&again.id)).await.len(), 0);
+        let app = new_app(&o, "app").await.client_id;
+        let token = new_token(&o, &again.id).await.token.id;
+        issue(&o, Kind::Refresh, &again.id, &app, None).await;
+        let sweep = async || nauth::gateway::sweep::sweep(&o, nauth::clock::now(), 0).await.unwrap().keys;
+        assert_eq!((sweep().await, sweep().await), (2, 0));
+        let left: Vec<_> = tokens_of(&o, None).await.into_iter().map(|t| t.id).collect();
+        assert_eq!((left, o.sessions(&again.id).await.unwrap().len()), (vec![token], 1));
+        // those of a user who is deleted and does not come back go too
+        o.delete_user(&again.id).await.unwrap();
+        issue(&o, Kind::Token, &first.id, "", None).await;
+        assert_eq!((sweep().await, tokens_of(&o, None).await.len()), (1, 0));
     }
 
     #[tokio::test]
@@ -1056,7 +1064,41 @@ mod ops {
         assert_eq!(o.store.list("index").await.unwrap(), Vec::<String>::new());
         // the person can be a user again
         o.delete_user(&u.id).await.unwrap();
-        o.create_user(new_user("a@b.com")).await.unwrap();
+        crate::common::create_again(&o, new_user("a@b.com")).await;
+    }
+
+    /// What is left of a deleted user says nothing about the person, is no user anywhere, and is what a sign-in must
+    /// have read to create the user again.
+    #[tokio::test]
+    async fn what_is_left_of_a_deleted_user() {
+        let o = ops();
+        let new = || new_user("ada@example.com");
+        let ada = o.create_user(new()).await.unwrap();
+        issue(&o, Kind::Session, &ada.id, "", None).await;
+        o.delete_user(&ada.id).await.unwrap();
+        let path = nauth::gateway::model::User::path(&ada.id);
+        let read = async || o.store.get_fresh::<nauth::gateway::model::User>(&path).await.unwrap().unwrap();
+        let (left, version) = read().await;
+        let text = serde_json::to_string(&left).unwrap();
+        assert!(left.deleted && !left.active && !text.contains("ada") && !text.contains("google"), "{text}");
+
+        assert!(matches!(o.current_user(&ada.id).await, Err(OpError::NotFound(_))));
+        assert!(matches!(o.update_user(&ada.id, |_| Ok(())).await, Err(OpError::NotFound(_))));
+        assert!(matches!(o.set_active(&ada.id, true).await, Err(OpError::NotFound(_))));
+        assert!(matches!(o.delete_user(&ada.id).await, Err(OpError::NotFound(_))));
+        assert_eq!(o.list_users().await.unwrap(), vec![]);
+        assert_eq!(o.page_of_users(&Listing::default()).await.unwrap().items, vec![]);
+        assert_eq!(o.all_sessions(&Listing::default()).await.unwrap().items.len(), 0);
+
+        // a sign-in that saw no user before the first was created
+        assert!(matches!(o.create_user(new()).await, Err(OpError::Conflict(_))));
+        let again = crate::common::create_again(&o, new()).await;
+        o.delete_user(&ada.id).await.unwrap();
+        // one that saw the first deletion, and not the second
+        let late = nauth::gateway::manage::NewUser { replaces: Some(version.clone()), ..new() };
+        assert!(matches!(o.create_user(late).await, Err(OpError::Conflict(_))));
+        assert_ne!(read().await.1, version);
+        assert_ne!(again.record, ada.record);
     }
 }
 
