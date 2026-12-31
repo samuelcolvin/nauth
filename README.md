@@ -5,9 +5,20 @@
 [![crates.io](https://img.shields.io/crates/v/nauth.svg)](https://crates.io/crates/nauth)
 [![license](https://img.shields.io/github/license/samuelcolvin/nauth.svg)](https://github.com/samuelcolvin/nauth/blob/main/LICENSE)
 
-nauth is a reverse proxy that signs people in before they reach your application.
-Browsers sign in with Google or GitHub, scripts send tokens, and MCP clients connect with OAuth 2.1.
-nauth keeps its state in S3, GCS, Azure or a directory, and needs no database.
+nauth is an identity-aware reverse proxy that supports browser sessions, MCP, API requests and more.
+
+It is designed to guard your app and implement secure authentication, so you don't have to.
+
+Some features:
+
+- supports sign in with Google or GitHub
+- state is kept in object store (S3, GCS, Azure) or on disk, so no database is needed
+- can be set up to allow anyone to sign in, require specific Google domains or GitHub organizations, or require invitations
+- the upstream can be a URL, or a subprocess that nauth runs and connects to over a loopback port
+- which paths are open or require authentication is configured in the config file
+- the admin API can be used by the `nauth` CLI or a custom client to manage users
+- user information is passed to the upstream app via an identity JWT
+- clients can connect via browser sessions, MCP (using OAuth 2.1), API requests (using plain bearer tokens) or temporary obfuscated URLs
 
 See [docs.md](https://github.com/samuelcolvin/nauth/blob/main/docs.md) for the full documentation.
 
@@ -16,10 +27,10 @@ See [docs.md](https://github.com/samuelcolvin/nauth/blob/main/docs.md) for the f
 ### From PyPI
 
 ```bash
-uvx nauth   # or: "pip install nauth", "uv tool install nauth" etc.
+uv add nauth   # or: "pip install nauth", "uvx nauth" etc.
 ```
 
-See [nauth on PyPI](https://pypi.org/project/nauth/).
+See [`nauth` on PyPI](https://pypi.org/project/nauth/).
 
 ### From crates.io
 
@@ -27,7 +38,7 @@ See [nauth on PyPI](https://pypi.org/project/nauth/).
 cargo install nauth
 ```
 
-See [nauth on crates.io](https://crates.io/crates/nauth).
+See [`nauth` on crates.io](https://crates.io/crates/nauth).
 
 ## Usage
 
@@ -56,7 +67,7 @@ echo "NAUTH_GITHUB_CLIENT_SECRET=..." >> .env.nauth
 Then create an admin key, which is written to `.nauth_key.json`, and start nauth:
 
 ```bash
-nauth admins add me
+nauth admins add Samuel
 nauth serve
 ```
 
