@@ -167,8 +167,17 @@ pub enum Refused {
     Op(#[from] OpError),
 }
 
+/// Whether only a Google sign-in can admit this address: with `mode = "organizations"`, when its domain is one of
+/// `signup.domains`. A subdomain is another domain. `email` is normalized.
+fn needs_google(config: &Config, email: &str) -> bool {
+    let domain = email.rsplit_once('@').map_or("", |(_, domain)| domain);
+    config.signup_mode == SignupMode::Organizations
+        && config.signup_domains.iter().any(|d| d.eq_ignore_ascii_case(domain))
+}
+
 /// Whether `signup.mode` admits what a provider says about a person. Asked of a new person, and of a user that a
-/// sign-in created at every sign-in and every later check.
+/// sign-in created at every sign-in and every later check. GitHub does not know who is still in a Workspace, so
+/// membership of an organization does not admit an address in one of `signup.domains`.
 ///
 /// # Arguments
 /// * `email` - the person's address, normalized
@@ -181,6 +190,7 @@ pub fn passes(config: &Config, method: Method, email: &str, v: &Verified) -> boo
                 && email.strip_suffix(hd.as_str()).is_some_and(|local| local.ends_with('@'))
         });
     let org_ok = method == Method::Github
+        && !needs_google(config, email)
         && v.github_orgs.iter().flatten().any(|org| config.signup_github_orgs.iter().any(|o| o == org));
     match config.signup_mode {
         SignupMode::Invite => false,
@@ -203,8 +213,8 @@ pub struct Admitted {
 /// record keeps the provider's tokens, that it confirmed the person now, and the new session.
 ///
 /// Refuses an email the provider has not verified, an inactive user, and a new person that `signup.mode` does not
-/// admit: `invite` admits none, `organizations` a Google Workspace account in `signup.domains` or a GitHub member of
-/// an organization in `signup.github_orgs`, and `open` anyone. An existing user goes through `readmit`.
+/// admit: `invite` admits none, `organizations` a Google Workspace account in `signup.domains` or, with an address in
+/// none of those domains, a GitHub member of an organization in `signup.github_orgs`, and `open` anyone. An existing user goes through `readmit`.
 ///
 /// # Arguments
 /// * `v` - what the provider says about the person
@@ -740,8 +750,9 @@ async fn callback_inner(
         }
         Err(e) => {
             tracing::info!(provider = method.slug(), reason = %e, "sign-in refused");
-            let not_member = matches!((&e, method), (Refused::NotInvited(_), Method::Github))
-                && !s.config.signup_github_orgs.is_empty();
+            // an address that only Google can admit is not helped by what the person could change at GitHub
+            let not_member = matches!((&e, method), (Refused::NotInvited(email), Method::Github)
+                if !s.config.signup_github_orgs.is_empty() && !needs_google(&s.config, email));
             return if not_member {
                 not_a_member(s, p)
             } else {

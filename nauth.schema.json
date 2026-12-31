@@ -334,7 +334,7 @@
       "properties": {
         "domains": {
           "default": [],
-          "description": "The Google Workspace domains whose members may join. Only with `mode = \"organizations\"`.",
+          "description": "The Google Workspace domains whose members may join. A person with an address in one of them can join only with\nGoogle, also if they are in one of `github_orgs`. Only with `mode = \"organizations\"`.",
           "items": {
             "type": "string"
           },
@@ -342,7 +342,7 @@
         },
         "github_orgs": {
           "default": [],
-          "description": "The GitHub organizations whose members may join. Only with `mode = \"organizations\"`.",
+          "description": "The GitHub organizations whose members may join, except those with an address in one of `domains`. Only with\n`mode = \"organizations\"`.",
           "items": {
             "type": "string"
           },

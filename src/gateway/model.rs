@@ -133,11 +133,12 @@ impl User {
         link.is_some_and(|link| !link.refused && at.saturating_sub(link.checked) >= recheck)
     }
 
-    /// Whether the organizations in the record are too old to tell the application: GitHub has refused the person, or
-    /// its last answer is `limit` seconds old or older.
+    /// Whether the organizations in the record are too old to tell the application: GitHub has refused the person, its
+    /// last answer is `limit` seconds old or older, or there is no link with which to ask again, as after a GitHub
+    /// sign-in that was refused.
     pub fn github_orgs_outdated(&self, at: i64, limit: i64) -> bool {
         let link = self.providers.get("github");
-        link.is_some_and(|link| link.refused || at.saturating_sub(link.checked) >= limit)
+        link.is_none_or(|link| link.refused || at.saturating_sub(link.checked) >= limit)
     }
 
     /// The store path of a user's record: `users/<id>.json`.

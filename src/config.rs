@@ -327,10 +327,12 @@ struct SignupFile {
     /// `domains` and `github_orgs`) or `open` (anyone with a verified email).
     #[serde(default)]
     mode: SignupMode,
-    /// The Google Workspace domains whose members may join. Only with `mode = "organizations"`.
+    /// The Google Workspace domains whose members may join. A person with an address in one of them can join only with
+    /// Google, also if they are in one of `github_orgs`. Only with `mode = "organizations"`.
     #[serde(default)]
     domains: Vec<String>,
-    /// The GitHub organizations whose members may join. Only with `mode = "organizations"`.
+    /// The GitHub organizations whose members may join, except those with an address in one of `domains`. Only with
+    /// `mode = "organizations"`.
     #[serde(default)]
     github_orgs: Vec<String>,
     /// Name the organizations of `github_orgs` on the page that refuses a person who is in none of them.

@@ -269,6 +269,7 @@ impl Rechecker {
         let orgs_due = self.orgs_due(&user);
         match stands {
             // the user may have been deactivated since the cached record was read
+            // mutants-equivalent: `replace match guard !orgs_due with false` nobody is then asked, and nothing written
             Standing::NoLinks | Standing::Confirmed if !orgs_due => return self.passed(user),
             Standing::Refused => return Err(Inactive::Ended),
             // the request that held the lock before this one has asked, and learnt nothing
@@ -304,21 +305,21 @@ impl Rechecker {
             self.remember(&user.id, change.slug, &change.read, at);
         }
         let no_orgs = changes.iter().any(|change| change.refused && change.slug == Method::Github.slug());
-        let (mut user, written) = match apply(ops, (stored, version), changes, at, limit / 2).await {
-            Ok(user) => (user, true),
+        let mut user = match apply(ops, (stored, version), changes, at, limit / 2).await {
+            Ok(user) => user,
             Err(e) => {
                 // nothing was written, so the next request asks again
                 tracing::error!(error = %e, "writing a provider's answer failed");
+                // without the refused list no attempt is noted below, so that the next request asks GitHub again too
                 user.github_orgs = user.github_orgs.take().filter(|_| !no_orgs);
-                (user, false)
+                user
             }
         };
         self.recall(&mut user);
         let now_stands = standing(&user.providers, now(), recheck, limit);
         self.note_attempt(&user.id, now_stands != Standing::Confirmed);
         if orgs_due {
-            // the record may still list what GitHub has just refused, so then the next request asks too
-            self.note_attempt(&orgs_attempt(&user.id), written && user.github_orgs_due(now(), recheck));
+            self.note_attempt(&orgs_attempt(&user.id), user.github_orgs_due(now(), recheck));
         }
         match now_stands {
             Standing::NoLinks | Standing::Confirmed | Standing::Due => self.passed(user),
@@ -592,6 +593,17 @@ mod tests {
         assert_eq!(ops.store.reads(), 0);
     }
 
+    /// A user whom a provider confirmed within `recheck` passes with no request to the store or a provider.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which the HTTP client uses")]
+    async fn requests_after_a_confirmation_read_nothing() {
+        let (rechecker, ops) = (Arc::new(rechecker()), ops());
+        let link = ProviderLink { checked: now(), ..ProviderLink::default() };
+        let found = rechecker.confirm(&ops, user("ada", BTreeMap::from([("google".into(), link)]))).await;
+        assert!(found.is_ok());
+        assert_eq!(ops.store.reads(), 0);
+    }
+
     /// The answer is written with one request, also when replacing the tokens has written the record since it was read.
     #[tokio::test]
     #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
@@ -639,7 +651,7 @@ mod tests {
         assert_eq!(at("github", 0, true, Some("acme")), (false, true));
         // nothing to ask GitHub for
         assert_eq!(at("github", 71, false, None), (false, false));
-        assert_eq!(at("google", 0, false, Some("acme")), (false, false));
+        assert_eq!(at("google", 0, false, Some("acme")), (false, true));
     }
 
     /// A link is claimed by the first caller that holds its current tokens, and again only five minutes later.

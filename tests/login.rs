@@ -2383,22 +2383,27 @@ async fn github_is_not_asked_when_its_organizations_are_not_used() {
 }
 
 /// While GitHub gives no answer, the JWT has the organizations until `lifetimes.recheck_limit` after its last one, and
-/// then none until it answers again. Requests do not each ask GitHub.
+/// then none until it answers again. Requests do not each ask GitHub, which is asked once for each person.
 #[tokio::test]
 async fn organizations_of_an_outage_go_after_the_limit() {
     let idp = idp().await;
     let n = site_rechecking(&idp, "", "read_orgs = \"all\"").await;
-    add_user(&n, "ada@example.com").await;
-    sign_in(&n, &idp, "github", member("ada@example.com", &[("acme", "active")]), "/").await.session.unwrap();
+    for email in ["ada@example.com", "bob@example.com"] {
+        add_user(&n, email).await;
+        sign_in(&n, &idp, "github", member(email, &[("acme", "active")]), "/").await.session.unwrap();
+    }
     next_second().await;
     let session = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let bob = Person { email: "bob@example.com".into(), ..ada_person() };
+    let bobs = sign_in(&n, &idp, "google", bob, "/").await.session.unwrap();
+    // GitHub's answers are a second old, and Google's are not
     idp.state.lock().unwrap().emails_answer = Some((502, ""));
     let before = idp.state.lock().unwrap().orgs_fetched;
-    next_second().await;
-    // just past the start of a second, so that Google's confirmation is still good for the second request
     assert_eq!(claims(&n, &session).await["github_orgs"], json!(["acme"]));
     assert_eq!(claims(&n, &session).await["github_orgs"], json!(["acme"]));
     assert_eq!(idp.state.lock().unwrap().orgs_fetched - before, 1);
+    assert_eq!(claims(&n, &bobs).await["github_orgs"], json!(["acme"]));
+    assert_eq!(idp.state.lock().unwrap().orgs_fetched - before, 2);
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     assert_eq!(claims(&n, &session).await.get("github_orgs"), None);
     idp.state.lock().unwrap().emails_answer = None;
@@ -2508,5 +2513,55 @@ async fn a_long_next_does_not_break_the_sign_in() {
         assert!(done.session.is_some());
         assert_eq!(done.resp.headers()["location"], if kept { next.as_str() } else { "/" });
     }
+    n.shutdown().await;
+}
+
+/// With `signup.domains` and `signup.github_orgs`, an address in one of the domains is admitted only by a Google
+/// sign-in of that Workspace. Membership of an organization admits any other address, and a user an admin added is not
+/// asked for either.
+#[tokio::test]
+async fn an_address_in_a_domain_needs_google() {
+    let idp = idp().await;
+    let signup = "[signup]\nmode = \"organizations\"\ndomains = [\"Example.com\"]\ngithub_orgs = [\"acme\"]\n";
+    let n = site_rechecking(&idp, signup, "read_orgs = \"all\"").await;
+    let acme = [("acme", "active")];
+    let refused = sign_in(&n, &idp, "github", member("Ada@Example.com", &acme), "/").await;
+    assert_eq!((refused.resp.status().as_u16(), refused.session), (403, None));
+    // nothing that they can change at GitHub would help
+    let html = refused.resp.text().await.unwrap();
+    assert!(html.contains("Ask its administrator to add you.") && !html.contains("github.com/settings"), "{html}");
+    assert_eq!(n.ops().list_users().await.unwrap().len(), 0);
+    // a subdomain, and a domain that only ends the same, are other domains
+    for email in ["ada@example.org", "ada@sub.example.com", "ada@notexample.com"] {
+        assert!(sign_in(&n, &idp, "github", member(email, &acme), "/").await.session.is_some(), "{email}");
+    }
+    add_user(&n, "carl@example.com").await;
+    let carls = sign_in(&n, &idp, "github", member("carl@example.com", &acme), "/").await.session.unwrap();
+
+    // Ada has a link to GitHub from before the domain was set
+    let google = sign_in(&n, &idp, "google", ada_person(), "/").await.session.unwrap();
+    let ada = n.ops().find_user("ada@example.com").await.unwrap();
+    let access = "gho_before".to_string();
+    idp.state.lock().unwrap().tokens.insert(access.clone(), member("ada@example.com", &acme));
+    let tokens = nauth::gateway::login::ProviderTokens {
+        access: Some(access),
+        ..nauth::gateway::login::ProviderTokens::default()
+    };
+    let sealed = tokens.seal(&n.ops().secrets, &ada.id, nauth::gateway::login::Method::Github).unwrap();
+    let link = nauth::gateway::model::ProviderLink { sealed, checked: nauth::clock::now(), ..Default::default() };
+    n.ops().update_user_retrying(&ada.id, |u| drop(u.providers.insert("github".into(), link.clone()))).await.unwrap();
+    let token = new_token(&n.ops(), "ada@example.com").await.key;
+    assert_eq!((with_session(&n, &google).await, with_token(&n, &token).await), (200, 200));
+
+    // when she leaves the Workspace, GitHub does not keep her in
+    idp.state.lock().unwrap().refresh.clear();
+    tokio::time::sleep(AFTER_RECHECK).await;
+    assert_eq!((with_session(&n, &google).await, with_token(&n, &token).await), (401, 401));
+    let ada = n.ops().user(&ada.id).await.unwrap().unwrap();
+    assert!(ada.providers["google"].refused && ada.providers["github"].refused);
+    assert_eq!(tokens_of(&n.ops(), Some(&ada.id)).await.len(), 0);
+    assert!(sign_in(&n, &idp, "github", member("ada@example.com", &acme), "/").await.session.is_none());
+    // Carl was added by an admin, and GitHub still confirms his address
+    assert_eq!(with_session(&n, &carls).await, 200);
     n.shutdown().await;
 }

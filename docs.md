@@ -362,12 +362,16 @@ nauth rechecks the credential once a minute on connections that stay open, and c
   That is a Google sign-in whose Workspace domain (`hd`) is in `signup.domains`, or a GitHub sign-in by a member of
   an organization in `signup.github_orgs`.
   At least one of the two lists must be set.
+  An address in one of `signup.domains` is admitted only by Google, also if the person is in one of the GitHub
+  organizations: GitHub does not know who has left the Workspace.
+  A subdomain counts as another domain.
 - `open`: any verified email creates a user.
 
 A user that a sign-in created must pass the rule again at every sign-in, with the `signup` settings then in force.
 So a person who leaves the organization or the Workspace domain is refused the next time they sign in, as is every
 such user once `mode` is `invite`.
-A user added with `nauth users add` or the admin API is never asked.
+A user added with `nauth users add` or the admin API is never asked, whatever their address, and can sign in with
+either provider.
 Users made before nauth recorded how a user was created count as added by an admin.
 
 ### Asking the provider again
@@ -409,6 +413,8 @@ So each instance asks the provider for itself, and after a restart nauth can cou
 already passed.
 
 A person who has signed in with both Google and GitHub keeps their keys while either confirms them.
+GitHub does not confirm a user that a sign-in created with an address in one of `signup.domains`, so for them a refusal
+by Google ends all access.
 If it is GitHub that refuses, the identity JWT no longer lists their organizations.
 A user who has never signed in, such as one made with `nauth users add` for a token, has no provider to ask
 and is not checked, and neither is a user whose last sign-in was with a version of nauth that kept no tokens.
@@ -442,6 +448,7 @@ nauth keeps the names in lower case on the user, and the identity JWT lists them
 `signup.github_orgs` needs `"all"` or `"public"`.
 The list is as old as nauth's last answer from GitHub about the person, which is at most `lifetimes.recheck` while
 they use the site (see "Asking the provider again").
+The JWT has no list for a person whose only GitHub sign-in was refused.
 While GitHub gives no answer, the identity JWT has the list until `lifetimes.recheck_limit` after the last one, and then
 none.
 A sign-in fails when GitHub does not return the organizations, or returns 1000 or more.
