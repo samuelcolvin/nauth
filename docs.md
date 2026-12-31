@@ -1168,6 +1168,8 @@ headers = { X-Tenant = "example" }               # sent with every export
 `serve` and `check` list `headers` as the names of the headers and never print a value.
 
 The token is `NAUTH_LOGFIRE_TOKEN`, or `logfire_token` in `[otel]`.
+With neither of these and no endpoint, nauth uses `LOGFIRE_TOKEN`, so one variable is enough when the application sends
+its traces to the same Logfire project.
 `service_name` in `[otel]` is the service name of the traces, `nauth` by default.
 `environment` is their deployment environment, such as `production`, and is unset by default.
 `incoming_traceparent = "respect"` in `[otel]` continues the trace that a request's `traceparent` header names; by
@@ -1211,15 +1213,18 @@ in, and nauth's own records of them. Enable this only if everyone with access to
 - With `record_http_bodies`, a span ends when the response body has been read or dropped. Without it, a span ends when
   the response headers arrive.
 
-nauth also reads these OpenTelemetry variables, from the environment only and not from the env file:
+nauth also reads these variables, from the environment only and not from the env file:
 
 | Variable                      | Effect                                                                       |
 | ----------------------------- | ---------------------------------------------------------------------------- |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | replaces `otel.endpoint`                                                     |
 | `OTEL_EXPORTER_OTLP_HEADERS`  | `name=value` pairs separated by commas; each replaces that name in `headers` |
 | `OTEL_SERVICE_NAME`           | replaces `otel.service_name`                                                 |
+| `LOGFIRE_TOKEN`               | the Logfire token, when there is no other token and no endpoint              |
 
-A Logfire token is sent to whichever endpoint is set, including one from `OTEL_EXPORTER_OTLP_ENDPOINT`.
+`NAUTH_LOGFIRE_TOKEN` or `logfire_token` is sent to whichever endpoint is set, including one from
+`OTEL_EXPORTER_OTLP_ENDPOINT`.
+`LOGFIRE_TOKEN` is never sent to an endpoint, because it can be the application's and the endpoint another company's.
 The headers of `OTEL_EXPORTER_OTLP_HEADERS` are used only when there is an endpoint.
 
 An upstream command gets these variables from nauth's environment too, so an application that exports traces sends

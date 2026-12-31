@@ -527,7 +527,7 @@ impl<'de> Deserialize<'de> for IncomingTraceparent {
 #[serde(deny_unknown_fields)]
 struct OtelFile {
     /// The Logfire write token, sent to the endpoint as the bearer token. In production set `NAUTH_LOGFIRE_TOKEN`
-    /// instead.
+    /// instead. With no token and no endpoint, nauth uses `LOGFIRE_TOKEN`.
     logfire_token: Option<Hidden>,
     /// An OTLP/HTTP collector, without `/v1/traces`. `OTEL_EXPORTER_OTLP_ENDPOINT` replaces it.
     endpoint: Option<String>,
@@ -758,9 +758,9 @@ pub struct Overrides {
     pub env_file: Option<PathBuf>,
 }
 
-/// The OpenTelemetry variables that replace settings of `[otel]`. They are not `NAUTH_*` variables: a platform
-/// sets them for every program it runs, so they are read from the environment. One in `--env-file` is for the
-/// upstream command alone.
+/// The OpenTelemetry variables that replace settings of `[otel]`, and `LOGFIRE_TOKEN`. They are not `NAUTH_*`
+/// variables: a platform sets them for every program it runs, so they are read from the environment. One in
+/// `--env-file` is for the upstream command alone.
 #[derive(Clone, Default)]
 pub struct OtelEnv {
     /// `OTEL_EXPORTER_OTLP_ENDPOINT`, in place of `otel.endpoint`
@@ -769,6 +769,8 @@ pub struct OtelEnv {
     pub headers: Option<String>,
     /// `OTEL_SERVICE_NAME`, in place of `otel.service_name`
     pub service_name: Option<String>,
+    /// `LOGFIRE_TOKEN`, used when there is no other Logfire token and no endpoint
+    pub logfire_token: Option<String>,
 }
 
 impl OtelEnv {
@@ -779,11 +781,12 @@ impl OtelEnv {
             endpoint: var("OTEL_EXPORTER_OTLP_ENDPOINT"),
             headers: var("OTEL_EXPORTER_OTLP_HEADERS"),
             service_name: var("OTEL_SERVICE_NAME"),
+            logfire_token: var("LOGFIRE_TOKEN"),
         }
     }
 }
 
-/// The headers are credentials, so only the other two values are shown.
+/// The headers and the token are credentials, so only the other two values are shown.
 impl std::fmt::Debug for OtelEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OtelEnv")
@@ -1210,6 +1213,9 @@ pub fn setup_unchecked(text: &str, env: &Env, over: &Overrides) -> Vec<Setting> 
     if let Some(endpoint) = set_value(over.otel_env.endpoint.as_ref()) {
         values.insert("otel.endpoint".into(), endpoint.to_string());
     }
+    if !values.contains_key("otel.endpoint") && set_value(over.otel_env.logfire_token.as_ref()).is_some() {
+        values.insert("otel.logfire_token".into(), MASK.into());
+    }
     if let Some(name) = set_value(over.otel_env.service_name.as_ref()) {
         values.insert("otel.service_name".into(), name.to_string());
     }
@@ -1486,7 +1492,8 @@ pub struct Config {
     pub signup_show_organizations: bool,
     pub google: Option<Provider>,
     pub github: Option<Provider>,
-    /// `NAUTH_LOGFIRE_TOKEN` or `otel.logfire_token`: traces go to Logfire, or to `otel` with this as the bearer token
+    /// `NAUTH_LOGFIRE_TOKEN` or `otel.logfire_token`: traces go to Logfire, or to `otel` with this as the bearer token.
+    /// With neither of these and no `otel`, `LOGFIRE_TOKEN`.
     pub logfire_token: Option<String>,
     /// the collector that `otel.endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT` names
     pub otel: Option<Otel>,
@@ -1775,6 +1782,9 @@ impl Config {
         let service_name_given = named.is_some();
         let service_name = named.unwrap_or("nauth").to_string();
         let otel = resolve_otel(otel_file, &over.otel_env, logfire_token.is_some())?;
+        // only without an endpoint: the variable can be the application's, and the endpoint another company's
+        let shared_token = set_value(over.otel_env.logfire_token.as_ref()).filter(|_| otel.is_none());
+        let logfire_token = logfire_token.or_else(|| shared_token.map(str::to_string));
 
         let l = file.lifetimes;
         let lifetimes = Lifetimes {
@@ -1897,7 +1907,7 @@ impl Config {
             given.remove("otel.service_name");
         }
         if logfire_token.is_some() {
-            // from NAUTH_LOGFIRE_TOKEN when not from the file
+            // from NAUTH_LOGFIRE_TOKEN or LOGFIRE_TOKEN when not from the file
             given.insert("otel.logfire_token".into());
         }
         if let Some(o) = &otel {
@@ -3251,7 +3261,7 @@ url = "memory://"
             otel_env: OtelEnv {
                 endpoint: endpoint.map(str::to_string),
                 headers: headers.map(str::to_string),
-                service_name: None,
+                ..OtelEnv::default()
             },
             ..Overrides::default()
         };
@@ -3363,6 +3373,34 @@ url = "memory://"
         let c = at("logfire_token = \"\"\n", &Env::default(), &none).unwrap();
         assert!(c.logfire_token.is_none() && c.file_secrets().is_empty());
         assert_eq!(shown(&c, "otel.logfire_token"), Some((NOT_SET.to_string(), false)));
+
+        // LOGFIRE_TOKEN is used only with no other token and no endpoint, which it must not be sent to
+        let shared = |value: &str, endpoint: Option<&str>| {
+            let mut over = vars(endpoint, None);
+            over.otel_env.logfire_token = Some(value.to_string());
+            over
+        };
+        let own = "logfire_token = \"file-zzqq\"\n";
+        let to = "endpoint = \"https://otel.example.com\"\nheaders = { Authorization = \"hv-zzqq\" }\n";
+        let elsewhere = Some("https://otel.example.com");
+        for (otel, env, over, want) in [
+            ("", &Env::default(), shared(" shared-zzqq ", None), Some("shared-zzqq")),
+            ("", &Env::default(), shared(" ", None), None),
+            ("", &token, shared("shared-zzqq", None), Some("lf-zzqq")),
+            (own, &Env::default(), shared("shared-zzqq", None), Some("file-zzqq")),
+            (to, &Env::default(), shared("shared-zzqq", None), None),
+            ("", &Env::default(), shared("shared-zzqq", elsewhere), None),
+        ] {
+            let c = at(otel, env, &over).unwrap();
+            assert_eq!(c.logfire_token.as_deref(), want, "{otel} {over:?}");
+            assert_eq!(c.file_secrets().is_empty(), otel != own);
+            let listed = want.map_or((NOT_SET.to_string(), false), |_| (MASK.to_string(), true));
+            assert_eq!(shown(&c, "otel.logfire_token"), Some(listed), "{otel} {over:?}");
+            let unchecked = setup_unchecked(&format!("{MIN}\n[otel]\n{otel}"), env, &over);
+            let masked = unchecked.iter().any(|s| s.name == "otel.logfire_token" && s.value == MASK);
+            assert_eq!(masked, want.is_some(), "{otel} {over:?}");
+            assert!(!format!("{c:?}{:?}{unchecked:?}{:?}", c.setup(), over.otel_env).contains("zzqq"));
+        }
 
         let refused = |otel: &str, env: &Env, over: &Overrides| at(otel, env, over).unwrap_err().to_string();
         let http = "otel.endpoint must be an http:// or https:// URL";

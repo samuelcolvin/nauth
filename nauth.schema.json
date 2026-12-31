@@ -266,7 +266,7 @@
           "type": "string"
         },
         "logfire_token": {
-          "description": "The Logfire write token, sent to the endpoint as the bearer token. In production set `NAUTH_LOGFIRE_TOKEN`\ninstead.",
+          "description": "The Logfire write token, sent to the endpoint as the bearer token. In production set `NAUTH_LOGFIRE_TOKEN`\ninstead. With no token and no endpoint, nauth uses `LOGFIRE_TOKEN`.",
           "type": "string"
         },
         "record_http_bodies": {
