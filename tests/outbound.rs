@@ -365,6 +365,9 @@ async fn an_overwrite_is_sent_once() {
         })
         .to_string()
     };
+    let cases = ["gs://bucket", "az://bucket", "s3://bucket"].map(|url| [(url, false), (url, true)]);
+    // opening a store blocks the thread, which would use up the time limit of a write that another case has sent
+    let opened = tokio::sync::Barrier::new(cases.as_flattened().len());
     let sent_once = async |url: &str, late: bool| {
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let requests = seen.clone();
@@ -397,6 +400,7 @@ async fn an_overwrite_is_sent_once() {
             .map(|(k, v)| (k.to_string(), v))
             .collect();
         let store = Store::open(url, &options, Duration::ZERO).unwrap();
+        opened.wait().await;
         let written = tokio::time::timeout(Duration::from_secs(3), store.overwrite("users/a.json", &1)).await;
         assert!(matches!(written, Ok(Err(_))), "{url} {late}: {written:?}");
         let _ = tokio::time::timeout(Duration::from_secs(1), store.get::<serde_json::Value>("users/a.json")).await;
@@ -405,6 +409,5 @@ async fn an_overwrite_is_sent_once() {
         assert!(reads > 1 && seen.len() - reads == 1, "{url} {late}: {seen:?}");
     };
     // at the same time, because each waits for its timeouts
-    let cases = ["gs://bucket", "az://bucket", "s3://bucket"].map(|url| [(url, false), (url, true)]);
     futures_util::future::join_all(cases.as_flattened().iter().map(|(url, late)| sent_once(url, *late))).await;
 }
