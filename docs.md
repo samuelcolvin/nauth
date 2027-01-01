@@ -126,7 +126,7 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 
 The application must verify the JWT: RS256 only, the key from `https://<site>/.well-known/jwks.json` matching the
 header's `kid`, `iss` and `aud` equal to the site URL, and `exp` in the future.
-When nauth runs the application, it sets `NAUTH_JWKS_URL` (on loopback) and `NAUTH_ISSUER`.
+When nauth runs the application, it sets `NAUTH_JWKS_URL` (on loopback, and plain HTTP) and `NAUTH_ISSUER`.
 `verify` in [`examples/server.py`](examples/server.py) and [`examples/typescript/app.ts`](examples/typescript/app.ts)
 do this.
 The application should listen on loopback only (the examples bind `127.0.0.1`), and treat a request with no JWT as
@@ -1060,11 +1060,12 @@ So a secret in the wrong setting of `nauth.toml` is not shown in the list of set
 The only lines printed without this are the output of `nauth secret` and the secret that `serve` generates.
 
 If you lose `NAUTH_SECRET`, set a new one and run `nauth reset-secret --confirm`.
-It deletes every session, token, link, invitation, OAuth grant, app, admin and signing key, because only the lost secret
-could use them.
+It deletes every session, token, link, invitation, OAuth grant, app, admin and signing key, and the HTTPS certificate of
+`tls.acme`, because only the lost secret could use them.
 It keeps every user, and whether they are deactivated and joined by an invitation.
 It also deletes the provider tokens kept in each user's record, so nobody is asked about again until they sign in.
-Everyone signs in again, admins, tokens, links and invitations have to be created again, and `serve` makes a new signing key.
+Everyone signs in again, admins, tokens, links and invitations have to be created again, and `serve` makes a new signing key
+and orders a new certificate.
 Without `--confirm` the command prints how many of each it would delete and changes nothing.
 It refuses to run when the secret it is given made anything in the store, so it cannot empty a store whose secret
 is not lost.
@@ -1148,6 +1149,80 @@ from the env file.
 It sets `NAUTH_JWKS_URL` and `NAUTH_ISSUER` for the process, which are not secret.
 The process gets every other variable of both, except those in `remove_env` under `[upstream]`: see
 [Running the application](#running-the-application).
+
+### HTTPS
+
+nauth serves plain HTTP unless `tls.acme` is set, for a load balancer or platform in front of it that terminates TLS.
+With `tls.acme`, nauth serves HTTPS on `site.listen` with a certificate that it gets from
+[Let's Encrypt](https://letsencrypt.org) and renews.
+
+```toml
+[site]
+url = "https://app.example.com"
+listen = "0.0.0.0:443"
+
+[tls]
+acme = true                        # setting this agrees to the certificate authority's terms of service
+# contact = "ops@example.com"      # where the authority may write about the certificate
+# redirect_listen = "0.0.0.0:80"   # the plain HTTP listener; by default port 80 on the address of site.listen
+# check = "6h"                     # how often nauth asks the authority when to renew
+# directory = "https://acme-staging-v02.api.letsencrypt.org/directory"   # another ACME certificate authority
+```
+
+`site.url` must be `https` with a DNS name, and port 80 of that name must reach `tls.redirect_listen` from the
+internet: the authority checks the name with an HTTP request to it (the ACME `http-01` challenge).
+`tls.directory` must be `https`, or `http` on loopback for a test authority, and nauth verifies it against the
+operating system's certificates.
+
+The listener on `tls.redirect_listen` answers the authority's request at `/.well-known/acme-challenge/`.
+It answers every other request with a 308 redirect to the same path and query on `site.url`, whatever `Host` the
+request names, and forwards nothing to the application.
+The one exception is `/.well-known/jwks.json` for a caller on loopback, because `NAUTH_JWKS_URL` points an
+application that nauth runs at this listener.
+
+The certificate, its private key and nauth's account with the authority are one object in the store,
+`tls/state.json`.
+The two keys are encrypted with AES-256-GCM under a key derived from `NAUTH_SECRET`.
+Each instance keeps the certificate in memory, and reads the object every `tls.check`, or every 15 seconds while
+there is no certificate.
+With several instances on one store, a conditional write decides which instance orders, and the others wait up to 15
+minutes for that order before one of them starts another.
+The authority's request can reach any instance: the instance that orders writes the answer to the store, encrypted,
+and waits 6 seconds before it tells the authority to check, and an instance asked for a challenge reads the store at
+most once in 5 seconds.
+(With a `tls.check` under 5 seconds, which only a test has, the two times are `tls.check` and a second more.)
+
+Every `tls.check`, one instance asks the authority when to renew the certificate
+([RFC 9773](https://www.rfc-editor.org/rfc/rfc9773)).
+nauth picks a random time in the window the authority suggests and orders the next certificate then, or at once when
+the window has begun, which is how the authority has a certificate replaced early.
+A certificate is not replaced within one `tls.check` of being issued.
+nauth does not ask again before the time the authority's `Retry-After` gives, up to a day.
+If the authority gives no window, nauth orders two thirds of the way through the certificate's life.
+Before nauth stores what the authority sent, it checks that the certificate is for the key nauth made for that order,
+names the site's host and has not expired, and it keeps only the certificates, eight at most.
+nauth makes a new key for every order, and reads at most 1 MiB of any response from the authority.
+If the store refuses the write of a new certificate, nauth tries again every 2 seconds, ten times in all.
+A certificate that is still not stored after that is lost, and another order starts 15 minutes later.
+An order that fails is logged and recorded in `error` in the object, and nauth tries again after 5 minutes, then 10,
+doubling up to 6 hours.
+nauth keeps serving the certificate it has until that certificate expires.
+
+Before nauth has its first certificate, TLS handshakes fail; the first order takes the 6 second wait and the
+authority's own time.
+A TLS handshake must finish within `limits.header_timeout`.
+nauth offers TLS 1.3 and 1.2, and HTTP/2 and HTTP/1.1.
+nauth sends no `Strict-Transport-Security` header; the application can send one.
+
+Any certificate authority will issue for the site's name to whoever answers on port 80 of its address.
+A CAA record in the site's DNS limits that to one authority and one account ([RFC 8657](https://www.rfc-editor.org/rfc/rfc8657)):
+
+```
+app.example.com.  CAA 0 issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/1234567890; validationmethods=http-01"
+```
+
+The account's URL is `account_url` in `tls/state.json`, and nauth logs it when it creates the account.
+`nauth reset-secret` deletes the account, so the record needs the new URL afterwards.
 
 ### Traces
 

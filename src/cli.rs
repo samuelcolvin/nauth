@@ -1179,8 +1179,32 @@ pub async fn run_server(
         listen = %local,
         setup = %serde_json::Value::Object(setup),
     );
-    let (app, stop_children, children) = launch(config, local, &stop).instrument(span).await?;
-    let connections = crate::server::accept(app, listener, stop).await;
+    // with `tls.acme`, plain HTTP has its own listener, and the application's processes fetch the JWKS from it
+    let plain = match &config.tls {
+        Some(tls) => Some(
+            tokio::net::TcpListener::bind(tls.redirect_listen)
+                .await
+                .map_err(|e| other(format!("cannot listen on {}: {e}", tls.redirect_listen)))?,
+        ),
+        None => None,
+    };
+    let jwks_from = match &plain {
+        Some(plain) => plain.local_addr().map_err(other)?,
+        None => local,
+    };
+    let (app, stop_children, children, acme) = launch(config, local, jwks_from, &stop).instrument(span).await?;
+    let tls = match acme {
+        Some(acme) => {
+            let acceptor = crate::tls::acceptor(acme.resolver()).map_err(other)?;
+            if let Some(plain) = plain {
+                tokio::spawn(crate::server::serve_plain(app.clone(), acme.clone(), plain, stop.clone()));
+            }
+            tokio::spawn(acme.run(stop.clone()));
+            Some(acceptor)
+        }
+        None => None,
+    };
+    let connections = crate::server::accept(app, listener, tls, stop).await;
     let shutdown = async {
         crate::server::drain(connections).instrument(tracing::info_span!("waiting for requests in flight")).await;
         // requests have finished; now the children
@@ -1199,15 +1223,20 @@ pub async fn run_server(
     Ok(())
 }
 
-/// What [`launch`] hands back: the app, the token that stops the upstream's processes, and the task that ends
-/// when they have all stopped.
-type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<usize>>);
+/// What [`launch`] hands back: the app, the token that stops the upstream's processes, the task that ends
+/// when they have all stopped, and the certificate manager when `tls.acme` is on.
+type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<usize>>, Option<Arc<crate::acme::Acme>>);
 
 /// Opens the store, reads the addresses of the proxy in front of nauth, loads the signing keys, starts the upstream's
 /// processes and builds the app.
+///
+/// # Arguments
+/// * `local` - the address nauth serves the site on
+/// * `jwks_from` - the address of the plain HTTP listener that the application's processes fetch the JWKS from
 async fn launch(
     mut config: Config,
     local: std::net::SocketAddr,
+    jwks_from: std::net::SocketAddr,
     stop: &CancellationToken,
 ) -> Result<Launched, CliError> {
     let Some(upstream) = config.upstream.clone() else {
@@ -1246,7 +1275,7 @@ async fn launch(
         }
         Upstream::Command { argv, processes } => {
             let env = ChildEnv {
-                jwks_url: format!("http://{}{}", loopback_or(local), crate::path::JWKS),
+                jwks_url: format!("http://{}{}", loopback_or(jwks_from), crate::path::JWKS),
                 issuer: config.site.origin.clone(),
                 file: config.upstream_env.clone(),
                 remove: config.remove_env.clone(),
@@ -1271,6 +1300,10 @@ async fn launch(
         None => None,
     };
     let pages = crate::pages::Pages::load(&config.pages, &config.paths, favicon, config.login_page).map_err(other)?;
+    let acme = config
+        .tls
+        .clone()
+        .map(|tls| Arc::new(crate::acme::Acme::new(tls, ops.store.clone(), ops.secrets.clone(), http.clone())));
     let login = crate::gateway::login::shared_login(http.clone());
     let recheck = Arc::new(crate::gateway::recheck::Rechecker::new(config.clone(), login.clone()));
     let auth = Arc::new(Auth { ops, signer, recheck: Some(recheck), store_timeout: config.limits.store_timeout });
@@ -1285,7 +1318,7 @@ async fn launch(
     let router = crate::endpoints::router(gateway, admin);
     let app = Arc::new(App::new((*config).clone(), proxy, router, auth, pages));
     tracing::info!(addr = %local, site = %app.config.site.origin, "nauth is listening");
-    Ok((app, stop_children, children))
+    Ok((app, stop_children, children, acme))
 }
 
 /// Resolves on SIGTERM or Ctrl-C. On systems that are not Unix, only on Ctrl-C.

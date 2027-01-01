@@ -463,9 +463,8 @@ impl http_body::Body for Idle {
     }
 }
 
-/// Accepts connections until `shutdown`. Returns the connections that are still open, for [`drain`].
-pub async fn accept(app: Arc<App>, listener: TcpListener, shutdown: CancellationToken) -> GracefulShutdown {
-    let limits = app.config.limits.clone();
+/// The HTTP/1 and HTTP/2 settings of a listener: the header limits and the timeouts of `limits`.
+fn connection_builder(limits: &crate::config::Limits) -> auto::Builder<TokioExecutor> {
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
@@ -479,32 +478,72 @@ pub async fn accept(app: Arc<App>, listener: TcpListener, shutdown: Cancellation
         .max_header_list_size(u32::try_from(limits.header_bytes).unwrap_or(u32::MAX))
         .keep_alive_interval(Some(limits.idle_timeout))
         .keep_alive_timeout(Duration::from_secs(20));
-    let graceful = GracefulShutdown::new();
+    builder
+}
 
+/// The next connection of `listener`, or `None` once `shutdown` is canceled. A failed accept is logged and
+/// tried again.
+async fn next_connection(
+    listener: &TcpListener,
+    shutdown: &CancellationToken,
+) -> Option<(tokio::net::TcpStream, SocketAddr)> {
     loop {
-        let (stream, peer) = tokio::select! {
+        tokio::select! {
             r = listener.accept() => match r {
-                Ok(c) => c,
+                Ok((stream, peer)) => {
+                    let _ = stream.set_nodelay(true);
+                    return Some((stream, peer));
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "accept failed");
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
                 }
             },
-            () = shutdown.cancelled() => break,
-        };
-        let _ = stream.set_nodelay(true);
+            () = shutdown.cancelled() => return None,
+        }
+    }
+}
+
+/// Accepts connections until `shutdown`. Returns the connections that are still open, for [`drain`].
+///
+/// With `tls`, each connection starts with a TLS handshake, which must finish within `limits.header_timeout`.
+pub async fn accept(
+    app: Arc<App>,
+    listener: TcpListener,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    shutdown: CancellationToken,
+) -> GracefulShutdown {
+    let limits = app.config.limits.clone();
+    let builder = connection_builder(&limits);
+    let graceful = GracefulShutdown::new();
+
+    while let Some((stream, peer)) = next_connection(&listener, &shutdown).await {
         let app = app.clone();
         let svc = hyper::service::service_fn(move |req| {
             let app = app.clone();
             async move { Ok::<_, Infallible>(handle(app, req, peer).await) }
         });
-        let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc).into_owned();
-        let conn = graceful.watch(conn);
-        let idle = limits.idle_timeout;
+        let (builder, watcher, tls) = (builder.clone(), graceful.watcher(), tls.clone());
+        let handshake = limits.header_timeout;
         tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                tracing::debug!(error = %e, ?idle, "connection ended with an error");
+            let served = match tls {
+                Some(tls) => match tokio::time::timeout(handshake, tls.accept(stream)).await {
+                    Ok(Ok(stream)) => {
+                        watcher.watch(builder.serve_connection_with_upgrades(TokioIo::new(stream), svc)).await
+                    }
+                    Ok(Err(e)) => {
+                        tracing::debug!(error = %e, "the TLS handshake failed");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!("the TLS handshake took too long");
+                        return;
+                    }
+                },
+                None => watcher.watch(builder.serve_connection_with_upgrades(TokioIo::new(stream), svc)).await,
+            };
+            if let Err(e) = served {
+                tracing::debug!(error = %e, "connection ended with an error");
             }
         });
     }
@@ -515,6 +554,82 @@ pub async fn accept(app: Arc<App>, listener: TcpListener, shutdown: Cancellation
 pub async fn drain(connections: GracefulShutdown) {
     if tokio::time::timeout(DRAIN, connections.shutdown()).await.is_err() {
         tracing::warn!("requests were still in flight after {DRAIN:?}");
+    }
+}
+
+/// The prefix of the path at which a certificate authority asks for the answer to an `http-01` challenge.
+const ACME_CHALLENGE: &str = "/.well-known/acme-challenge/";
+
+/// Where the plain HTTP listener sends a request: the same path and query on the site, whatever `Host` the
+/// request named.
+pub fn https_location(origin: &str, uri: &http::Uri) -> HeaderValue {
+    let target = uri.path_and_query().map_or("/", http::uri::PathAndQuery::as_str);
+    // a target that is not a path, as in `OPTIONS *`, goes to the site's front page
+    let target = if target.starts_with('/') { target } else { "/" };
+    HeaderValue::from_str(&format!("{origin}{target}"))
+        .unwrap_or_else(|_| HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("/")))
+}
+
+/// One request to the plain HTTP listener of a site with `tls.acme`.
+///
+/// It answers a certificate authority's `http-01` request, and serves the JWKS to a caller on loopback, which is
+/// the application nauth runs. Everything else gets a 308 to the same path on the HTTPS site.
+async fn plain_request<B>(app: &App, acme: &crate::acme::Acme, req: Request<B>, peer: SocketAddr) -> Response<Body> {
+    let path = req.uri().path();
+    let read = req.method() == Method::GET || req.method() == Method::HEAD;
+    if read && let Some(token) = path.strip_prefix(ACME_CHALLENGE) {
+        match acme.challenge(token).await {
+            // the answer and nothing after it, as the authority compares the body
+            Some(answer) => {
+                let mut r = Response::new(Body::from(answer));
+                r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+                r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                // never a page: a browser sent to this URL must not render the answer
+                r.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+                r
+            }
+            None => plain(StatusCode::NOT_FOUND, "not found"),
+        }
+    } else if req.method() == Method::GET && path == crate::path::JWKS && peer.ip().is_loopback() {
+        let jwks = Request::builder().uri(crate::path::JWKS).body(Body::empty()).unwrap_or_default();
+        match app.router.clone().oneshot(jwks).await {
+            Ok(r) => r,
+            Err(never) => match never {},
+        }
+    } else {
+        let mut r = plain(StatusCode::PERMANENT_REDIRECT, "this site is served over HTTPS");
+        r.headers_mut().insert(header::LOCATION, https_location(&app.config.site.origin, req.uri()));
+        r
+    }
+}
+
+/// Serves plain HTTP on `listener` for a site with `tls.acme`, until `shutdown`. It answers ACME challenges, serves
+/// the JWKS to loopback and redirects every other request to the site.
+/// At most `limits.concurrency` requests are answered at once, and no request body is read.
+pub async fn serve_plain(
+    app: Arc<App>,
+    acme: Arc<crate::acme::Acme>,
+    listener: TcpListener,
+    shutdown: CancellationToken,
+) {
+    let builder = connection_builder(&app.config.limits);
+    while let Some((stream, peer)) = next_connection(&listener, &shutdown).await {
+        let (app, acme, builder) = (app.clone(), acme.clone(), builder.clone());
+        let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+            let (app, acme) = (app.clone(), acme.clone());
+            async move {
+                let answer = match app.limit.clone().try_acquire_owned() {
+                    Ok(_permit) => plain_request(&app, &acme, req, peer).await,
+                    Err(_) => plain(StatusCode::SERVICE_UNAVAILABLE, "too many requests in flight"),
+                };
+                Ok::<_, Infallible>(answer)
+            }
+        });
+        tokio::spawn(async move {
+            if let Err(e) = builder.serve_connection(TokioIo::new(stream), svc).await {
+                tracing::debug!(error = %e, "connection ended with an error");
+            }
+        });
     }
 }
 
@@ -739,5 +854,19 @@ mod tests {
             let req = Request::builder().uri("/").header("content-length", length).body(()).unwrap();
             assert_eq!(check_framing(&req, 1000).map(|r| r.status()), (!ok).then_some(StatusCode::BAD_REQUEST));
         }
+    }
+
+    /// The redirect of the plain HTTP listener keeps the path and query, and takes nothing else from the target.
+    #[test]
+    fn https_locations() {
+        let to = |target: &str| https_location("https://app.example.com", &target.parse().unwrap());
+        assert_eq!(to("/"), "https://app.example.com/");
+        assert_eq!(to("/a/b?c=d&e=%2F"), "https://app.example.com/a/b?c=d&e=%2F");
+        assert_eq!(to("//evil.example/x"), "https://app.example.com//evil.example/x");
+        // an absolute target, as a client sends to a proxy: its scheme and host are dropped
+        assert_eq!(to("http://evil.example/x?y"), "https://app.example.com/x?y");
+        // a target with no path
+        assert_eq!(to("evil.example:443"), "https://app.example.com/");
+        assert_eq!(to("*"), "https://app.example.com/");
     }
 }

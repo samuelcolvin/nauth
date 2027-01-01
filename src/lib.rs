@@ -4,6 +4,7 @@
 //! The binary is [`cli::main`]. `docs.md` describes the configuration and the HTTP endpoints.
 
 pub mod access;
+pub mod acme;
 pub mod admin;
 pub mod cli;
 pub mod clock;

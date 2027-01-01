@@ -657,3 +657,31 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    /// The plain HTTP listener of a site with `tls.acme` redirects to the site, whatever the request's target: the
+    /// `Location` is the site's origin followed by a path, so no target sends a browser to another host.
+    #[test]
+    fn plain_http_redirect_stays_on_the_site(path in pieces(PATH, 12), query in proptest::option::of(pieces(PATH, 6))) {
+        let origin = "https://app.example.com";
+        let target = match &query {
+            Some(query) => format!("/{path}?{query}"),
+            None => format!("/{path}"),
+        };
+        for target in [target.clone(), format!("http://evil.example{target}"), format!("/{target}"), path.clone()] {
+            let Ok(uri) = target.parse::<http::Uri>() else { continue };
+            let location = nauth::server::https_location(origin, &uri);
+            let location = location.to_str().unwrap();
+            prop_assert!(location.starts_with("https://app.example.com/"), "{target:?} gives {location:?}");
+            let parsed = url::Url::parse(location).unwrap();
+            prop_assert_eq!(parsed.host_str(), Some("app.example.com"));
+            prop_assert_eq!(parsed.scheme(), "https");
+            prop_assert!(parsed.username().is_empty() && parsed.password().is_none());
+            // the path and query are the request's, unchanged
+            // (`http::Uri` drops a fragment, which a client does not send)
+            if target.starts_with('/') && !target.contains('#') {
+                prop_assert_eq!(location, format!("{origin}{target}"));
+            }
+        }
+    }
+}

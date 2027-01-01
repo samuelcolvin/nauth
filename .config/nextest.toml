@@ -13,5 +13,5 @@ priority = 50
 
 # tests that wait for a timeout, a process or the cache to get old, or that try many inputs
 [[profile.mutants.overrides]]
-filter = 'test(/^(login|properties|proxy|telemetry)::/)'
+filter = 'test(/^(login|properties|proxy|telemetry|tls)::/)'
 priority = -50

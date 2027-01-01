@@ -25,6 +25,8 @@ pub struct SecretReset {
     /// the tokens, links, invitations, OAuth grants and sessions that are deleted
     pub credentials: usize,
     pub signing_keys: usize,
+    /// the objects under `tls/` that are deleted: the HTTPS certificate, whose key is sealed, and the ACME account
+    pub tls: usize,
 }
 
 /// Whether this secret made one of the user's sessions.
@@ -49,8 +51,8 @@ fn issued_here(ops: &Ops, path: &str) -> bool {
 
 /// Makes a store that was written under a lost `NAUTH_SECRET` usable under this one, keeping the users.
 ///
-/// Deletes what only the old secret could use: every admin, app, credential and signing key, and the provider's tokens
-/// in each user's record, so that every user counts again as one who has not signed in. Their GitHub organizations go
+/// Deletes what only the old secret could use: every admin, app, credential and signing key, the HTTPS certificate, and
+/// the provider's tokens in each user's record, so that every user counts again as one who has not signed in. Their GitHub organizations go
 /// too, because nauth can no longer ask whether they are current. A user whom an invitation admitted still counts as
 /// invited. Without `confirm` it counts and changes nothing.
 /// Refuses with `Conflict` when anything in the store was made under this secret, or by an earlier version of nauth.
@@ -62,6 +64,7 @@ pub async fn reset_secret(ops: &Ops, confirm: bool) -> Result<SecretReset, OpErr
     let admins = store.list(ADMINS).await?;
     let apps = store.list(APPS).await?;
     let credentials = [store.list(TOKENS).await?, store.list("grants").await?, store.list(INVITATIONS).await?].concat();
+    let tls = store.list("tls").await?;
     let users = ops.list_users().await?;
     let sessions = users.iter().map(|user| user.sessions.len()).sum::<usize>();
     let current = admins.iter().chain(&apps).chain(&credentials).any(|path| issued_here(ops, path))
@@ -82,11 +85,12 @@ pub async fn reset_secret(ops: &Ops, confirm: bool) -> Result<SecretReset, OpErr
         apps: apps.len(),
         credentials: credentials.len() + sessions,
         signing_keys: signing_keys.len(),
+        tls: tls.len(),
     };
     if confirm {
         // a run that stopped part way left nothing made under this secret, so the next run is not refused
         let index = store.list("index").await?;
-        store.delete_all(&[credentials, index, admins, apps].concat()).await?;
+        store.delete_all(&[credentials, index, admins, apps, tls].concat()).await?;
         store.delete(SigningKeys::PATH).await?;
         for user in users.iter().filter(|user| user.link.is_some() || !user.sessions.is_empty()) {
             ops.update_user_retrying(&user.id, |u| {
