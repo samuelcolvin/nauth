@@ -8,7 +8,7 @@ Run it with nauth in front:
     [upstream]
     command = ["uv", "run", "examples/server.py"]
 
-nauth sets PORT, NAUTH_ISSUER and NAUTH_JWKS_URL for the process it runs.
+nauth sets PORT, NAUTH_ISSUER, NAUTH_JWKS_URL and NAUTH_ADMIN_URL for the process it runs.
 With LOGFIRE_TOKEN set, the app sends a span for each request to Logfire. nauth sends `traceparent`, so the span is
 in the trace of nauth's own span for the request when nauth exports traces too.
 

@@ -126,6 +126,9 @@ async fn wrong_host_refused() {
     assert!(status_line(&r).contains("400"), "{r}");
     let r = raw(n.addr, b"GET /public/x HTTP/1.1\r\nConnection: close\r\n\r\n").await;
     assert!(status_line(&r).contains("400"), "no Host: {r}");
+    let r =
+        raw(n.addr, b"GET /.well-known/jwks.json HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n").await;
+    assert!(status_line(&r).contains("400"), "{r}");
     n.shutdown().await;
 }
 
@@ -547,7 +550,7 @@ async fn graceful_shutdown_finishes_requests() {
     let _ = n.done.await;
 }
 
-fn child_command() -> String {
+pub fn child_command() -> String {
     format!("command = [\"python3\", \"{}/tests/fixtures/child.py\"]", env!("CARGO_MANIFEST_DIR"))
 }
 
@@ -560,7 +563,7 @@ async fn get_json(url: &str) -> Result<Value, String> {
 }
 
 /// Waits up to 30s: a cold `python3` start on a busy CI runner can take several seconds.
-async fn wait_json(url: &str) -> Value {
+pub async fn wait_json(url: &str) -> Value {
     let mut last = String::new();
     for _ in 0..600 {
         match get_json(url).await {
@@ -598,8 +601,7 @@ async fn subprocesses_run_round_robin_and_restart() {
     let env = &first["env"];
     assert!(env["PORT"].as_str().unwrap().parse::<u16>().is_ok());
     assert_eq!(env["NAUTH_ISSUER"], n.origin);
-    assert_eq!(env["NAUTH_JWKS_URL"], format!("http://127.0.0.1:{}/.well-known/jwks.json", n.addr.port()));
-    let allowed = ["PORT", "NAUTH_ISSUER", "NAUTH_JWKS_URL"];
+    let allowed = ["PORT", "NAUTH_ISSUER", "NAUTH_JWKS_URL", "NAUTH_ADMIN_URL"];
     for k in env.as_object().unwrap().keys() {
         assert!(allowed.contains(&k.as_str()), "{k} reached the child");
     }

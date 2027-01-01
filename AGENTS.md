@@ -126,14 +126,18 @@ A request goes through these steps:
 2. `server::route` checks the path (`path::check`) and the host.
    A path under `paths.prefix` goes to `endpoints::router`, which joins the routers of the two sides: `admin::api`, and
    `gateway::router` with sign-in (`login`) and the OAuth server (`oauth`).
-   With `upstream.behind_proxy`, `route` first refuses a connection that is not from the proxy in front (`front`),
-   except for a `GET` of the JWKS from this machine.
+   With `upstream.behind_proxy`, `route` first refuses a connection that is not from the proxy in front (`front`).
 3. Any other path goes to `gateway::auth::Auth::proxy`, which takes one credential from the bearer header, the
    `auth` query parameter or the session cookie, and validates it with `Auth::check`.
    With `site.login_page = false` it ignores the cookie, which then works only for the pages of `login` and `oauth`.
 4. With a valid credential, `identity::Signer` signs a short-lived RS256 JWT that says who the request is from.
 5. `proxy::Proxy::forward` sends the request to the upstream.
    `headers::to_upstream` and `headers::to_client` rewrite the headers in each direction.
+
+With `upstream.command`, `server::accept` also runs for `Listener::Local`, on a free port of loopback, for the processes
+nauth runs.
+`server::route_local` serves only the JWKS and the admin API there.
+Every process on the machine can connect, so nothing may trust a request because it came to that listener.
 
 `outbound` opens a span for each HTTP request nauth sends to another service: send it with `outbound::Http`, not
 `reqwest::Client`. A request to the upstream has no span, and `traceparent` names the span of the incoming request.

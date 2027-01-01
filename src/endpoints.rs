@@ -23,8 +23,8 @@ async fn nosniff(mut r: Response) -> Response {
 /// ten redirect URIs of 2000 bytes.
 pub const BODY_LIMIT: usize = 64 * 1024;
 
-/// The router for every path nauth answers itself, from the one of each side. `server::route` passes it only reserved
-/// paths, and one that matches no route gets a 404.
+/// The router for the paths nauth answers itself on one listener, from the router of each side. A path that matches no
+/// route gets a 404.
 pub fn router(gateway: Router, admin: Router) -> Router {
     gateway
         .merge(admin)

@@ -59,7 +59,8 @@ allow_headers = ["cf-ipcountry", "cf-access-*"]
 # more request headers to remove before forwarding: a whole name or `'<prefix>*'`; default value `[]`
 block_headers = ["x-tenant-id", "x-acme-*"]
 # variables of nauth's environment and of `env_file` that the command must not get: a whole name or `'<prefix>*'`; the
-# only `NAUTH_*` variables it gets are NAUTH_JWKS_URL and NAUTH_ISSUER, which nauth sets; default value `[]`
+# only `NAUTH_*` variables it gets are NAUTH_JWKS_URL, NAUTH_ADMIN_URL and NAUTH_ISSUER, which nauth sets; default
+# value `[]`
 remove_env = ["DEPLOY_TOKEN", "OTEL_*"]
 
 [store]

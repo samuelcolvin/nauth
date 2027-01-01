@@ -126,7 +126,8 @@ Each authenticated request has a `Nauth-Jwt-Assertion` header holding an RS256 J
 
 The application must verify the JWT: RS256 only, the key from `https://<site>/.well-known/jwks.json` matching the
 header's `kid`, `iss` and `aud` equal to the site URL, and `exp` in the future.
-When nauth runs the application, it sets `NAUTH_JWKS_URL` (on loopback) and `NAUTH_ISSUER`.
+When nauth runs the application, it sets `NAUTH_JWKS_URL` (on [loopback](#calling-nauth-from-the-application)) and
+`NAUTH_ISSUER`.
 `verify` in [`examples/server.py`](examples/server.py) and [`examples/typescript/app.ts`](examples/typescript/app.ts)
 do this.
 The application should listen on loopback only (the examples bind `127.0.0.1`), and treat a request with no JWT as
@@ -260,13 +261,13 @@ In these cases, with `"cloudflare"`, nauth also removes `CF-Connecting-IP`.
 With `behind_proxy` nauth answers only the proxy.
 A connection from any address but those in `proxy_addresses`, or Cloudflare's ranges when that is not set, gets a 403.
 So nobody can send these headers to nauth directly, or go around the proxy's firewall and rate limits.
-The one exception is a `GET` of the JWKS from this machine, which the application that nauth runs needs.
 The refused address is in nauth's trace.
 Two kinds of request that do not come through the proxy are refused too:
 
 - a health check that connects to nauth directly, unless it is from one of those addresses;
-- a request from the application to nauth's own endpoints on loopback: send it to `site.url`, or add `127.0.0.1` to
-  `proxy_addresses`.
+- a request from the application to `site.listen`. An application that nauth runs uses
+  [an address of its own](#calling-nauth-from-the-application) for the JWKS and the admin API. Any other sends the
+  request to `site.url`, or has its address in `proxy_addresses`.
 
 With `"cloudflare"` and no `proxy_addresses`, `serve` reads the ranges from
 [`cloudflare.com/ips-v4`](https://www.cloudflare.com/ips-v4) and [`ips-v6`](https://www.cloudflare.com/ips-v6) when it
@@ -767,17 +768,18 @@ An application that manages its own users creates an invitation for each person 
 Python:
 
 ```python
-import json, time
+import json, os, time
 
 import httpx, jwt
 
 key = json.load(open(".nauth_key.json"))
-api = key["url"] + key["admin_path"]
+audience = key["url"] + key["admin_path"]
+api = os.environ.get("NAUTH_ADMIN_URL", audience)  # nauth sets the variable for an application it runs
 
 
 def headers() -> dict[str, str]:
     now = int(time.time())
-    claims = {"iss": key["id"], "sub": key["id"], "aud": api, "iat": now, "exp": now + 60}
+    claims = {"iss": key["id"], "sub": key["id"], "aud": audience, "iat": now, "exp": now + 60}
     return {"Authorization": f"Bearer {jwt.encode(claims, key['private_key'], algorithm='RS256')}"}
 
 
@@ -785,7 +787,7 @@ response = httpx.post(f"{api}/invitations", headers=headers(), json={"uses": 1, 
 print(response.json()["url"])
 ```
 
-`iss` and `sub` are the admin's id, `aud` is the URL of the admin API, and `exp` is at most 60 seconds away.
+`iss` and `sub` are the admin's id, `aud` is the URL of the admin API on the site, and `exp` is at most 60 seconds away.
 nauth allows for 30 seconds between its clock and the admin's.
 It does not record a JWT, so one works again until it expires.
 A request that no admin signed gets a 401, and a read-only admin gets a 403 for every method but `GET`.
@@ -828,7 +830,8 @@ The answer has the `key`, the `token` as the list shows it, and for a link its `
 `GET /auth/admin/sessions?user=` returns a list and not a page.
 
 `site.access` does not apply to the admin API, as to none of nauth's own paths.
-Its requests count towards `limits.concurrency` as all others do.
+Its requests count towards `limits.concurrency` as all others do, or towards the separate places of the
+[address for the application](#calling-nauth-from-the-application).
 
 nauth records each change that an admin makes as an event in its [traces](#traces): the admin's id, what was done,
 and the id of the user, token, invitation, session or signing key.
@@ -1145,7 +1148,7 @@ nauth refuses a key that the kind of store in `url` does not read, and a directo
 
 nauth passes none of its own `NAUTH_*` variables to a process it runs, whether they come from its environment or
 from the env file.
-It sets `NAUTH_JWKS_URL` and `NAUTH_ISSUER` for the process, which are not secret.
+It sets `NAUTH_JWKS_URL`, `NAUTH_ADMIN_URL` and `NAUTH_ISSUER` for the process, which are not secret.
 The process gets every other variable of both, except those in `remove_env` under `[upstream]`: see
 [Running the application](#running-the-application).
 
@@ -1289,7 +1292,7 @@ So another process on the machine that binds the port first receives the request
 the copy exits because it cannot bind: run nauth with a `command` only where every local process is trusted.
 The copies get nauth's environment and the variables of the [env file](#configuration), without any `NAUTH_*` variable
 and without the variables in `remove_env`.
-nauth then sets `PORT`, `NAUTH_JWKS_URL` and `NAUTH_ISSUER`.
+nauth then sets `PORT`, `NAUTH_JWKS_URL`, `NAUTH_ADMIN_URL` and `NAUTH_ISSUER`.
 For example, this withholds one variable and every variable whose name starts with `OTEL_`:
 
 ```toml
@@ -1309,6 +1312,27 @@ the machine's cloud identity can.
 Run an application you do not trust as another user or in another container, and give nauth its `url`.
 On `SIGTERM` nauth stops accepting, waits up to 30 seconds for requests in flight, sends `SIGTERM` to the copies and
 kills any still running after 10 seconds.
+
+### Calling nauth from the application
+
+With `command`, nauth also listens on a free port of `127.0.0.1`, over plain HTTP, for the application it runs.
+That address serves two of nauth's endpoints and answers 404 for every other path:
+
+- `NAUTH_JWKS_URL` is the JWKS, which verifies the identity JWT
+- `NAUTH_ADMIN_URL` is the [admin API](#the-admin-api)
+
+The application can use them with `upstream.behind_proxy` too, and while nauth finishes the requests in flight at a
+shutdown.
+Up to `limits.concurrency` requests are answered at once there, besides those to the site.
+
+Other machines cannot connect, but every process on this one can, and so can anyone who makes the application fetch a
+URL of their choice.
+So the admin API needs an admin's JWT there as it does on the site, and its `aud` is the URL on the site and not
+`NAUTH_ADMIN_URL`.
+nauth does not give the application an admin's key: create one with `nauth admins add`.
+
+With `url` there is no such address, because the application may be on another machine.
+It uses the endpoints on `site.url`.
 
 ## Development
 

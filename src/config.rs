@@ -251,7 +251,8 @@ struct UpstreamFile {
     #[serde(default)]
     block_headers: Vec<String>,
     /// Variables of nauth's environment and of the env file that `command` must not get: a whole name, or a prefix such
-    /// as `OTEL_*`. The only `NAUTH_*` variables it gets are `NAUTH_JWKS_URL` and `NAUTH_ISSUER`, which nauth sets.
+    /// as `OTEL_*`. nauth sets `NAUTH_JWKS_URL`, `NAUTH_ADMIN_URL` and `NAUTH_ISSUER` for it, and it gets no other
+    /// `NAUTH_*` variable.
     #[serde(default)]
     remove_env: Vec<String>,
 }

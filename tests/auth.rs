@@ -353,22 +353,6 @@ async fn stale_session_cookie_is_cleared_not_fatal() {
 }
 
 #[tokio::test]
-async fn jwks_from_loopback_with_any_host() {
-    let up = upstream().await;
-    let n = nauth_private(up, "").await;
-    let host = format!("127.0.0.1:{}", n.addr.port());
-    let r = raw(n.addr, b"GET /.well-known/jwks.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
-    assert!(status_line(&r).contains("200"), "{r}");
-    let r = raw(
-        n.addr,
-        format!("GET /auth/login/oauth/nothing HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
-    )
-    .await;
-    assert!(status_line(&r).contains("404"), "{r}");
-    n.shutdown().await;
-}
-
-#[tokio::test]
 async fn store_shared_by_two_instances() {
     // a second nauth on the same store and secret signs with the same key
     let up = upstream().await;
