@@ -31,7 +31,7 @@ use crate::gateway::manage::{OpError, Ops};
 use crate::gateway::proxy::Proxy;
 use crate::outbound::Http;
 use crate::pages::Favicon;
-use crate::server::App;
+use crate::server::{App, Listener, accept, drain};
 use crate::store::{Store, StoreError};
 use crate::table::{Column, Show, printable, printable_lines, table};
 use crate::upstream::{ChildEnv, Upstreams};
@@ -495,17 +495,6 @@ pub fn ops(config: &Config) -> Result<Ops, CliError> {
 /// The client for Google, GitHub, `pages.favicon` and Cloudflare's list of addresses.
 fn http_client(config: &Config) -> Result<Http, CliError> {
     Ok(Http::new(crate::tls::http_client().map_err(other)?, config.record_http_bodies))
-}
-
-/// The address a child reaches nauth on: the listening address, or loopback of the same family when nauth listens on
-/// every address.
-fn loopback_or(local: std::net::SocketAddr) -> std::net::SocketAddr {
-    let ip: std::net::IpAddr = match local.ip() {
-        std::net::IpAddr::V4(a) if a.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
-        std::net::IpAddr::V6(a) if a.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
-        ip => ip,
-    };
-    std::net::SocketAddr::new(ip, local.port())
 }
 
 /// What the title of the setup shows in place of a path when there is no configuration file.
@@ -1180,12 +1169,16 @@ pub async fn run_server(
         setup = %serde_json::Value::Object(setup),
     );
     let (app, stop_children, children) = launch(config, local, &stop).instrument(span).await?;
-    let connections = crate::server::accept(app, listener, stop).await;
+    // it stops after the application's processes, which can need it to finish the requests in flight
+    let stop_local = CancellationToken::new();
+    let children = children
+        .map(|(done, socket)| (done, tokio::spawn(accept(app.clone(), Listener::Local, socket, stop_local.clone()))));
+    let connections = accept(app, Listener::Site, listener, stop).await;
     let shutdown = async {
-        crate::server::drain(connections).instrument(tracing::info_span!("waiting for requests in flight")).await;
+        drain(connections).instrument(tracing::info_span!("waiting for requests in flight")).await;
         // requests have finished; now the children
         stop_children.cancel();
-        if let Some(done) = children {
+        if let Some((done, local)) = children {
             let stopped = async {
                 let killed = done.await.unwrap_or(0);
                 if killed > 0 {
@@ -1193,15 +1186,20 @@ pub async fn run_server(
                 }
             };
             stopped.instrument(tracing::info_span!("stopping the upstream")).await;
+            stop_local.cancel();
+            // a change that an admin has sent is finished
+            if let Ok(connections) = local.await {
+                drain(connections).await;
+            }
         }
     };
     shutdown.instrument(tracing::info_span!("nauth shutdown")).await;
     Ok(())
 }
 
-/// What [`launch`] hands back: the app, the token that stops the upstream's processes, and the task that ends
-/// when they have all stopped.
-type Launched = (Arc<App>, CancellationToken, Option<tokio::task::JoinHandle<usize>>);
+/// What [`launch`] returns: the app, and the token that stops the upstream's processes. With an upstream command, also
+/// the task that ends when they have all stopped, and the socket of [`Listener::Local`].
+type Launched = (Arc<App>, CancellationToken, Option<(tokio::task::JoinHandle<usize>, tokio::net::TcpListener)>);
 
 /// Opens the store, reads the addresses of the proxy in front of nauth, loads the signing keys, starts the upstream's
 /// processes and builds the app.
@@ -1245,14 +1243,20 @@ async fn launch(
             (Upstreams::fixed(&host, u.port_or_known_default().unwrap_or(80)), None)
         }
         Upstream::Command { argv, processes } => {
+            // the system picks a free port, and refuses connections from other machines
+            let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .map_err(|e| other(format!("cannot listen on loopback for the upstream: {e}")))?;
+            let address = socket.local_addr().map_err(other)?;
             let env = ChildEnv {
-                jwks_url: format!("http://{}{}", loopback_or(local), crate::path::JWKS),
+                jwks_url: format!("http://{address}{}", crate::path::JWKS),
+                admin_url: format!("http://{address}{}", config.paths.admin()),
                 issuer: config.site.origin.clone(),
                 file: config.upstream_env.clone(),
                 remove: config.remove_env.clone(),
             };
             let (u, done) = crate::upstream::supervise(argv, *processes, &env, &stop_children);
-            (u, Some(done))
+            (u, Some((done, socket)))
         }
     };
     let proxy = Proxy::new(
@@ -1275,15 +1279,16 @@ async fn launch(
     let recheck = Arc::new(crate::gateway::recheck::Rechecker::new(config.clone(), login.clone()));
     let auth = Arc::new(Auth { ops, signer, recheck: Some(recheck), store_timeout: config.limits.store_timeout });
     let admin = crate::admin::api::router(crate::admin::api::Shared { ops: auth.ops.clone(), config: config.clone() });
-    let gateway = crate::gateway::router::router(crate::gateway::router::Shared {
+    let shared = crate::gateway::router::Shared {
         auth: auth.clone(),
         config: config.clone(),
         pages: pages.clone(),
         login,
         registrations: Arc::default(),
-    });
-    let router = crate::endpoints::router(gateway, admin);
-    let app = Arc::new(App::new((*config).clone(), proxy, router, auth, pages));
+    };
+    let local_router = crate::endpoints::router(crate::gateway::router::keys(shared.clone()), admin.clone());
+    let router = crate::endpoints::router(crate::gateway::router::router(shared), admin);
+    let app = Arc::new(App::new((*config).clone(), proxy, router, local_router, auth, pages));
     tracing::info!(addr = %local, site = %app.config.site.origin, "nauth is listening");
     Ok((app, stop_children, children))
 }
@@ -1327,18 +1332,6 @@ mod tests {
         let checked = check_users_within(&ops, CHECK_STORE_TIMEOUT).await;
         assert!(matches!(checked, Err(OpError::Store(StoreError::TimedOut(CHECK_STORE_TIMEOUT)))));
         assert_eq!(began.elapsed().as_secs(), CHECK_STORE_TIMEOUT.as_secs());
-    }
-
-    #[test]
-    fn children_reach_nauth_where_it_listens() {
-        for (listen, reach) in [
-            ("0.0.0.0:80", "127.0.0.1:80"),
-            ("[::]:80", "[::1]:80"),
-            ("[::1]:80", "[::1]:80"),
-            ("10.0.0.5:80", "10.0.0.5:80"),
-        ] {
-            assert_eq!(loopback_or(listen.parse().unwrap()).to_string(), reach);
-        }
     }
 
     fn serve_args(args: &[&str]) -> ServeArgs {

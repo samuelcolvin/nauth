@@ -1,15 +1,19 @@
-"""A test upstream for subprocess mode: listens on $PORT, reports its pid and environment, exits on /exit."""
+"""A test upstream for subprocess mode: listens on $PORT, reports its pid and environment, exits on /exit, and takes
+2 seconds to answer /slow."""
 
 import http.server
 import json
 import os
 import socketserver
+import time
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.endswith('/exit'):
             os._exit(3)
+        if self.path.endswith('/slow'):
+            time.sleep(2)
         env = {k: v for k, v in os.environ.items() if k.startswith('NAUTH_') or k == 'PORT'}
         # cargo sets these for a test, so the test process has them without setting anything itself
         cargo = {k: v for k, v in os.environ.items() if k.startswith('CARGO_PKG_')}

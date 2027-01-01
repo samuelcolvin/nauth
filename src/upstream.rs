@@ -81,6 +81,8 @@ fn free_port() -> std::io::Result<u16> {
 #[derive(Clone)]
 pub struct ChildEnv {
     pub jwks_url: String,
+    /// the admin API on the same listener as the JWKS
+    pub admin_url: String,
     pub issuer: String,
     /// the variables of the env file that are not `NAUTH_*`; one that is also in nauth's environment is not used
     pub file: Vec<(String, String)>,
@@ -207,6 +209,7 @@ async fn run_slot(
             }
             c.env("PORT", port.to_string());
             c.env("NAUTH_JWKS_URL", &env.jwks_url);
+            c.env("NAUTH_ADMIN_URL", &env.admin_url);
             c.env("NAUTH_ISSUER", &env.issuer);
             c.stdin(std::process::Stdio::null());
         });
@@ -293,7 +296,13 @@ mod tests {
     #[test]
     fn withheld_variables() {
         let remove = ["DEPLOY_TOKEN", "OTEL_*"].map(String::from).to_vec();
-        let env = ChildEnv { jwks_url: String::new(), issuer: String::new(), file: Vec::new(), remove };
+        let env = ChildEnv {
+            jwks_url: String::new(),
+            admin_url: String::new(),
+            issuer: String::new(),
+            file: Vec::new(),
+            remove,
+        };
         for name in ["NAUTH_SECRET", "NAUTH_", "DEPLOY_TOKEN", "OTEL_", "OTEL_SERVICE_NAME"] {
             assert!(env.withholds(name), "{name}");
         }

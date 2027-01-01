@@ -4,6 +4,9 @@
 //! requests in flight. [`handle`] applies the concurrency limit, the header size limit and the body idle timeout,
 //! and checks the path and the host. A reserved path then goes to nauth's own router, and any other path to
 //! [`crate::gateway::auth::Auth::proxy`].
+//!
+//! With `upstream.command` there is a second listener, on loopback, for the application's processes
+//! ([`Listener::Local`]). It serves only the JWKS and the admin API, and forwards nothing.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -33,27 +36,45 @@ use crate::gateway::proxy::{Outgoing, Proxy};
 /// How long in-flight requests get to finish after SIGTERM.
 pub const DRAIN: Duration = Duration::from_secs(30);
 
+/// Which listener a request came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listener {
+    /// `site.listen`, which serves the site
+    Site,
+    /// the loopback listener for the processes of `upstream.command`. Any process on the machine can connect to it, so
+    /// the address of a caller allows nothing: the admin API still checks the admin's JWT.
+    Local,
+}
+
 pub struct App {
     pub config: Config,
     pub proxy: Proxy,
     /// nauth's own endpoints: the paths in `[paths]` and the two discovery documents
     pub router: axum::Router,
+    /// what [`Listener::Local`] serves: the JWKS and the admin API
+    pub local: axum::Router,
     pub auth: Arc<crate::gateway::auth::Auth>,
     pub pages: Arc<crate::pages::Pages>,
     limit: Arc<Semaphore>,
+    /// The places of [`Listener::Local`]. They are separate because the application can call the local listener while
+    /// it answers a request, which would fail when the site's requests hold every place.
+    local_limit: Arc<Semaphore>,
 }
 
 impl App {
-    /// Builds the app. `limits.concurrency` in `config` sets how many requests may be in flight at once.
+    /// Builds the app. `limits.concurrency` in `config` sets how many requests may be in flight at once on each
+    /// listener.
     pub fn new(
         config: Config,
         proxy: Proxy,
         router: axum::Router,
+        local: axum::Router,
         auth: Arc<crate::gateway::auth::Auth>,
         pages: Arc<crate::pages::Pages>,
     ) -> Self {
         let limit = Arc::new(Semaphore::new(config.limits.concurrency));
-        Self { config, proxy, router, auth, pages, limit }
+        let local_limit = Arc::new(Semaphore::new(config.limits.concurrency));
+        Self { config, proxy, router, local, auth, pages, limit, local_limit }
     }
 }
 
@@ -100,11 +121,16 @@ impl PermitSlot {
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub SocketAddr);
 
-/// Handles one request from `peer`; every connection calls this for each request.
-/// Returns 503 when `limits.concurrency` requests are already in flight. Opens the `request` span, unless
-/// `otel.exclude_paths` has the path, and continues the caller's trace when `otel.incoming_traceparent = "respect"`.
-pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
-    let Ok(permit) = app.limit.clone().try_acquire_owned() else {
+/// Handles one request from `peer` to `listener`; every connection calls this for each request.
+/// Returns 503 when `limits.concurrency` requests to that listener are already in flight. Opens the `request` span,
+/// unless `otel.exclude_paths` has the path, and continues the caller's trace when
+/// `otel.incoming_traceparent = "respect"`.
+pub async fn handle(app: Arc<App>, listener: Listener, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
+    let limit = match listener {
+        Listener::Site => &app.limit,
+        Listener::Local => &app.local_limit,
+    };
+    let Ok(permit) = limit.clone().try_acquire_owned() else {
         return plain(StatusCode::SERVICE_UNAVAILABLE, "too many concurrent requests");
     };
     if let Some(refused) = check_framing(&req, app.config.limits.header_bytes) {
@@ -134,7 +160,13 @@ pub async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> 
     {
         crate::telemetry::continue_trace(&span, &tp);
     }
-    let resp = route(&app, req, peer).instrument(span.clone()).await;
+    let resp = async {
+        match listener {
+            Listener::Site => route(&app, req, peer).await,
+            Listener::Local => route_local(&app, req).await,
+        }
+    };
+    let resp = resp.instrument(span.clone()).await;
     span.record("http.response.status_code", resp.status().as_u16());
     // the permit is held until the last frame of the body, so streaming responses count as in flight
     resp.map(|b| Body::new(Held { inner: b, slot, upload }))
@@ -187,21 +219,33 @@ fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Bo
     }
 }
 
-/// Whether the request may be answered: any request without `upstream.behind_proxy`, and with it one that the proxy in
-/// front of nauth sent. The JWKS is also for this machine, where the application that nauth runs fetches it from the
-/// address nauth listens on, which is loopback unless `site.listen` names another.
-fn from_the_proxy<B>(config: &Config, req: &Request<B>, peer: SocketAddr) -> bool {
-    let ip = peer.ip().to_canonical();
-    let local = ip.is_loopback() || ip == config.listen.ip().to_canonical();
-    let jwks = req.method() == Method::GET && req.uri().path() == crate::path::JWKS;
-    config.front.as_ref().is_none_or(|front| front.admits(ip) || (local && jwks))
+/// Answers a request with one of nauth's own routers.
+///
+/// nauth's own endpoints take small bodies (`endpoints::BODY_LIMIT`), most of them from callers with no credential, so
+/// the whole body must arrive within the header timeout.
+async fn answer(app: &App, router: &axum::Router, req: Request<Body>) -> Response<Body> {
+    let deadline = Box::pin(tokio::time::sleep(app.config.limits.header_timeout));
+    let req = req.map(|b| Body::new(Deadline { inner: b, timer: deadline }));
+    match router.clone().oneshot(req).await {
+        Ok(r) => r,
+        Err(e) => match e {},
+    }
+}
+
+/// Answers a request to [`Listener::Local`]. A path that [`crate::path::check`] refuses gets a 400, and any other path
+/// but those of the JWKS and the admin API a 404. The `Host` is not checked: the JWKS is public, and the admin API needs
+/// a JWT that an admin signed for the site's address.
+async fn route_local(app: &App, req: Request<Body>) -> Response<Body> {
+    match crate::path::check(req.uri().path()) {
+        Ok(()) => answer(app, &app.local, req).await,
+        Err(e) => plain(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
+    }
 }
 
 /// Refuses a request that did not come through the proxy in front of nauth, and checks the path and the host. Then
-/// sends a reserved path to nauth's router and any other path to [`crate::gateway::auth::Auth::proxy`]. The JWKS is
-/// served whatever the host, because a subprocess fetches it from nauth's loopback address.
+/// sends a reserved path to nauth's router and any other path to [`crate::gateway::auth::Auth::proxy`].
 async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response<Body> {
-    if !from_the_proxy(&app.config, &req, peer) {
+    if app.config.front.as_ref().is_some_and(|front| !front.admits(peer.ip())) {
         // the address is in the trace and not in the answer, which a misconfigured proxy would pass to its clients
         tracing::warn!(peer = %peer.ip(), "refused a request that is not from the upstream.behind_proxy proxy");
         return plain(StatusCode::FORBIDDEN, "forbidden: this server is reached through its proxy");
@@ -219,20 +263,11 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
         return plain(StatusCode::BAD_REQUEST, &format!("bad request: {e}"));
     }
     let host_ok = requested_host(&req).is_some_and(|h| h.eq_ignore_ascii_case(&app.config.site.host));
-    // the JWKS is public, and a subprocess fetches it from nauth's loopback address
-    let jwks = req.method() == Method::GET && path == crate::path::JWKS;
-    if !host_ok && !jwks {
+    if !host_ok {
         return plain(StatusCode::BAD_REQUEST, "bad request: unknown host");
     }
     if app.config.paths.is_reserved(path) {
-        // nauth's own endpoints take small bodies (`endpoints::BODY_LIMIT`), most of them from callers with no
-        // credential, so the whole body must arrive within the header timeout
-        let deadline = Box::pin(tokio::time::sleep(app.config.limits.header_timeout));
-        let req = req.map(|b| Body::new(Deadline { inner: b, timer: deadline }));
-        match app.router.clone().oneshot(req).await {
-            Ok(r) => r,
-            Err(e) => match e {},
-        }
+        answer(app, &app.router, req).await
     } else {
         app.auth.clone().proxy(app, req, peer).await
     }
@@ -463,8 +498,14 @@ impl http_body::Body for Idle {
     }
 }
 
-/// Accepts connections until `shutdown`. Returns the connections that are still open, for [`drain`].
-pub async fn accept(app: Arc<App>, listener: TcpListener, shutdown: CancellationToken) -> GracefulShutdown {
+/// Accepts connections on `socket`, which is the socket of `listener`, until `shutdown`. Returns the connections that
+/// are still open, for [`drain`].
+pub async fn accept(
+    app: Arc<App>,
+    listener: Listener,
+    socket: TcpListener,
+    shutdown: CancellationToken,
+) -> GracefulShutdown {
     let limits = app.config.limits.clone();
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
@@ -483,7 +524,7 @@ pub async fn accept(app: Arc<App>, listener: TcpListener, shutdown: Cancellation
 
     loop {
         let (stream, peer) = tokio::select! {
-            r = listener.accept() => match r {
+            r = socket.accept() => match r {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(error = %e, "accept failed");
@@ -497,7 +538,7 @@ pub async fn accept(app: Arc<App>, listener: TcpListener, shutdown: Cancellation
         let app = app.clone();
         let svc = hyper::service::service_fn(move |req| {
             let app = app.clone();
-            async move { Ok::<_, Infallible>(handle(app, req, peer).await) }
+            async move { Ok::<_, Infallible>(handle(app, listener, req, peer).await) }
         });
         let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc).into_owned();
         let conn = graceful.watch(conn);
@@ -529,38 +570,6 @@ mod tests {
 
     fn poll(body: &mut Held) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         http_body::Body::poll_frame(Pin::new(body), &mut Context::from_waker(std::task::Waker::noop()))
-    }
-
-    /// Only the proxy is answered, except that this machine can read the JWKS, from loopback or from the address nauth
-    /// listens on.
-    #[test]
-    fn who_is_answered() {
-        let config = |front: &str| {
-            let text = format!(
-                "[site]\nurl = \"https://a.example\"\nlisten = \"10.0.0.5:80\"\n\
-                 [upstream]\n{front}\n[store]\nurl = \"memory://\"\n"
-            );
-            Config::parse(&text, std::path::Path::new("nauth.toml"), &crate::config::Env::default()).unwrap()
-        };
-        let behind = config("behind_proxy = \"x-forwarded-for\"\nproxy_addresses = [\"192.0.2.0/24\"]");
-        let (get, post) = (Method::GET, Method::POST);
-        for (ip, method, path, answered) in [
-            ("192.0.2.7", &post, "/x", true),
-            ("::ffff:192.0.2.7", &get, "/x", true),
-            ("127.0.0.1", &get, crate::path::JWKS, true),
-            ("::1", &get, crate::path::JWKS, true),
-            ("::ffff:127.0.0.1", &get, crate::path::JWKS, true),
-            ("10.0.0.5", &get, crate::path::JWKS, true),
-            ("10.0.0.6", &get, crate::path::JWKS, false),
-            ("127.0.0.1", &post, crate::path::JWKS, false),
-            ("127.0.0.1", &get, "/x", false),
-            ("10.0.0.5", &get, "/x", false),
-        ] {
-            let req = Request::builder().method(method).uri(path).body(()).unwrap();
-            let peer = SocketAddr::new(ip.parse().unwrap(), 1);
-            assert_eq!(from_the_proxy(&behind, &req, peer), answered, "{method} {path} from {ip}");
-            assert!(from_the_proxy(&config(""), &req, peer), "{method} {path} from {ip} with no setting");
-        }
     }
 
     /// An upload frees its place with its last frame or an error, and not only when it is dropped.

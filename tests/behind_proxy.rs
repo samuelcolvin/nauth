@@ -102,7 +102,7 @@ async fn gcp_client_address_is_before_the_load_balancers() {
     n.shutdown().await;
 }
 
-/// Another address gets a 403 on every path, whatever its headers say. Only the JWKS is served to this machine.
+/// Another address gets a 403 on every path, whatever its headers say.
 #[tokio::test]
 async fn other_addresses_are_refused() {
     let up = upstream().await;
@@ -110,13 +110,9 @@ async fn other_addresses_are_refused() {
         let front = format!("behind_proxy = \"{kind}\"\nproxy_addresses = [\"10.0.0.0/8\"]");
         let n = nauth(&format!("url = \"http://{up}\"\n{front}"), "").await;
         let forged = [("cf-connecting-ip", "10.0.0.1"), ("x-forwarded-for", "10.0.0.1")];
-        for path in ["/", "/x", "/auth/login", "/auth/admin/users", "/.well-known/oauth-authorization-server", "/a//b"]
-        {
+        for path in ["/", "/x", "/auth/login", "/auth/admin/users", "/.well-known/jwks.json", "/a//b"] {
             assert_eq!(sent(&n, path, &forged).await, Err(403), "{path}");
         }
-        let jwks = n.url("/.well-known/jwks.json");
-        assert_eq!(client().get(&jwks).send().await.unwrap().status(), 200);
-        assert_eq!(client().post(&jwks).send().await.unwrap().status(), 403);
         n.shutdown().await;
     }
 }

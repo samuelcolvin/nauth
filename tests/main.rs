@@ -16,6 +16,7 @@ mod cli;
 mod client;
 mod examples;
 mod invitations;
+mod local;
 mod login;
 mod oauth;
 mod outbound;

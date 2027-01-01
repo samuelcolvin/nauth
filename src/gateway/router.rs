@@ -77,6 +77,11 @@ async fn login_callback(
     }
 }
 
+/// The route of the JWKS alone, for the listener on loopback.
+pub fn keys(shared: Shared) -> Router {
+    Router::new().route(crate::path::JWKS, get(jwks)).with_state(shared)
+}
+
 /// The routes of this side.
 pub fn router(shared: Shared) -> Router {
     let paths = &shared.config.paths;
