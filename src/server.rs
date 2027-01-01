@@ -232,8 +232,9 @@ async fn answer(app: &App, router: &axum::Router, req: Request<Body>) -> Respons
     }
 }
 
-/// Answers a request to [`Listener::Local`]. Any path but those of the JWKS and the admin API gets a 404. The `Host` is
-/// not checked: the JWKS is public, and the admin API needs a JWT that an admin signed for the site's address.
+/// Answers a request to [`Listener::Local`]. A path that [`crate::path::check`] refuses gets a 400, and any other path
+/// but those of the JWKS and the admin API a 404. The `Host` is not checked: the JWKS is public, and the admin API needs
+/// a JWT that an admin signed for the site's address.
 async fn route_local(app: &App, req: Request<Body>) -> Response<Body> {
     match crate::path::check(req.uri().path()) {
         Ok(()) => answer(app, &app.local, req).await,

@@ -9,6 +9,7 @@ use common::*;
 use nauth::admin::admins::Access;
 use nauth::admin::signing::PrivateKey;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The addresses of the JWKS and the admin API that nauth gave the application.
 async fn given(n: &Nauth) -> (String, String) {
@@ -114,4 +115,37 @@ async fn answers_while_the_application_finishes_a_request() {
     assert_eq!(slow.await.unwrap(), 200);
     n.shutdown().await;
     assert!(client().get(&jwks).send().await.is_err(), "the local listener outlived the application");
+}
+
+/// `limits.concurrency` also limits the requests to the local listener, whose places the site does not use.
+#[tokio::test]
+async fn has_a_limit_of_its_own() {
+    let n = nauth(&child_command(), "[limits]\nconcurrency = 1\n").await;
+    let (jwks, api) = given(&n).await;
+    let root = admin(&n, "root", Access::ReadWrite).await;
+    let (host, path) = api.strip_prefix("http://").unwrap().split_once('/').unwrap();
+    let body = json!({"uses": 1}).to_string();
+    let request = format!(
+        "POST /{path}/invitations HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+        root.jwt(),
+        body.len()
+    );
+    let mut held = tokio::net::TcpStream::connect(host).await.unwrap();
+    held.write_all(request.as_bytes()).await.unwrap();
+    // nauth sends this when it starts to read the body, so the request has the only place until the body arrives
+    let mut started = [0; 25];
+    held.read_exact(&mut started).await.unwrap();
+    assert_eq!(&started, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+    assert_eq!(status(&jwks, None).await, 503);
+    assert_eq!(status(&n.url("/public/x"), None).await, 200);
+
+    held.write_all(body.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    held.read_to_string(&mut answer).await.unwrap();
+    assert!(status_line(&answer).contains("201"), "{answer}");
+    // the place is free again
+    assert_eq!(status(&jwks, None).await, 200);
+    n.shutdown().await;
 }

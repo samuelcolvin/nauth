@@ -1316,7 +1316,8 @@ kills any still running after 10 seconds.
 ### Calling nauth from the application
 
 With `command`, nauth also listens on a free port of `127.0.0.1`, over plain HTTP, for the application it runs.
-That address serves two of nauth's endpoints and answers 404 for every other path:
+As on the site, a malformed path, such as one with `//`, gets a 400.
+Any other path gets a 404, except those of two of nauth's endpoints:
 
 - `NAUTH_JWKS_URL` is the JWKS, which verifies the identity JWT
 - `NAUTH_ADMIN_URL` is the [admin API](#the-admin-api)
