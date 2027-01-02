@@ -247,8 +247,96 @@ async fn http2_empty_length_refused() {
         assert_eq!(r.status(), status, "content-length {length:?}");
         // the test upstream refuses it too, with an empty answer
         let body = axum::body::to_bytes(axum::body::Body::new(r.into_body()), 10_000).await.unwrap();
-        assert_eq!(body.starts_with(b"bad request: an empty Content-Length"), by_nauth, "{body:?}");
+        assert_eq!(body.starts_with(b"bad request: Content-Length is not a plain number"), by_nauth, "{body:?}");
     }
+    n.shutdown().await;
+}
+
+/// An upstream that records the bytes of each request and answers 200 once nothing has arrived for 300 ms.
+async fn recording_upstream() -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let all = received.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let all = all.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                while let Ok(Ok(n @ 1..)) =
+                    tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await
+                {
+                    all.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+            });
+        }
+    });
+    (addr, received)
+}
+
+/// The trailer fields of a chunked request are not forwarded, whatever `Trailer` names. hyper's client writes only the
+/// trailers that the request's `Trailer` header lists, and nauth removes that header. An upstream that merges
+/// trailers into the headers would otherwise read the client's `nauth-jwt-assertion` as the identity.
+#[tokio::test]
+async fn request_trailers_are_not_forwarded() {
+    let (up, received) = recording_upstream().await;
+    let n = nauth_for(up).await;
+    let host = format!("127.0.0.1:{}", n.addr.port());
+    let request = format!(
+        "POST /public/x HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\n\
+         Trailer: nauth-jwt-assertion, x-forwarded-for, x-kept\r\n\r\n1\r\na\r\n0\r\n\
+         nauth-jwt-assertion: forged\r\nx-forwarded-for: 6.6.6.6\r\nx-kept: 1\r\n\r\n"
+    );
+    assert!(status_line(&raw(n.addr, request.as_bytes()).await).contains("200"));
+    let received = String::from_utf8(received.lock().unwrap().clone()).unwrap().to_ascii_lowercase();
+    assert!(received.starts_with("post /public/x http/1.1\r\n"), "{received}");
+    assert!(received.ends_with("\r\n\r\n1\r\na\r\n0\r\n\r\n"), "the body ends with no trailer: {received}");
+    for never in ["forged", "6.6.6.6", "x-kept", "trailer"] {
+        assert!(!received.contains(never), "{never} reached the upstream: {received}");
+    }
+    n.shutdown().await;
+}
+
+/// HTTP/1.0 has no upgrade: a handshake in that version is forwarded as a plain `GET`, with no `Upgrade` header for
+/// the upstream to answer with a 101 that the client could not use.
+#[tokio::test]
+async fn an_http10_request_is_no_websocket_handshake() {
+    let (up, received) = recording_upstream().await;
+    let n = nauth_for(up).await;
+    let host = format!("127.0.0.1:{}", n.addr.port());
+    for (version, upgraded) in [("1.1", true), ("1.0", false)] {
+        received.lock().unwrap().clear();
+        let request = format!(
+            "GET /public/ws HTTP/{version}\r\nHost: {host}\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        raw(n.addr, request.as_bytes()).await;
+        let received = String::from_utf8(received.lock().unwrap().clone()).unwrap().to_ascii_lowercase();
+        assert!(received.starts_with("get /public/ws http/1.1\r\n"), "{version}: {received}");
+        assert_eq!(received.contains("upgrade: websocket"), upgraded, "{version}: {received}");
+    }
+    n.shutdown().await;
+}
+
+/// Two `content-length` fields over HTTP/2 do not reach the upstream, equal or not. The `h2` crate resets the stream
+/// when they differ, and nauth refuses two that are equal: the upstream would get both in an HTTP/1.1 request.
+#[tokio::test]
+async fn http2_two_lengths_refused() {
+    let (up, received) = recording_upstream().await;
+    let n = nauth_for(up).await;
+    let host = format!("127.0.0.1:{}", n.addr.port());
+    // `content-length` is entry 28 of the static table: 0x0f, then 28 - 15
+    let length = |value: u8| [0x0f, 0x0d, 1, value];
+    for second in *b"03" {
+        let twice = [length(b'0'), length(second)].concat();
+        http2_answer(n.addr, &http2_request("/public/x", &host, &twice)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(received.lock().unwrap().is_empty(), "{:?}", String::from_utf8_lossy(&received.lock().unwrap()));
+    // one is forwarded, so the frames are well formed
+    assert_eq!(http2_answer(n.addr, &http2_request("/public/x", &host, &length(b'0'))).await, 1);
+    assert!(!received.lock().unwrap().is_empty());
     n.shutdown().await;
 }
 
@@ -446,6 +534,19 @@ async fn odd_request_targets_refused() {
         assert!(status_line(&r).contains("405"), "TRACE {target}: {r}");
         assert!(!r.contains("x-forwarded-for"), "TRACE {target} reached the upstream: {r}");
     }
+    // TRACK is what IIS called the same method, and a method in another letter case is the same one to an upstream
+    // that changes it to upper case before it routes
+    for (method, status) in [("TRACK", "405"), ("trace", "400"), ("Trace", "400"), ("connect", "400"), ("get", "400")] {
+        let c = format!("{method} /echo HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let r = raw(n.addr, c.as_bytes()).await;
+        assert!(status_line(&r).contains(status), "{method}: {r}");
+        assert!(!r.contains("x-forwarded-for"), "{method} reached the upstream: {r}");
+    }
+    // a control character encoded twice: an upstream that decodes twice ends the path there, or drops it
+    for target in ["/public/x%2500/y", "/echo%2509", "/echo%250a"] {
+        let c = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        assert!(status_line(&raw(n.addr, c.as_bytes()).await).contains("400"), "{target}");
+    }
     // absolute form naming the site is the same request as the plain path
     let c = format!("GET http://{host}/echo HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     assert!(status_line(&raw(n.addr, c.as_bytes()).await).contains("200"));
@@ -460,6 +561,9 @@ async fn request_smuggling_refused() {
     // ambiguous or broken framing is refused outright
     let refused = [
         format!("POST /public/x HTTP/1.1\r\nHost: {host}\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde"),
+        // a zero before another digit, which the upstream would get as the client wrote it
+        format!("POST /public/x HTTP/1.1\r\nHost: {host}\r\nContent-Length: 05\r\n\r\nabcde"),
+        format!("POST /public/x HTTP/1.1\r\nHost: {host}\r\nContent-Length: 010\r\n\r\n0123456789"),
         format!("POST /public/x HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n"),
         format!("POST /public/x HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: gzip\r\n\r\nabc"),
         format!("POST /public/x HTTP/1.0\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
@@ -468,6 +572,10 @@ async fn request_smuggling_refused() {
         let r = raw(n.addr, c.as_bytes()).await;
         assert!(!status_line(&r).contains("200"), "accepted: {c:?} -> {r}");
     }
+    // hyper reads two equal Content-Lengths over HTTP/1 as one, and the upstream gets one
+    let c = format!("POST /echo HTTP/1.1\r\nHost: {host}\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nabcde");
+    let r = raw(n.addr, c.as_bytes()).await;
+    assert!(r.contains("\"content-length\":[\"5\"]"), "{r}");
     // Content-Length with Transfer-Encoding: RFC 9112 6.3 lets chunked win if the connection then closes,
     // which is what hyper does. Whatever follows the chunked body must never be read as a second request.
     let c = format!(

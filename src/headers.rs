@@ -436,12 +436,13 @@ fn remove_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
-/// Whether this is a WebSocket handshake: a GET with no body asking to upgrade to `websocket`.
+/// Whether this is a WebSocket handshake: a GET over HTTP/1.1 with no body asking to upgrade to `websocket`.
+/// HTTP/1.0 has no upgrade, and a client of that version could not use the connection after a 101.
 ///
 /// Nothing else is upgraded. Any other `Upgrade` (`h2c` above all) is removed as a hop-by-hop header, because
 /// after a 101 nauth only copies bytes: an upstream that switched to HTTP/2 would take any number of further
 /// requests, for any path, that nauth never sees.
-pub fn is_websocket_upgrade(method: &http::Method, headers: &HeaderMap) -> bool {
+pub fn is_websocket_upgrade(method: &http::Method, version: http::Version, headers: &HeaderMap) -> bool {
     let wants = headers
         .get_all(header::CONNECTION)
         .iter()
@@ -452,7 +453,7 @@ pub fn is_websocket_upgrade(method: &http::Method, headers: &HeaderMap) -> bool 
         && headers.get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
     let no_body = !headers.contains_key(header::TRANSFER_ENCODING)
         && headers.get(header::CONTENT_LENGTH).is_none_or(|v| v.as_bytes() == b"0");
-    *method == http::Method::GET && wants && websocket && no_body
+    *method == http::Method::GET && version == http::Version::HTTP_11 && wants && websocket && no_body
 }
 
 /// Whether a cookie name is one of nauth's. Cookie names are case-sensitive and never decoded by browsers, but some
@@ -975,17 +976,22 @@ mod tests {
         assert_eq!(session_cookie(&h(&[("cookie", "x__Host-nauth=a")])), None);
     }
 
+    const V11: http::Version = http::Version::HTTP_11;
+
     #[test]
     fn websocket_kept() {
         let get = http::Method::GET;
         let mut m = h(&[("connection", "Upgrade"), ("upgrade", "WebSocket")]);
-        assert!(is_websocket_upgrade(&get, &m));
+        assert!(is_websocket_upgrade(&get, V11, &m));
+        for other in [http::Version::HTTP_10, http::Version::HTTP_09, http::Version::HTTP_2, http::Version::HTTP_3] {
+            assert!(!is_websocket_upgrade(&get, other, &m), "{other:?}");
+        }
         let mut f = fwd();
         f.websocket = true;
         to_upstream(&mut m, &f);
         assert_eq!(m.get("connection").unwrap(), "upgrade");
         assert_eq!(m.get("upgrade").unwrap(), "websocket");
-        assert!(!is_websocket_upgrade(&get, &h(&[("upgrade", "websocket")])), "no Connection: upgrade");
+        assert!(!is_websocket_upgrade(&get, V11, &h(&[("upgrade", "websocket")])), "no Connection: upgrade");
     }
 
     #[test]
@@ -996,13 +1002,13 @@ mod tests {
             pairs.extend_from_slice(extra);
             h(&pairs)
         };
-        assert!(!is_websocket_upgrade(&get, &up(&[("upgrade", "h2c")])));
-        assert!(!is_websocket_upgrade(&get, &up(&[("upgrade", "websocket, h2c")])));
-        assert!(!is_websocket_upgrade(&get, &up(&[("upgrade", "websocket"), ("upgrade", "h2c")])));
-        assert!(!is_websocket_upgrade(&http::Method::POST, &up(&[("upgrade", "websocket")])));
-        assert!(!is_websocket_upgrade(&get, &up(&[("upgrade", "websocket"), ("content-length", "5")])));
-        assert!(!is_websocket_upgrade(&get, &up(&[("upgrade", "websocket"), ("transfer-encoding", "chunked")])));
-        assert!(is_websocket_upgrade(&get, &up(&[("upgrade", "websocket"), ("content-length", "0")])));
+        assert!(!is_websocket_upgrade(&get, V11, &up(&[("upgrade", "h2c")])));
+        assert!(!is_websocket_upgrade(&get, V11, &up(&[("upgrade", "websocket, h2c")])));
+        assert!(!is_websocket_upgrade(&get, V11, &up(&[("upgrade", "websocket"), ("upgrade", "h2c")])));
+        assert!(!is_websocket_upgrade(&http::Method::POST, V11, &up(&[("upgrade", "websocket")])));
+        assert!(!is_websocket_upgrade(&get, V11, &up(&[("upgrade", "websocket"), ("content-length", "5")])));
+        assert!(!is_websocket_upgrade(&get, V11, &up(&[("upgrade", "websocket"), ("transfer-encoding", "chunked")])));
+        assert!(is_websocket_upgrade(&get, V11, &up(&[("upgrade", "websocket"), ("content-length", "0")])));
         // anything else is a plain request: Connection and Upgrade go as hop-by-hop headers
         let mut m = up(&[("upgrade", "h2c"), ("http2-settings", "AAMAAABkAAQAAP__")]);
         m.insert(header::CONNECTION, HeaderValue::from_static("Upgrade, HTTP2-Settings"));

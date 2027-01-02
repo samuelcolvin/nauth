@@ -302,7 +302,7 @@ impl Auth {
         // SameSite=Lax still sends the cookie with a form post from a sibling subdomain, and a WebSocket is not
         // subject to CORS, so a page there could otherwise act on the application as the signed-in user
         let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-        let websocket = headers::is_websocket_upgrade(req.method(), req.headers());
+        let websocket = headers::is_websocket_upgrade(req.method(), req.version(), req.headers());
         if id.via == Via::Link && websocket {
             // the handshake is a GET, but the holder could then send the application anything
             return unauthorized(app, false, Some("invalid_token"));

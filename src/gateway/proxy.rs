@@ -102,7 +102,7 @@ impl Proxy {
     /// Returns 503 when no target is healthy, 504 when the upstream does not answer in time, 502 when the
     /// request fails, and 403 for a WebSocket upgrade when `upstream.websockets` is off.
     pub async fn forward(&self, mut req: Request<Body>, out: Outgoing<'_>) -> Response<Body> {
-        let websocket = headers::is_websocket_upgrade(req.method(), req.headers());
+        let websocket = headers::is_websocket_upgrade(req.method(), req.version(), req.headers());
         // refused, not sent on as a plain GET: the client asked for a socket and would get a page
         if websocket && !self.websockets {
             return error(StatusCode::FORBIDDEN, "WebSockets are not enabled\n");

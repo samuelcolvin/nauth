@@ -364,8 +364,14 @@ only a WebSocket upgrade (a `GET` with no body, over HTTP/1.1) is ever passed on
 Any other `Upgrade`, such as `h2c`, is removed and the request goes on as a plain one.
 A `CONNECT` request gets a 405 on every version of HTTP: its target is an address and not a path, so the
 application would get a request with no path, whatever path nauth had checked.
-A `TRACE` request gets a 405 too: an application that implements it answers with the request it received, which
-holds the identity JWT and the application's `HttpOnly` cookies.
+A `TRACE` or `TRACK` request gets a 405 too: an application that implements it answers with the request it received,
+which holds the identity JWT and the application's `HttpOnly` cookies.
+A method with a character other than a capital letter or `-`, such as `trace` or `Get`, gets a 400: some applications
+change the method to upper case before they route, and would answer `trace` as `TRACE`.
+A request with a `Content-Length` that is not digits only, or that has a zero before another digit (`010`), gets a
+400: nauth forwards the header as the client wrote it, and the application could read another length from it than
+nauth did.
+So does a request with two `Content-Length` headers, except that two equal ones over HTTP/1 are forwarded as one.
 A request signed in by the session cookie that could change something (any method but `GET`, `HEAD` and `OPTIONS`,
 and any WebSocket) is refused when the browser says it came from another origin (`Sec-Fetch-Site` or `Origin`).
 `SameSite=Lax` alone lets a page on a sibling subdomain post a form with the cookie.

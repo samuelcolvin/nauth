@@ -126,11 +126,14 @@ fn upstream_views(raw: &str) -> Vec<(&'static str, String)> {
     let no_params: String = raw.split('/').map(|seg| seg.split(';').next().unwrap_or("")).collect::<Vec<_>>().join("/");
     let resolve =
         |p: &str| url::Url::parse("http://h").unwrap().join(p).map(|u| u.path().to_string()).unwrap_or_default();
+    let twice = decode(&decode(raw));
     vec![
         ("decoded (Python, Node, Go)", decode(raw)),
         ("WHATWG URL", decode(&resolve(raw))),
         ("path parameters removed (Java)", decode(&resolve(&no_params))),
         ("decoded twice", decode(&resolve(&decode(raw)))),
+        ("decoded twice and cut at a NUL", twice.split('\0').next().unwrap_or_default().to_string()),
+        ("decoded twice, control characters dropped", twice.chars().filter(|c| !c.is_control()).collect()),
     ]
 }
 

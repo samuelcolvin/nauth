@@ -160,3 +160,8 @@
 "Expect: 100-continue\x0d\x0a"
 "Proxy: a\x0d\x0a"
 "@UP@413"
+"TRACK"
+"trace"
+"%2500"
+"%2509"
+"Content-Length: 0"

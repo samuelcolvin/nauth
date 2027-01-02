@@ -19,7 +19,7 @@ pub enum PathError {
     EncodedSeparator,
     #[error("the path has a backslash")]
     Backslash,
-    #[error("the path has a control character")]
+    #[error("the path has a control character, as it is or encoded once or twice")]
     Control,
     #[error("the path has a malformed percent escape")]
     BadEscape,
@@ -81,13 +81,18 @@ pub fn check(path: &str) -> Result<(), PathError> {
     }
     if escaped {
         let once: Vec<u8> = percent_encoding::percent_decode(bytes).collect();
-        // an upstream that decodes twice reads `%252e`, or `%25%32%65`, as `.`
-        let separator_escape = |w: &[u8]| {
-            w[0] == b'%'
-                && matches!((hex(w[1]), hex(w[2])), (Some(h), Some(l)) if matches!(h * 16 + l, b'/' | b'.' | b'\\'))
+        // An upstream that decodes twice reads `%252e`, or `%25%32%65`, as `.`, and `%2500` as a NUL. One that then
+        // ends the path at a NUL, or drops a tab or a line feed, routes `/account%2500/x` as `/account`.
+        let twice = |w: &[u8]| match (w[0], hex(w[1]), hex(w[2])) {
+            (b'%', Some(h), Some(l)) => Some(h * 16 + l),
+            _ => None,
         };
-        if once.windows(3).any(separator_escape) {
-            return Err(PathError::EncodedSeparator);
+        for decoded in once.windows(3).filter_map(twice) {
+            match decoded {
+                b'/' | b'.' | b'\\' => return Err(PathError::EncodedSeparator),
+                0..=0x1f | 0x7f => return Err(PathError::Control),
+                _ => {}
+            }
         }
         // an upstream that accepts overlong UTF-8 reads `%c0%ae` as `.`; no valid UTF-8 has that form
         if std::str::from_utf8(&once).is_err() {
@@ -146,6 +151,10 @@ mod tests {
             // an encoded percent sign that is not the start of an encoded separator
             "/100%25",
             "/a%2541",
+            // the characters next to the control characters, encoded twice
+            "/a%2520",
+            "/a%257e",
+            "/a%2580",
             "/a%25zz",
             "/a%252",
             // an encoded `#` or `?` after something other than a dot segment
@@ -184,6 +193,15 @@ mod tests {
             ("a", PathError::NotAbsolute),
             ("//", PathError::EmptySegment),
             ("/a//b", PathError::EmptySegment),
+            // a control character encoded twice, which an upstream that decodes twice reads as the end of the path
+            // or drops
+            ("/account%2500/x", PathError::Control),
+            ("/account%2509/x", PathError::Control),
+            ("/account%250a/x", PathError::Control),
+            ("/account%250D", PathError::Control),
+            ("/a%251f", PathError::Control),
+            ("/a%257F", PathError::Control),
+            ("/a%25%30%30", PathError::Control),
             ("//a", PathError::EmptySegment),
             ("/.", PathError::DotSegment),
             ("/..", PathError::DotSegment),

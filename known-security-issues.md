@@ -304,8 +304,8 @@ asks for the same URL.**
 
 ## Path checks cover the decodings nauth knows of
 
-nauth refuses a path with a dot segment or an encoded separator, encoded once or twice, and a path that is not UTF-8
-once decoded.
+nauth refuses a path with a dot segment, an encoded separator or a control character, each encoded once or twice, and
+a path that is not UTF-8 once decoded.
 It does not model an upstream that decodes three times, that normalizes Unicode before routing (a fullwidth `．` or
 `／`), or that trims trailing dots and spaces from a segment as Windows does.
 With such an upstream, a path under an `open:` prefix or a link's prefix could be routed outside it.
