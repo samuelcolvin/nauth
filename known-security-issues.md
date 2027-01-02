@@ -52,6 +52,8 @@ A client that gets no token is deleted after 24 hours.
 Someone who sends 10,000 registrations stops new MCP clients registering until then, and can repeat it each day.
 Each record may hold 20 KB of redirect URIs, and the read cache is bounded by entries and not by bytes, so the
 records can also take about 200 MB of the store and of each instance's memory.
+While the store holds more than 5,000 objects, and for up to an hour after, an instance does not list it: it reads
+each record in use again every `lifetimes.cache`, which is one request to the store for each.
 
 **Potential impact: new MCP clients cannot connect; existing clients and browser sign-in are not affected.**
 

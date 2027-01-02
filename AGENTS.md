@@ -148,7 +148,7 @@ Code that must see the current record uses `Store::get_fresh`.
 A request to the store takes tens of milliseconds and is paid for, so put what is read or changed together in one
 record: a user's sessions are in `model::User`, and the code and tokens of an OAuth grant in `model::Grant`.
 Once the cache is old, `Store` revalidates every cached record with one listing, or reads each again when a listing
-would take as many requests or has just failed.
+would take as many requests or has just failed, and always for a directory.
 So a record nauth reads for each request must be read through `Store::get`, `get_versioned` or `get_holding`.
 `User::revocations` ends all of a user's grants in one write: a grant works only while its number is the user's.
 `sweep` runs once a day on one instance, and nothing may depend on it having run.
@@ -241,7 +241,7 @@ Include a regression test with every behavior change.
 - A test that needs a private item stays in a `mod tests` at the end of the module it tests.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
-  thirty-seven.
+  thirty-nine.
 - The files in `tests/` are modules of one binary, `tests/main.rs`, so that a change to `src` compiles and links the
   tests once.
   Add a `mod` line there for a new file; a test fails without it.

@@ -1266,6 +1266,8 @@ A `file://` store is for one instance.
 nauth and its commands lock the file `.lock` in the directory while they update or delete a record, so the file
 system must support file locks.
 nauth creates the directory, if it does not exist, with mode `0700`.
+It leaves the mode of a directory that exists as it is, and `nauth serve` and `nauth check` warn when the group or
+everyone can read it.
 
 nauth keeps the records it uses in memory for `lifetimes.cache`.
 After that, the next request that needs one makes nauth list the store, once for all the records in memory, and read
@@ -1274,6 +1276,8 @@ Without requests nauth sends the store nothing, apart from a sweep.
 A listing takes one request for each 1,000 objects.
 With more than 5,000 objects, or when a listing would take as many requests as there are records in use, nauth reads
 each record in use again instead.
+It counts the objects again after an hour.
+A directory is never listed for this: nauth reads each record in use again.
 
 Once a day one of the instances sweeps the store: it deletes expired tokens, links and invitations, tokens, links and
 grants that a user left who was removed, deactivated or refused by their provider, OAuth grants in which every key is

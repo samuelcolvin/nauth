@@ -26,6 +26,13 @@ mod records {
         (Store::open(&url, &[], cache).unwrap(), Store::open(&url, &[], Duration::ZERO).unwrap())
     }
 
+    /// Two handles on one store in memory, as two instances have on a cloud store. The first caches records for
+    /// `cache`, the second not. A cloud store's listing gives the version of each record, and a directory's does not.
+    fn two_in_memory(cache: Duration) -> (Store, Store) {
+        let inner = std::sync::Arc::new(object_store::memory::InMemory::new());
+        (Store::on(inner.clone(), cache), Store::on(inner, Duration::ZERO))
+    }
+
     /// Of many updates from one version, made through both handles, one succeeds.
     async fn race(a: Store, b: Store) {
         a.create("a.json", &cred("first")).await.unwrap();
@@ -144,9 +151,8 @@ mod records {
     /// no read of their own, and one that another process changed or deleted is not served any longer.
     #[tokio::test]
     async fn one_listing_revalidates_the_cache() {
-        let dir = tempfile::tempdir().unwrap();
         let ttl = Duration::from_millis(500);
-        let (cached, other) = two(&dir, ttl);
+        let (cached, other) = two_in_memory(ttl);
         let paths = ["a.json", "b.json", "c.json", "d.json"];
         for path in paths {
             other.create(path, &cred("one")).await.unwrap();
@@ -185,11 +191,10 @@ mod records {
     /// A listing that would take more requests than it saves stops early, and is not tried again for as many records.
     #[tokio::test]
     async fn a_large_store_is_not_listed_for_a_few_records() {
-        let dir = tempfile::tempdir().unwrap();
         let ttl = Duration::from_millis(700);
-        let (cached, _) = two(&dir, ttl);
+        let (cached, other) = two_in_memory(ttl);
         for i in 0..1100 {
-            std::fs::write(dir.path().join(format!("{i:04}")), "").unwrap();
+            other.create_marker(&format!("{i:04}")).await.unwrap();
         }
         for path in ["a.json", "b.json"] {
             cached.create(path, &cred("one")).await.unwrap();
@@ -207,14 +212,13 @@ mod records {
     /// A store of exactly 1,000 objects takes one request to list.
     #[tokio::test]
     async fn a_full_page_is_one_request() {
-        let dir = tempfile::tempdir().unwrap();
         let ttl = Duration::from_millis(700);
-        let (cached, other) = two(&dir, ttl);
+        let (cached, other) = two_in_memory(ttl);
         for path in ["a.json", "b.json"] {
             cached.create(path, &cred("one")).await.unwrap();
         }
         for i in other.list("").await.unwrap().len()..1000 {
-            std::fs::write(dir.path().join(format!("{i:04}")), "").unwrap();
+            other.create_marker(&format!("{i:04}")).await.unwrap();
         }
         assert_eq!(other.list("").await.unwrap().len(), 1000);
         tokio::time::sleep(ttl).await;
@@ -222,6 +226,31 @@ mod records {
             assert_eq!(cached.get::<Cred>(path).await.unwrap().unwrap().kind, "one");
         }
         assert_eq!(cached.reads(), 1);
+    }
+
+    /// A directory is never listed to learn which cached records are current, because its listing gives a file's
+    /// inode, time and size and not a version: each record is read again once the cache is old.
+    #[tokio::test]
+    async fn a_directory_is_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttl = Duration::from_millis(300);
+        let (cached, other) = two(&dir, ttl);
+        let paths = ["a.json", "b.json", "c.json", "d.json"];
+        for path in paths {
+            other.create(path, &cred("one")).await.unwrap();
+        }
+        for reads in [4, 8] {
+            for path in paths {
+                assert_eq!(cached.get::<Cred>(path).await.unwrap().unwrap().kind, "one");
+            }
+            assert_eq!(cached.reads(), reads);
+            tokio::time::sleep(ttl).await;
+        }
+        // a version of the same size, from the other process, is served once the cache is old
+        let (_, version) = other.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
+        other.update("a.json", &cred("two"), version).await.unwrap();
+        tokio::time::sleep(ttl).await;
+        assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "two");
     }
 
     /// Two writes within one tick of the file system's clock can give a record the same inode, time and size, which is
