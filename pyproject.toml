@@ -42,7 +42,7 @@ dev = [
 required-version = ">=0.13.4"
 # the wheel holds a Rust binary: `uv run` installs the dev group and does not build nauth
 package = false
-# a release has to be a week old before `uv lock` takes it, the cooldown Dependabot is given
+# a release has to be a week old before `uv lock` takes it
 exclude-newer = "7 days"
 
 [tool.maturin]

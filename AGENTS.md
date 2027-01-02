@@ -325,9 +325,11 @@ A job that needs `check` must test `needs.check.result` and not `success()`, whi
 chain was skipped.
 `lint` runs every hook in `.pre-commit-config.yaml` with prek, which includes `make lint` and zizmor on the workflow.
 Actions are pinned to a commit hash with the version in a comment.
-Dependabot opens no version update pull requests for them (`.github/dependabot.yml`); update one by hand when there
-is a reason to.
-zizmor's `known-vulnerable-actions` audit in the `lint` job fails when a pinned action has a security advisory.
+There is no `.github/dependabot.yml`, so Dependabot opens no pull requests for routine version updates: update an
+action or a package by hand when there is a reason to.
+Dependabot alerts and security updates are enabled in the settings of the repository, and need no file.
+Dependabot raises no alert for an action pinned to a commit hash, so zizmor's `known-vulnerable-actions` audit in the
+`lint` job is what fails when a pinned action has a security advisory.
 
 The wheels are built with maturin on pushes to `main`, on tags, and on a pull request with the `Full Build` label.
 Each holds the `nauth` binary and no Python code.
