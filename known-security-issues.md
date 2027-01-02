@@ -63,6 +63,9 @@ The page also shows the host of the redirect URI, but for a loopback or private-
 code.
 Redirect URI schemes are refused from a list of those the browser or the operating system handles, so a scheme
 missing from the list is accepted.
+The list has the schemes of some browsers, which open the rest of the URI as a web page.
+A browser's scheme that is not in the list, and that takes the address in a form nauth does not look for, sends the
+code to that address.
 
 **Potential impact: a person who clicks Allow on a page they did not start gives the registering party an access
 token and a 30-day refresh chain as themselves.**

@@ -598,13 +598,19 @@ proptest! {
 
     /// A redirect URI nauth accepts can never run script or read files in the browser.
     #[test]
-    fn redirect_uris_are_inert(u in pieces(&["https", "http", "javascript", "data", "file", "JavaScript", ":", "//", "/", ".", "localhost", "127.0.0.1", "[::1]", "evil.com", "@", "#", "%", "\t", " ", "a"], 8)) {
+    fn redirect_uris_are_inert(u in pieces(&["https", "http", "javascript", "data", "file", "JavaScript", ":", "//", "/", ".", "localhost", "127.0.0.1", "[::1]", "evil.com", "@", "#", "%", "\t", " ", "a", "app", "HTTPS", "%3A", "googlechromes"], 8)) {
         if nauth::gateway::oauth::redirect_uri_ok(&u) {
             let parsed = url::Url::parse(&u).unwrap();
             prop_assert!(!["javascript", "data", "file", "blob", "about", "vbscript"].contains(&parsed.scheme()), "{u:?}");
             prop_assert!(parsed.fragment().is_none());
             if parsed.scheme() == "http" {
                 prop_assert!(matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")), "{u:?}");
+            }
+            // a program that is not a browser gets no web address to open
+            if !matches!(parsed.scheme(), "http" | "https") {
+                let text = u.to_ascii_lowercase();
+                prop_assert!(!text.contains("http:") && !text.contains("https:"), "{u:?}");
+                prop_assert!(parsed.scheme() != "googlechromes", "{u:?}");
             }
         }
     }

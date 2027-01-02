@@ -195,7 +195,7 @@ pub fn resource_ok(origin: &str, resource: &str) -> bool {
 
 /// Schemes a redirect URI may not have, besides those [`redirect_uri_ok`] names: each is handled by the browser or
 /// the operating system, not by the application that registered.
-const OTHER_HANDLERS: [&str; 30] = [
+const OTHER_HANDLERS: [&str; 41] = [
     "search",
     "search-ms",
     "view-source",
@@ -226,6 +226,18 @@ const OTHER_HANDLERS: [&str; 30] = [
     "moz-extension",
     "resource",
     "gopher",
+    // a browser's own scheme, which opens the rest of the URI as a page
+    "googlechrome",
+    "googlechromes",
+    "googlechrome-x-callback",
+    "microsoft-edge",
+    "microsoft-edge-http",
+    "microsoft-edge-https",
+    "x-safari-http",
+    "x-safari-https",
+    "firefox",
+    "brave",
+    "opera",
 ];
 
 /// Redirect URIs a client may register: https, loopback http (RFC 8252 section 7.3), or a private-use scheme
@@ -251,8 +263,40 @@ pub fn redirect_uri_ok(u: &str) -> bool {
         // schemes that open something on the person's computer, or a connection to another machine, rather than
         // an application's callback
         s if s.starts_with("ms-") || OTHER_HANDLERS.contains(&s) => false,
-        // private-use schemes are reverse domain names: com.example.app:/callback
-        s => s.contains('.') || s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+        // A private-use scheme is a reverse domain name, com.example.app:/callback, or a plain name. A URI that holds
+        // a web address after the scheme is one for a program that opens that address: a browser nauth does not know.
+        s => {
+            let text = u.to_ascii_lowercase();
+            let web = ["http:", "https:", "http%3a", "https%3a"].iter().any(|part| text.contains(part));
+            !web && (s.contains('.') || s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+        }
+    }
+}
+
+/// Whether a redirect URI is on the site. For `http` and `https` that is the site's scheme, host and port
+/// ([`resource_ok`]). For any other scheme it is the site's host: the Allow page would show that host, and a program
+/// that opens `scheme://host/path` as a web page would send the code to the application.
+fn on_site(origin: &str, u: &str) -> bool {
+    match (url::Url::parse(origin), url::Url::parse(u)) {
+        (Ok(site), Ok(url)) if !matches!(url.scheme(), "http" | "https") => {
+            // `url` keeps the host of such a URI as it is written, with its letter case and percent escapes
+            let host = url.host_str().map(|host| percent_encoding::percent_decode_str(host).decode_utf8_lossy());
+            host.zip(site.host_str()).is_some_and(|(host, site)| host.eq_ignore_ascii_case(site))
+        }
+        _ => resource_ok(origin, u),
+    }
+}
+
+/// What the Allow page says the person will be sent to. For `https` it is the host, with the port if the URI has
+/// one. For any other scheme the scheme comes first: `cursor://host` is a program on the person's computer and not
+/// the website `host`. A URI with no host gives the scheme alone.
+pub fn redirect_shown(redirect_uri: &str) -> String {
+    let Ok(u) = url::Url::parse(redirect_uri) else { return String::new() };
+    let host = u.host_str().map(|h| u.port().map_or_else(|| h.to_string(), |p| format!("{h}:{p}")));
+    match (u.scheme(), host) {
+        ("https", Some(host)) => host,
+        (scheme, Some(host)) => format!("{scheme}://{host}"),
+        (scheme, None) => format!("{scheme}:"),
     }
 }
 
@@ -279,7 +323,7 @@ pub async fn register(State(s): State<Shared>, body: Bytes) -> Response<Body> {
     // of the application, where a Referer or a redirect could pass it on.
     let origin = &s.config.site.origin;
     if uris.len() != req["redirect_uris"].as_array().map_or(0, Vec::len)
-        || !uris.iter().all(|u| redirect_uri_ok(u) && !resource_ok(origin, u))
+        || !uris.iter().all(|u| redirect_uri_ok(u) && !on_site(origin, u))
     {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri", "a redirect URI is not allowed");
     }
@@ -494,13 +538,7 @@ pub async fn authorize(
     ) else {
         return s.pages.error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong", "Please try again.");
     };
-    let redirect_host = url::Url::parse(redirect_uri).ok().map_or_else(String::new, |u| match u.host_str() {
-        Some(h) => match u.port() {
-            Some(p) => format!("{h}:{p}"),
-            None => h.to_string(),
-        },
-        None => format!("{}:", u.scheme()),
-    });
+    let redirect_host = redirect_shown(redirect_uri);
     let mut r = s.pages.page(
         StatusCode::OK,
         "consent.html",
@@ -926,8 +964,66 @@ mod tests {
             "itms-services://?action=download-manifest",
             "content://com.example/x",
             "ldap://host.example.com/x",
+            // a browser opens what follows its scheme
+            "googlechromes://a.example/cb",
+            "googlechrome://a.example/cb",
+            "x-safari-https://a.example/cb",
+            "microsoft-edge:https://a.example/cb",
+            "firefox://open-url?url=a.example",
+            // and so does a program nauth does not know
+            "some-browser:https://a.example/cb",
+            "some-browser:HTTP://a.example/cb",
+            "some-browser://open?url=https%3A%2F%2Fa.example",
         ] {
             assert!(!redirect_uri_ok(bad), "{bad}");
+        }
+    }
+
+    /// A redirect URI with another scheme than the site's is on the site when it names the site's host.
+    #[test]
+    fn redirect_uris_on_the_site() {
+        let site = "https://app.example.com";
+        for on in [
+            "https://app.example.com/cb",
+            "https://app.example.com:443/cb",
+            "cursor://app.example.com/cb",
+            "cursor://APP.example.com:8443/cb",
+            "cursor://app%2Eexample.com/cb",
+            "cursor://%41pp.example.com/cb",
+            "com.example.app://app.example.com/cb",
+        ] {
+            assert!(on_site(site, on), "{on}");
+        }
+        for off in [
+            "https://other.example.com/cb",
+            "https://app.example.com:8443/cb",
+            "http://127.0.0.1:33418/cb",
+            "cursor://anysphere.cursor-retrieval/cb",
+            "com.example.app:/cb",
+            "cursor://app.example.com.evil.example/cb",
+        ] {
+            assert!(!on_site(site, off), "{off}");
+        }
+        // a site on loopback, as in development: an app's loopback redirect on another port is not on the site
+        assert!(on_site("http://localhost:8000", "http://localhost:8000/cb"));
+        assert!(!on_site("http://localhost:8000", "http://localhost:33418/cb"));
+        assert!(on_site("http://localhost:8000", "cursor://localhost/cb"));
+    }
+
+    /// The Allow page shows a host alone only for `https`.
+    #[test]
+    fn redirect_shown_names_the_scheme() {
+        for (uri, shown) in [
+            ("https://a.example/cb", "a.example"),
+            ("https://a.example:8443/cb", "a.example:8443"),
+            ("http://127.0.0.1:33418/callback", "http://127.0.0.1:33418"),
+            ("cursor://anysphere.cursor-retrieval/cb", "cursor://anysphere.cursor-retrieval"),
+            ("evil-app://accounts.google.com/cb", "evil-app://accounts.google.com"),
+            ("evil-app://accounts.google.com:444/cb", "evil-app://accounts.google.com:444"),
+            ("com.example.app:/cb", "com.example.app:"),
+            ("not a url", ""),
+        ] {
+            assert_eq!(redirect_shown(uri), shown, "{uri}");
         }
     }
 

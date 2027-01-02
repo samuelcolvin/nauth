@@ -507,6 +507,13 @@ async fn registration_rules() {
         // a host that ends with a dot: this site's own host with one added is the same site to a browser
         json!({"redirect_uris": [format!("http://127.0.0.1.:{}/callback", n.addr.port())]}),
         json!({"redirect_uris": ["https://claude.ai./api/mcp/auth_callback"]}),
+        // another scheme with this site's host: the consent page would show the host, and a program that opens the
+        // URI as a web page would send the code to the application
+        json!({"redirect_uris": ["cursor://127.0.0.1/callback"]}),
+        json!({"redirect_uris": [format!("com.example.app://127.0.0.1:{}/callback", n.addr.port())]}),
+        // a browser's scheme, and a web address after the scheme of a program nauth does not know
+        json!({"redirect_uris": ["googlechromes://evil.example/cb"]}),
+        json!({"redirect_uris": ["some-browser:https://evil.example/cb"]}),
         json!({"redirect_uris": ["https://a.com/cb", 5]}),
         json!({"redirect_uris": ["https://a.com/cb"], "grant_types": ["client_credentials"]}),
         json!("x"),
@@ -524,6 +531,42 @@ async fn registration_rules() {
         .await
         .unwrap();
     assert_eq!(r.status(), 503, "the registered client limit");
+    n.shutdown().await;
+}
+
+/// The Allow page shows the scheme of a redirect URI that is not `https`, so that `app://accounts.example.com` is not
+/// shown as the website `accounts.example.com`.
+#[tokio::test]
+async fn the_allow_page_names_the_scheme() {
+    let up = upstream().await;
+    let n = nauth_private(up, NO_CACHE).await;
+    let s = session(&n, "ada@example.com").await;
+    for (uri, shown) in [
+        ("https://claude.ai/api/mcp/auth_callback", "<code>claude.ai</code>"),
+        ("cursor://accounts.example.com/cb", "<code>cursor://accounts.example.com</code>"),
+        ("com.example.app:/cb", "<code>com.example.app:</code>"),
+        (REDIRECT, "<code>http://127.0.0.1:33418</code>"),
+    ] {
+        let r = client()
+            .post(n.url("/auth/login/oauth/register"))
+            .json(&json!({"client_name": "App", "redirect_uris": [uri]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201, "{uri}");
+        let v: Value = r.json().await.unwrap();
+        let (_, challenge) = pkce();
+        let url = n.url(&format!(
+            "/auth/login/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&code_challenge={challenge}\
+             &code_challenge_method=S256",
+            v["client_id"].as_str().unwrap(),
+            urlencoding(uri)
+        ));
+        let r = client().get(url).header("cookie", format!("__Host-nauth={s}")).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{uri}");
+        let html = r.text().await.unwrap();
+        assert!(html.contains(shown), "{uri}: {html}");
+    }
     n.shutdown().await;
 }
 

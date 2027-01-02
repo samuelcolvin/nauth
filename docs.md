@@ -583,11 +583,15 @@ MCP clients (tested with Claude Code, Codex, claude.ai and ChatGPT) find it from
 (RFC 7591).
 A registered app has no secret (it is a public client), and its tokens never work for the admin API.
 Its redirect URIs are `https`, `http` on loopback, or an application's own scheme (`cursor://`, `com.example.app:/`).
-A redirect URI on the site itself is refused, and so is a scheme the browser or the operating system handles, such
-as `javascript:`, `file:`, `smb:` or `mailto:`.
+A redirect URI on the site itself is refused, and so is one with another scheme that names the site's host, such as
+`cursor://app.example.com/`.
+A scheme the browser or the operating system handles is refused, such as `javascript:`, `file:`, `smb:` or `mailto:`.
+So is a browser's own scheme (`googlechromes://`, `microsoft-edge:`), and a URI that holds `http:` or `https:` after
+another scheme: a program that opens the web address after its scheme would send the code to that address.
 A redirect URI whose host ends with a dot (`https://app.example.com./`) is refused too: it names the same host as
 the one without the dot, so it would otherwise let the site's own host be registered.
 Every authorization shows an Allow page naming the client and the host it will redirect to, and nothing is remembered.
+For a redirect URI that is not `https`, the page shows the scheme before the host, such as `cursor://host`.
 The page and its form answer 403 to a request the browser marks as anything but a page load
 (`Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`), so a script on the application's pages cannot fetch
 the page and submit the form.
