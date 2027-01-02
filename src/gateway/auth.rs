@@ -101,14 +101,21 @@ impl Auth {
         match key.kind {
             Kind::Session => {
                 let read = credentials::session(ops, key, fresh).await.map_err(unreadable)?;
-                let (user, ..) = read.filter(|(.., held)| !held.expired(now())).ok_or(Inactive::Ended)?;
-                self.confirm(ops, user).await.map(|user| Identity {
-                    user,
-                    client_id: "nauth-session".into(),
-                    via: Via::Session,
-                    credential_id: key.id.clone(),
-                    link: None,
-                })
+                let (user, _, held) = read.filter(|(.., held)| !held.expired(now())).ok_or(Inactive::Ended)?;
+                // The provider's answer can come with a newer record, read after the sessions were ended. What is
+                // issued from that record, such as an OAuth grant with its `revocations`, must not outlive them.
+                let user = self.confirm(ops, user).await?;
+                if user.sessions.get(key.own_id()).is_some_and(|kept| crate::crypto::eq(&kept.hash, &held.hash)) {
+                    Ok(Identity {
+                        user,
+                        client_id: "nauth-session".into(),
+                        via: Via::Session,
+                        credential_id: key.id.clone(),
+                        link: None,
+                    })
+                } else {
+                    Err(Inactive::Ended)
+                }
             }
             Kind::Token | Kind::Link => {
                 let read = credentials::token(ops, key, fresh).await.map_err(unreadable)?;

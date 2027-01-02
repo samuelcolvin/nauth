@@ -1107,6 +1107,61 @@ async fn revoking_sessions_ends_a_code_not_yet_exchanged() {
     n.shutdown().await;
 }
 
+/// A request with the session is asking the provider about the user, which takes a second, when the person allows a
+/// client, and the user's sessions are revoked before the provider answers. The check of the session for the consent
+/// waits for that answer and then reads the record from after the revocation. It must not issue a code from that
+/// record: the grant would hold the new `revocations`, and work after the sessions were ended.
+#[tokio::test]
+async fn revoking_sessions_during_a_recheck_ends_the_consent() {
+    use crate::login::{idp, member, sign_in, site_rechecking};
+    for revoke in [true, false] {
+        let idp = idp().await;
+        let n = site_rechecking(&idp, "cache = \"0s\"\n", "").await;
+        let ops = n.ops();
+        let user = ops.create_user(new_github_user("ada@example.com")).await.unwrap();
+        let s = sign_in(&n, &idp, "github", member("ada@example.com", &[]), "/").await.session.unwrap();
+        let cookie = format!("__Host-nauth={s}");
+        let client_id = register(&n).await;
+        let (_, challenge) = pkce();
+        let r = client().get(authorize_url(&n, &client_id, &challenge, "")).header("cookie", &cookie).send();
+        let req = hidden_request(&r.await.unwrap().text().await.unwrap());
+        idp.state.lock().unwrap().emails_delay = std::time::Duration::from_millis(1000);
+        // the confirmation of the sign-in is out of date, so the next request asks the provider
+        tokio::time::sleep(crate::login::AFTER_RECHECK).await;
+        let first = client().get(n.url("/doc")).header("cookie", &cookie).send();
+        let decide = async {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            client()
+                .post(n.url("/auth/login/oauth/authorize"))
+                .header("cookie", &cookie)
+                .header("sec-fetch-site", "same-origin")
+                .form(&[("request", req.as_str()), ("decision", "allow")])
+                .send()
+                .await
+                .unwrap()
+        };
+        let revoked = async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            if revoke {
+                assert_eq!(ops.revoke_sessions(&user.id).await.unwrap(), 1);
+            }
+        };
+        let (first, decided, ()) = tokio::join!(first, decide, revoked);
+        let first = first.unwrap().status();
+        if revoke {
+            // it writes the provider's answer to the record from after the revocation, which no longer has the session
+            assert_eq!(first, 401);
+            assert_eq!(decided.status(), 403);
+            assert!(decided.headers().get("location").is_none());
+        } else {
+            assert_eq!(first, 200);
+            assert_eq!(decided.status(), 302);
+            assert!(query(decided.headers()["location"].to_str().unwrap()).contains_key("code"));
+        }
+        n.shutdown().await;
+    }
+}
+
 /// Allowing a client reads the session from the store, not from the cache: with the default cache of 30 seconds,
 /// a session that another instance revoked would otherwise still issue a code.
 #[tokio::test]
