@@ -735,7 +735,8 @@ const CHECK_STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// credentials need not be `NAUTH_STORE_*` variables: a cloud store can use those of the machine, such as an attached
 /// service account.
 async fn check_store(config: &Config) -> Found {
-    let url = &config.store_url;
+    // a password in the URL is a credential, which the output masks as `show_setup` does
+    let url = &crate::config::mask_url(&config.store_url);
     let cloud = store_needs_credentials(url);
     let ops = ops(config)?;
     let failed = |e: &StoreError| other(store_failure(url, &config.store_options, &e.to_string()));

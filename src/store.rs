@@ -49,6 +49,15 @@ fn map(e: object_store::Error) -> StoreError {
     }
 }
 
+/// `text` with `***` in place of the password of `url`. `object_store` names the whole URL in its error for a URL
+/// that it cannot open.
+fn without_password(url: &url::Url, text: &str) -> String {
+    match url.password() {
+        Some(password) if !password.is_empty() => text.replace(password, "***"),
+        _ => text.to_string(),
+    }
+}
+
 /// Opens the cloud store at `url`, and returns it with the path in the URL. This is `object_store::parse_url_opts`,
 /// which has no way to set the client, with one that sends each request in a span. An option that the kind of store
 /// does not read is ignored, as there.
@@ -355,11 +364,13 @@ impl Store {
         cache_ttl: Duration,
         record_http_bodies: bool,
     ) -> Result<Self, StoreError> {
-        let parsed = url::Url::parse(url).map_err(|e| StoreError::Config(format!("{url}: {e}")))?;
+        // the errors do not show the URL, which can hold a password
+        let parsed = url::Url::parse(url).map_err(|e| StoreError::Config(format!("the store's URL: {e}")))?;
         let mut once = None;
         let (inner, local): (Arc<dyn ObjectStore>, Option<std::path::PathBuf>) = match parsed.scheme() {
             "file" => {
-                let dir = parsed.to_file_path().map_err(|()| StoreError::Config(format!("{url}: not a path")))?;
+                let dir =
+                    parsed.to_file_path().map_err(|()| StoreError::Config("the store's URL is not a path".into()))?;
                 // a directory nauth creates is for its user only: the records hold email addresses, the hashes of
                 // keys and the encrypted signing key
                 std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
@@ -371,7 +382,9 @@ impl Store {
             }
             _ => {
                 let open = |retries| {
-                    let (store, prefix) = cloud(&parsed, options, record_http_bodies, retries).map_err(map)?;
+                    let opened = cloud(&parsed, options, record_http_bodies, retries);
+                    let (store, prefix) =
+                        opened.map_err(|e| StoreError::Config(without_password(&parsed, &e.to_string())))?;
                     Ok::<Arc<dyn ObjectStore>, StoreError>(if prefix.as_ref().is_empty() {
                         store
                     } else {
@@ -1127,6 +1140,18 @@ mod tests {
         let long = Duration::from_secs(90);
         let (a, b) = tokio::join!(s.probe_within(long), s.probe_within(long));
         a.and(b).unwrap();
+    }
+
+    #[test]
+    fn a_password_is_not_in_an_error() {
+        let url = |text: &str| url::Url::parse(text).unwrap();
+        let with = url("s3://key:hunter2@bucket/x");
+        assert_eq!(
+            without_password(&with, "cannot open s3://key:hunter2@bucket/x"),
+            "cannot open s3://key:***@bucket/x"
+        );
+        assert_eq!(without_password(&url("s3://bucket/x"), "cannot open it"), "cannot open it");
+        assert_eq!(without_password(&url("s3://key:@bucket/x"), "cannot open it"), "cannot open it");
     }
 
     /// A listing that met more objects than it may list is not tried again while its count is believed. Once the

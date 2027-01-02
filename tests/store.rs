@@ -499,6 +499,19 @@ mod ops {
         Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()))
     }
 
+    /// A rotation with a `lifetimes.cache` longer than the time can count keeps the old key for ever. The sum of the
+    /// times was not checked, and gave a time in the past in a release build.
+    #[tokio::test]
+    async fn a_rotation_with_an_endless_cache_keeps_the_old_key() {
+        let o = ops();
+        let first = o.rotate_signing_keys(Duration::from_secs(60), Duration::MAX).await.unwrap();
+        let second = o.rotate_signing_keys(Duration::from_secs(60), Duration::MAX).await.unwrap();
+        let keys =
+            o.store.get_fresh::<nauth::gateway::model::SigningKeys>("signing-keys.json").await.unwrap().unwrap().0;
+        let retire = |kid: &str| keys.keys.iter().find(|k| k.kid == kid).unwrap().retire_after;
+        assert_eq!((retire(&first), retire(&second)), (Some(i64::MAX), None));
+    }
+
     /// A user has at most `MAX_GRANTS` grants. A consent that would make one more first deletes a marker whose grant is
     /// gone, then a grant that no longer works for the user, then the oldest, and deletes nothing below the limit.
     #[tokio::test]

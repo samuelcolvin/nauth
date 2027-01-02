@@ -330,6 +330,10 @@ They are deleted with the session: when it is ended, or at the user's next sign-
 
 A credential that is present but invalid gets 401, on open paths too.
 The one exception is a stale session cookie, which is cleared and treated as absent.
+A credential is present when `Authorization` has the `Bearer` scheme, a space and a value, when the query has `auth`,
+or when the request has one session cookie.
+An `Authorization` header of another scheme or with no value, and two session cookies, count as no credential: the
+request is forwarded on an open path, without the `Authorization` header and the cookies, and gets a 401 elsewhere.
 A token, an OAuth access token or a link gets 503 with `Retry-After` when nauth cannot check it, because the store
 fails or the person's sign-in provider has given no answer for `lifetimes.recheck_limit`.
 With no credential, a private path gets a 302 to the sign-in page for a browser page load
@@ -800,8 +804,9 @@ print(response.json()["url"])
 ```
 
 `iss` and `sub` are the admin's id, `aud` is the URL of the admin API, and `exp` is at most 60 seconds away.
-nauth allows for 30 seconds between its clock and the admin's.
-It does not record a JWT, so one works again until it expires.
+nauth allows for 30 seconds between its clock and the admin's, in both directions: it accepts an `exp` up to 90
+seconds away by its own clock, and the JWT until 30 seconds after `exp`.
+It does not record a JWT, so one works again until then, which is at most 120 seconds after nauth first accepted it.
 A request that no admin signed gets a 401, and a read-only admin gets a 403 for every method but `GET`.
 
 | Endpoint                  | Methods                                       |
@@ -1033,6 +1038,8 @@ unauthorized_message = "Add https://mcp.example.com/mcp to your MCP client."
   an [invitation](#invitations) opens the sign-in page.
   The buttons of the first hold an encrypted value from nauth, and those of the second hold the invitation.
   The addresses of the two providers do not work without one of the two.
+  For the invitation nauth checks there only that it is one that it issued: a revoked or expired one still takes the
+  person to the provider, and is refused when they come back.
 - The session cookie does not work for the application, on open paths either.
   The browser still gets one when a person signs in, and it only saves them signing in again to allow another app.
 - Tokens, links and `site.access` work as before.

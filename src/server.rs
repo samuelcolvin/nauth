@@ -473,8 +473,10 @@ impl http_body::Body for Idle {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(frame) => {
-                let deadline = tokio::time::Instant::now() + self.limit;
-                self.timer.as_mut().reset(deadline);
+                // `limits.idle_timeout` can be longer than the clock can count: then the timer stays where it is
+                if let Some(deadline) = tokio::time::Instant::now().checked_add(self.limit) {
+                    self.timer.as_mut().reset(deadline);
+                }
                 Poll::Ready(frame)
             }
             Poll::Pending => self

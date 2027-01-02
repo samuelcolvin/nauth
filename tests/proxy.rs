@@ -252,6 +252,18 @@ async fn http2_empty_length_refused() {
     n.shutdown().await;
 }
 
+/// A `limits.idle_timeout` longer than the clock can count does not end a request with a body: the deadline after
+/// each part of the body cannot be computed, and the timer stays where it is.
+#[tokio::test]
+async fn an_endless_idle_timeout_takes_a_body() {
+    let up = upstream().await;
+    let n = nauth(&format!("url = \"http://{up}\""), "[limits]\nidle_timeout = \"9000000000000000000s\"\n").await;
+    let r = client().post(n.url("/echo")).body("abc").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<Value>().await.unwrap()["body"], "abc");
+    n.shutdown().await;
+}
+
 /// An upstream that records the bytes of each request and answers 200 once nothing has arrived for 300 ms.
 async fn recording_upstream() -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

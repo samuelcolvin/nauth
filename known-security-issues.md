@@ -191,7 +191,9 @@ It does print some that are invisible and that a terminal ignores, such as U+00A
 ## An admin's JWT can be used again until it expires
 
 An admin signs a JWT for each request to the admin API.
-nauth does not record it, and accepts it for up to 60 seconds, and 30 more for the difference between the clocks.
+nauth does not record it.
+It accepts a JWT that expires up to 90 seconds from now, which is 60 seconds and 30 for the difference between the
+clocks, and until 30 seconds after it expires, so the same JWT works for up to 120 seconds.
 The JWT names neither the method nor the path of the request.
 
 **Potential impact: someone who reads the headers of an admin's request, such as in the log of a proxy, can make any
@@ -241,13 +243,14 @@ minute more.**
 
 Deactivating a user is a write to their record on the condition that nobody else has written it meanwhile, and each
 sign-in and sign-out of the user is such a write.
-nauth tries the deactivation eight times within about two seconds, and then answers with a conflict.
+Ending their sessions and grants (`nauth sessions revoke`), all or one, is the same kind of write.
+nauth tries each eight times within about two seconds, and then answers with a conflict.
 A user who signs in and out again and again for that long, which a script with several sessions can do, keeps their
 access until an admin tries again.
 Removing the user has no such condition, and cannot be made to fail.
 
-**Potential impact: a user whom an admin deactivates keeps their access for as long as they keep writing their own
-record, until the admin removes them instead.**
+**Potential impact: a user whom an admin deactivates, or whose sessions an admin ends, keeps their access for as long
+as they keep writing their own record, until the admin removes them instead.**
 
 ## A late removal removes a user who has just joined again
 
@@ -281,6 +284,17 @@ without the lock, can change the record between the two.
 
 **Potential impact: on such a file system, a deletion or deactivation made by one instance at the same moment as another
 instance's write to the record may not take effect.**
+
+## The store's client follows redirects
+
+nauth's requests to Google, GitHub and the other services it asks follow no redirect.
+Its requests to a cloud store follow up to ten, because a store can answer with one, as S3 does for a bucket in
+another region.
+A redirect to another host is sent the record in the request, and the session token of temporary AWS credentials,
+without the `Authorization` header.
+
+**Potential impact: a store endpoint that is hostile or misconfigured, which already receives every record, can also
+have them sent to another host.**
 
 ## The conditional-write check at start is sequential
 

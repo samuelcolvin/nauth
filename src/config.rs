@@ -1079,15 +1079,25 @@ fn store_option_known(url: &str, name: &str) -> bool {
     }
 }
 
-/// A URL with [`MASK`] in place of its password, or the text unchanged when it has none or is not a URL.
-fn mask_url(text: &str) -> String {
-    if let Ok(mut u) = Url::parse(text)
-        && u.password().is_some()
-        && u.set_password(Some(MASK)).is_ok()
-    {
-        u.to_string()
-    } else {
-        text.to_string()
+/// A URL with [`MASK`] in place of its password, or the text unchanged when it has none. In a text that is no URL,
+/// what is between the first `:` after `://` and the last `@` counts as the password.
+pub(crate) fn mask_url(text: &str) -> String {
+    match Url::parse(text) {
+        Ok(mut u) => {
+            if u.password().is_some() && u.set_password(Some(MASK)).is_ok() {
+                u.to_string()
+            } else {
+                text.to_string()
+            }
+        }
+        Err(_) => {
+            let parts = text.split_once("://").and_then(|(scheme, rest)| {
+                let (userinfo, after) = rest.rsplit_once('@')?;
+                let (user, _) = userinfo.split_once(':')?;
+                Some(format!("{scheme}://{user}:{MASK}@{after}"))
+            });
+            parts.unwrap_or_else(|| text.to_string())
+        }
     }
 }
 
@@ -1676,7 +1686,7 @@ impl Config {
             // a relative directory, relative to the config file
             None => under_dir(file.store.url.unwrap_or_else(|| DEFAULT_STORE.into()), base),
         };
-        Url::parse(&store_url).map_err(|e| invalid(format!("store.url {store_url:?}: {e}")))?;
+        Url::parse(&store_url).map_err(|e| invalid(format!("store.url is not a URL: {e}")))?;
         // the file's options, then the variables, which replace an option of the same name
         let mut options = BTreeMap::new();
         for (name, value) in file.store.options {
@@ -2204,6 +2214,25 @@ mod config_schema;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The password of a URL is masked, also in a text that `Url::parse` refuses, and a URL without one is unchanged.
+    #[test]
+    fn mask_url_hides_the_password() {
+        for (text, masked) in [
+            ("s3://key:hunter2@bucket/prefix", "s3://key:***@bucket/prefix"),
+            ("https://:hunter2@otel.example/v1", "https://:***@otel.example/v1"),
+            ("s3://key:hunter2@a b/", "s3://key:***@a b/"),
+            ("s3://key:hunt@er2@a b/", "s3://key:***@a b/"),
+            ("s3://bucket/prefix", "s3://bucket/prefix"),
+            ("s3://key@bucket/prefix", "s3://key@bucket/prefix"),
+            ("s3://key@a b/", "s3://key@a b/"),
+            ("s3://a b/x:y", "s3://a b/x:y"),
+            ("./nauth-store", "./nauth-store"),
+            ("key:hunter2@host", "key:hunter2@host"),
+        ] {
+            assert_eq!(mask_url(text), masked, "{text}");
+        }
+    }
 
     const MIN: &str = r#"
 [site]
