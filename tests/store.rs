@@ -499,6 +499,76 @@ mod ops {
         Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()))
     }
 
+    /// A user has at most `MAX_GRANTS` grants. A consent that would make one more first deletes a marker whose grant is
+    /// gone, then a grant that no longer works for the user, then the oldest, and deletes nothing below the limit.
+    #[tokio::test]
+    async fn a_user_has_at_most_a_hundred_grants() {
+        use nauth::gateway::model::{Grant, Held, MAX_GRANTS};
+        let o = ops();
+        let user = o.create_user(new_user("ada@example.com")).await.unwrap();
+        let app = new_app(&o, "app").await.client_id;
+        let at = nauth::clock::now();
+        // a grant with one refresh token: `works` says whether that has expired, and `created` orders the grants
+        let put = async |created: i64, revocations: u64, works: bool| {
+            let id = o.secrets.new_id(GRANT_KIND).unwrap();
+            let expires = Some(if works { at + 3600 } else { at - 1 });
+            let refresh = Held { hash: "x".into(), created, expires, sign_in: None };
+            let grant = Grant {
+                id: id.clone(),
+                client_id: app.clone(),
+                user_id: user.id.clone(),
+                user_record: user.record.clone(),
+                revocations,
+                created,
+                refresh: Some(("r".into(), refresh)),
+                ..Grant::default()
+            };
+            o.store.create(&Grant::path(&id), &grant).await.unwrap();
+            o.store.create_marker(&index_path(&user.id, GRANT_KIND, &id)).await.unwrap();
+            id
+        };
+        let consent = || credentials::Consent {
+            user_id: user.id.clone(),
+            user_record: user.record.clone(),
+            revocations: user.revocations,
+            client_id: app.clone(),
+            redirect_uri: "https://app.example/cb".into(),
+            code_challenge: "c".into(),
+            resource: None,
+        };
+        let grant = async || {
+            credentials::start_grant(&o, consent(), Duration::from_secs(60)).await.unwrap();
+        };
+        let has = async |id: &str| o.store.get_fresh::<Grant>(&Grant::path(id)).await.unwrap().is_some();
+        let markers = async || o.store.list(index_path(&user.id, GRANT_KIND, "").trim_end_matches('/')).await;
+
+        let oldest = put(10, user.revocations, true).await;
+        let second = put(11, user.revocations, true).await;
+        // older than `oldest`, which does not save them
+        let expired = put(5, user.revocations, false).await;
+        let ended = put(4, user.revocations + 1, true).await;
+        let gone = index_path(&user.id, GRANT_KIND, &o.secrets.new_id(GRANT_KIND).unwrap());
+        o.store.create_marker(&gone).await.unwrap();
+        for i in 0..MAX_GRANTS - 6 {
+            put(100 + i64::try_from(i).unwrap(), user.revocations, true).await;
+        }
+        assert_eq!(markers().await.unwrap().len(), MAX_GRANTS - 1);
+
+        grant().await;
+        assert_eq!(markers().await.unwrap().len(), MAX_GRANTS, "room for one more, so nothing is deleted");
+        assert!(markers().await.unwrap().contains(&gone));
+        grant().await;
+        assert!(!markers().await.unwrap().contains(&gone), "the marker of no grant goes first");
+        assert!(has(&ended).await && has(&expired).await);
+        grant().await;
+        assert!(!has(&ended).await && has(&expired).await, "then the older of the two that do not work");
+        grant().await;
+        assert!(!has(&expired).await && has(&oldest).await);
+        grant().await;
+        assert!(!has(&oldest).await && has(&second).await, "then the oldest that works");
+        assert_eq!(markers().await.unwrap().len(), MAX_GRANTS);
+    }
+
     /// After `NAUTH_SECRET` is lost, `reset_secret` under a new one deletes every admin, app, credential and signing
     /// key and keeps the users, who have the same ids under either secret. It changes nothing without
     /// `confirm`, and refuses under the secret that wrote the store.

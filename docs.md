@@ -411,6 +411,8 @@ after nauth has given up.
 A user whom this rule admitted must pass it again at every sign-in, with the `signup` settings then in force.
 So a person who leaves the organization or the Workspace domain is refused the next time they sign in, as is every
 such user once `mode` is `invite`.
+That refused sign-in ends every session, token, link and OAuth grant the user holds, as a refusal at a
+[later check](#asking-the-provider-again) does.
 
 An invitation admits people in every mode.
 A user who joined by one is never asked for the rule, whatever their address and organizations: their provider only has
@@ -603,6 +605,8 @@ The page and its form answer 403 to a request the browser marks as anything but 
 the page and submit the form.
 A malformed authorization request gets an error page, never a redirect, so nauth cannot be used as an open
 redirector by a client anyone can register.
+A user has at most 100 grants, one for each time they allowed an app.
+Allowing one more ends a grant that no longer works, or else the oldest, with its tokens.
 nauth has no OAuth scopes: its metadata lists none, and its tokens hold none.
 An authorization request may name a scope, which nauth ignores without saying so in the token response.
 

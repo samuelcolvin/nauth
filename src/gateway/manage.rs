@@ -17,8 +17,8 @@ use crate::gateway::credentials;
 use crate::gateway::identity::IdentityError;
 use crate::gateway::keys::{Key, Kind};
 use crate::gateway::model::{
-    APP_KIND, App, GRANT_KIND, Grant, Held, INVITATIONS, Invitation, ProviderLink, SignIn, SigningKey, SigningKeys,
-    TOKEN_KIND, TOKENS, Token, USERS, index_path, index_prefix,
+    APP_KIND, App, GRANT_KIND, Grant, Held, INVITATIONS, Invitation, MAX_GRANTS, ProviderLink, SignIn, SigningKey,
+    SigningKeys, TOKEN_KIND, TOKENS, Token, USERS, index_path, index_prefix,
 };
 pub use crate::gateway::model::{CreatedBy, SentIn, User};
 use crate::gateway::user_id::{STORE_KEY_LEN, is_store_key, provider_of, store_key};
@@ -688,18 +688,45 @@ impl Ops {
         grant.user_record == user.record && grant.revocations == user.revocations && !grant.expired(now())
     }
 
+    /// The index markers of a user's grants, and the grant that each names, read from the store itself and several at a
+    /// time. `None` for a marker whose grant is gone.
+    async fn grants_marked(&self, user_id: &str) -> Result<Vec<(String, Option<Grant>)>, OpError> {
+        let markers = self.store.list(&format!("{}/{GRANT_KIND}", index_prefix(&store_key(user_id)))).await?;
+        let paths: Vec<String> = markers.iter().map(|marker| Grant::path(id_of(marker))).collect();
+        let grants = self.store.get_all_uncached::<Grant>(&paths).await?;
+        Ok(markers.into_iter().zip(grants).collect())
+    }
+
     /// The OAuth grants of a user that still work, each with its app.
     async fn grants_of(&self, user: &User) -> Result<Vec<(Grant, App)>, OpError> {
         let mut out = Vec::new();
-        for marker in self.store.list(&format!("{}/{GRANT_KIND}", index_prefix(&store_key(&user.id)))).await? {
-            if let Some((grant, _)) = self.store.get_fresh::<Grant>(&Grant::path(id_of(&marker))).await?
-                && Self::is_open(user, &grant)
+        for grant in self.grants_marked(&user.id).await?.into_iter().filter_map(|(_, grant)| grant) {
+            if Self::is_open(user, &grant)
                 && let Some(app) = self.app(&grant.client_id).await?
             {
                 out.push((grant, app));
             }
         }
         Ok(out)
+    }
+
+    /// Deletes grants of a user until one more leaves them with at most [`MAX_GRANTS`]. A marker whose grant is gone
+    /// goes first, then the grants that do not work for the user's record with this `record` and `revocations`, then
+    /// the oldest. Two consents at the same time both count before either has written, so the user can then have one
+    /// grant more.
+    pub async fn make_room_for_grant(&self, user_id: &str, record: &str, revocations: u64) -> Result<(), OpError> {
+        let mut grants = self.grants_marked(user_id).await?;
+        let excess = (grants.len() + 1).saturating_sub(MAX_GRANTS);
+        let at = now();
+        let works = |g: &Grant| g.user_record == record && g.revocations == revocations && !g.expired(at);
+        grants.sort_by_key(|(_, grant)| grant.as_ref().map(|g| (works(g), g.created)));
+        for (marker, grant) in grants.into_iter().take(excess) {
+            match grant {
+                Some(grant) => self.delete_grant(&grant).await?,
+                None => self.store.delete(&marker).await?,
+            }
+        }
+        Ok(())
     }
 
     /// Deletes a grant, which ends its code and every token issued from it.

@@ -140,7 +140,8 @@ without limit if nauth holds no provider tokens for them.**
 
 ## A provider's refusal can be wrong
 
-nauth deletes everything a person holds when their provider refuses them.
+nauth deletes everything a person holds when their provider refuses them, at a check of the person or at a sign-in
+that `signup.mode` does not admit.
 GitHub does not list an organization for a token that lacks a current SAML single sign-on authorization for it, or
 when the organization restricts OAuth apps and has not approved nauth's.
 A person who withdraws nauth's access at Google or GitHub, or whose new primary GitHub address is not verified yet, is

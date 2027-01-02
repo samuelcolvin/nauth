@@ -51,8 +51,10 @@ pub struct Consent {
 }
 
 /// Makes a grant that holds one authorization code, and an index marker under its user. It works until the user's
-/// grants are ended ([`User::revocations`]) or the user is deleted.
+/// grants are ended ([`User::revocations`]) or the user is deleted. A user with `MAX_GRANTS` grants loses the oldest
+/// first ([`Ops::make_room_for_grant`]).
 pub async fn start_grant(ops: &Ops, consent: Consent, ttl: Duration) -> Result<Key, OpError> {
+    ops.make_room_for_grant(&consent.user_id, &consent.user_record, consent.revocations).await?;
     let id = ops.secrets.new_id(GRANT_KIND)?;
     let key = Key::generate_for(Kind::Code, &id, &ops.secrets)?;
     let code = held(ops, &key, Some(ttl));

@@ -418,8 +418,11 @@ async fn an_existing_user_whom_the_rules_no_longer_admit() {
     let before = sign_in(&of(&["acme"]), None).await.unwrap();
     assert!(matches!(sign_in(&of(&[]), None).await, Err(Refused::NotInvited(_))));
     let key = invite(&ops, 1).await;
+    // the refused sign-in ended what the user held, with a new `User::record`
+    let refused = ops.current_user("github:1").await.unwrap();
+    assert_ne!(refused.record, before.record);
     let user = sign_in(&of(&[]), Some(&key)).await.unwrap();
-    assert_eq!((user.record, user.invitation.as_ref()), (before.record, Some(&key.id)));
+    assert_eq!((user.record, user.invitation.as_ref()), (refused.record, Some(&key.id)));
     assert_eq!(record(&ops, &key).await.used_by[0].user_id, "github:1");
     assert!(sign_in(&of(&[]), None).await.is_ok());
     assert_eq!(used(&ops, &key).await, 1);
