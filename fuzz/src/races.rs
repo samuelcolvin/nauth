@@ -9,7 +9,12 @@
 //! - a user who was deleted or deactivated stays so until someone creates or activates them, whatever was under way;
 //! - a code or a refresh token is exchanged once, and presenting it again ends its grant;
 //! - a person is not created while they have a user, and by one of two creations at once;
+//! - a grant that a consent made in the step in which its user's sessions were ended does not work;
 //! - while nothing overlaps or fails, a credential that was not revoked does work.
+//!
+//! The two instances ask a provider about a user whose last sign-in is an hour old, as nauth asks Google or GitHub. The
+//! provider here always confirms, after as many turns as the input says, so the other operation can change the user
+//! between the question and the answer.
 //!
 //! Nothing here depends on time, and the store is in memory, so an input always gives the same result.
 
@@ -31,7 +36,8 @@ use nauth::gateway::credentials::{self, Consent};
 use nauth::gateway::identity::Signer;
 use nauth::gateway::keys::Key;
 use nauth::gateway::manage::{NewToken, NewUser, OpError, Ops, TokenLimits};
-use nauth::gateway::model::{APP_KIND, APP_PREFIX, App, User};
+use nauth::gateway::model::{APP_KIND, APP_PREFIX, App, ProviderLink, User};
+use nauth::gateway::recheck::{Provider, Rechecker};
 use nauth::gateway::router::Shared;
 use nauth::store::Store;
 use object_store::memory::InMemory;
@@ -54,12 +60,39 @@ thread_local! {
     static FAIL_AFTER: Cell<Option<u32>> = const { Cell::new(None) };
     /// whether a request to the store waits for its turn
     static TURNS: Cell<bool> = const { Cell::new(false) };
+    /// how many turns the provider takes to answer
+    static PROVIDER_TURNS: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Waits for one turn: pending the first time it is polled, when [`TURNS`] is set.
+/// Waits for `turns` turns: pending that many times. It wakes its task each time, because the question to the provider
+/// and what follows it run in a task of the runtime, which polls a task again only once it was woken. An operation that
+/// [`check`] polls itself has a waker that does nothing.
+async fn turns(mut turns: u32) {
+    let wait = |cx: &mut Context<'_>| match turns.checked_sub(1) {
+        Some(left) => {
+            turns = left;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        None => Poll::Ready(()),
+    };
+    std::future::poll_fn(wait).await;
+}
+
+/// Waits for one turn, when [`TURNS`] is set.
 async fn turn() {
-    let mut waited = !TURNS.get();
-    std::future::poll_fn(|_| if std::mem::replace(&mut waited, true) { Poll::Ready(()) } else { Poll::Pending }).await;
+    turns(u32::from(TURNS.get())).await;
+}
+
+/// The provider of both instances: it confirms every user, [`PROVIDER_TURNS`] turns after it was asked.
+fn provider() -> Provider {
+    Arc::new(|_| {
+        let wait = PROVIDER_TURNS.get();
+        Box::pin(async move {
+            turns(wait).await;
+            Some(true)
+        })
+    })
 }
 
 /// The error of the request that [`FAIL_AFTER`] picks.
@@ -204,14 +237,19 @@ static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
 });
 
 /// An instance of nauth on the store.
-fn instance(inner: &Arc<InMemory>, cache: Duration) -> Shared {
+///
+/// # Arguments
+/// * `asks` - whether it asks the provider about a user. The instance that only observes does not: it must see what the
+///   store has, and write nothing.
+fn instance(inner: &Arc<InMemory>, cache: Duration, asks: bool) -> Shared {
     let fixed = &*FIXED;
     let ops = Ops::new(Store::on(Arc::new(Turns(inner.clone())), cache), fixed.secrets.clone());
+    let recheck = asks.then(|| Arc::new(Rechecker::asking(fixed.config.clone(), fixed.login.clone(), provider())));
     Shared {
         auth: Arc::new(Auth {
             ops,
             signer: fixed.signer.clone(),
-            recheck: None,
+            recheck,
             // longer than the clock moves on in any step
             store_timeout: Duration::from_secs(1_000_000),
         }),
@@ -468,9 +506,14 @@ async fn perform(s: Shared, op: Op, m: &Model) -> Result<Gave, String> {
         Op::EndAll(u) => ops.revoke_sessions(user(u)).await.map(|_| Gave::Nothing).map_err(failed),
         Op::SignIn(u) => {
             let (key, held) = credentials::new_session(ops, user(u), None, Default::default()).map_err(failed)?;
+            // The provider confirmed the person a little more than an hour ago, as if the sign-in was then. That is
+            // longer than `lifetimes.recheck`, so an instance asks the provider when it next checks a key of the
+            // user, and more than half of `lifetimes.recheck_limit`, so it writes the answer to the record.
+            let checked = nauth::clock::now() - 3700;
             let add = |user: &mut User| {
                 if user.active {
                     user.add_session(key.own_id(), held.clone());
+                    user.link = Some(ProviderLink { sealed: key.own_id().into(), checked, ..ProviderLink::default() });
                     Ok(())
                 } else {
                     Err(OpError::Invalid("not active".into()))
@@ -587,16 +630,17 @@ fn poll(running: &mut Running<'_>) -> Poll<Result<Gave, String>> {
 /// The first byte says whether the instances have a cache. Then each step takes three bytes: the operation, which user
 /// or credential it is for, and how it runs. The bits of the third say on which instance (1), that the next two bytes
 /// are an operation that overlaps this one on the other instance (2), that this one is dropped after some turns (4) and
-/// that an answer of the store is lost (8). The other four say after how many turns or answers. Two bytes after an
-/// overlap are the order of the turns.
+/// that an answer of the store is lost (8). The other four say after how many turns or answers, and how many turns the
+/// provider takes to answer. Two bytes after an overlap are the order of the turns.
 pub fn check(input: &[u8]) {
     let mut input = input.iter().copied();
     let Some(first) = input.next() else { return };
     let inner = Arc::new(InMemory::new());
     let cache = if first & 1 == 0 { Duration::ZERO } else { Duration::from_secs(30) };
-    let instances = [instance(&inner, cache), instance(&inner, cache)];
-    let observer = instance(&inner, Duration::ZERO);
+    let instances = [instance(&inner, cache, true), instance(&inner, cache, true)];
+    let observer = instance(&inner, Duration::ZERO, false);
     TURNS.set(false);
+    PROVIDER_TURNS.set(0);
     FAIL_AFTER.set(None);
     let app = &FIXED.app;
     run(observer.auth.ops.store.create(&App::path(&app.client_id).unwrap(), app)).unwrap();
@@ -614,6 +658,7 @@ pub fn check(input: &[u8]) {
         m.disturbed |= first & 1 != 0;
 
         TURNS.set(true);
+        PROVIDER_TURNS.set(amount);
         FAIL_AFTER.set((how & 8 != 0).then_some(amount));
         let mine = usize::from(how & 1);
         let start = |i: usize, op: &Op| -> Running<'_> { Box::pin(perform(instances[i].clone(), op.clone(), &m)) };
@@ -639,6 +684,7 @@ pub fn check(input: &[u8]) {
         }
         drop(running);
         TURNS.set(false);
+        PROVIDER_TURNS.set(0);
         FAIL_AFTER.set(None);
 
         m.step += 1;
@@ -661,6 +707,18 @@ pub fn check(input: &[u8]) {
             if m.creds[k].used == Some(m.step) {
                 let grant = m.creds[k].grant.clone();
                 m.end(began, "a token of its grant was used twice at once", |c| c.grant == grant);
+            }
+        }
+        // A consent and the end of its user's sessions, both done: the consent found its session, so it read the user
+        // before the sessions were ended, and the grant has the number of revocations from before.
+        if let [(a, true), (b, true)] = outcome.as_slice() {
+            for (consent, end) in [(a, b), (b, a)] {
+                if let (Op::Consent(session), Op::EndAll(user)) = (consent, end)
+                    && m.creds[*session].user == *user
+                {
+                    let why = "its consent was in a session that was ended in the same step";
+                    m.end(m.step, why, |c| c.what == What::Code && c.from == began && c.user == *user);
+                }
             }
         }
         m.observe(people(&observer.auth.ops), &outcome);

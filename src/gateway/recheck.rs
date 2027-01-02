@@ -100,6 +100,10 @@ struct Confirmation {
 /// When the store last failed to give a user's record to a request that held the user's lock.
 type Unread = Option<Instant>;
 
+/// What stands in for Google and GitHub in the fuzz target ([`Rechecker::asking`]): given a user, whether their
+/// provider confirms them (`Some(true)`), refuses them (`Some(false)`) or gives no answer (`None`).
+pub type Provider = Arc<dyn Fn(&User) -> futures_util::future::BoxFuture<'static, Option<bool>> + Send + Sync>;
+
 pub struct Rechecker {
     config: Arc<Config>,
     login: Arc<Login>,
@@ -111,12 +115,27 @@ pub struct Rechecker {
     attempted: Mutex<HashMap<String, Instant>>,
     /// by user id, the tokens with which this instance last had the person confirmed, and when
     confirmed: Mutex<HashMap<String, (String, i64)>>,
+    /// asked in place of the provider, by the fuzz target only
+    provider: Option<Provider>,
 }
 
 impl Rechecker {
     /// A rechecker for the providers in `config`, sending its requests with `login`'s HTTP client.
     pub fn new(config: Arc<Config>, login: Arc<Login>) -> Self {
-        Self { config, login, asking: Mutex::default(), attempted: Mutex::default(), confirmed: Mutex::default() }
+        Self {
+            config,
+            login,
+            asking: Mutex::default(),
+            attempted: Mutex::default(),
+            confirmed: Mutex::default(),
+            provider: None,
+        }
+    }
+
+    /// A rechecker that asks `provider` and sends no request, for the fuzz target: it runs other operations on the
+    /// user between the question and the answer. The tokens in a user's link are not read.
+    pub fn asking(config: Arc<Config>, login: Arc<Login>, provider: Provider) -> Self {
+        Self { provider: Some(provider), ..Self::new(config, login) }
     }
 
     /// The times in `lifetimes`, in seconds.
@@ -284,6 +303,16 @@ impl Rechecker {
     /// asked, because the provider may no longer accept the old ones.
     async fn ask_provider(&self, ops: &Ops, user: &User, method: Method, link: &ProviderLink) -> Asked {
         let failed = |why: Failure, claimed: bool| Asked { read: link.sealed.clone(), answer: Err(why), claimed };
+        if let Some(provider) = &self.provider {
+            return match provider(user).await {
+                Some(true) => {
+                    let now = Confirmation { email: user.email.clone(), github_orgs: user.github_orgs.clone() };
+                    Asked { read: link.sealed.clone(), answer: Ok(now), claimed: false }
+                }
+                Some(false) => failed(Failure::Refused("the provider of the fuzz target refused".into()), false),
+                None => failed(Failure::Unknown("the provider of the fuzz target gave no answer".into()), false),
+            };
+        }
         let late = || Failure::Unknown("the provider did not answer in time".into());
         let Some(p) = crate::gateway::login::provider(&self.config, method) else {
             return failed(Failure::Unknown(format!("login.{} is not configured", method.slug())), false);
@@ -653,6 +682,35 @@ mod tests {
             let after = apply(&ops, stored, asked, 1000, 0).await.unwrap();
             assert_eq!((after.link.unwrap().refused, after.record != before), (refused, refused));
             assert_eq!((after.github_orgs.is_none(), after.revocations), (refused, u64::from(refused)));
+        }
+    }
+
+    /// A rechecker of the fuzz target asks its own provider: a confirmation keeps the user, a refusal ends what they
+    /// hold, and no answer changes nothing while the last confirmation is within `lifetimes.recheck_limit`.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot call aws-lc, which is C")]
+    async fn the_fuzz_targets_provider_is_asked() {
+        for (says, keeps, refused) in [(Some(true), true, false), (Some(false), false, true), (None, true, false)] {
+            let ops = ops();
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = asked.clone();
+            let provider: Provider = Arc::new(move |user: &User| {
+                assert_eq!(user.id, "github:1");
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Box::pin(async move { says })
+            });
+            let plain = rechecker();
+            let r = Arc::new(Rechecker::asking(plain.config.clone(), plain.login.clone(), provider));
+            // confirmed ten minutes ago, which is longer than `lifetimes.recheck` and shorter than its limit
+            let due = user("github:1", Some(checked(now() - 600)));
+            ops.store.create(&User::path("github:1"), &due).await.unwrap();
+            let confirmed = r.confirm(&ops, due.clone()).await;
+            assert_eq!(confirmed.is_ok(), keeps, "{says:?}");
+            assert_eq!(confirmed.err(), (!keeps).then_some(Inactive::Ended), "{says:?}");
+            assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+            let stored = ops.current_user("github:1").await.unwrap();
+            assert_eq!(stored.link.is_some_and(|link| link.refused), refused, "{says:?}");
+            assert_eq!(stored.record != due.record, refused, "{says:?}");
         }
     }
 

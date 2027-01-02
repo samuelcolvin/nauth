@@ -241,7 +241,7 @@ Include a regression test with every behavior change.
 - A test that needs a private item stays in a `mod tests` at the end of the module it tests.
   `make miri` runs these tests, and nothing in `tests/`.
   One that calls aws-lc, which is C, or starts a tokio runtime has `#[cfg_attr(miri, ignore = "...")]`; there are
-  thirty-nine.
+  forty.
 - The files in `tests/` are modules of one binary, `tests/main.rs`, so that a change to `src` compiles and links the
   tests once.
   Add a `mod` line there for a new file; a test fails without it.
@@ -256,6 +256,8 @@ Include a regression test with every behavior change.
   `fuzz/src/wire.rs` is the upstream, whose HTTP parser must share no code with nauth.
   `fuzz/src/races.rs` interleaves operations on credentials in two instances: a new operation there needs a rule in
   its model of which credentials may still work.
+  Its instances ask a provider of the target's own (`Rechecker::asking`), which answers after as many turns as the
+  input says, so an operation can change a user while another waits for the answer about them.
   Add an input that is one change away from breaking the check to `fuzz/seeds/`, and any new token to
   `fuzz/nauth.dict`.
   To see that the check works, break the code it covers and run `make fuzz`.
