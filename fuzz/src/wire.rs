@@ -93,7 +93,9 @@ fn parse_head(head: &[u8]) -> Result<(Sent, Framing), String> {
         (None, Some(b"chunked")) => Framing::Chunked,
         (None, Some(other)) => return Err(format!("Transfer-Encoding: {:?}", text(other))),
         (Some(length), None) => {
-            let digits = !length.is_empty() && length.iter().all(u8::is_ascii_digit);
+            // a zero before another digit is an octal number to some parsers
+            let zero_first = length.len() > 1 && length[0] == b'0';
+            let digits = !length.is_empty() && length.iter().all(u8::is_ascii_digit) && !zero_first;
             let parsed = text(length).parse().ok().filter(|_| digits);
             Framing::Length(parsed.ok_or_else(|| format!("Content-Length: {:?}", text(length)))?)
         }
@@ -246,6 +248,7 @@ mod tests {
             "GET / HTTP/1.1\r\na : b",
             "GET / HTTP/1.1\r\n b",
             "GET / HTTP/1.1\r\ncontent-length: +3",
+            "GET / HTTP/1.1\r\ncontent-length: 03",
             "GET / HTTP/1.1\r\ncontent-length: 3\r\ncontent-length: 3",
             "GET / HTTP/1.1\r\ncontent-length: 3\r\ntransfer-encoding: chunked",
             "GET / HTTP/1.1\r\ntransfer-encoding: gzip, chunked",

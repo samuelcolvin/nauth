@@ -339,6 +339,23 @@ fn a_secret_is_masked_wherever_it_is_printed() {
     assert_eq!(random.len(), 43, "{generated}");
 }
 
+/// A password in `store.url` is masked in what `nauth check` prints about a store that it cannot open, and a
+/// `store.url` that is no URL is not printed at all.
+#[test]
+fn check_masks_the_password_of_the_store_url() {
+    let dir = tempfile::tempdir().unwrap();
+    // `object_store` cannot open a `memory:` URL with a host, and names the URL in its error
+    let o = nauth(dir.path(), &["--store", "memory://user:hunter2zz@host", "check"]);
+    let all = format!("{}{}", stdout(&o), stderr(&o));
+    assert!(all.contains("memory://user:***@host"), "{all}");
+    assert!(!o.status.success() && !all.contains("hunter2zz"), "{all}");
+
+    let o = nauth(dir.path(), &["--store", "s3://user:hunter2zz@a b/", "check"]);
+    let all = format!("{}{}", stdout(&o), stderr(&o));
+    assert!(!o.status.success() && all.contains("store.url is not a URL"), "{all}");
+    assert!(!all.contains("hunter2zz"), "{all}");
+}
+
 /// With a new `NAUTH_SECRET`, `reset-secret --confirm` deletes the credentials of a store written under another
 /// and keeps its users. Without `--confirm` it changes nothing.
 #[test]

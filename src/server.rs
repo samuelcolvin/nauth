@@ -161,22 +161,34 @@ fn request_span<B>(config: &Config, req: &Request<B>) -> tracing::Span {
     }
 }
 
-/// Refuses a request that still has both `Content-Length` and `Transfer-Encoding`, with an empty `Content-Length`, with
-/// more than one `Host` header, or whose headers and target are larger than `header_bytes` (hyper's own buffer limit
-/// is not exact, and HTTP/2 counts differently). `None` means the request passes.
+/// Whether a `Content-Length` value is a number as nauth forwards it: digits only, and no zero before another digit.
+/// `010` is 10 to hyper, and the upstream gets the header as the client wrote it, where a parser could read it as 8.
+fn plain_length(value: &HeaderValue) -> bool {
+    let digits = value.as_bytes();
+    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) && (digits.len() == 1 || digits[0] != b'0')
+}
+
+/// Refuses a request that still has both `Content-Length` and `Transfer-Encoding`, with more than one
+/// `Content-Length` or one that is not a plain number ([`plain_length`]), with more than one `Host` header, or whose
+/// headers and target are larger than `header_bytes` (hyper's own buffer limit is not exact, and HTTP/2 counts
+/// differently). `None` means the request passes.
 fn check_framing<B>(req: &Request<B>, header_bytes: usize) -> Option<Response<Body>> {
-    // hyper itself refuses conflicting Content-Lengths and bad chunking. Given Content-Length with
+    // hyper 1.13 itself refuses conflicting Content-Lengths and bad chunking. Given Content-Length with
     // Transfer-Encoding it does what RFC 9112 6.3 allows: it removes Content-Length, reads the body as chunked and
-    // closes the connection. HTTP/2 refuses Transfer-Encoding. So hyper 1 never passes the pair on, and this
-    // refusal is for a version that does.
+    // closes the connection. h2 0.4.21 refuses Transfer-Encoding, and two Content-Lengths that differ. So these
+    // versions never pass the pair on, and this refusal is for a version that does.
     let h = req.headers();
     let size: usize = h.iter().map(|(k, v)| k.as_str().len() + v.len() + 4).sum::<usize>()
         + req.uri().path_and_query().map_or(0, |p| p.as_str().len());
     if h.contains_key(header::TRANSFER_ENCODING) && h.contains_key(header::CONTENT_LENGTH) {
         Some(plain(StatusCode::BAD_REQUEST, "bad request: both Content-Length and Transfer-Encoding"))
-    } else if h.get_all(header::CONTENT_LENGTH).iter().any(HeaderValue::is_empty) {
-        // hyper refuses it over HTTP/1, but over HTTP/2 the h2 crate reads it as 0 and it would be passed on
-        Some(plain(StatusCode::BAD_REQUEST, "bad request: an empty Content-Length"))
+    } else if h.get_all(header::CONTENT_LENGTH).iter().nth(1).is_some() {
+        // hyper makes one of two equal ones over HTTP/1. Any that are left would both be passed on, and an upstream
+        // is free to refuse them or to read them as a list.
+        Some(plain(StatusCode::BAD_REQUEST, "bad request: more than one Content-Length"))
+    } else if !h.get_all(header::CONTENT_LENGTH).iter().all(plain_length) {
+        // hyper refuses an empty one over HTTP/1, but over HTTP/2 the h2 crate reads it as 0 and it would be passed on
+        Some(plain(StatusCode::BAD_REQUEST, "bad request: Content-Length is not a plain number"))
     } else if h.get_all(header::HOST).iter().nth(1).is_some() {
         // RFC 9112 section 3.2: a proxy in front could route by the other one
         Some(plain(StatusCode::BAD_REQUEST, "bad request: more than one Host header"))
@@ -197,6 +209,22 @@ fn from_the_proxy<B>(config: &Config, req: &Request<B>, peer: SocketAddr) -> boo
     config.front.as_ref().is_none_or(|front| front.admits(ip) || (local && jwks))
 }
 
+/// The status for a method that nauth does not forward, or `None`.
+///
+/// 405 for `CONNECT`, `TRACE` and `TRACK`, and 400 for a method with a character other than a capital letter or `-`.
+/// Method names are case-sensitive, so `trace` is another method than `TRACE` to nauth, and some upstreams change
+/// the method to upper case before they route.
+fn method_refused(method: &Method) -> Option<StatusCode> {
+    let name = method.as_str();
+    if !name.bytes().all(|b| b.is_ascii_uppercase() || b == b'-') {
+        Some(StatusCode::BAD_REQUEST)
+    } else if matches!(name, "CONNECT" | "TRACE" | "TRACK") {
+        Some(StatusCode::METHOD_NOT_ALLOWED)
+    } else {
+        None
+    }
+}
+
 /// Refuses a request that did not come through the proxy in front of nauth, and checks the path and the host. Then
 /// sends a reserved path to nauth's router and any other path to [`crate::gateway::auth::Auth::proxy`]. The JWKS is
 /// served whatever the host, because a subprocess fetches it from nauth's loopback address.
@@ -209,10 +237,11 @@ async fn route(app: &Arc<App>, req: Request<Body>, peer: SocketAddr) -> Response
     // a client sends CONNECT with the server's address as the target, so the upstream would get no path at all,
     // whatever path was checked here. nauth has no tunnel to offer, on any version of HTTP.
     //
-    // An upstream that implements TRACE answers with the request it received, which holds the identity JWT and
-    // the application's HttpOnly cookies. If you need this, let us know and we can add a switch.
-    if req.method() == Method::CONNECT || req.method() == Method::TRACE {
-        return plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    // An upstream that implements TRACE, or TRACK as IIS did, answers with the request it received, which holds the
+    // identity JWT and the application's HttpOnly cookies. If you need this, let us know and we can add a switch.
+    if let Some(status) = method_refused(req.method()) {
+        let text = if status == StatusCode::BAD_REQUEST { "bad request: the method" } else { "method not allowed" };
+        return plain(status, text);
     }
     let path = req.uri().path();
     if let Err(e) = crate::path::check(path) {
@@ -444,8 +473,10 @@ impl http_body::Body for Idle {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(frame) => {
-                let deadline = tokio::time::Instant::now() + self.limit;
-                self.timer.as_mut().reset(deadline);
+                // `limits.idle_timeout` can be longer than the clock can count: then the timer stays where it is
+                if let Some(deadline) = tokio::time::Instant::now().checked_add(self.limit) {
+                    self.timer.as_mut().reset(deadline);
+                }
                 Poll::Ready(frame)
             }
             Poll::Pending => self
@@ -734,10 +765,48 @@ mod tests {
     }
 
     #[test]
-    fn empty_length_refused() {
-        for (length, ok) in [("0", true), ("3", true), ("", false)] {
+    fn only_a_plain_length_passes() {
+        let lengths = [
+            ("0", true),
+            ("3", true),
+            ("10", true),
+            ("100200300400", true),
+            ("", false),
+            ("00", false),
+            ("010", false),
+            ("03", false),
+            ("+3", false),
+            ("3 ", false),
+            ("3,3", false),
+            ("0x10", false),
+            ("1e3", false),
+        ];
+        for (length, ok) in lengths {
             let req = Request::builder().uri("/").header("content-length", length).body(()).unwrap();
-            assert_eq!(check_framing(&req, 1000).map(|r| r.status()), (!ok).then_some(StatusCode::BAD_REQUEST));
+            let status = check_framing(&req, 1000).map(|r| r.status());
+            assert_eq!(status, (!ok).then_some(StatusCode::BAD_REQUEST), "{length:?}");
+        }
+    }
+
+    /// Two `Content-Length` headers are refused also when they are equal.
+    #[test]
+    fn one_length_only() {
+        let twice = Request::builder().uri("/").header("content-length", "3").header("content-length", "3");
+        let refused = check_framing(&twice.body(()).unwrap(), 1000).unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn methods_refused() {
+        let status = |name: &str| method_refused(&Method::from_bytes(name.as_bytes()).unwrap());
+        for ok in ["GET", "POST", "OPTIONS", "PROPFIND", "M-SEARCH", "VERSION-CONTROL", "QUERY"] {
+            assert_eq!(status(ok), None, "{ok}");
+        }
+        for tunnel_or_echo in ["CONNECT", "TRACE", "TRACK"] {
+            assert_eq!(status(tunnel_or_echo), Some(StatusCode::METHOD_NOT_ALLOWED), "{tunnel_or_echo}");
+        }
+        for odd in ["trace", "Trace", "tRACK", "connect", "get", "Get", "GET1", "GE_T", "TRACE!"] {
+            assert_eq!(status(odd), Some(StatusCode::BAD_REQUEST), "{odd}");
         }
     }
 }

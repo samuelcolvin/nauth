@@ -224,8 +224,26 @@ fn urls(s: &str) {
 
     if nauth::gateway::oauth::redirect_uri_ok(s) {
         let u = url::Url::parse(s).unwrap();
-        let handled = ["javascript", "data", "file", "blob", "about", "vbscript", "view-source", "smb", "mailto"];
+        let handled = [
+            "javascript",
+            "data",
+            "file",
+            "blob",
+            "about",
+            "vbscript",
+            "view-source",
+            "smb",
+            "mailto",
+            "googlechromes",
+            "microsoft-edge",
+            "x-safari-https",
+        ];
         assert!(!handled.contains(&u.scheme()), "{s:?}");
+        // a program that is not a browser gets no web address to open
+        if !matches!(u.scheme(), "http" | "https") {
+            let text = s.to_ascii_lowercase();
+            assert!(!text.contains("http:") && !text.contains("https:"), "{s:?}");
+        }
         assert!(u.fragment().is_none() && u.username().is_empty() && u.password().is_none(), "{s:?}");
         if u.scheme() == "http" {
             let loopback = match u.host() {

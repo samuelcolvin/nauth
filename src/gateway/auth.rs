@@ -101,14 +101,21 @@ impl Auth {
         match key.kind {
             Kind::Session => {
                 let read = credentials::session(ops, key, fresh).await.map_err(unreadable)?;
-                let (user, ..) = read.filter(|(.., held)| !held.expired(now())).ok_or(Inactive::Ended)?;
-                self.confirm(ops, user).await.map(|user| Identity {
-                    user,
-                    client_id: "nauth-session".into(),
-                    via: Via::Session,
-                    credential_id: key.id.clone(),
-                    link: None,
-                })
+                let (user, _, held) = read.filter(|(.., held)| !held.expired(now())).ok_or(Inactive::Ended)?;
+                // The provider's answer can come with a newer record, read after the sessions were ended. What is
+                // issued from that record, such as an OAuth grant with its `revocations`, must not outlive them.
+                let user = self.confirm(ops, user).await?;
+                if user.sessions.get(key.own_id()).is_some_and(|kept| crate::crypto::eq(&kept.hash, &held.hash)) {
+                    Ok(Identity {
+                        user,
+                        client_id: "nauth-session".into(),
+                        via: Via::Session,
+                        credential_id: key.id.clone(),
+                        link: None,
+                    })
+                } else {
+                    Err(Inactive::Ended)
+                }
             }
             Kind::Token | Kind::Link => {
                 let read = credentials::token(ops, key, fresh).await.map_err(unreadable)?;
@@ -295,7 +302,7 @@ impl Auth {
         // SameSite=Lax still sends the cookie with a form post from a sibling subdomain, and a WebSocket is not
         // subject to CORS, so a page there could otherwise act on the application as the signed-in user
         let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-        let websocket = headers::is_websocket_upgrade(req.method(), req.headers());
+        let websocket = headers::is_websocket_upgrade(req.method(), req.version(), req.headers());
         if id.via == Via::Link && websocket {
             // the handshake is a GET, but the holder could then send the application anything
             return unauthorized(app, false, Some("invalid_token"));

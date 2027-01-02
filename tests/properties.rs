@@ -126,11 +126,14 @@ fn upstream_views(raw: &str) -> Vec<(&'static str, String)> {
     let no_params: String = raw.split('/').map(|seg| seg.split(';').next().unwrap_or("")).collect::<Vec<_>>().join("/");
     let resolve =
         |p: &str| url::Url::parse("http://h").unwrap().join(p).map(|u| u.path().to_string()).unwrap_or_default();
+    let twice = decode(&decode(raw));
     vec![
         ("decoded (Python, Node, Go)", decode(raw)),
         ("WHATWG URL", decode(&resolve(raw))),
         ("path parameters removed (Java)", decode(&resolve(&no_params))),
         ("decoded twice", decode(&resolve(&decode(raw)))),
+        ("decoded twice and cut at a NUL", twice.split('\0').next().unwrap_or_default().to_string()),
+        ("decoded twice, control characters dropped", twice.chars().filter(|c| !c.is_control()).collect()),
     ]
 }
 
@@ -598,13 +601,19 @@ proptest! {
 
     /// A redirect URI nauth accepts can never run script or read files in the browser.
     #[test]
-    fn redirect_uris_are_inert(u in pieces(&["https", "http", "javascript", "data", "file", "JavaScript", ":", "//", "/", ".", "localhost", "127.0.0.1", "[::1]", "evil.com", "@", "#", "%", "\t", " ", "a"], 8)) {
+    fn redirect_uris_are_inert(u in pieces(&["https", "http", "javascript", "data", "file", "JavaScript", ":", "//", "/", ".", "localhost", "127.0.0.1", "[::1]", "evil.com", "@", "#", "%", "\t", " ", "a", "app", "HTTPS", "%3A", "googlechromes"], 8)) {
         if nauth::gateway::oauth::redirect_uri_ok(&u) {
             let parsed = url::Url::parse(&u).unwrap();
             prop_assert!(!["javascript", "data", "file", "blob", "about", "vbscript"].contains(&parsed.scheme()), "{u:?}");
             prop_assert!(parsed.fragment().is_none());
             if parsed.scheme() == "http" {
                 prop_assert!(matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")), "{u:?}");
+            }
+            // a program that is not a browser gets no web address to open
+            if !matches!(parsed.scheme(), "http" | "https") {
+                let text = u.to_ascii_lowercase();
+                prop_assert!(!text.contains("http:") && !text.contains("https:"), "{u:?}");
+                prop_assert!(parsed.scheme() != "googlechromes", "{u:?}");
             }
         }
     }

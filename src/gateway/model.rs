@@ -190,6 +190,8 @@ impl User {
 
 /// The most sessions a user has at once.
 pub const MAX_SESSIONS: usize = 100;
+/// The most OAuth grants a user has at once: each consent makes one, and a listing of a user's grants reads them all.
+pub const MAX_GRANTS: usize = 100;
 /// The most access tokens an OAuth grant has at once: a client that refreshes often would otherwise make the record
 /// grow until the tokens expire.
 pub const MAX_ACCESS: usize = 10;

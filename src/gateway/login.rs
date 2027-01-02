@@ -182,6 +182,29 @@ pub enum Refused {
     Op(#[from] OpError),
 }
 
+impl Refused {
+    /// The refusal for the log, which has the user's id and must not have the address that the message for the
+    /// person names.
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::NotInvited(_) => "signup.mode does not admit the person, who has no invitation",
+            Self::Invitation => "the invitation does not work",
+            Self::Busy(_) => "the invitation could not be read or changed",
+            Self::Inactive => "the user is deactivated",
+            Self::Unverified(_) => "the provider has not verified the email address",
+            Self::Op(_) => "an operation failed",
+        }
+    }
+}
+
+/// The `error` parameter of a provider's redirect, for the log: as it is when it is an OAuth error code (RFC 6749
+/// section 4.1.2.1) of at most 64 characters, and `invalid` otherwise. Anyone who has started a sign-in can send the
+/// callback with a text of their own.
+fn logged_error(error: &str) -> &str {
+    let code = |b: u8| matches!(b, 0x20..=0x21 | 0x23..=0x5b | 0x5d..=0x7e);
+    if error.len() <= 64 && error.bytes().all(code) { error } else { "invalid" }
+}
+
 /// Whether `signup.mode` admits what a provider says about a person. Asked of a new person, and of a user whom
 /// no invitation admitted at every sign-in and every later check. `signup.google_domains` is only for Google sign-ins,
 /// and `signup.github_orgs` only for GitHub sign-ins, whatever the person's address is.
@@ -349,8 +372,9 @@ async fn create(
 ///
 /// A user whom no invitation admitted must pass the rule again, so that leaving the organization or the domain ends
 /// their access. If they do not, a use of the invitation that they come with admits them, and they count as invited
-/// from then on. The address is replaced by the one that the provider gives now, and a missing name and picture are
-/// filled in. The GitHub organizations are replaced by the ones this sign-in read, also when it is then refused.
+/// from then on. Otherwise the same write marks their link refused and ends their sessions, tokens and grants.
+/// The address is replaced by the one that the provider gives now, and a missing name and picture are filled in.
+/// The GitHub organizations are replaced by the ones this sign-in read, also when it is then refused.
 /// `NotFound` when the user was deleted since `read`.
 async fn readmit(ops: &Ops, config: &Config, a: &Arrival<'_>, read: (User, Version)) -> Result<Admitted, Refused> {
     if !read.0.active {
@@ -405,6 +429,13 @@ async fn readmit(ops: &Ops, config: &Config, a: &Arrival<'_>, read: (User, Versi
             }
             link.checked = at;
             u.add_session(session.own_id(), held.clone());
+        }
+        if !admitted(u) {
+            // What the next check of the person would write ([`crate::gateway::recheck`]), up to `lifetimes.recheck`
+            // later: the provider has just said that the rule does not admit them. `Ops::write_user` gives the
+            // record a new `User::record` for it, which ends their tokens and grants.
+            u.link.get_or_insert_default().refused = true;
+            u.end_sessions();
         }
     };
     let mut changed = read.0.clone();
@@ -891,7 +922,7 @@ async fn callback_inner(
         return bad("The sign-in took too long or started in another browser. Please try again.");
     }
     if let Some(e) = q.error {
-        tracing::info!(provider = method.slug(), error = %e, "the provider refused the sign-in");
+        tracing::info!(provider = method.slug(), error = logged_error(&e), "the provider refused the sign-in");
         let with = st.invitation.as_deref();
         return login_page(s, &st.next, with, Some("Sign-in was canceled."), false, StatusCode::OK);
     }
@@ -946,7 +977,7 @@ async fn callback_inner(
             return bad_invitation(s);
         }
         Err(e) => {
-            tracing::info!(provider = method.slug(), reason = %e, "sign-in refused");
+            tracing::info!(provider = method.slug(), user = %v.user_id, reason = e.reason(), "sign-in refused");
             let not_member = matches!((&e, method), (Refused::NotInvited(_), Method::Github)
                 if !s.config.signup_github_orgs.is_empty());
             return if not_member {
@@ -1181,8 +1212,10 @@ async fn github_verified(login: &Login, p: &Provider, token: &str) -> Result<Ver
             .header("x-github-api-version", "2022-11-28");
         // the span does not name the person
         let shown = path.starts_with("/users/").then_some("/users/{login}/orgs");
-        let r = login.http.send(request, shown).await.map_err(|e| Failure::Unknown(e.to_string()))?;
-        let why = format!("GitHub answered {} to {}", r.status(), r.url().path());
+        // nor does the error, which would have the URL
+        let sent = login.http.send(request, shown).await;
+        let r = sent.map_err(|e| Failure::Unknown(e.without_url().to_string()))?;
+        let why = format!("GitHub answered {} to {}", r.status(), shown.unwrap_or(path));
         if r.status().is_success() {
             Ok(r)
         } else {
@@ -1193,7 +1226,7 @@ async fn github_verified(login: &Login, p: &Provider, token: &str) -> Result<Ver
             Err(if refused { Failure::Refused(why) } else { Failure::Unknown(why) })
         }
     };
-    let unknown = |e: reqwest::Error| Failure::Unknown(e.to_string());
+    let unknown = |e: reqwest::Error| Failure::Unknown(e.without_url().to_string());
     let read_primary = async {
         let emails: Vec<GithubEmail> = get("/user/emails").await?.json().await.map_err(unknown)?;
         // only the verified primary address counts
@@ -1445,7 +1478,37 @@ mod tests {
         };
         assert!(matches!(readmit(&ops, &config, &a, read).await, Err(Refused::Invitation)));
         let now = ops.current_user("google:1").await.unwrap();
-        assert_eq!((now.record, now.invitation), (second.record, None));
+        assert_eq!(now.invitation, None);
+        // the rule does not admit the second user either, which ends what they hold
+        assert_ne!(now.record, second.record);
+        assert!(now.link.is_some_and(|link| link.refused));
+    }
+
+    /// An OAuth error code is logged as it is, and any other text as `invalid`.
+    #[test]
+    fn only_an_error_code_is_logged() {
+        let longest = "e".repeat(64);
+        for code in ["access_denied", "temporarily_unavailable", "a b!#[]~", "", longest.as_str()] {
+            assert_eq!(logged_error(code), code);
+        }
+        let too_long = "e".repeat(65);
+        for text in [too_long.as_str(), "a\"b", "a\\b", "a\nb", "a\u{7f}b", "a\u{1f}", "\u{e9}t\u{e9}", "tab\there"] {
+            assert_eq!(logged_error(text), "invalid", "{text:?}");
+        }
+    }
+
+    /// The reason for the log never has the person's address, which the message on the page has.
+    #[test]
+    fn a_refusal_is_logged_without_the_address() {
+        let refused = Refused::NotInvited("ada@example.com".into());
+        assert!(refused.to_string().contains("ada@example.com"));
+        assert_eq!(refused.reason(), "signup.mode does not admit the person, who has no invitation");
+        let busy = Refused::Busy(OpError::Conflict("ada@example.com".into()));
+        let failed = Refused::Op(OpError::Conflict("ada@example.com".into()));
+        let all = [refused, Refused::Invitation, busy, Refused::Inactive, Refused::Unverified("Google"), failed];
+        let reasons: std::collections::BTreeSet<&str> = all.iter().map(Refused::reason).collect();
+        assert_eq!(reasons.len(), all.len(), "each refusal has a reason of its own");
+        assert!(reasons.iter().all(|reason| !reason.contains('@')));
     }
 
     /// The notice needs a parameter named `signed_out`; the name in a value or in part of a name is not one.

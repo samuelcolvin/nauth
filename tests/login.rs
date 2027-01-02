@@ -511,6 +511,59 @@ async fn a_session_records_its_sign_in() {
     }
 }
 
+/// The log of a refused sign-in has the user's id and not the address, the `error` of a callback is logged only when
+/// it is an OAuth error code, and a failed request for a person's organizations does not name their GitHub login.
+#[tokio::test]
+async fn a_sign_in_is_logged_without_the_person_or_the_callers_text() {
+    let log = Log::default();
+    let writer = log.clone();
+    // for this thread only, on which the test's runtime also runs nauth
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter("nauth=info")
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let idp = idp().await;
+    let signup = "[signup]\nmode = \"organizations\"\ngithub_orgs = [\"pydantic\"]\n";
+    let n = site_full(&idp, signup, "", "read_orgs = \"public\"\n").await;
+    let public = |email: &str, orgs: &[&str]| Person {
+        public_orgs: orgs.iter().map(|o| (*o).to_string()).collect(),
+        ..member(email, &[("pydantic", "active"), ("zed", "active")])
+    };
+    // nobody invited Eve, who is in no organization of the rule
+    let eve = Person { login: Some("eve-l".into()), ..public("eve@example.com", &["zed"]) };
+    assert_eq!(sign_in(&n, &idp, "github", eve, "/").await.resp.status(), 403);
+    // GitHub answers 500 for the list of Bea's organizations
+    let bea = Person { login: Some("bea-l".into()), orgs_fail: true, ..public("bea@example.com", &["pydantic"]) };
+    assert!(sign_in(&n, &idp, "github", bea, "/").await.session.is_none());
+    // a callback with an error, which anyone who started a sign-in can send
+    for error in ["access_denied", "forged%0Aline%20level=ERROR"] {
+        let start = client().get(n.url("/auth/login/google?next=%2F")).send().await.unwrap();
+        let cookie = set_cookie(&start, "__Host-nauth-signin").unwrap();
+        let state = query(start.headers()["location"].to_str().unwrap())["state"].clone();
+        let callback = n.url(&format!("/auth/login/google/callback?state={state}&error={error}"));
+        let r = client().get(callback).header("cookie", format!("__Host-nauth-signin={cookie}")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    n.shutdown().await;
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let line = |text: &str| log.lines().find(|l| l.contains(text)).unwrap_or_else(|| panic!("no {text:?} in {log}"));
+    let refused = line("sign-in refused");
+    assert!(refused.contains(&format!("user={}", github_id_of("eve@example.com"))), "{refused}");
+    assert!(refused.contains("signup.mode does not admit the person"), "{refused}");
+    assert!(
+        line("sign-in verification failed")
+            .contains("GitHub answered 500 Internal Server Error to /users/{login}/orgs")
+    );
+    assert!(log.contains("error=\"access_denied\""), "{log}");
+    assert!(log.contains("error=\"invalid\""), "{log}");
+    for never in ["eve@example.com", "eve-l", "bea-l", "forged"] {
+        assert!(!log.contains(never), "{never} is in the log: {log}");
+    }
+}
+
 /// With `upstream.behind_proxy` a session's address is the one that the proxy gives, or else the connection's.
 #[tokio::test]
 async fn a_session_records_the_address_from_the_proxy() {
@@ -643,12 +696,18 @@ async fn github_orgs() {
     let both = member("ada@example.com", &[("pydantic", "active"), ("alpha", "active")]);
     let session = sign_in(&n, &idp, "github", both, "/").await.session.expect("still a member");
     assert_eq!(claims(&n, &session).await["github_orgs"], json!(["alpha", "pydantic"]));
-    // After leaving, the sign-in is refused. The record and the JWT of the session they still hold say so.
+    // After leaving, the sign-in is refused. The record says so, and the session and the token they still hold have
+    // ended: nauth does not wait for the next check of the person to end them.
+    let token = new_token(&n.ops(), &github_id_of("ada@example.com")).await.key;
+    let with_token = async || client().get(n.url("/x")).bearer_auth(token.as_str()).send().await.unwrap().status();
+    assert_eq!(with_token().await, 200);
     let o = sign_in(&n, &idp, "github", member("ada@example.com", &[("zed", "active")]), "/").await;
     assert_eq!(o.resp.status(), 403);
     assert!(o.session.is_none());
     assert_eq!(orgs("ada@example.com").await, Some(vec!["zed".to_string()]));
-    assert_eq!(claims(&n, &session).await["github_orgs"], json!(["zed"]));
+    let held = client().get(n.url("/x")).header("cookie", format!("__Host-nauth={session}")).send().await.unwrap();
+    assert_eq!(held.status(), 401);
+    assert_eq!(with_token().await, 401);
     // a Google sign-in reads no organization, so it does not pass the rule either, and leaves the list as it is
     let google = Person { email: "ada@example.com".into(), verified: true, ..Person::default() };
     assert_eq!(sign_in(&n, &idp, "google", google, "/").await.resp.status(), 403);
@@ -1587,8 +1646,9 @@ async fn only_the_holder_of_a_session_ends_it() {
     assert!(nauth::gateway::credentials::end_session(&ops, &key).await.unwrap().is_none());
 }
 
-/// A user that a sign-in created and `signup.mode` no longer admits keeps the link they had: the tokens of a refused
-/// sign-in are not stored.
+/// A user that a sign-in created and `signup.mode` no longer admits keeps the tokens they had, in a link that is now
+/// refused: the tokens of a refused sign-in are not stored. The refusal gives the record a new `User::record`, which
+/// ends the user's tokens and grants, and it ends their sessions.
 #[tokio::test]
 async fn a_refused_sign_in_stores_no_tokens() {
     use nauth::gateway::login::{Method, ProviderTokens, Refused, Verified};
@@ -1633,7 +1693,27 @@ async fn a_refused_sign_in_stores_no_tokens() {
     .await
     .unwrap_err();
     assert!(matches!(e, Refused::NotInvited(_)), "{e:?}");
-    assert_eq!(ops.current_user(&user.id).await.unwrap().link, user.link);
+    let refused = ops.current_user(&user.id).await.unwrap();
+    let link = |u: &nauth::gateway::model::User| u.link.clone().unwrap();
+    assert_eq!((link(&refused).sealed, link(&refused).refused), (link(&user).sealed, true));
+    assert_ne!(refused.record, user.record);
+    assert!(!user.sessions.is_empty() && refused.sessions.is_empty());
+    assert_eq!(refused.revocations, user.revocations + 1);
+    // a sign-in that the rule admits again makes the link good, with the new tokens
+    let again = nauth::gateway::login::admit(
+        &ops,
+        &open,
+        Method::Github,
+        &v,
+        None,
+        Some(&tokens("c")),
+        &nauth::gateway::model::SignIn::default(),
+    )
+    .await
+    .unwrap();
+    assert!(again.session.is_some());
+    assert!(!link(&again.user).refused && link(&again.user).sealed != link(&user).sealed);
+    assert_eq!(again.user.record, refused.record);
 }
 
 /// A sign-in that starts from a cached user does not bring back one who was deleted elsewhere since.

@@ -49,6 +49,15 @@ fn map(e: object_store::Error) -> StoreError {
     }
 }
 
+/// `text` with `***` in place of the password of `url`. `object_store` names the whole URL in its error for a URL
+/// that it cannot open.
+fn without_password(url: &url::Url, text: &str) -> String {
+    match url.password() {
+        Some(password) if !password.is_empty() => text.replace(password, "***"),
+        _ => text.to_string(),
+    }
+}
+
 /// Opens the cloud store at `url`, and returns it with the path in the URL. This is `object_store::parse_url_opts`,
 /// which has no way to set the client, with one that sends each request in a span. An option that the kind of store
 /// does not read is ignored, as there.
@@ -121,6 +130,9 @@ const PAGE: usize = 1000;
 /// The most requests that one listing may take. With more objects than that, each cached record is read again by
 /// itself, because the pages come one after another and the requests that need a record wait for them.
 const MAX_PAGES: usize = 5;
+/// How long the count of a listing's requests is believed. A store that has become smaller is then listed again: a
+/// count above what a listing may take would otherwise stop every later listing, for as long as the process runs.
+const PAGES_TTL: Duration = Duration::from_hours(1);
 
 /// How long the time of the last write to a path is kept, which is longer than any read of it takes.
 const WRITTEN_TTL: Duration = Duration::from_secs(600);
@@ -207,7 +219,16 @@ enum Cached {
 struct Listing {
     /// how many requests one takes, as far as is known
     pages: usize,
+    /// when a listing last counted `pages`, which is believed for [`PAGES_TTL`]
+    counted: Option<Instant>,
     failed: Option<Instant>,
+}
+
+impl Listing {
+    /// `pages`, or 0 when the count is older than `ttl` and the store may hold fewer objects now.
+    fn pages_known(&self, ttl: Duration) -> usize {
+        if self.counted.is_some_and(|at| within(at, ttl)) { self.pages } else { 0 }
+    }
 }
 
 /// The lock on a local directory's [`LOCK_FILE`], which every nauth process that uses the directory takes.
@@ -255,6 +276,8 @@ pub struct Store {
     written: Cache<Instant>,
     /// held while the store is listed, so that concurrent requests wait for one listing
     listing: Arc<tokio::sync::Mutex<Listing>>,
+    /// [`PAGES_TTL`], which a test shortens
+    pages_ttl: Duration,
     /// the paths that this instance is writing or deleting now
     writes: Arc<std::sync::Mutex<HashMap<String, Writers>>>,
     /// requests that read the object store (GET and LIST), for tests and diagnostics
@@ -341,11 +364,13 @@ impl Store {
         cache_ttl: Duration,
         record_http_bodies: bool,
     ) -> Result<Self, StoreError> {
-        let parsed = url::Url::parse(url).map_err(|e| StoreError::Config(format!("{url}: {e}")))?;
+        // the errors do not show the URL, which can hold a password
+        let parsed = url::Url::parse(url).map_err(|e| StoreError::Config(format!("the store's URL: {e}")))?;
         let mut once = None;
         let (inner, local): (Arc<dyn ObjectStore>, Option<std::path::PathBuf>) = match parsed.scheme() {
             "file" => {
-                let dir = parsed.to_file_path().map_err(|()| StoreError::Config(format!("{url}: not a path")))?;
+                let dir =
+                    parsed.to_file_path().map_err(|()| StoreError::Config("the store's URL is not a path".into()))?;
                 // a directory nauth creates is for its user only: the records hold email addresses, the hashes of
                 // keys and the encrypted signing key
                 std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
@@ -357,7 +382,9 @@ impl Store {
             }
             _ => {
                 let open = |retries| {
-                    let (store, prefix) = cloud(&parsed, options, record_http_bodies, retries).map_err(map)?;
+                    let opened = cloud(&parsed, options, record_http_bodies, retries);
+                    let (store, prefix) =
+                        opened.map_err(|e| StoreError::Config(without_password(&parsed, &e.to_string())))?;
                     Ok::<Arc<dyn ObjectStore>, StoreError>(if prefix.as_ref().is_empty() {
                         store
                     } else {
@@ -394,6 +421,7 @@ impl Store {
             missing: Cache::new(MISSING_TTL, CACHE_ENTRIES),
             written: Cache::new(WRITTEN_TTL, CACHE_ENTRIES),
             listing: Arc::default(),
+            pages_ttl: PAGES_TTL,
             writes: Arc::default(),
             reads: Arc::default(),
             puts: Arc::default(),
@@ -477,16 +505,22 @@ impl Store {
     /// nothing when a listing would take as many requests as reading the records in use, or failed just now: the
     /// caller then reads the record it needs.
     async fn revalidate(&self, path: &str) {
+        // A directory gives a file's inode, time and size as its entity tag, which two versions of a record can share
+        // ([`Store::version`]). A listing would call the older one current for as long as it stays cached.
+        if self.local.is_some() {
+            return;
+        }
         let mut listing = self.listing.lock().await;
         // another request may have listed the store while this one waited
         if matches!(self.cached(path), Cached::Fresh(..)) || listing.failed.is_some_and(|at| within(at, MISSING_TTL)) {
             return;
         }
         let most = self.in_use().saturating_sub(1).min(MAX_PAGES);
-        if listing.pages.max(1) > most {
+        if listing.pages_known(self.pages_ttl).max(1) > most {
             return;
         }
         let began = Instant::now();
+        listing.counted = Some(began);
         self.count_read();
         let mut objects = self.inner.list(None);
         let mut current: HashSet<String> = HashSet::new();
@@ -1106,6 +1140,52 @@ mod tests {
         let long = Duration::from_secs(90);
         let (a, b) = tokio::join!(s.probe_within(long), s.probe_within(long));
         a.and(b).unwrap();
+    }
+
+    #[test]
+    fn a_password_is_not_in_an_error() {
+        let url = |text: &str| url::Url::parse(text).unwrap();
+        let with = url("s3://key:hunter2@bucket/x");
+        assert_eq!(
+            without_password(&with, "cannot open s3://key:hunter2@bucket/x"),
+            "cannot open s3://key:***@bucket/x"
+        );
+        assert_eq!(without_password(&url("s3://bucket/x"), "cannot open it"), "cannot open it");
+        assert_eq!(without_password(&url("s3://key:@bucket/x"), "cannot open it"), "cannot open it");
+    }
+
+    /// A listing that met more objects than it may list is not tried again while its count is believed. Once the
+    /// count is older than `pages_ttl`, a store that has become smaller is listed again, in one request.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "miri cannot open the socket of a tokio runtime")]
+    async fn a_store_that_became_smaller_is_listed_again() {
+        let ttl = Duration::from_millis(100);
+        let mut s = Store::from_parts(Arc::new(object_store::memory::InMemory::new()), None, ttl);
+        assert_eq!(s.pages_ttl, Duration::from_secs(3600));
+        let records: Vec<String> = (0..7).map(|i| format!("{i}.json")).collect();
+        let markers: Vec<String> = (0..MAX_PAGES * PAGE).map(|i| format!("marker/{i}")).collect();
+        for path in &records {
+            s.create(path, &1).await.unwrap();
+        }
+        for path in &markers {
+            s.create_marker(path).await.unwrap();
+        }
+        let read_all = async |s: &Store| {
+            tokio::time::sleep(ttl).await;
+            let before = s.reads();
+            for path in &records {
+                assert_eq!(s.get::<i32>(path).await.unwrap(), Some(1));
+            }
+            s.reads() - before
+        };
+        // a listing that stops at the sixth page, and then each record
+        assert_eq!(read_all(&s).await, 8);
+        assert_eq!(s.listing.lock().await.pages, MAX_PAGES + 1);
+        s.delete_all(&markers).await.unwrap();
+        assert_eq!(read_all(&s).await, 7, "no listing while the count is believed");
+        s.pages_ttl = Duration::ZERO;
+        assert_eq!(read_all(&s).await, 1, "one listing, which finds every record current");
+        assert_eq!(s.listing.lock().await.pages, 1);
     }
 
     /// The cache holds a record that was just written, and not an empty marker, of which there can be one per token.

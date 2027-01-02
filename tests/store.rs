@@ -26,6 +26,13 @@ mod records {
         (Store::open(&url, &[], cache).unwrap(), Store::open(&url, &[], Duration::ZERO).unwrap())
     }
 
+    /// Two handles on one store in memory, as two instances have on a cloud store. The first caches records for
+    /// `cache`, the second not. A cloud store's listing gives the version of each record, and a directory's does not.
+    fn two_in_memory(cache: Duration) -> (Store, Store) {
+        let inner = std::sync::Arc::new(object_store::memory::InMemory::new());
+        (Store::on(inner.clone(), cache), Store::on(inner, Duration::ZERO))
+    }
+
     /// Of many updates from one version, made through both handles, one succeeds.
     async fn race(a: Store, b: Store) {
         a.create("a.json", &cred("first")).await.unwrap();
@@ -144,9 +151,8 @@ mod records {
     /// no read of their own, and one that another process changed or deleted is not served any longer.
     #[tokio::test]
     async fn one_listing_revalidates_the_cache() {
-        let dir = tempfile::tempdir().unwrap();
         let ttl = Duration::from_millis(500);
-        let (cached, other) = two(&dir, ttl);
+        let (cached, other) = two_in_memory(ttl);
         let paths = ["a.json", "b.json", "c.json", "d.json"];
         for path in paths {
             other.create(path, &cred("one")).await.unwrap();
@@ -185,11 +191,10 @@ mod records {
     /// A listing that would take more requests than it saves stops early, and is not tried again for as many records.
     #[tokio::test]
     async fn a_large_store_is_not_listed_for_a_few_records() {
-        let dir = tempfile::tempdir().unwrap();
         let ttl = Duration::from_millis(700);
-        let (cached, _) = two(&dir, ttl);
+        let (cached, other) = two_in_memory(ttl);
         for i in 0..1100 {
-            std::fs::write(dir.path().join(format!("{i:04}")), "").unwrap();
+            other.create_marker(&format!("{i:04}")).await.unwrap();
         }
         for path in ["a.json", "b.json"] {
             cached.create(path, &cred("one")).await.unwrap();
@@ -207,14 +212,13 @@ mod records {
     /// A store of exactly 1,000 objects takes one request to list.
     #[tokio::test]
     async fn a_full_page_is_one_request() {
-        let dir = tempfile::tempdir().unwrap();
         let ttl = Duration::from_millis(700);
-        let (cached, other) = two(&dir, ttl);
+        let (cached, other) = two_in_memory(ttl);
         for path in ["a.json", "b.json"] {
             cached.create(path, &cred("one")).await.unwrap();
         }
         for i in other.list("").await.unwrap().len()..1000 {
-            std::fs::write(dir.path().join(format!("{i:04}")), "").unwrap();
+            other.create_marker(&format!("{i:04}")).await.unwrap();
         }
         assert_eq!(other.list("").await.unwrap().len(), 1000);
         tokio::time::sleep(ttl).await;
@@ -222,6 +226,31 @@ mod records {
             assert_eq!(cached.get::<Cred>(path).await.unwrap().unwrap().kind, "one");
         }
         assert_eq!(cached.reads(), 1);
+    }
+
+    /// A directory is never listed to learn which cached records are current, because its listing gives a file's
+    /// inode, time and size and not a version: each record is read again once the cache is old.
+    #[tokio::test]
+    async fn a_directory_is_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttl = Duration::from_millis(300);
+        let (cached, other) = two(&dir, ttl);
+        let paths = ["a.json", "b.json", "c.json", "d.json"];
+        for path in paths {
+            other.create(path, &cred("one")).await.unwrap();
+        }
+        for reads in [4, 8] {
+            for path in paths {
+                assert_eq!(cached.get::<Cred>(path).await.unwrap().unwrap().kind, "one");
+            }
+            assert_eq!(cached.reads(), reads);
+            tokio::time::sleep(ttl).await;
+        }
+        // a version of the same size, from the other process, is served once the cache is old
+        let (_, version) = other.get_fresh::<Cred>("a.json").await.unwrap().unwrap();
+        other.update("a.json", &cred("two"), version).await.unwrap();
+        tokio::time::sleep(ttl).await;
+        assert_eq!(cached.get::<Cred>("a.json").await.unwrap().unwrap().kind, "two");
     }
 
     /// Two writes within one tick of the file system's clock can give a record the same inode, time and size, which is
@@ -468,6 +497,89 @@ mod ops {
 
     fn ops() -> Ops {
         Ops::new(Store::memory(), Arc::new(Secrets::new(nauth::cli::TEST_SECRET).unwrap()))
+    }
+
+    /// A rotation with a `lifetimes.cache` longer than the time can count keeps the old key for ever. The sum of the
+    /// times was not checked, and gave a time in the past in a release build.
+    #[tokio::test]
+    async fn a_rotation_with_an_endless_cache_keeps_the_old_key() {
+        let o = ops();
+        let first = o.rotate_signing_keys(Duration::from_secs(60), Duration::MAX).await.unwrap();
+        let second = o.rotate_signing_keys(Duration::from_secs(60), Duration::MAX).await.unwrap();
+        let keys =
+            o.store.get_fresh::<nauth::gateway::model::SigningKeys>("signing-keys.json").await.unwrap().unwrap().0;
+        let retire = |kid: &str| keys.keys.iter().find(|k| k.kid == kid).unwrap().retire_after;
+        assert_eq!((retire(&first), retire(&second)), (Some(i64::MAX), None));
+    }
+
+    /// A user has at most `MAX_GRANTS` grants. A consent that would make one more first deletes a marker whose grant is
+    /// gone, then a grant that no longer works for the user, then the oldest, and deletes nothing below the limit.
+    #[tokio::test]
+    async fn a_user_has_at_most_a_hundred_grants() {
+        use nauth::gateway::model::{Grant, Held, MAX_GRANTS};
+        let o = ops();
+        let user = o.create_user(new_user("ada@example.com")).await.unwrap();
+        let app = new_app(&o, "app").await.client_id;
+        let at = nauth::clock::now();
+        // a grant with one refresh token: `works` says whether that has expired, and `created` orders the grants
+        let put = async |created: i64, revocations: u64, works: bool| {
+            let id = o.secrets.new_id(GRANT_KIND).unwrap();
+            let expires = Some(if works { at + 3600 } else { at - 1 });
+            let refresh = Held { hash: "x".into(), created, expires, sign_in: None };
+            let grant = Grant {
+                id: id.clone(),
+                client_id: app.clone(),
+                user_id: user.id.clone(),
+                user_record: user.record.clone(),
+                revocations,
+                created,
+                refresh: Some(("r".into(), refresh)),
+                ..Grant::default()
+            };
+            o.store.create(&Grant::path(&id), &grant).await.unwrap();
+            o.store.create_marker(&index_path(&user.id, GRANT_KIND, &id)).await.unwrap();
+            id
+        };
+        let consent = || credentials::Consent {
+            user_id: user.id.clone(),
+            user_record: user.record.clone(),
+            revocations: user.revocations,
+            client_id: app.clone(),
+            redirect_uri: "https://app.example/cb".into(),
+            code_challenge: "c".into(),
+            resource: None,
+        };
+        let grant = async || {
+            credentials::start_grant(&o, consent(), Duration::from_secs(60)).await.unwrap();
+        };
+        let has = async |id: &str| o.store.get_fresh::<Grant>(&Grant::path(id)).await.unwrap().is_some();
+        let markers = async || o.store.list(index_path(&user.id, GRANT_KIND, "").trim_end_matches('/')).await;
+
+        let oldest = put(10, user.revocations, true).await;
+        let second = put(11, user.revocations, true).await;
+        // older than `oldest`, which does not save them
+        let expired = put(5, user.revocations, false).await;
+        let ended = put(4, user.revocations + 1, true).await;
+        let gone = index_path(&user.id, GRANT_KIND, &o.secrets.new_id(GRANT_KIND).unwrap());
+        o.store.create_marker(&gone).await.unwrap();
+        for i in 0..MAX_GRANTS - 6 {
+            put(100 + i64::try_from(i).unwrap(), user.revocations, true).await;
+        }
+        assert_eq!(markers().await.unwrap().len(), MAX_GRANTS - 1);
+
+        grant().await;
+        assert_eq!(markers().await.unwrap().len(), MAX_GRANTS, "room for one more, so nothing is deleted");
+        assert!(markers().await.unwrap().contains(&gone));
+        grant().await;
+        assert!(!markers().await.unwrap().contains(&gone), "the marker of no grant goes first");
+        assert!(has(&ended).await && has(&expired).await);
+        grant().await;
+        assert!(!has(&ended).await && has(&expired).await, "then the older of the two that do not work");
+        grant().await;
+        assert!(!has(&expired).await && has(&oldest).await);
+        grant().await;
+        assert!(!has(&oldest).await && has(&second).await, "then the oldest that works");
+        assert_eq!(markers().await.unwrap().len(), MAX_GRANTS);
     }
 
     /// After `NAUTH_SECRET` is lost, `reset_secret` under a new one deletes every admin, app, credential and signing

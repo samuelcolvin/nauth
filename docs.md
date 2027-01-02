@@ -330,6 +330,10 @@ They are deleted with the session: when it is ended, or at the user's next sign-
 
 A credential that is present but invalid gets 401, on open paths too.
 The one exception is a stale session cookie, which is cleared and treated as absent.
+A credential is present when `Authorization` has the `Bearer` scheme, a space and a value, when the query has `auth`,
+or when the request has one session cookie.
+An `Authorization` header of another scheme or with no value, and two session cookies, count as no credential: the
+request is forwarded on an open path, without the `Authorization` header and the cookies, and gets a 401 elsewhere.
 A token, an OAuth access token or a link gets 503 with `Retry-After` when nauth cannot check it, because the store
 fails or the person's sign-in provider has given no answer for `lifetimes.recheck_limit`.
 With no credential, a private path gets a 302 to the sign-in page for a browser page load
@@ -364,8 +368,14 @@ only a WebSocket upgrade (a `GET` with no body, over HTTP/1.1) is ever passed on
 Any other `Upgrade`, such as `h2c`, is removed and the request goes on as a plain one.
 A `CONNECT` request gets a 405 on every version of HTTP: its target is an address and not a path, so the
 application would get a request with no path, whatever path nauth had checked.
-A `TRACE` request gets a 405 too: an application that implements it answers with the request it received, which
-holds the identity JWT and the application's `HttpOnly` cookies.
+A `TRACE` or `TRACK` request gets a 405 too: an application that implements it answers with the request it received,
+which holds the identity JWT and the application's `HttpOnly` cookies.
+A method with a character other than a capital letter or `-`, such as `trace` or `Get`, gets a 400: some applications
+change the method to upper case before they route, and would answer `trace` as `TRACE`.
+A request with a `Content-Length` that is not digits only, or that has a zero before another digit (`010`), gets a
+400: nauth forwards the header as the client wrote it, and the application could read another length from it than
+nauth did.
+So does a request with two `Content-Length` headers, except that two equal ones over HTTP/1 are forwarded as one.
 A request signed in by the session cookie that could change something (any method but `GET`, `HEAD` and `OPTIONS`,
 and any WebSocket) is refused when the browser says it came from another origin (`Sec-Fetch-Site` or `Origin`).
 `SameSite=Lax` alone lets a page on a sibling subdomain post a form with the cookie.
@@ -405,6 +415,8 @@ after nauth has given up.
 A user whom this rule admitted must pass it again at every sign-in, with the `signup` settings then in force.
 So a person who leaves the organization or the Workspace domain is refused the next time they sign in, as is every
 such user once `mode` is `invite`.
+That refused sign-in ends every session, token, link and OAuth grant the user holds, as a refusal at a
+[later check](#asking-the-provider-again) does.
 
 An invitation admits people in every mode.
 A user who joined by one is never asked for the rule, whatever their address and organizations: their provider only has
@@ -583,16 +595,22 @@ MCP clients (tested with Claude Code, Codex, claude.ai and ChatGPT) find it from
 (RFC 7591).
 A registered app has no secret (it is a public client), and its tokens never work for the admin API.
 Its redirect URIs are `https`, `http` on loopback, or an application's own scheme (`cursor://`, `com.example.app:/`).
-A redirect URI on the site itself is refused, and so is a scheme the browser or the operating system handles, such
-as `javascript:`, `file:`, `smb:` or `mailto:`.
+A redirect URI on the site itself is refused, and so is one with another scheme that names the site's host, such as
+`cursor://app.example.com/`.
+A scheme the browser or the operating system handles is refused, such as `javascript:`, `file:`, `smb:` or `mailto:`.
+So is a browser's own scheme (`googlechromes://`, `microsoft-edge:`), and a URI that holds `http:` or `https:` after
+another scheme: a program that opens the web address after its scheme would send the code to that address.
 A redirect URI whose host ends with a dot (`https://app.example.com./`) is refused too: it names the same host as
 the one without the dot, so it would otherwise let the site's own host be registered.
 Every authorization shows an Allow page naming the client and the host it will redirect to, and nothing is remembered.
+For a redirect URI that is not `https`, the page shows the scheme before the host, such as `cursor://host`.
 The page and its form answer 403 to a request the browser marks as anything but a page load
 (`Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`), so a script on the application's pages cannot fetch
 the page and submit the form.
 A malformed authorization request gets an error page, never a redirect, so nauth cannot be used as an open
 redirector by a client anyone can register.
+A user has at most 100 grants, one for each time they allowed an app.
+Allowing one more ends a grant that no longer works, or else the oldest, with its tokens.
 nauth has no OAuth scopes: its metadata lists none, and its tokens hold none.
 An authorization request may name a scope, which nauth ignores without saying so in the token response.
 
@@ -786,8 +804,9 @@ print(response.json()["url"])
 ```
 
 `iss` and `sub` are the admin's id, `aud` is the URL of the admin API, and `exp` is at most 60 seconds away.
-nauth allows for 30 seconds between its clock and the admin's.
-It does not record a JWT, so one works again until it expires.
+nauth allows for 30 seconds between its clock and the admin's, in both directions: it accepts an `exp` up to 90
+seconds away by its own clock, and the JWT until 30 seconds after `exp`.
+It does not record a JWT, so one works again until then, which is at most 120 seconds after nauth first accepted it.
 A request that no admin signed gets a 401, and a read-only admin gets a 403 for every method but `GET`.
 
 | Endpoint                  | Methods                                       |
@@ -1019,6 +1038,8 @@ unauthorized_message = "Add https://mcp.example.com/mcp to your MCP client."
   an [invitation](#invitations) opens the sign-in page.
   The buttons of the first hold an encrypted value from nauth, and those of the second hold the invitation.
   The addresses of the two providers do not work without one of the two.
+  For the invitation nauth checks there only that it is one that it issued: a revoked or expired one still takes the
+  person to the provider, and is refused when they come back.
 - The session cookie does not work for the application, on open paths either.
   The browser still gets one when a person signs in, and it only saves them signing in again to allow another app.
 - Tokens, links and `site.access` work as before.
@@ -1256,6 +1277,8 @@ A `file://` store is for one instance.
 nauth and its commands lock the file `.lock` in the directory while they update or delete a record, so the file
 system must support file locks.
 nauth creates the directory, if it does not exist, with mode `0700`.
+It leaves the mode of a directory that exists as it is, and `nauth serve` and `nauth check` warn when the group or
+everyone can read it.
 
 nauth keeps the records it uses in memory for `lifetimes.cache`.
 After that, the next request that needs one makes nauth list the store, once for all the records in memory, and read
@@ -1264,6 +1287,8 @@ Without requests nauth sends the store nothing, apart from a sweep.
 A listing takes one request for each 1,000 objects.
 With more than 5,000 objects, or when a listing would take as many requests as there are records in use, nauth reads
 each record in use again instead.
+It counts the objects again after an hour.
+A directory is never listed for this: nauth reads each record in use again.
 
 Once a day one of the instances sweeps the store: it deletes expired tokens, links and invitations, tokens, links and
 grants that a user left who was removed, deactivated or refused by their provider, OAuth grants in which every key is

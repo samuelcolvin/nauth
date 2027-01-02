@@ -461,11 +461,13 @@ async fn run_configured(cli: Cli) -> Result<(), CliError> {
         Command::Serve(a) => {
             show_setup(&source, &config, a.show_all);
             warn_of_file_secrets(&config);
+            warn_of_open_store(&config);
             serve(config).await
         }
         Command::Check(a) => {
             show_setup(&source, &config, a.show_all);
             warn_of_file_secrets(&config);
+            warn_of_open_store(&config);
             let telemetry = crate::telemetry::init(&config).map_err(other)?;
             let result = check(&config).instrument(tracing::info_span!("nauth check")).await;
             telemetry.shutdown();
@@ -694,6 +696,28 @@ fn warn_of_file_secrets(config: &Config) {
     }
 }
 
+/// What `serve` and `check` say when the store is a directory that its group or everyone can read, or `None`. nauth
+/// creates the directory with mode `0700`, and leaves the mode of one that exists as it is.
+fn open_store_warning(store_url: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = url::Url::parse(store_url).ok().filter(|url| url.scheme() == "file")?.to_file_path().ok()?;
+    let mode = std::fs::metadata(&dir).ok()?.permissions().mode() & 0o777;
+    (mode & 0o077 != 0).then(|| {
+        format!(
+            "the store directory {} has mode {mode:o}, so other users of this machine can read the records, which \
+             hold email addresses, the hashes of keys and encrypted provider tokens; run chmod 700 on it",
+            dir.display()
+        )
+    })
+}
+
+/// Warns when the store is a directory that others can read: see [`open_store_warning`].
+fn warn_of_open_store(config: &Config) {
+    if let Some(message) = open_store_warning(&config.store_url) {
+        warning(&message);
+    }
+}
+
 /// Whether the store is one that needs credentials: any but a directory or memory.
 pub fn store_needs_credentials(url: &str) -> bool {
     !(url.starts_with("file:") || url.starts_with("memory:"))
@@ -711,7 +735,8 @@ const CHECK_STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// credentials need not be `NAUTH_STORE_*` variables: a cloud store can use those of the machine, such as an attached
 /// service account.
 async fn check_store(config: &Config) -> Found {
-    let url = &config.store_url;
+    // a password in the URL is a credential, which the output masks as `show_setup` does
+    let url = &crate::config::mask_url(&config.store_url);
     let cloud = store_needs_credentials(url);
     let ops = ops(config)?;
     let failed = |e: &StoreError| other(store_failure(url, &config.store_options, &e.to_string()));
@@ -1422,6 +1447,31 @@ mod tests {
             assert_eq!(cli.env_file.as_deref(), Some(std::path::Path::new("x.env")), "{args:?}");
         }
         assert!(Cli::try_parse_from(["nauth", "check"]).unwrap().env_file.is_none());
+    }
+
+    /// The warning names a store directory that its group or everyone can read, with its mode. There is none for a
+    /// directory of its owner only, one that does not exist yet, or a store that is no directory.
+    #[test]
+    #[cfg_attr(miri, ignore = "miri has no chmod")]
+    fn open_store_warning_text() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        let set = |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        for private in [0o700, 0o500, 0o300] {
+            set(private);
+            assert_eq!(open_store_warning(&url), None, "{private:o}");
+        }
+        for (open, shown) in [(0o755, "755"), (0o750, "750"), (0o704, "704"), (0o710, "710"), (0o701, "701")] {
+            set(open);
+            let text = open_store_warning(&url).unwrap();
+            assert!(text.contains(&format!("{} has mode {shown},", dir.path().display())), "{text}");
+        }
+        set(0o700);
+        assert_eq!(open_store_warning(&format!("{url}/absent")), None);
+        assert_eq!(open_store_warning("memory://"), None);
+        assert_eq!(open_store_warning("s3://bucket/prefix"), None);
+        assert_eq!(open_store_warning("not a url"), None);
     }
 
     /// The warning about secrets in the file names each of them, and there is none without one.

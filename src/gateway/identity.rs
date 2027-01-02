@@ -346,7 +346,7 @@ pub async fn rotate(
     cache: Duration,
 ) -> Result<String, IdentityError> {
     let new = generate(secrets)?;
-    let retire = now() + secs(lifetime) + secs(cache) + 60;
+    let retire = now().saturating_add(secs(lifetime)).saturating_add(secs(cache)).saturating_add(60);
     change_keys(store, |records| {
         for old in records.keys.iter_mut().filter(|k| k.retire_after.is_none()) {
             old.retire_after = Some(retire);
